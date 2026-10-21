@@ -24,12 +24,26 @@ define Device/askey_sbe1v1k
 	DEVICE_ALT1_VENDOR := Spectrum
 	DEVICE_ALT1_MODEL := SBE1V1K
 	DEVICE_DTS_CONFIG := config@rtq7300t-rev0
-	KERNEL_LOADADDR := 0x42200000
+	KERNEL_LOADADDR := 0x42080000
 	SOC := ipq9570
 	DEVICE_PACKAGES := ath12k-firmware-qcn9274 f2fsck ipq-wifi-askey_sbe1v1k kmod-ath12k \
-		kmod-hwmon-pwmfan kmod-phy-realtek mkf2fs rtl826x-firmware
+		kmod-hwmon-pwmfan kmod-phy-realtek mkf2fs rtl826x-firmware mkfsck mkf2fs
 endef
 TARGET_DEVICES += askey_sbe1v1k
+
+define Device/tplink_deco-be85-v1
+	$(call Device/FitImageLzma)
+	$(call Device/UbiFit)
+	DEVICE_VENDOR := TP-Link
+	DEVICE_MODEL := Deco BE85
+	DEVICE_VARIANT := v1
+	BLOCKSIZE := 128k
+	PAGESIZE := 2048
+	DEVICE_DTS_CONFIG := config@BE85_2_0_0
+	SOC := ipq9574
+	DEVICE_PACKAGES := kmod-hwmon-gpiofan
+endef
+TARGET_DEVICES += tplink_deco-be85-v1
 
 define Device/linksys_ln6001
 	$(call Device/FitImage)
@@ -58,3 +72,33 @@ define Device/qcom_rdp433
 	IMAGE/sysupgrade.bin := append-kernel | pad-to 64k | append-rootfs | pad-rootfs | check-size | append-metadata
 endef
 TARGET_DEVICES += qcom_rdp433
+
+define Device/tplink_archer-be550-v1
+	$(call Device/FitImageLzma)
+	DEVICE_VENDOR := TP-Link
+	DEVICE_MODEL := Archer BE550
+	DEVICE_VARIANT := v1
+	DEVICE_DTS_DIR := $(DTS_DIR)
+	SOC := ipq9554
+	IMAGE_SIZE := 38m
+	DEVICE_PACKAGES := kmod-ath12k
+	IMAGE/sysupgrade.bin := append-kernel | pad-to 64k | append-rootfs | pad-rootfs | check-size | append-metadata
+endef
+TARGET_DEVICES += tplink_archer-be550-v1
+
+define Device/cznic_turris-omnia-ng
+	$(call Device/FitImageLzma)
+	$(call Device/EmmcImage)
+	$(call Device/NvmeImage)
+	DEVICE_VENDOR := CZ.NIC
+	DEVICE_MODEL := Turris Omnia NG
+	BOARD_NAME := turris-omnia-ng
+	SOC := ipq9574
+	DEVICE_DTS_DIR := $(DTS_DIR)
+	KERNEL_INSTALL := 1
+	KERNEL_SIZE := $(if $(CONFIG_DEBUG),8680k,8680k)
+	IMAGE_SIZE := 58344k
+	BOOT_SCRIPT := turris-omnia-ng.bootscript
+	IMAGE/sysupgrade.bin/squashfs := append-rootfs | pad-to 64k | sysupgrade-tar kernel=$$(KDIR)/Image rootfs=$$$$@ dtb=$$(KDIR)/image-$$(firstword $$(DEVICE_DTS)).dtb | append-metadata
+endef
+TARGET_DEVICES += cznic_turris-omnia-ng
