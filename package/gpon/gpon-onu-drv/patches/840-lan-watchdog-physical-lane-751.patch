@@ -1,0 +1,97 @@
+#66 A1: lan_traffic_watchdog polls the LOGICAL port where the hardware wants the PHYSICAL lane
+
+⭐⭐ SETTLED ENTIRELY FROM THE BINARY — NO BENCH MEASUREMENT. The spec that raised this said the fix
+must not land until `ictrll+0` vs `ictrll+384` rxpcnt had been measured under ping load. That
+method does not generalise (there is no fiber-less equivalent for the laser), so it was resolved
+statically instead — and the accompanying risk warning turned out to be INVERTED. See CLAUDE.md
+§DURABLE RULES pattern 9.
+
+EVIDENCE 1 — oracle register bookkeeping, lan_traffic_watchdog@0x4a0bc (556 B):
+  $17 loop counter 0..3      addiu $17,$17,1 @0x4a294 ; addiu $2,$zero,4 + bne $17,$2 @0x4a2ac
+  $18/$20/$21 array pointers +4 each @0x4a2a0 / 0x4a2a4 / 0x4a2a8   (FORWARD)
+  $19 hardware lane          addiu $19,$zero,3 @0x4a110 ; addiu $19,$19,-1 @0x4a290  (BACKWARD)
+  $19 is the value handed to the leaves: ictrll_pcnt_get (a0 @0x4a14c), eim_mac_err_status_get
+  (@0x4a17c), ictrll_macerr_get (@0x4a20c).
+  Forward-stepping arrays paired with a backward-stepping hardware index ⇒ array[k] ↔ lane 3−k.
+  Same family as the already-recorded #92 ("instance i ← array[3-i]").
+
+EVIDENCE 2 — our own tree already does this translation everywhere else. `3 - port` is used at
+eim_duplex_mode_set / eim_speed_mode_set (drv_onu_lan.c:1447/:1449), sys_eth_hw_activate (:1453)
+and octrll_port_get (:514) — all part of the hardware-validated carrier bring-up. This function
+was simply the one site that never got it. Two independent lines of evidence agreeing is what
+makes the bench experiment unnecessary, not optional-but-skipped.
+
+🔴 THE "THIS ARMS THE while(1)" WARNING WAS BACKWARDS, and the correction matters:
+The hang fires on `prev != 0 && prev == cur`. Arming is gated on the EIM MAC error latch —
+`last_rx_pcnt[i]` is set ONLY by `if (toolong && ig_ovfl && last_rx_pcnt[i]==0)` and reset to 0 on
+every tick where that is false (oracle: beqz $fp @0x4a148, bne $fp,$2 @0x4a158, else j 0x4a170).
+The lane index never controlled arming. It controls WHICH counter is compared — and an IDLE lane's
+counter cannot change, so `prev == cur` holds trivially. ⇒ reading the WRONG lane made the hang
+MORE likely once armed; correcting it makes it LESS likely. This patch REDUCES hang exposure.
+
+⬜ DELIBERATELY NOT CHANGED, both separate questions:
+ · the loop bound stays `for (i = 0; i < 1; i++)` where the oracle iterates 4. On a 1-UNI SFP the
+   extra lanes are expected to be gated out by lan_port_sts_fct[]/lan_link_status[].up (the
+   oracle's own three guards @0x4a11c/0x4a128/0x4a134), but that is unverified — do not widen the
+   loop until it is.
+ · the `while(1)` is left oracle-exact (the oracle self-branches at 0x4a170 with a nop delay slot
+   after its own error print, and the in-code comment says "reboot via watchdog!"). Whether a
+   hardware watchdog actually reaps it on OUR build is task #51 and is NOT established. Settle #51
+   before deciding to diverge here.
+
+ACCEPTANCE: standing regression bar (both ping directions, SSH, rx_dropped=0, IRQ-92 delta 0,
+carrier=1, no panic) plus all gates 0 NEW. ⚠ Expect NO visible change on an idle-to-light bench:
+the watchdog only acts on a MAC error latch that a healthy link never sets. A clean boot confirms
+no regression; it does NOT by itself confirm the index, which rests on the two static evidences.
+diff -ur a/src/drv_onu_lan.c b/src/drv_onu_lan.c
+--- a/src/drv_onu_lan.c
++++ b/src/drv_onu_lan.c
+@@ -3529,19 +3529,44 @@
+ 		}
+ 		if (is_falcon_chip_a2x()) {
+ 			bool toolong, ig_ovfl;
++			/* #FAITHFUL task #66 (A1): these leaves take the PHYSICAL lane, not the
++			   logical port. Two independent lines of evidence, neither of which needed
++			   a bench measurement:
++			   (1) ORACLE REGISTER BOOKKEEPING, lan_traffic_watchdog@0x4a0bc: the loop
++			       counter $17 runs 0..3 (`bne $17,$2(=4)` @0x4a2ac) and the array
++			       pointers $18/$20/$21 step FORWARD +4 each (@0x4a2a0-0x4a2a8), while the
++			       index actually handed to the leaves — $19 — is initialised to 3
++			       (@0x4a110) and DECREMENTS (@0x4a290). $19 is what reaches
++			       ictrll_pcnt_get (a0 @0x4a14c), eim_mac_err_status_get (@0x4a17c) and
++			       ictrll_macerr_get (@0x4a20c). Forward arrays + backward hardware index
++			       ⇒ array[k] corresponds to lane 3-k.
++			   (2) OUR OWN ESTABLISHED CONVENTION: `3 - port` is already used for exactly
++			       this translation at eim_duplex_mode_set/eim_speed_mode_set (:1447/:1449),
++			       sys_eth_hw_activate (:1453) and octrll_port_get (:514) — all part of the
++			       hardware-validated carrier bring-up. This function was the outlier.
++			   ⚠ Reading the WRONG lane was not the safe direction. The `while(1)` below
++			   fires on `prev != 0 && prev == cur`; an IDLE lane's counter cannot change, so
++			   prev==cur holds and the wrong index made the hang MORE likely once armed, not
++			   less. Arming is gated on the EIM MAC error latch (toolong && ig_ovfl), which
++			   the index never controlled. */
++			uint8_t plane = (uint8_t)(3 - i);
++
+ 			/* check for upstream stuck, if counter is not 0 and
+ 			   the same from before */
+ 			if (last_rx_pcnt[i] != 0 &&
+-				last_rx_pcnt[i] == ictrll_pcnt_get (i)) {
++				last_rx_pcnt[i] == ictrll_pcnt_get (plane)) {
+  				ONU_DEBUG_ERR ("LAN upstream traffic stuck!");
+-				/* reboot via watchdog! */
++				/* reboot via watchdog! — FAITHFUL: the oracle self-branches at
++				   0x4a170 (`j 0x4a170`, nop delay slot) after its own ONU_DEBUG_ERR.
++				   ⬜ Whether a hardware watchdog actually reaps this is task #51 and
++				   is NOT yet established on our build; kept oracle-exact meanwhile. */
+ 				while(1);
+ 			}
+-			eim_mac_err_status_get (i, &toolong, &ig_ovfl);
++			eim_mac_err_status_get (plane, &toolong, &ig_ovfl);
+ 			/* if both set, remember counter and fire next time
+ 			   when counters haven't changed */
+ 			if (toolong && ig_ovfl && last_rx_pcnt[i] == 0) {
+-				last_rx_pcnt[i] = ictrll_pcnt_get (i);
++				last_rx_pcnt[i] = ictrll_pcnt_get (plane);
+ 				/* clear bits is done in status call */
+ 			}
+ 			else

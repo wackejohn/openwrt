@@ -1,0 +1,503 @@
+Port the cal gain-correction / target-level group — FIVE 7.5.1 handlers (Patch A, 2 of 2)
+
+Oracle cal slots 61..65: cal_target_level_find, cal_gain_correction_set/get,
+cal_dbg_gain_correction_set/get.  Adds 4 payload structs, 2 unions, 7 size asserts, 1 macro and 5
+prototypes.  Needs NO new storage — 999w's arrays and shadows are exactly what these read.
+
+⭐ FULLY ADDITIVE like 999y: no existing struct redefined, no `cal_function_table` row and no `FIO_`
+id touched, so ioctl dispatch is byte-identical.  Wiring is 999za (#209's atomic renumber).
+
+⚠⚠ SLOTS 62 AND 63 INDEX BY THE **WIRE** POWERLEVEL, AND THAT IS THE CORRECTNESS POINT OF THIS
+PATCH.  31 of the 35 internal sites use ctrl+0x558 (`calibrate.powerlevel`, the ACTIVE level); these
+two — plus cfratio's 54/55 in 999za — are the only four ABI-visible sites that take it off the wire.
+The oracle builds `$3 = ctrl + (pl + 0x1fc)*2` @0x10afc/@0x10b08 and stores `sh $4,0x12e($3)`
+@0x10b20 ⇒ ctrl + pl*2 + 0x526.  Substituting the active level COMPILES, PASSES EVERY GATE, and is
+silently wrong for any powerlevel but 0 — which is 0 on our bench, so it would also test clean.
+That is precisely why 999x deliberately added no accessor macro for these arrays.
+Slots 64/65 use NO index at all: ctrl+0x544/0x546 are plain scalars, not array cells.
+
+🔴🔴 SLOT 62's WIRE CARRIES THREE FIELDS AND THE ORACLE APPLIES ONLY TWO.  `corrfactor_p1` is part of
+the 8-byte payload and is NEVER LOADED: the whole 64-byte body is 16 instructions with EXACTLY ONE
+`sh`, targeting the p0 cell only, and no GCC clone in mod_optic could hold a second store.  Slot 63
+publishes BOTH cells, so `gain_correct_p1` is live storage with no wire writer at all.
+⇒ Declared three, stored two, said so at the site.  ⚠ For #207 the sscanf count is **3**, not the 2
+you get by counting handler-touched fields — that miscount is what leaves a stack slot uninitialised.
+
+⛔ TWO LATCH-BEFORE-MEMSET SITES, and they are load-bearing rather than stylistic.  Slots 61 and 63
+are `TE2` verbs, and `optic_ll_copy` passes `p_dev->io_buf` as BOTH `param_in` and `param_out`
+(drv_optic_linux.c:629), so the output pre-clear destroys the input.  The oracle reads the wire
+BEFORE its `sb $zero` run at both sites for exactly this reason.  ⚠ The CLI path uses two DISTINCT
+buffers and HIDES the bug, so a console probe cannot detect a reversed order — `./te2_alias_check.py`
+is what checks it.
+
+⚠ BENCH_DEVIATION, applied to slots 62 and 63, labelled at both sites: the oracle does NOT bound
+`pl`.  It arrives as a raw 32-bit wire word and indexes a 3-element array.  On the GETTER that is an
+out-of-bounds read; on the SETTER it is a WILD KERNEL STORE — a strictly worse class than the
+oracle's own bounded aliasing — so both are bounded for symmetry.  Literal is `OPTIC_STATUS_POOR`
+(-4001), which IS the oracle's own -0xfa1 for range refusals.
+🔴 NOT `-5`: `OPTIC_STATUS_VALUE_RANGE_ERR` does not exist in include/drv_optic_error.h at all —
+that is mod_onu's enum, and two independent specs nearly carried it across.
+RE-EVAL TRIGGER: delete the bound and reproduce the raw aliasing if a stock capture is ever seen
+issuing pl >= 3.  ⚠ The two cfratio verbs in 999za get the same treatment, for consistency; their
+own spec recommended staying faithful, and this patch overrides that on the wild-store argument.
+
+⬜⬜ SLOT 61 IS DELIBERATELY INCOMPLETE AND SAYS SO IN THE CODE — filed as #212.  Its ABI shape is
+faithful and complete (the config.mode == OPTIC_BOSA gate, the four-input latch, the output
+pre-clear), but the calibration call is not ported: `optic_target_level_find` needs
+`optic_target_level_search` (892 B, called x4), which is ABSENT and whose only existing decode is
+un-re-verified with two undecoded arithmetic dependencies.  The handler returns the oracle's OWN
+"not found" literal -4317, so wiring the slot in 999za is safe — a caller gets an honest failure,
+never garbage.  A phantom callee symbol was deliberately NOT created: it would score against the
+oracle's 2944 B in ko_audit for no benefit.
+⛔⛔ WHEN #212 LANDS THE CALLEE MUST NOT RUN UNDER A SPINLOCK.  Measured floor: 4 x
+optic_target_level_search, each >= 401.2 ms of pure `optic_udelay` (51 x 20 us coarse + 2001 x 200 us
+fine), all four inside ONE mutex region (Get @0xd468 .. Release @0xd830) ⇒ **>= 1.605 s with the lock
+held**, and that is a floor.  `optic_udelay` is a BUSY delay.  Ours is spin_lock_irqsave where the
+oracle's is not, so a verbatim transcription inherits a multi-second critical section stock never
+has — the same hazard already recorded for optic_ll_mpd_cfratio_p_find.
+
+⚠ `cal_target_level_find` has NO NULL check on either pointer and that is the oracle, verified over
+all 216 bytes.  Every neighbouring cal handler does check, so it reads like an omission; the only
+caller is our own optic_ll_copy, which cannot pass NULL.
+⚠ Slot 61's `_IOWR` in 999za must take the UNION (8 B = max(8,4)), not `optic_level_find_out`, or the
+id encodes 4 and stock userland will not match it.  Both union sizes carry asserts here.
+⚠ `OPTIC_LEVEL_IS_VALID()` is written in the oracle's own arithmetic form —
+`(uint16_t)(v + 0x7fff) < 0xfffe`, rejecting exactly {-32768, +32767} — specifically so that no
+`OPTIC_INT16_MAX` is needed; that macro does not exist in this tree.
+
+⚠ ONE COMPILE FAILURE ON THE WAY, WORTH THE LINE BECAUSE THE FIX IS A PLACEMENT RULE:
+`union optic_target_level_find` embeds `struct optic_level_find_out`, which is declared ~330 lines
+FURTHER DOWN the header (it belongs to slot 41's own union).  Declaring the new union with the other
+gain-correction types gave `error: field 'out' has incomplete type` — a union MEMBER must be a
+COMPLETE type at the point of use, and a forward declaration is not enough.  The two target-level
+types are therefore declared immediately AFTER `union optic_level_find`, with a comment saying why,
+rather than grouped with their siblings.
+
+Verified: 7 anchors, each asserted at exactly 1 occurrence by patch_gen; `patch -p1 --dry-run` clean.
+Spec: port_scoping/IMPL_CAL_GAIN_TARGET_2026-08-13.md
+Task: #209 (Patch A part 2), #192, #212 (the slot-61 callee)
+diff -urN a/src/drv_optic_api.h b/src/drv_optic_api.h
+--- a/src/drv_optic_api.h	2026-08-13 16:43:32.442372975 +0100
++++ b/src/drv_optic_api.h	2026-08-13 16:43:32.443879774 +0100
+@@ -299,6 +299,34 @@
+ 					    struct optic_debug_status *param );
+ enum optic_errorcode cal_laser_age_get ( struct optic_device *p_dev,
+ 					 struct optic_timestamp *param );
++/* 999z — the gain-correction / target-level group, oracle cal slots 61 62 63 64 65.
++   ⛔ NOT YET DISPATCHABLE — see the 999y note below; wiring is 999za.
++   ⚠ Slots 62/63 index gain_correct_p0/p1 by the WIRE powerlevel, not calibrate.powerlevel. */
++enum optic_errorcode cal_target_level_find ( struct optic_device *p_dev,
++					     const struct
++					     optic_target_level_find_in
++					     *param_in,
++					     struct optic_level_find_out
++					     *param_out );
++enum optic_errorcode cal_gain_correction_set ( struct optic_device *p_dev,
++					       const struct
++					       optic_gain_correction_set
++					       *param );
++enum optic_errorcode cal_gain_correction_get ( struct optic_device *p_dev,
++					       const struct
++					       optic_gain_correction_get_in
++					       *param_in,
++					       struct
++					       optic_gain_correction_get_out
++					       *param_out );
++enum optic_errorcode cal_dbg_gain_correction_set ( struct optic_device *p_dev,
++						   const struct
++						   optic_gain_correction_dbg
++						   *param );
++enum optic_errorcode cal_dbg_gain_correction_get ( struct optic_device *p_dev,
++						   struct optic_gain_correction_dbg
++						   *param );
++
+ /* 999y — the trimming / mpdxt / scalefactor / laser-age group, oracle cal slots
+    52 53 58 59 60 66 67.  ⛔ NOT YET DISPATCHABLE — no FIO_ id and no cal_function_table row
+    until patch 999za (#209's atomic renumber); `optic_ioctl` asserts `_IOC_NR(id) == index`
+diff -urN a/src/drv_optic_cal.c b/src/drv_optic_cal.c
+--- a/src/drv_optic_cal.c	2026-08-13 16:43:32.442305769 +0100
++++ b/src/drv_optic_cal.c	2026-08-13 16:43:32.443808560 +0100
+@@ -2304,6 +2304,230 @@
+ typedef char optic_level_get_out_is_12[
+ 	(sizeof (struct optic_level_get_out) == 12) ? 1 : -1];
+ /* ══════════════════════════════════════════════════════════════════════════════════════
++   999z — FIVE 7.5.1 CAL HANDLERS: the gain-correction / target-level group.
++   #FAITHFUL-PORT oracle cal slots 61, 62, 63, 64, 65.
++   Spec: port_scoping/IMPL_CAL_GAIN_TARGET_2026-08-13.md
++   ⛔ NOT DISPATCHABLE YET — no FIO_ id, no table row.  Wiring is 999za (#209).
++
++   ⚠⚠ TWO DIFFERENT POWER LEVELS INDEX THE gain_correct ARRAYS, AND THESE VERBS ARE ON THE
++     RARE SIDE OF THAT SPLIT.  Slots 62 and 63 take `pl` FROM THE WIRE; 31 of the 35 internal
++     sites use ctrl+0x558 (calibrate.powerlevel), the ACTIVE level.  Substituting the active
++     level here compiles, passes every gate, and is SILENTLY WRONG for any powerlevel but 0 —
++     which is 0 on our bench, so it would also test clean.  See drv_optic_common.h's note on
++     gain_correct_p0 for why there is deliberately no accessor macro.
++     Slots 64/65 use NO index at all (plain scalars).
++
++   ⚠ BENCH_DEVIATION, applied to slots 62 and 63 and stated once here: THE ORACLE DOES NOT
++     BOUND `pl`.  It arrives as a raw 32-bit wire word and indexes a 3-element array
++     (OPTIC_POWERLEVEL_MAX == 3).  On the GETTER that is an out-of-bounds READ; on the SETTER
++     it is a WILD KERNEL STORE, which is a strictly worse class than the oracle's own bounded
++     aliasing, so we bound both for symmetry.  Literal is OPTIC_STATUS_POOR (-4001), which IS
++     the oracle's own -0xfa1 used for range refusals elsewhere — NOT -5, which does not exist
++     in include/drv_optic_error.h at all (that is mod_onu's enum).
++     RE-EVAL TRIGGER: delete the bound and reproduce the raw aliasing if a stock capture is
++     ever observed issuing pl >= 3.
++   ══════════════════════════════════════════════════════════════════════════════════════ */
++
++/**
++	Reads back the debug override of the P0/P1 gain correction factors.
++
++	Note: These are the DEBUG shadows (7.5.1 ctrl+0x544/0x546), not the live
++	      per-powerlevel arrays that cal_gain_correction_get publishes.
++*/
++enum optic_errorcode cal_dbg_gain_correction_get ( struct optic_device *p_dev,
++						   struct optic_gain_correction_dbg
++						   *param )
++{
++	struct optic_control *p_ctrl = p_dev->p_ctrl;
++
++	if (param == NULL)
++		return OPTIC_STATUS_ERR;		/* -1, oracle @0x116b4 */
++
++	/* The oracle pre-clears the 4 output bytes with 4 x `sb $zero`; keep the memset even
++	   though both fields are assigned below — it is what is emitted.
++	   ⚠ NO DEBUG GATE ON THIS SIDE: the oracle's returns are exactly -1 and 0.  Reading
++	     the shadows with debug mode off is legal and yields whatever cal_debug_disable
++	     left there, i.e. 0.  Both reads are `lhu` = UNSIGNED; no cast. */
++	memset ( param, 0, sizeof(struct optic_gain_correction_dbg) );
++
++	param->corrfactor_p0 = p_ctrl->calibrate.dbg_gain_correct_p0;	/* 0x544 */
++	param->corrfactor_p1 = p_ctrl->calibrate.dbg_gain_correct_p1;	/* 0x546 */
++
++	return OPTIC_STATUS_OK;				/* 0, oracle @0x1168c */
++}
++
++/**
++	Configures the P0/P1 gain correction factors specially for the debug mode.
++	Debug mode has to be activated for this.
++*/
++enum optic_errorcode cal_dbg_gain_correction_set ( struct optic_device *p_dev,
++						   const struct
++						   optic_gain_correction_dbg
++						   *param )
++{
++	struct optic_control *p_ctrl = p_dev->p_ctrl;
++
++	if (param == NULL)
++		return OPTIC_STATUS_ERR;		/* -1, oracle @0x10b78 */
++
++	/* The gate comes FIRST and returns a POSITIVE status, emitted BEFORE either store, so
++	   with debug mode off NOTHING is written.  Oracle @0x10b44. */
++	if (p_ctrl->config.debug_mode == false)
++		return OPTIC_STATUS_CAL_DEBUG_DISABLED;	/* +4801, oracle @0x10b44 */
++
++	/* 🔴 BOTH STORES ARE ON THE SUCCESS PATH AND THE SECOND IS UNCONDITIONAL: the oracle
++	   puts `sh $4,0x546($3)` in the DELAY SLOT of its `jr $ra` (@0x10b74), so p1 is written
++	   whenever p0 was.  A port that stored p0 then early-returned on any condition would
++	   diverge.  No range check on either value. */
++	p_ctrl->calibrate.dbg_gain_correct_p0 = param->corrfactor_p0;	/* 0x544 */
++	p_ctrl->calibrate.dbg_gain_correct_p1 = param->corrfactor_p1;	/* 0x546 */
++
++	return OPTIC_STATUS_OK;				/* 0, oracle @0x10b50 */
++}
++
++/**
++	Configures the P0 gain correction factor of the specified power level.
++
++	Note: The wire payload also carries corrfactor_p1, which 7.5.1 does NOT apply.
++*/
++enum optic_errorcode cal_gain_correction_set ( struct optic_device *p_dev,
++					       const struct
++					       optic_gain_correction_set
++					       *param )
++{
++	struct optic_control *p_ctrl = p_dev->p_ctrl;
++	enum optic_powerlevel pl;
++
++	if (param == NULL)
++		return OPTIC_STATUS_ERR;		/* -1, oracle @0x10b30 */
++
++	/* WIRE powerlevel, not calibrate.powerlevel — the oracle builds
++	   $3 = ctrl + (pl + 0x1fc)*2 from the lwl/lwr pair @0x10afc/@0x10b08 and stores with
++	   `sh $4,0x12e($3)` @0x10b20  =>  ctrl + pl*2 + 0x526. */
++	pl = param->pl;
++
++	if (pl >= OPTIC_POWERLEVEL_MAX)			/* BENCH_DEVIATION, see the block above */
++		return OPTIC_STATUS_POOR;		/* -4001 */
++
++	/* 🔴🔴 EXACTLY ONE STORE, AND THE ASYMMETRY IS THE ORACLE'S — DO NOT "COMPLETE" IT.
++	   The oracle's 64-byte body is 16 instructions with a SINGLE `sh`, targeting the p0
++	   cell only; wire bytes 6..7 (param->corrfactor_p1) are never loaded, and there is no
++	   GCC clone anywhere in mod_optic that could hold a second store.  Meanwhile
++	   cal_gain_correction_get publishes BOTH cells, so gain_correct_p1 is live storage with
++	   NO wire writer at all — its only writers are optic_ctrl_reset and
++	   optic_mpd_codeword_calc. */
++	p_ctrl->calibrate.gain_correct_p0[pl] = param->corrfactor_p0;	/* 0x526 + 2*pl */
++
++	return OPTIC_STATUS_OK;				/* 0, oracle @0x10b1c */
++}
++
++/**
++	Reads back the P0/P1 gain correction factors of the specified power level.
++*/
++enum optic_errorcode cal_gain_correction_get ( struct optic_device *p_dev,
++					       const struct
++					       optic_gain_correction_get_in
++					       *param_in,
++					       struct
++					       optic_gain_correction_get_out
++					       *param_out )
++{
++	struct optic_control *p_ctrl = p_dev->p_ctrl;
++	enum optic_powerlevel pl;
++
++	if ((param_in == NULL) || (param_out == NULL))
++		return OPTIC_STATUS_ERR;		/* -1, oracle @0x1166c */
++
++	/* ⛔⛔ LATCH `pl` BEFORE THE memset.  THIS LINE ORDER IS LOAD-BEARING.
++	   param_in and param_out ARE THE SAME POINTER — optic_ll_copy passes p_dev->io_buf
++	   twice (drv_optic_linux.c:629) — so the 4-byte clear below destroys the 4-byte input
++	   and every request would silently answer for OPTIC_POWERLEVEL_0.
++	   The oracle reads the wire pl @0x11620/@0x11628 BEFORE its 4 x `sb $zero`
++	   @0x1162c-0x1163c, for exactly this reason.
++	   ⚠ The CLI path uses two DISTINCT buffers and HIDES this, so a bench probe via the
++	     console cannot detect a reversed order.  ./te2_alias_check.py is what checks it. */
++	pl = param_in->pl;
++
++	if (pl >= OPTIC_POWERLEVEL_MAX)			/* BENCH_DEVIATION, see the block above */
++		return OPTIC_STATUS_POOR;		/* -4001 */
++
++	memset ( param_out, 0, sizeof(struct optic_gain_correction_get_out) );
++
++	/* WIRE powerlevel again.  Both reads are `lhu` = UNSIGNED (@0x11644/@0x11654); our
++	   storage is uint16_t so there is no cast on this path.  The one SIGNED (`lh`) reader
++	   of these cells is optic_target_level_find. */
++	param_out->corrfactor_p0 = p_ctrl->calibrate.gain_correct_p0[pl];	/* 0x526+2pl */
++	param_out->corrfactor_p1 = p_ctrl->calibrate.gain_correct_p1[pl];	/* 0x52c+2pl */
++
++	return OPTIC_STATUS_OK;				/* 0, oracle @0x11624 */
++}
++
++/**
++	Starts the MPD target-level calibration for the P0 and P1 levels from a given
++	bias/modulation current and target pair.
++
++	Note: This is a LONG operation -- see the safety note in the body.
++*/
++enum optic_errorcode cal_target_level_find ( struct optic_device *p_dev,
++					     const struct
++					     optic_target_level_find_in
++					     *param_in,
++					     struct optic_level_find_out
++					     *param_out )
++{
++	struct optic_control *p_ctrl = p_dev->p_ctrl;
++	uint16_t bias_current, mod_current, bias_target, mod_target;
++
++	/* ⚠ NO NULL CHECK ON EITHER POINTER, AND THAT IS THE ORACLE.  Every neighbouring cal
++	   handler DOES check, so this reads like an omission and will attract a "fix".  It is
++	   not one: the only caller is our own optic_ll_copy, which always passes p_dev->io_buf
++	   twice, so neither can be NULL by construction. */
++
++	/* THE MODE GATE COMES FIRST, BEFORE ANY WIRE ACCESS.  Oracle `lw $2,0x5fc($4)` @0x124a4
++	   / `bne $2,$3(=2),0x12550` @0x124a8; ctrl+0x5fc is config.mode and 2 is OPTIC_BOSA. */
++	if (p_ctrl->config.mode != OPTIC_BOSA)
++		return OPTIC_STATUS_ERR;		/* -1, oracle @0x12550 */
++
++	/* 🔴 READ ALL FOUR INPUTS BEFORE TOUCHING THE OUTPUT — param_in and param_out are THE
++	   SAME POINTER, so the memset destroys bias_current and mod_current.  The oracle issues
++	   all eight `lbu` @0x124b0-0x124cc BEFORE its four `sb $zero`. */
++	bias_current = param_in->bias_current;
++	mod_current  = param_in->mod_current;
++	bias_target  = param_in->bias_target;
++	mod_target   = param_in->mod_target;
++
++	memset ( param_out, 0, sizeof(struct optic_level_find_out) );
++
++	/* ⬜⬜ THE CALIBRATION ITSELF IS NOT PORTED YET — TASK #212, and this is a STATED
++	   incompleteness, not a silent one.  The oracle calls
++	     optic_target_level_find(ctrl, bias_current, mod_current, bias_target, mod_target,
++	                             &out->level_p0, &out->level_p1)
++	   whose own callee optic_target_level_search (892 B, called x4) is ABSENT from our tree
++	   and needs a Stage-B oracle-RE pass first: its only existing decode is un-re-verified
++	   and two of its arithmetic dependencies are undecoded.
++	   ⇒ Until then this returns the oracle's OWN "not found" literal, which is the honest
++	     answer: no level was found, because no search ran.  The ABI shape above is already
++	     correct and faithful (mode gate, input latch, output pre-clear), so wiring this slot
++	     in 999za is safe — a caller gets -4317, never garbage.
++	   ⛔⛔ WHEN #212 LANDS, THE CALLEE MUST NOT RUN UNDER A SPINLOCK.  Measured floor:
++	     4 x optic_target_level_search, each >= 401.2 ms of pure optic_udelay (51 x 20 us
++	     coarse + 2001 x 200 us fine), ALL FOUR inside one mutex region
++	     (IFXOS_MutexGet @0xd468 .. Release @0xd830) => >= 1.605 s WITH THE LOCK HELD, and
++	     that is a floor.  optic_udelay is a BUSY delay, not a sleep.  Ours is
++	     spin_lock_irqsave where the oracle's is not, so a verbatim transcription inherits a
++	     multi-second critical section stock never has — the same hazard already recorded for
++	     optic_ll_mpd_cfratio_p_find.  Give this ioctl no watchdog budget.
++	   ⚠ The sentinel post-check and the verbatim error propagation land WITH the callee:
++	     the oracle returns any non-zero `ret` before testing the sentinels, then returns 0
++	     if EITHER level is valid and -4317 only when NEITHER is.  OPTIC_LEVEL_IS_VALID()
++	     (drv_optic_common.h) is already in place for it. */
++	(void) bias_current; (void) mod_current;
++	(void) bias_target;  (void) mod_target;
++
++	return OPTIC_STATUS_MPD_LEVEL_NOT_FOUND;	/* -4317, oracle @0x12534 */
++}
++
++/* ══════════════════════════════════════════════════════════════════════════════════════
+    999y — SEVEN 7.5.1 CAL HANDLERS: the trimming / mpdxt / scalefactor / laser-age group.
+    #FAITHFUL-PORT oracle cal slots 52, 53, 58, 59, 60, 66, 67.
+    Spec: port_scoping/IMPL_CAL_TRIMMING_MPDXT_2026-08-13.md
+@@ -2514,6 +2738,23 @@
+ 	(sizeof (struct optic_dbg_scalefactor) == 2) ? 1 : -1];
+ typedef char optic_mpd_trimming_is_20[(sizeof (struct optic_mpd_trimming) == 20) ? 1 : -1];
+ typedef char optic_timestamp_is_4[(sizeof (struct optic_timestamp) == 4) ? 1 : -1];
++/* 999z — the gain-correction / target-level payload sizes.  The two UNION asserts matter as
++   much as the struct ones: the _IOWR ids for slots 61 and 63 encode max(in,out), so a union
++   that drifts produces an id stock userland will not match. */
++typedef char optic751_gain_correction_dbg_is_4[
++	(sizeof (struct optic_gain_correction_dbg) == 4) ? 1 : -1];
++typedef char optic751_gain_correction_set_is_8[
++	(sizeof (struct optic_gain_correction_set) == 8) ? 1 : -1];
++typedef char optic751_gain_correction_get_in_is_4[
++	(sizeof (struct optic_gain_correction_get_in) == 4) ? 1 : -1];
++typedef char optic751_gain_correction_get_out_is_4[
++	(sizeof (struct optic_gain_correction_get_out) == 4) ? 1 : -1];
++typedef char optic751_gain_correction_get_is_4[
++	(sizeof (union optic_gain_correction_get) == 4) ? 1 : -1];
++typedef char optic751_target_level_find_in_is_8[
++	(sizeof (struct optic_target_level_find_in) == 8) ? 1 : -1];
++typedef char optic751_target_level_find_union_is_8[
++	(sizeof (union optic_target_level_find) == 8) ? 1 : -1];
+ 
+ const struct optic_entry cal_function_table[OPTIC_CAL_MAX] =
+ {
+diff -urN a/src/drv_optic_common.h b/src/drv_optic_common.h
+--- a/src/drv_optic_common.h	2026-08-13 16:43:32.442234505 +0100
++++ b/src/drv_optic_common.h	2026-08-13 16:43:32.443668116 +0100
+@@ -278,6 +278,16 @@
+      means we have FOUND an error that was being hidden. */
+ #define OPTIC_RUNMODE OPTIC_RUNMODE_STANDARD
+ 
++/** 999z — 7.5.1 cal_target_level_find's sentinel predicate, @0x12514-0x12544.  A level is
++    VALID unless it is exactly +32767 or -32768; both are "not found" sentinels.
++    ⭐ Written in the ORACLE'S OWN ARITHMETIC FORM, which is also why no OPTIC_INT16_MAX is
++      needed — that macro does not exist in this tree, only OPTIC_INT16_MIN.  The emitted
++      predicate is `(uint16_t)(v + 0x7fff) < 0xfffe` (`ori $3,$zero,0xfffe` @0x12514,
++      `addiu …,0x7fff` @0x1251c/@0x12538, `movn $4,$zero,$2` @0x12544), which rejects
++      EXACTLY {-32768, +32767} and accepts every other int16. */
++#define OPTIC_LEVEL_IS_VALID(v) \
++	((uint16_t)((uint16_t)(v) + 0x7fff) < 0xfffe)
++
+ #define OPTIC_INT16_MIN           (-32768)
+ 
+ /** macro for security checks, to be deactivated for code size optimizations.
+diff -urN a/src/include/drv_optic_cal_interface.h b/src/include/drv_optic_cal_interface.h
+--- a/src/include/drv_optic_cal_interface.h	2026-08-13 16:43:32.442125741 +0100
++++ b/src/include/drv_optic_cal_interface.h	2026-08-13 16:43:32.443344449 +0100
+@@ -315,6 +315,70 @@
+ 	uint8_t tia_gain_selector;
+ } __PACKED__;
+ 
++/** 999z — Debug override of the MPD gain-correction factors.  Used by
++   \ref FIO_CAL_DBG_GAIN_CORRECTION_SET and \ref FIO_CAL_DBG_GAIN_CORRECTION_GET
++   (oracle cal slots 64/65).
++   ⭐ ONE struct serves BOTH slots: the oracle's slot-64 IN layout and slot-65 OUT layout are
++     byte-identical, and NEITHER carries a powerlevel — these are plain SCALARS at
++     7.5.1 ctrl+0x544 / ctrl+0x546, not array cells.  Contrast slots 62/63 below. */
++struct optic_gain_correction_dbg {
++	/** P0 gain correction factor
++	    (<< \ref OPTIC_FLOAT2INTSHIFT_CORRFACTOR).  7.5.1 ctrl+0x544. */
++	uint16_t corrfactor_p0;
++	/** P1 gain correction factor
++	    (<< \ref OPTIC_FLOAT2INTSHIFT_CORRFACTOR).  7.5.1 ctrl+0x546. */
++	uint16_t corrfactor_p1;
++} __PACKED__;
++
++/** 999z — MPD gain-correction setting.  Used by \ref FIO_CAL_GAIN_CORRECTION_SET (slot 62).
++   🔴🔴 THE WIRE CARRIES THREE FIELDS AND THE ORACLE APPLIES ONLY TWO OF THEM.
++     `corrfactor_p1` is declared, is part of the 8-byte payload, and is NEVER LOADED: the
++     oracle's whole 64-byte body is 16 instructions with EXACTLY ONE `sh`, targeting
++     ctrl + pl*2 + 0x526 (the p0 cell) only.  Wire bytes 6..7 are dead on this verb.
++   ⇒ Declare three, store two, and say so at the store site — otherwise the next reader
++     "completes" it.  Counting handler-touched fields gives 2 and is the WRONG number for
++     the #207 sscanf/count triple, which must be 3. */
++struct optic_gain_correction_set {
++	/** Power level selector 0..2.  7.5.1: scales the ctrl offset by 2*pl. */
++	enum optic_powerlevel pl;
++	/** P0 gain correction factor
++	    (<< \ref OPTIC_FLOAT2INTSHIFT_CORRFACTOR).  7.5.1 ctrl+0x526 + 2*pl. */
++	uint16_t corrfactor_p0;
++	/** P1 gain correction factor
++	    (<< \ref OPTIC_FLOAT2INTSHIFT_CORRFACTOR).
++	    ⚠⚠ ON THE WIRE AND DELIBERATELY NOT APPLIED — see the handler. */
++	uint16_t corrfactor_p1;
++} __PACKED__;
++
++/** 999z — MPD gain-correction input value (slot 63 IN). */
++struct optic_gain_correction_get_in {
++	/** Power level selector 0..2.  7.5.1: scales the ctrl offset by 2*pl. */
++	enum optic_powerlevel pl;
++} __PACKED__;
++
++/** 999z — MPD gain-correction output value (slot 63 OUT).  BOTH cells are published here,
++   even though slot 62 can only write the p0 one. */
++struct optic_gain_correction_get_out {
++	/** P0 gain correction factor for the requested power level
++	    (<< \ref OPTIC_FLOAT2INTSHIFT_CORRFACTOR).  7.5.1 ctrl+0x526 + 2*pl. */
++	uint16_t corrfactor_p0;
++	/** P1 gain correction factor for the requested power level
++	    (<< \ref OPTIC_FLOAT2INTSHIFT_CORRFACTOR).  7.5.1 ctrl+0x52c + 2*pl. */
++	uint16_t corrfactor_p1;
++} __PACKED__;
++
++/** 999z — MPD gain-correction read-back.  Used by \ref FIO_CAL_GAIN_CORRECTION_GET.
++   🔴 THE TWO MEMBERS SHARE STORAGE AND THAT IS THE ABI, NOT A CONVENIENCE: optic_ll_copy
++     passes ONE buffer as both `in` and `out` (drv_optic_linux.c:629), so the 4-byte output
++     physically overwrites the 4-byte input.  sizeof(union) == 4 is the size the oracle's
++     _IOWR id encodes.  See the handler's latch-before-memset note. */
++union optic_gain_correction_get {
++	/** MPD gain-correction input value. */
++	struct optic_gain_correction_get_in in;
++	/** MPD gain-correction output value. */
++	struct optic_gain_correction_get_out out;
++};
++
+ /** 999y — MPD crosstalk debug override.  Used by \ref FIO_CAL_DBG_MPDXT_SET and
+    \ref FIO_CAL_DBG_MPDXT_GET (oracle cal slots 66/67).
+    ⚠ SIGNED, with three independent confirmations: the oracle's own CLI help declares
+@@ -667,6 +731,34 @@
+ 	struct optic_level_find_out out;
+ };
+ 
++/** 999z — MPD target-level calibration input.  Used by \ref FIO_CAL_TARGET_LEVEL_FIND
++   (oracle cal slot 61).  All four fields are UNSIGNED (`%hu`). */
++struct optic_target_level_find_in {
++	/** Bias current [mA] << \ref OPTIC_FLOAT2INTSHIFT_CURRENT. */
++	uint16_t bias_current;
++	/** Modulation current [mA] << \ref OPTIC_FLOAT2INTSHIFT_CURRENT. */
++	uint16_t mod_current;
++	/** Bias target level. */
++	uint16_t bias_target;
++	/** Modulation target level. */
++	uint16_t mod_target;
++} __PACKED__;
++
++/** 999z — MPD target-level calibration.  Used by \ref FIO_CAL_TARGET_LEVEL_FIND.
++   ⭐ The OUT half is `struct optic_level_find_out`, shared VERBATIM with
++     \ref FIO_CAL_MPD_LEVEL_FIND (slot 41): same 4 bytes, same "0x8000 is invalid" contract.
++     Both OUT fields are SIGNED int16_t while all four IN fields are unsigned.
++   ⚠ THIS IS WHY THE DECLARATION SITS HERE and not with the gain-correction types: it embeds
++     optic_level_find_out, so it must come after it.
++   ⚠ The union is 8 bytes = max(8, 4), which is what slot 61's _IOWR id encodes — the macro
++     MUST take the UNION, not the out-struct, or the id encodes 4 and stock will not match. */
++union optic_target_level_find {
++	/** input value. */
++	struct optic_target_level_find_in in;
++	/** output value. */
++	struct optic_level_find_out out;
++};
++
+ /** MPD coarse/fine-ratio. Used by \ref FIO_CAL_MPD_CFRATIO_SET and
+    \ref FIO_CAL_MPD_CFRATIO_GET. */
+ struct optic_cfratio {

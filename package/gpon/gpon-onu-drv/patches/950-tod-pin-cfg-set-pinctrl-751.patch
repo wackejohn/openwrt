@@ -1,0 +1,693 @@
+#68: PORT gpe_tod_pin_cfg_set — the LAST ABI LANDMINE. ⭐⭐ LANDMINE COUNT: 1 -> 0.
+Full oracle decode, three independent cross-checks, eight easy-to-get-wrong points:
+port_scoping/TOD_PIN_CFG_SET_ORACLE_SPEC.md
+
+LANDED (10 functions + the pinctrl consumer layer, one module):
+  gpe_tod_pin_cfg_set          oracle @0x25a64  840 B   <- was the last stub_p1 LANDMINE
+  onu_pinctrl_state_select     oracle @0x4bc7c  ~140 B  NEW  (shared, stripped static)
+  onu_pinctrl_{asc1,asc0,ntr}_probe   oracle @0x4baa0/@0x4bb00/@0x4bb60   NEW
+  onu_gpio005_mode_set         oracle @0x4de44  220 B   NEW
+  onu_los_pin_setup            oracle @0x4df20   96 B   NEW
+  onu_asc1_pin_enable          oracle @0x4dde4   40 B   NEW
+  onu_asc0_pin_function_set    oracle @0x4de0c   56 B   NEW
+plus the optic_ntr8k_enable import edge, three platform_driver_probe registrations in onu_init
+(oracle .init.text+0x58/+0x88/+0xb8), and file-statics for ctrl+0x1364C and the 3 pinctrl handles.
+⛔ BODY FIRST, VERB SECOND — no CLI wrapper wired (the oracle registers gpetpcs/gpetpcg; we do not).
+
+=== THE RESUME BOX'S N1 ESTIMATE WAS WRONG IN BOTH DIRECTIONS, AND RE-RUNNING THE CLOSURE IS WHY ===
+N1 said "#136 blocks ONE 12-BYTE LEAF, not the function. Everything else is portable today."
+  ✅ The top-level callee set did NOT grow: 15 jal sites, exactly the recorded set. The box's
+     ".text x9" are nine `j` INTRA-FUNCTION JUMPS, not calls (ko_audit blind spot 4: only
+     jal/jalx are calls, and a bare `j` carries the same R_MIPS_26).
+  🔴 But two of its "portable today" entries were mischaracterised:
+     · onu_asc1_pin_enable is NOT a pure-MMIO leaf. It tail-jumps into a PINCTRL selector. This
+       whole pin family is driven by DEVICE-TREE PINCTRL STATE NAMES, not raw pad writes — a
+       consumer layer we never ported. A name-keyed callee scan cannot see it, because the
+       tail-jump is section-relative and the selector is a stripped static.
+     · onu_asc_init is NOT "mostly self-contained MMIO" (#136's own words). It reaches
+       onu_probe(308 B) + onu_register_read(72) + onu_register_write(80) + ltq_sysctl_reboot =
+       a platform-device register abstraction we do not have. It is a subsystem, and it is the
+       LARGER half of this gap; #136's 12-byte lqasc_tty_block_tx is the smaller half.
+  ⭐⭐ CONVERSELY, THE THING MOST LIKELY TO MAKE THIS PORT SILENTLY NO-OP IS ALREADY FREE:
+     every pinctrl state name the oracle looks up ALREADY EXISTS in our built DTB.
+     `dtc -I dtb` on image-falcon_lantiq_falcon-sfp.dtb (falcon.dtsi + our own board .dts:93):
+        pinselect-ntr   "lantiq,onu-ntr","lantiq,pinselect-ntr"   ntr8k pps gpio      -> 3/3
+        pinselect-asc1  "lantiq,onu-asc1","lantiq,pinselect-asc1" default asc1        -> 2/2
+        pinselect-asc0  "lantiq,pinselect-asc0"                   asc0 func1..func3   -> 4/4
+     The only oracle name with no DT state is "none" (asc0 index 0), unreachable because
+     onu_asc0_pin_cfg_set accepts only 1..4 (oracle @0x1f228). So the oracle's .rodata name
+     array and our board DTS agree over the whole reachable range — a third cross-check, from a
+     source that knows nothing about the disassembly. ZERO DTS WORK.
+
+=== THE WIRE ABI IS CONFIRMED TWICE, INDEPENDENTLY ===
+Oracle CLI help (`strings -n 3 | grep -A25 'Long Form: gpe_tod_pin_cfg_set'`) vs the emitted sltiu:
+  +0x00 pps_pin_mode   <5  NA/GPO005/1PPS/NTR8K/LOS    line 5086
+  +0x04 ser_pin_mode   <4  NA/ASC1/MIX/ASC0            line 5087
+  +0x08 asc1_baud_rate <6  9600..115200                line 5088
+  +0x0c asc1_parity    <3  NO/ODD/EVEN                 line 5089
+  +0x10 asc1_data_bits <2  8/7                         line 5090
+All five bounds equal the enum cardinalities EXACTLY, and every violation returns literal -5.
+All five loads are lwl/lwr => the struct is PACKED; read with memcpy, never a cast (UB on MIPS).
+
+=== 🔴🔴 THE FINDING THAT CHANGED THE CODE: 6.12's gpio_free() IS NO LONGER SELF-GUARDING ===
+Read from linux-6.12.94/drivers/gpio/gpiolib.c:
+  gpiod_request()     takes try_module_get(owner) + gpio_device_get(gdev) ONLY on success
+  gpiod_free_commit() :2406  `static void`; the line teardown IS guarded by FLAG_REQUESTED
+  gpiod_free()        :2440  calls module_put(owner) and gpio_device_put(gdev) UNCONDITIONALLY
+=> gpio_free(N) with no paired successful gpio_request(N,…) drops a struct gpio_device reference
+   that was never taken — put_device() on the gpiochip's own device. A refcount underflow, not a
+   no-op. (module_put(NULL) is harmless for a built-in chip, so gpio_device_put is the hazard.)
+The oracle's onu_gpio005_mode_set OPENS with an unconditional gpio_free(5) (@0x4de54), and on our
+port nothing has ever requested gpio 5, so a LITERAL TRANSCRIPTION WOULD UNDERFLOW ON THE FIRST
+CALL. Fixed by tracking our own claims (onu_gpio_claim/_unclaim over a u32 mask; bank 0 is 32 pins
+and integer gpio N is falcon bank-0 pin N per patch 103). The oracle's call STRUCTURE is verbatim;
+only the unbalanced put is removed. Same class as patch 760's kthread `stop` flag — there too the
+oracle's own teardown was unsafe on our kernel. This is exactly the kind of thing pattern 9 says
+the binary plus the kernel source can settle without touching hardware.
+Second required divergence: the oracle's COMPLETE platform_driver_* import set is
+`platform_driver_probe` alone — it never unregisters, so rmmod leaves three registered drivers
+pointing at freed text. We add .remove + platform_driver_unregister, guarded by a bound[] flag
+because 6.12's __platform_driver_probe() self-unregisters and returns -ENODEV when nothing binds.
+
+=== ⚠⚠ TWO CALLEES OMITTED — AND THIS IS THE OPPOSITE OF A HOLLOW WRAPPER ===
+  ser_pin_mode 0 NA  / 2 MIX  : fully faithful. The omitted onu_asc0_tx_block(0) would UNBLOCK a
+    console TX we never block => PROVABLY UNOBSERVABLE.
+  ser_pin_mode 1 ASC1 / 3 ASC0: we take EXACTLY the oracle's own failure path — its message
+    ("can't initialize ASC1"/"ASC0"), its -1, and its skipping of the shadow commit, so
+    gpe_tod_pin_cfg_get keeps reporting the last good config just as stock does when asc_init
+    fails. Patch 570's defect was answering errorcode=0 while doing nothing; this REPORTS FAILURE.
+⛔ Do NOT create an onu_asc_init symbol that returns an error — a named stub invites a future
+   caller. The divergence lives at the two call sites, where its reason is in view.
+⚠ On our bench ser_pin_mode = ASC0(3) would also block ASC0 TX = the serial console, so failing
+  that mode is the safe direction as well as the honest one.
+New gate 2u carries an OMISSION GUARD: the build FAILS if lqasc_tty_block_tx or onu_asc_init
+reappears, so re-adding either must be a conscious decision.
+
+=== WHY THIS PATCH MUST NOT BE SPLIT ===
+Each of the three pinctrl handles has exactly ONE reader. A handle written by a probe and never
+read is a WRITE-ONLY file-static, and r81 measured what GCC does with those: it drops the variable
+AND every store (#134's trap, inverted). An "infrastructure-only" image would not merely be
+unobservable — the infrastructure would not exist in the binary. That is also why
+onu_asc0_pin_function_set lands with probe #2 rather than later.
+
+=== BONUS: TWO OLD DEFERRED NOTES CLOSED, AND ONE OLD COMMENT CORRECTED ===
+drv_onu_gpe.c:1705 called oracle 0x4bc7c "the asc0 pad-mux applier (unexplored)". It is not
+asc0-specific — it is the SHARED pinctrl selector used by all three families. The real asc0
+applier is onu_asc0_pin_function_set@0x4de0c. Porting the layer closes the DEFERRED actuation in
+BOTH onu_asc0_pin_cfg_set and onu_los_pin_cfg_set. Both oracle setters were disassembled rather
+than assumed: each tests its applier's return and SKIPS its shadow store on failure
+(@0x1f26c/@0x1f290 and @0x1ee64/@0x1ee4c). Neither verb has any caller in our rootfs or scripts
+(measured), so wiring real actuation cannot regress the boot.
+
+⚠ tod_pin_latch (ctrl+0x1364C) has no writer in the oracle's closure or ours, so it is a
+compiler-visible constant 0 and GCC may delete the early return — patch 880's exact failure.
+`volatile` is TEMPORARY, on the same terms 930 used for synce_capability until 940 landed its
+writer. Gate 2u asserts the load survives.
+⚠ tod_pin_store (ctrl+0x12EF8) has been sitting in .rodata because nothing wrote it — one of
+task #137's five live cases. This patch gives it a writer, so it must LEAVE .rodata; gate 2u
+asserts that, which is #137's gate shape applied for the first time.
+--- a/src/drv_onu_abi751_stubs.c
++++ b/src/drv_onu_abi751_stubs.c
+@@ -88,8 +88,24 @@
+ /* gpe_tod_nmea_cfg_get: FAITHFUL-PORT in drv_onu_gpe.c (task #68) — stub removed. */
+ /* gpe_tod_nmea_cfg_set: FAITHFUL-PORT in drv_onu_gpe.c (task #68) — stub removed. */
+ /* gpe_tod_pin_cfg_get: FAITHFUL-PORT in drv_onu_gpe.c (task #68/#66) — stub removed. */
+-enum onu_errorcode gpe_tod_pin_cfg_set(struct onu_device *p_dev, void *buf)
+-{ return onu_abi751_stub_p1(p_dev, buf); }
++/* gpe_tod_pin_cfg_set: FAITHFUL-PORT in drv_onu_gpe.c (task #68, patch 950) — stub removed.
++ * ⭐⭐ LANDMINE COUNT: 1 -> 0. This was the LAST stub_p1/_p2 funnel reachable from the ABI, so
++ * the class of defect patch 580 panicked on (an 8192-byte memset into a caller-supplied
++ * pointer) no longer has a live entry point. Full decode, the three independent cross-checks
++ * and the eight easy-to-get-wrong points: port_scoping/TOD_PIN_CFG_SET_ORACLE_SPEC.md
++ * ⚠⚠ TWO OF ITS CALLEES ARE DELIBERATELY OMITTED and the handler REPORTS FAILURE for the two
++ * ser_pin_mode values that need them (ASC1=1, ASC0=3), taking the oracle's own error path,
++ * message and -1 rather than answering errorcode=0 — the inverse of patch 570's hollow
++ * wrapper. The omitted pair is onu_asc0_tx_block (12 B, #136's lqasc_tty_block_tx) and
++ * onu_asc_init (832 B), which #136 called portable but which actually needs a whole
++ * platform-device register abstraction (onu_probe + onu_register_read/_write +
++ * ltq_sysctl_reboot). For ser_pin_mode 0/2 the omission is PROVABLY UNOBSERVABLE: the oracle
++ * passes 0 = unblock to a console TX we never block.
++ * ⭐ It also landed the driver's whole PINCTRL CONSUMER LAYER — which the resume box did not
++ * know existed, because onu_asc1_pin_enable looks like a 40-byte MMIO leaf and is really a
++ * tail-jump into a shared pinctrl selector. Every DT state name it looks up was ALREADY in our
++ * built DTB, so the DTS side cost nothing. That layer also closed the two remaining task-#70
++ * DEFERRED notes (onu_asc0_pin_cfg_set's applier and onu_los_pin_cfg_set's gpio handover). */
+ /* gpe_tod_status_get: FAITHFUL-PORT in drv_onu_gpe.c (task #68) — stub removed. */
+ /* gpe_tod_sync_status_get: FAITHFUL-PORT in drv_onu_gpe.c (task #68, patch 920) — stub removed.
+  * LANDMINE COUNT: 4 -> 3. The mini sub-port it was waiting on is now done: tod_hilo2nsec,
+@@ -186,7 +202,7 @@
+  * Full oracle decode incl. the 7 easy-to-get-wrong points: port_scoping/SYNCE_CFG_SET_ORACLE_SPEC.md */
+ /* lan_synce_pin_cfg_get: FAITHFUL-PORT in drv_onu_gpe.c (task #68/#66) — stub removed. */
+ /* lan_synce_pin_cfg_set: FAITHFUL-PORT in drv_onu_gpe.c (task #68, patch 940) — stub removed.
+- * LANDMINE COUNT: 2 -> 1 (only gpe_tod_pin_cfg_set remains, blocked on #136 lqasc_tty_block_tx).
++ * LANDMINE COUNT: 2 -> 1 (gpe_tod_pin_cfg_set, closed the next day by patch 950 -> 0).
+  * ⭐ THIS IS THE FUNCTION THAT OPENS THE SYNCE CAPABILITY GATE (ctrl+0x13530 = 1, oracle @0x45eb0,
+  * on exactly one path), so patch 930's lan_synce_cfg_set body stops being inert with this patch —
+  * and synce_capability's temporary `volatile` is removed, as 930 said it would be.
+--- a/src/drv_onu_gpe.c
++++ b/src/drv_onu_gpe.c
+@@ -27,6 +27,9 @@
+ #include <linux/semaphore.h>	/* counter-engine coarse lock (task #69) */
+ #include <linux/gpio.h>		/* #68/930: gpio_direction_input + gpio_to_irq (see #135) */
+ #include <linux/interrupt.h>	/* #68/930: enable_irq / disable_irq_nosync */
++#include <linux/platform_device.h>	/* #68/950: platform_driver_probe (oracle .init.text+0x58/88/b8) */
++#include <linux/pinctrl/consumer.h>	/* #68/950: devm_pinctrl_get + pinctrl_lookup/select_state */
++#include <linux/mod_devicetable.h>	/* #68/950: struct of_device_id — platform_device.h only fwd-declares it */
+ #include "drv_onu_ll_fsqm.h"
+ #include "drv_onu_ll_gpearb.h"
+ #include "drv_onu_ll_iqm.h"
+@@ -1705,8 +1708,13 @@
+ /* Pin selection: oracle stores it at ctrl+0x12FB0 (asc0) / ctrl+0x12FB4 (los), GPIO5/RX_LOS claim flag
+    at ctrl+0x12EF8 -> file-static (ctrl+0x1xxxx doesn't map). .ko-verified vs onu_asc0_pin_cfg_get@0x1ead8/
+    set@0x1f208, onu_los_pin_cfg_get@0x1eb44/set@0x1ee0c. The config round-trip (get returns what set stored)
+-   is faithful; the physical actuation — asc0 pad-mux applier (oracle 0x4bc7c, unexplored) and los
+-   gpio_request/free — is DEFERRED as a bench-inert HW sub-dependency (flagged). */
++   is faithful; the physical actuation — asc0 pad-mux applier and los gpio_request/free — was
++   DEFERRED as a bench-inert HW sub-dependency.
++   ✅ BOTH DEFERRALS ARE CLOSED BY PATCH 950 (task #68). And the note above MISIDENTIFIED the
++   applier: oracle 0x4bc7c is NOT an asc0-specific function, it is the driver's SHARED pinctrl
++   state selector, used by the asc0, asc1 and NTR/io5 families alike. The real asc0 applier is
++   onu_asc0_pin_function_set@0x4de0c, which selects one of the five DT states
++   {none,asc0,func1,func2,func3}. Full decode: port_scoping/TOD_PIN_CFG_SET_ORACLE_SPEC.md §3/§4. */
+ static uint32_t onu_asc0_pin_value;		/* oracle ctrl+0x12FB0 */
+ /* #FAITHFUL task #70: the oracle's ctrl+0x12FB4 is a SIGNED int32 whose "no pin" value is -1, and
+    onu_device_init@0x203b4 initialises it to -1 — not 0. Ours was a zero-init uint32_t, so before
+@@ -1715,6 +1723,10 @@
+ static int32_t onu_los_pin_value = -1;		/* oracle ctrl+0x12FB4, s32, -1 = no pin */
+ static uint32_t onu_los_gpio5_claim;		/* oracle ctrl+0x12EF8 */
+ 
++/* patch 950: the physical appliers, defined with the rest of the pinctrl layer further down. */
++static int onu_los_pin_setup(const int32_t old_pin, const int32_t new_pin);
++static int onu_asc0_pin_function_set(const uint32_t function);
++
+ enum onu_errorcode onu_asc0_pin_cfg_get(struct onu_device *p_dev, void *buf)
+ {
+ 	(void)p_dev;
+@@ -1731,8 +1743,12 @@
+ 		ONU_DEBUG_ERR("onu_asc0_pin_cfg_set: invalid pin %u", value);
+ 		return ONU751_VALUE_RANGE_ERR;
+ 	}
+-	/* DEFERRED: oracle onu_asc0_pin_function_set(value) pad-mux poke (HW applier @0x4bc7c, bench-inert) */
+-	onu_asc0_pin_value = value;
++	/* patch 950: the applier is real now. Oracle @0x1f264 jal onu_asc0_pin_function_set with
++	   a0 = value in the delay slot, then @0x1f26c bnez tests the RETURN and @0x1f290 answers -1
++	   WITHOUT storing — so a failed mux must not update the shadow. */
++	if (onu_asc0_pin_function_set(value) != 0)
++		return ONU_STATUS_ERR;			/* oracle @0x1f290 addiu $2,$zero,-1 */
++	onu_asc0_pin_value = value;			/* oracle @0x1f284 swl/swr -> ctrl+0x12FB0 */
+ 	return ONU_STATUS_OK;
+ }
+ 
+@@ -1748,9 +1764,14 @@
+ 	uint32_t value = *(const uint32_t *)buf;
+ 
+ 	(void)p_dev;
+-	if (value == 5 && onu_los_gpio5_claim != 0)	/* oracle @0x1ee..: GPIO5 already claimed -> -1 */
++	if (value == 5 && onu_los_gpio5_claim != 0)	/* oracle @0x1ee30/@0x1ee44 -> @0x1ee50 -1 */
+ 		return ONU_STATUS_ERR;
+-	/* DEFERRED: oracle onu_los_pin_setup() gpio_request(new)/gpio_free(old) make-before-break (bench-inert) */
++	/* patch 950: the make-before-break gpio handover is real now. Oracle @0x1ee5c
++	   jal onu_los_pin_setup with a0 = ctrl+0x12FB4 (the OLD pin, loaded in the delay slot) and
++	   a1 = value; @0x1ee64 bnez routes a non-zero return to @0x1ee4c = -1, BEFORE either claim
++	   flag `if` and before the shadow store. */
++	if (onu_los_pin_setup(onu_los_pin_value, (int32_t)value) != 0)
++		return ONU_STATUS_ERR;			/* oracle @0x1ee4c/@0x1ee50 */
+ 	/* #FAITHFUL task #70: the oracle uses TWO INDEPENDENT `if`s (@0x1ee74 and @0x1ee8c), not
+ 	   if/else-if. The difference is reachable: gpe_tod_pin_cfg_set sets ctrl+0x12FB4 = 5 WITHOUT
+ 	   touching ctrl+0x12EF8, so a following set(5) sees old==5 && flag==0. The oracle then runs
+@@ -4368,6 +4389,10 @@
+ enum onu_errorcode optic_ntr_enable ( const uint32_t enable );
+ enum onu_errorcode optic_ntr_freq_set ( const uint32_t freq );
+ enum onu_errorcode optic_dll_enable ( const uint32_t enable );
++/* patch 950: the 4th of optic patch 650's exports. It was already EXPORT_SYMBOL'd by our
++   mod_optic (32 B @0x3668 + __ksymtab_optic_ntr8k_enable) — only this import edge was missing,
++   which is #108's pattern. Its sole caller in the whole module is gpe_tod_pin_cfg_set@0x25c38. */
++enum onu_errorcode optic_ntr8k_enable ( const uint32_t enable );
+ 
+ /**
+    Configure the NTR (Network Timing Reference) output pin.
+@@ -4423,6 +4448,421 @@
+ 	return ONU_STATUS_OK;
+ }
+ 
++/* =====================================================================================
++   #FAITHFUL-PORT (task #68, patch 950): THE PINCTRL CONSUMER LAYER + gpe_tod_pin_cfg_set
++   — the LAST ABI landmine. Full instruction-level decode, the three independent
++   cross-checks, and the eight easy-to-get-wrong points:
++   port_scoping/TOD_PIN_CFG_SET_ORACLE_SPEC.md
++
++   THE THING THE RESUME BOX DID NOT KNOW: this whole pin family is driven by DEVICE-TREE
++   PINCTRL STATE NAMES, not by raw pad writes. onu_asc1_pin_enable looks like a 40-byte MMIO
++   leaf and is actually a tail-jump into a shared pinctrl selector, so a name-keyed callee
++   scan sees nothing. ⭐ And the DTS side costs NOTHING: our built
++   image-falcon_lantiq_falcon-sfp.dtb already declares every state the oracle looks up —
++   pinselect-ntr {ntr8k,pps,gpio} · pinselect-asc1 {default,asc1} ·
++   pinselect-asc0 {asc0,func1,func2,func3} — from falcon.dtsi plus our own board .dts:93.
++   The only oracle name with no DT state is "none" (asc0 index 0), and it is unreachable
++   from the ABI because onu_asc0_pin_cfg_set accepts only 1..4 (oracle @0x1f228).
++   ===================================================================================== */
++
++/** The three pinctrl handles — oracle .bss+0x5b44 / +0x5b48 / +0x5b4c.
++
++    ⚠ EACH ONE HAS EXACTLY ONE READER, AND THAT IS WHY THIS PATCH CANNOT BE SPLIT. A handle
++    written by a probe and never read is a WRITE-ONLY file-static, and r81 measured what GCC
++    does with those: it drops the variable AND every store to it (#134's trap, inverted). So
++    an "infrastructure-only" image would not merely be unobservable — the infrastructure
++    would not exist in the binary. onu_asc0_pin_function_set must land with probe #2 for the
++    same reason. */
++static struct pinctrl *onu_pinctrl_asc1;	/* oracle .bss+0x5b44 <- onu_asc1_pin_enable */
++static struct pinctrl *onu_pinctrl_asc0;	/* oracle .bss+0x5b48 <- onu_asc0_pin_function_set */
++static struct pinctrl *onu_pinctrl_ntr;		/* oracle .bss+0x5b4c <- onu_gpio005_mode_set */
++
++/** Select a pinctrl state by name.
++
++    #FAITHFUL-PORT: the oracle's shared selector at .text+0x4bc7c. llvm-objdump annotates it
++    as <onu_mod_open+0x2dc> because onu_mod_open@0x4b9a0 is merely the nearest preceding NAMED
++    symbol — it is a stripped static, not part of onu_mod_open.
++    ⭐ The NULL guard returning -2 is the ORACLE's own (@0x4bc8c bnez $4), so a missing DT node
++    degrades to an error instead of oopsing. Keep it. */
++static int onu_pinctrl_state_select(struct pinctrl *p, const char *name)
++{
++	struct pinctrl_state *st;
++
++	if (p == NULL) {					/* oracle @0x4bc8c */
++		ONU_DEBUG_ERR("pinctrl not available");		/* $LC58 @0x4bc94 */
++		return -2;					/* @0x4bca8 addiu $3,$zero,-2 */
++	}
++	st = pinctrl_lookup_state(p, name);			/* @0x4bcac */
++	if (IS_ERR(st)) {			/* @0x4bcb4 sltiu $3,$2,0xfffff001 = IS_ERR */
++		ONU_DEBUG_ERR("pinctrl state %s lookup failed", name);	/* $LC59 @0x4bccc */
++		return -1;					/* @0x4bcd8 */
++	}
++	if (pinctrl_select_state(p, st) < 0) {			/* @0x4bcdc / @0x4bce4 bgez */
++		ONU_DEBUG_ERR("pinctrl state %s select failed", name);	/* $LC60 @0x4bcf8 */
++		return -1;					/* @0x4bd00 */
++	}
++	return 0;						/* @0x4bce8 move $3,$zero */
++}
++
++/** #FAITHFUL-PORT: oracle probes @0x4baa0 / @0x4bb00 / @0x4bb60 — three BYTE-IDENTICAL
++    bodies. We keep one body and three thin wrappers: a shape divergence with no behavioural
++    difference (GCC would ICF-merge the three copies anyway).
++    ⚠ The handle is stored BEFORE the IS_ERR test and then overwritten with NULL on failure —
++    that is the oracle's order (@0x4bac4 then @0x4bae4), and it matters only in that a
++    concurrent reader can never observe an ERR_PTR for long. Reproduced. */
++static int onu_pinctrl_probe_one(struct platform_device *pdev, struct pinctrl **slot)
++{
++	struct pinctrl *p = devm_pinctrl_get(&pdev->dev);	/* oracle a0 = pdev+0x10 */
++
++	*slot = p;						/* @0x4bac4 */
++	if (IS_ERR(p)) {					/* @0x4bac0/@0x4bac8 */
++		ONU_DEBUG_ERR("pinctrl for dev %s get failed!", pdev->name);	/* $LC57 */
++		*slot = NULL;					/* @0x4bae4 */
++		return -1;					/* @0x4bae8 */
++	}
++	return 0;
++}
++
++static int onu_pinctrl_asc1_probe(struct platform_device *pdev)
++{ return onu_pinctrl_probe_one(pdev, &onu_pinctrl_asc1); }
++static int onu_pinctrl_asc0_probe(struct platform_device *pdev)
++{ return onu_pinctrl_probe_one(pdev, &onu_pinctrl_asc0); }
++static int onu_pinctrl_ntr_probe(struct platform_device *pdev)
++{ return onu_pinctrl_probe_one(pdev, &onu_pinctrl_ntr); }
++
++/* OURS, not in the oracle — see onu_pinctrl_drivers_unregister() for why it must exist. */
++static void onu_pinctrl_asc1_remove(struct platform_device *pdev)
++{ (void)pdev; onu_pinctrl_asc1 = NULL; }
++static void onu_pinctrl_asc0_remove(struct platform_device *pdev)
++{ (void)pdev; onu_pinctrl_asc0 = NULL; }
++static void onu_pinctrl_ntr_remove(struct platform_device *pdev)
++{ (void)pdev; onu_pinctrl_ntr = NULL; }
++
++/* Compatible strings read from the oracle's own of_device_id tables (.rodata @0x89984,
++   @0x89a48, @0x89bd0, @0x89d58, @0x89e1c) and matched against our built DTB. Note asc0 has
++   only ONE compatible in the oracle's table, and our DTB's pinselect-asc0 node likewise
++   carries only "lantiq,pinselect-asc0" — they agree. */
++static const struct of_device_id onu_pinctrl_asc1_match[] = {
++	{ .compatible = "lantiq,onu-asc1" },
++	{ .compatible = "lantiq,pinselect-asc1" },
++	{ /* sentinel */ },
++};
++static const struct of_device_id onu_pinctrl_asc0_match[] = {
++	{ .compatible = "lantiq,pinselect-asc0" },
++	{ /* sentinel */ },
++};
++static const struct of_device_id onu_pinctrl_ntr_match[] = {
++	{ .compatible = "lantiq,onu-ntr" },
++	{ .compatible = "lantiq,pinselect-ntr" },
++	{ /* sentinel */ },
++};
++
++static struct platform_driver onu_pinctrl_asc1_driver = {
++	.remove = onu_pinctrl_asc1_remove,
++	.driver = { .name = "onu-pinselect-asc1", .of_match_table = onu_pinctrl_asc1_match },
++};
++static struct platform_driver onu_pinctrl_asc0_driver = {
++	.remove = onu_pinctrl_asc0_remove,
++	.driver = { .name = "onu-pinselect-asc0", .of_match_table = onu_pinctrl_asc0_match },
++};
++static struct platform_driver onu_pinctrl_ntr_driver = {
++	.remove = onu_pinctrl_ntr_remove,
++	.driver = { .name = "onu-pinselect-ntr", .of_match_table = onu_pinctrl_ntr_match },
++};
++
++/* Which registrations actually took. NEEDED, not defensive: 6.12's __platform_driver_probe()
++   returns -ENODEV and UNREGISTERS THE DRIVER ITSELF when no device binds, so unregistering
++   unconditionally would hit driver_unregister()'s "Unexpected driver unregister!" WARN. */
++static bool onu_pinctrl_bound[3];
++
++/** Register the three pin-select platform drivers.
++    #FAITHFUL-PORT: the oracle calls platform_driver_probe() three times from .init.text+0x58 /
++    +0x88 / +0xb8 — i.e. from its module init, which is where we call this from too.
++    ⚠ Failures are NOT fatal, matching the oracle: it ignores all three return values, and
++    onu_pinctrl_state_select()'s NULL guard is what turns an unbound device into a clean -2. */
++int onu_pinctrl_drivers_register(void)
++{
++	onu_pinctrl_bound[0] = (platform_driver_probe(&onu_pinctrl_asc1_driver,
++						      onu_pinctrl_asc1_probe) == 0);
++	onu_pinctrl_bound[1] = (platform_driver_probe(&onu_pinctrl_asc0_driver,
++						      onu_pinctrl_asc0_probe) == 0);
++	onu_pinctrl_bound[2] = (platform_driver_probe(&onu_pinctrl_ntr_driver,
++						      onu_pinctrl_ntr_probe) == 0);
++	return 0;
++}
++
++/** ⚠ OURS, NOT IN THE ORACLE — AND IT IS A DEFECT WE ARE DECLINING TO INHERIT. The oracle's
++    COMPLETE platform_driver_* import set is `platform_driver_probe` alone: it never
++    unregisters, so unloading it leaves three registered drivers pointing at freed text. Same
++    class as #124, where the oracle's own timer teardown could not terminate. */
++void onu_pinctrl_drivers_unregister(void)
++{
++	if (onu_pinctrl_bound[2]) platform_driver_unregister(&onu_pinctrl_ntr_driver);
++	if (onu_pinctrl_bound[1]) platform_driver_unregister(&onu_pinctrl_asc0_driver);
++	if (onu_pinctrl_bound[0]) platform_driver_unregister(&onu_pinctrl_asc1_driver);
++	onu_pinctrl_bound[0] = onu_pinctrl_bound[1] = onu_pinctrl_bound[2] = false;
++}
++
++/** 🔴 REQUIRED DIVERGENCE — 6.12's gpio_free() IS NO LONGER SELF-GUARDING. Spec §5.
++
++    Read from linux-6.12.94/drivers/gpio/gpiolib.c:
++      gpiod_request()      :~2350  takes try_module_get(owner) + gpio_device_get(gdev) ONLY on success
++      gpiod_free_commit()  :2406   `static void`; the line teardown IS guarded by FLAG_REQUESTED
++      gpiod_free()         :2440   calls module_put(owner) and gpio_device_put(gdev) UNCONDITIONALLY
++    ⇒ gpio_free(N) without a paired successful gpio_request(N,…) drops a struct gpio_device
++      reference that was never taken — put_device() on the gpiochip's own device. That is a
++      refcount underflow, not a no-op. (module_put(NULL) is harmless for a built-in chip, so
++      gpio_device_put is the live hazard.)
++
++    The oracle's onu_gpio005_mode_set OPENS with an unconditional gpio_free(5) (@0x4de54) and
++    on our port nothing has ever requested gpio 5, so a literal transcription would underflow
++    on the very first call. Tracking our own claims keeps the oracle's call STRUCTURE verbatim
++    while removing the unbalanced put. Bank 0 is 32 pins (patch 103: base = bank * 32), and
++    integer gpio N is falcon bank-0 pin N, so a u32 covers every pin the oracle names.
++    ⚠ Patch 940's SyncE helpers (onu_gpio_fx700_ts_cfg / _ld_cfg / onu_gpio_release) call
++    gpio_request/gpio_free directly and are already correctly paired via synce_capability, so
++    they are deliberately left alone — this mask is NOT global truth about who holds what. */
++static uint32_t onu_gpio_claim_mask;		/* OURS: bank-0 pins currently held by us */
++
++static int onu_gpio_claim(const uint32_t gpio, const char *label)
++{
++	int ret;
++
++	if (gpio >= 32)					/* also catches the (uint32_t)-1 sentinel */
++		return -EINVAL;
++	if (onu_gpio_claim_mask & (1u << gpio))
++		return 0;				/* already ours; a re-request would -EBUSY */
++	ret = gpio_request(gpio, label);
++	if (ret == 0)
++		onu_gpio_claim_mask |= (1u << gpio);
++	return ret;
++}
++
++static void onu_gpio_unclaim(const uint32_t gpio)
++{
++	if (gpio >= 32)
++		return;
++	if (!(onu_gpio_claim_mask & (1u << gpio)))
++		return;					/* not ours — see the banner above */
++	gpio_free(gpio);
++	onu_gpio_claim_mask &= ~(1u << gpio);
++}
++
++/** Mux the io5 pad for one of the five PPS pin modes.
++    #FAITHFUL-PORT: oracle onu_gpio005_mode_set@0x4de44 (220 B). The state names come from the
++    oracle's own 5-entry jump table at .rodata+0x1CCA0, whose addends read
++    {0x4de98, 0x4deec, 0x4de80, 0x4de8c, 0x4de98} — so modes 0 and 4 share one target, and
++    mode 1 is the only one that additionally claims the pin. */
++static int onu_gpio005_mode_set(const uint32_t mode)
++{
++	static const char * const state[5] = {
++		"gpio",		/* 0 NA     -> @0x4de98 */
++		"gpio",		/* 1 GPO005 -> @0x4deec, then claims gpio 5 */
++		"pps",		/* 2 1PPS   -> @0x4de80 */
++		"ntr8k",	/* 3 NTR8K  -> @0x4de8c */
++		"gpio",		/* 4 LOS    -> @0x4de98, same target as mode 0 */
++	};
++
++	/* @0x4de54: the oracle frees gpio 5 UNCONDITIONALLY and BEFORE the range check. */
++	onu_gpio_unclaim(5);
++
++	if (mode >= 5)					/* @0x4de5c sltiu <5 -> @0x4dee4 -1 */
++		return -1;
++
++	/* @0x4deac sltu + @0x4deb4 negu collapse any non-zero select result to exactly -1. */
++	if (onu_pinctrl_state_select(onu_pinctrl_ntr, state[mode]) != 0)
++		return -1;
++
++	if (mode == 1) {				/* the @0x4deec arm */
++		if (onu_gpio_claim(5, "gpio5/los") != 0) {	/* @0x4debc, $LC140 */
++			ONU_DEBUG_ERR("gpio5 request failed");	/* $LC141 @0x4ded4 */
++			return -1;			/* @0x4dee0 */
++		}
++	}
++	return 0;
++}
++
++/** Make-before-break LOS-pin handover.
++    #FAITHFUL-PORT: oracle onu_los_pin_setup@0x4df20 (96 B), label $LC142 = "los".
++    ⚠ -1 is the "no pin" sentinel on BOTH arguments — which is why patch 810 had to change
++    onu_los_pin_value from a zero-initialised uint32_t to int32_t = -1, else this would free
++    pin 0.
++    ⚠ The oracle frees `old` even when old == new, which for old==new==5 claims the pin and
++    then immediately releases it while the caller records 5 as the live pin. That wart is
++    REPRODUCED rather than fixed: the claim mask makes it harmless (the release is a tracked
++    no-op rather than an unbalanced put), and diverging here would hide a stock behaviour. */
++static int onu_los_pin_setup(const int32_t old_pin, const int32_t new_pin)
++{
++	int ret;
++
++	if (new_pin != -1) {				/* @0x4df34 beq $5,-1 */
++		ret = onu_gpio_claim((uint32_t)new_pin, "los");	/* @0x4df44 */
++		if (ret != 0)
++			return ret;			/* @0x4df50 $16 = ret */
++	}
++	if (old_pin != -1)				/* @0x4df58 beq $17,-1 */
++		onu_gpio_unclaim((uint32_t)old_pin);	/* @0x4df60 */
++	return 0;					/* @0x4df5c $16 = 0 (delay slot) */
++}
++
++/** Route the ASC1 pads to the serial block or back to the SLIC default.
++    #FAITHFUL-PORT: oracle onu_asc1_pin_enable@0x4dde4 (40 B) — a bare tail-jump into the
++    selector with $LC135 = "asc1" / $LC136 = "default". Our DTB's pinselect-asc1 declares
++    exactly those two states (pinctrl-0 = &slic_pins, pinctrl-1 = &asc1_pins). */
++static int onu_asc1_pin_enable(const uint32_t enable)
++{
++	return onu_pinctrl_state_select(onu_pinctrl_asc1, enable ? "asc1" : "default");
++}
++
++/** Select the ASC0 pad function.
++    #FAITHFUL-PORT: oracle onu_asc0_pin_function_set@0x4de0c (56 B). The name array is the
++    oracle's own at .rodata+0x1CCB4 — EXACTLY five entries; the boundary is not a guess, the
++    next relocation (+0x1CCC8) is `R_MIPS_32 ploam_init`, a different table entirely
++    (contiguous relocations do not imply one table).
++    ⚠ Index 0 "none" has no DT state, and is unreachable: onu_asc0_pin_cfg_set accepts 1..4. */
++static int onu_asc0_pin_function_set(const uint32_t function)
++{
++	static const char * const state[5] = {
++		"none", "asc0", "func1", "func2", "func3",
++	};
++
++	if (function >= 5)				/* @0x4de10 sltiu <5 -> @0x4de3c -1 */
++		return -1;
++	return onu_pinctrl_state_select(onu_pinctrl_asc0, state[function]);
++}
++
++/** The oracle's "pin config already latched" gate — ctrl+0x1364C, read as a byte @0x25bc8.
++
++    ⚠ NOTHING WRITES IT, in the oracle's closure or ours, so it is a compiler-visible constant
++    0 and GCC is entitled to delete the early return entirely — patch 880's exact failure mode,
++    and the mirror of r81's write-only-static finding. `volatile` is therefore TEMPORARY, on
++    the same terms patch 930 used for synce_capability until 940 landed its writer: remove it
++    the moment a writer is ported. Build gate 2u asserts the load survives. */
++static volatile uint8_t tod_pin_latch;		/* oracle ctrl+0x1364C */
++
++/** Configure the TOD pin muxing: the PPS/NTR pin and the serial (ASC) pins.
++
++    #FAITHFUL-PORT (task #68, patch 950): oracle gpe_tod_pin_cfg_set@0x25a64 (840 B).
++    ⭐ LANDMINE COUNT: 1 -> 0. This was the last ABI stub funnelling into onu_abi751_stub_p1,
++    which memsets ONU_IO_BUF_SIZE = 8192 bytes into whatever pointer it is handed — harmless on
++    the ioctl path (buf IS p_dev->io_buf) but a ~8172-byte kernel-stack overrun the moment a CLI
++    wrapper passes &param, which is exactly how patch 580 panicked the box.
++    ⛔ BODY FIRST, VERB SECOND: no CLI wrapper is wired here (the oracle registers gpetpcs /
++    gpetpcg; we do not).
++
++    THE WIRE STRUCT IS CONFIRMED TWICE, from two independent sources — the oracle's own CLI
++    help text (field names + C types in wire order) and the emitted sltiu immediates:
++        +0x00 pps_pin_mode    <5   NA/GPO005/1PPS/NTR8K/LOS         line 5086
++        +0x04 ser_pin_mode    <4   NA/ASC1/MIX/ASC0                 line 5087
++        +0x08 asc1_baud_rate  <6   9600..115200                     line 5088
++        +0x0c asc1_parity     <3   NO/ODD/EVEN                      line 5089
++        +0x10 asc1_data_bits  <2   8/7                              line 5090
++    All five bounds equal the enum cardinalities exactly. All five loads are lwl/lwr ⇒ the wire
++    struct is PACKED; read it with memcpy, never a cast (UB on MIPS).
++
++    ⚠⚠ TWO CALLEES ARE DELIBERATELY OMITTED, AND THIS IS NOT A HOLLOW WRAPPER:
++      · onu_asc0_tx_block (@0x4dda8, 12 B) = `lqasc_tty_block_tx(0, block)`, which does not
++        exist in 6.12 (#136 — zero block_tx, zero EXPORT_SYMBOL, absent from the whole tree).
++        For ser_pin_mode 0/1/2 the oracle passes 0 = UNBLOCK, and we never block, so omitting
++        it is PROVABLY UNOBSERVABLE there. Only mode 3 passes 1, and mode 3 fails below anyway.
++      · onu_asc_init (@0x67560, 832 B) is NOT the "mostly self-contained MMIO" #136 assumed: it
++        reaches onu_probe(308 B) + onu_register_read(72) + onu_register_write(80) +
++        ltq_sysctl_reboot — a platform-device register abstraction we do not have. It is a
++        subsystem, not a leaf, and it is the LARGER half of this gap.
++    ⇒ For ser_pin_mode ASC1(1) and ASC0(3) we take EXACTLY the oracle's own failure path — its
++      message, its -1, and its skipping of the shadow commit, so gpe_tod_pin_cfg_get keeps
++      reporting the last good config just as stock does when ASC init fails. That is the
++      opposite of patch 570's hollow wrapper, which answered errorcode=0 while doing nothing.
++    ⛔ Do NOT create an onu_asc_init symbol that returns an error: a named stub invites a future
++      caller. The divergence lives at the call sites, where its reason is in view.
++    ⚠ On our bench ser_pin_mode = ASC0(3) would also block ASC0 TX = the serial console, so
++      failing that mode is the safe direction as well as the honest one. */
++enum onu_errorcode gpe_tod_pin_cfg_set(struct onu_device *p_dev, void *buf)
++{
++	uint32_t in[5];
++
++	(void)p_dev;
++	if (!buf)
++		return ONU_STATUS_ERR;
++
++	memcpy(in, buf, sizeof(in));		/* oracle lwl/lwr x5: PACKED wire struct */
++
++	if (in[0] >= 5) {			/* @0x25a84 sltiu <5 */
++		ONU_DEBUG_ERR("gpe_tod_pin_cfg_set: pps_pin_mode %u out of range", in[0]);
++		return ONU751_VALUE_RANGE_ERR;	/* @0x25abc addiu $2,$zero,-5, line 5086 */
++	}
++	if (in[1] >= 4) {			/* @0x25ac8 sltiu <4 */
++		ONU_DEBUG_ERR("gpe_tod_pin_cfg_set: ser_pin_mode %u out of range", in[1]);
++		return ONU751_VALUE_RANGE_ERR;	/* @0x25afc, line 5087 */
++	}
++	if (in[2] >= 6) {			/* @0x25b08 sltiu <6 */
++		ONU_DEBUG_ERR("gpe_tod_pin_cfg_set: asc1_baud_rate %u out of range", in[2]);
++		return ONU751_VALUE_RANGE_ERR;	/* @0x25b3c, line 5088 */
++	}
++	if (in[3] >= 3) {			/* @0x25b48 sltiu <3 */
++		ONU_DEBUG_ERR("gpe_tod_pin_cfg_set: asc1_parity %u out of range", in[3]);
++		return ONU751_VALUE_RANGE_ERR;	/* @0x25b7c, line 5089 */
++	}
++	if (in[4] >= 2) {			/* @0x25b88 sltiu <2 */
++		ONU_DEBUG_ERR("gpe_tod_pin_cfg_set: asc1_data_bits %u out of range", in[4]);
++		return ONU751_VALUE_RANGE_ERR;	/* @0x25bc0, line 5090 */
++	}
++
++	if (tod_pin_latch != 0)			/* @0x25bc8 lbu ctrl+0x1364C */
++		return ONU_STATUS_ERR;		/* @0x25bd0 addiu $2,$zero,-1 */
++
++	/* ---- PPS / NTR pin leg ---------------------------------------------------------- */
++	if (onu_gpio005_mode_set(in[0]) != 0)	/* @0x25bd4 */
++		return ONU_STATUS_ERR;
++
++	if (in[0] == 4) {			/* GPE_TOD_PPS_PIN_MODE_LOS, @0x25bf0 */
++		if (onu_los_pin_setup(onu_los_pin_value, 5) != 0)	/* @0x25bf8, a1 = 5 */
++			return ONU_STATUS_ERR;
++		onu_los_pin_value = 5;		/* @0x25c0c */
++	} else if (onu_los_pin_value == 5) {	/* @0x25c20 */
++		onu_los_pin_value = -1;		/* @0x25c28 */
++	}
++
++	/* @0x25c38, a0 = ((in[0] ^ 3) < 1) = (in[0] == NTR8K). ⚠ This is the ONLY caller of
++	   optic_ntr8k_enable in the module — gpe_ntr_pin_cfg_set does NOT call it. */
++	if (optic_ntr8k_enable(in[0] == 3) != ONU_STATUS_OK)
++		return ONU_STATUS_ERR;
++
++	/* @0x25c50/@0x25c54: (uint32_t)(in[0] - 2) < 2, i.e. 1PPS or NTR8K — both need the DLL.
++	   Return DISCARDED, as at @0x25c64; same wart as gpe_ntr_pin_cfg_set. Do not "improve". */
++	if ((uint32_t)(in[0] - 2) < 2)
++		(void)optic_dll_enable(1);	/* @0x25c60, a0 = 1 in the delay slot */
++
++	/* ---- serial pin leg ------------------------------------------------------------- */
++	/* @0x25c74, a0 = ((in[1] ^ 1) < 1) = (in[1] == ASC1). Runs for EVERY mode, so the pad
++	   mux is applied before the ASC-init dispatch — including on the paths that fail below,
++	   which is exactly what the oracle does when its own asc_init fails. */
++	if (onu_asc1_pin_enable(in[1] == 1) != 0)
++		return ONU_STATUS_ERR;
++
++	/* @0x25c90 onu_asc0_tx_block(in[1] == 3) — OMITTED (#136). See the banner. */
++
++	if (in[1] != 0) {			/* @0x25ca0 */
++		if (in[1] == 3) {		/* ASC0, @0x25ca8 */
++			/* @0x25cbc onu_asc_init(0, 0, 0, 0) — OMITTED. Oracle's own failure path: */
++			ONU_DEBUG_ERR("can't initialize ASC0");	/* $LC83 @0x25cdc */
++			return ONU_STATUS_ERR;	/* @0x25ce8 */
++		}
++		/* ⚠ NOT an else-if: the oracle's ASC0 arm FALLS THROUGH to this test (@0x25ccc
++		   re-reads in+4 and jumps to @0x25cec). 3 != 1, so it would reach the commit. */
++		if (in[1] == 1) {		/* ASC1, @0x25cf0 */
++			/* @0x25d10 onu_asc_init(1, in[2], in[3], in[4]) — OMITTED. */
++			ONU_DEBUG_ERR("can't initialize ASC1");	/* $LC84 @0x25d24 */
++			return ONU_STATUS_ERR;	/* @0x25d30 */
++		}
++	}
++
++	/* Committed LAST, only on the fully successful path: every failure above leaves the
++	   shadow stale, which is what gpe_tod_pin_cfg_get then reports. */
++	memcpy(tod_pin_store, buf, sizeof(tod_pin_store));	/* @0x25d68..0x25d8c -> ctrl+0x12EF8 */
++	return ONU_STATUS_OK;			/* @0x25d90 move $2,$zero */
++}
++
+ enum onu_errorcode lan_synce_status_get(struct onu_device *p_dev, void *buf)
+ {
+ 	(void)p_dev;
+--- a/src/drv_onu_linux.c
++++ b/src/drv_onu_linux.c
+@@ -2166,6 +2166,13 @@
+ 		printk(KERN_ERR DEBUG_PREFIX "Failed to request %s IRQ\n", name);
+ }
+ 
++/* #68/950: the pin-select platform drivers live with the rest of the pinctrl layer in
++   drv_onu_gpe.c, next to its consumers (onu_gpio005_mode_set / onu_asc1_pin_enable /
++   onu_asc0_pin_function_set). Declared here in the extern style this file already uses for
++   cross-TU symbols (cf. common_function_table, psm_func_tbl). */
++extern int onu_pinctrl_drivers_register(void);
++extern void onu_pinctrl_drivers_unregister(void);
++
+ int __init onu_init(void)
+ {
+ 	int res = 0, i, j;
+@@ -2231,6 +2238,13 @@
+ 			    IRQF_PROBE_SHARED, "fsqm_err");
+ 	onu_aux_irq_request(FALCON_IRQ_PRE_WDT, onu_isr_pre_wdt, 0, "pre_wdt");
+ 
++	/* #68/950 (oracle .init.text+0x58/+0x88/+0xb8, three platform_driver_probe calls): bind the
++	   three pin-select DT nodes so the driver can mux the io5/PPS/NTR and ASC0/ASC1 pads. Not
++	   fatal if a node is absent — the oracle ignores all three return values and its pinctrl
++	   selector answers -2 on a NULL handle. Bodies + evidence: drv_onu_gpe.c and
++	   port_scoping/TOD_PIN_CFG_SET_ORACLE_SPEC.md §3. */
++	(void)onu_pinctrl_drivers_register();
++
+ #if defined(CONFIG_PROC_FS) && defined(INCLUDE_PROCFS_SUPPORT)
+ 	onu_proc_install();
+ #endif
+@@ -2378,6 +2392,12 @@
+ 
+ 	onu_timer_threads_stop();
+ 
++	/* #68/950 — OURS, and a defect we decline to inherit: the oracle's complete
++	   platform_driver_* import set is `platform_driver_probe` alone, so it never unregisters
++	   and unloading it leaves three registered drivers pointing at freed text. Same class as
++	   #124, where the oracle's own timer teardown could not terminate. */
++	onu_pinctrl_drivers_unregister();
++
+ #ifdef INCLUDE_CLI_SUPPORT
+ 	onu_cli_shutdown();
+ #endif

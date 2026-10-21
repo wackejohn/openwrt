@@ -431,6 +431,27 @@ define Device/radxa_rock-pi-4a
 endef
 TARGET_DEVICES += radxa_rock-pi-4a
 
+define Device/firefly_rk3399
+  $(Device/rk3399)
+  DEVICE_VENDOR := Firefly
+  DEVICE_MODEL := RK3399 Board
+  DEVICE_DTS := rk3399-firefly
+  UBOOT_DEVICE_NAME := firefly-rk3399
+  SUPPORTED_DEVICES += firefly,firefly-rk3399
+  DEVICE_PACKAGES := kmod-brcmfmac firefly-rk3399-firmware
+endef
+TARGET_DEVICES += firefly_rk3399
+
+define Device/techvision_tvi3315a
+  $(Device/rk3399)
+  DEVICE_VENDOR := Techvision
+  DEVICE_MODEL := TVI3315A RK3399 Board
+  DEVICE_DTS := rk3399-tvi3315a
+  UBOOT_DEVICE_NAME := tvi3315a-rk3399
+  SUPPORTED_DEVICES += techvision,techvision-tvi3315a
+endef
+TARGET_DEVICES += techvision_tvi3315a
+
 define Device/radxa_rock-pi-e
   $(Device/rk3328)
   DEVICE_VENDOR := Radxa

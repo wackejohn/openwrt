@@ -1,0 +1,309 @@
+GTC follow-ups from the oracle-re verification pass: RTIME_3=0xA2, rogue-repeat encoding,
+serial_number_request_threshold, dying-gasp hyst range check, gtc_status output
+
+Five corrections on top of patch 680, all from a full disassembly of gtc_cfg_set/_get +
+gtc_dying_gasp_cfg_set/_get and their complete callee closure. TWO OF THEM CORRECT CLAIMS PATCH
+680 ITSELF MADE.
+
+1. GTC_RTIME_3 INIT VALUE: 0xAA -> 0xA2, AND A RETRACTION.
+   Patch 680 deleted the destructive write from gtc_cfg_set (correct — the oracle's gtc_cfg_set
+   performs ZERO MMIO accesses; there is no HI16/LO16 `gtc` reloc and no onu_register_write
+   anywhere in 0x3d6e8-0x3d857). But it justified the deletion by claiming our init already wrote
+   the right value, reasoning: live unit reports onu_response_time = 34991 ns, 34991 / 205.7613 =
+   170.06, therefore MRT = 0xAA = what our init writes.
+   ⛔ THAT WAS NUMEROLOGY. `onu_response_time` is NOT a scaled read of RTIME_3 — the oracle
+   computes it in gtc_onu_resp_time_ds_bit_get @0x56b48 from rtime_3(0x108) AND rtime_2&3(0x104)
+   AND start_offset(0x14c) AND dsdelstat&0x1f(0x04) AND three mod_optic imports
+   (optic_ll_gtc_dsdly_get / optic_ll_tx_fifo_get / optic_ll_tx_laserdelay_get). The number
+   landing on 170 was coincidence — and the fact that it agreed with a value ALREADY IN OUR TREE
+   is precisely what made the error feel confirmed.
+   ⭐ MEASURED INSTEAD: `onu onurg 32 0xBDC00108` on the LIVE STOCK unit -> **0xA2**.
+   (GTC MMIO base 0xBDC00000 from the oracle's register-block table at .rodata+0x1CE40:
+   {&gtc, 0xBDC00000, 0x2D5, "onu|gtc"} => rtime_3 = 0xBDC00108. The base is a .bss pointer, so
+   there is no lui+ori literal to quote — the evidence is the reloc plus the delay-slot offset.)
+   Oracle gtc_ll_init @0x56a10: `addiu $5,$zero,0xa2` -> onu_register_write(gtc+0x108, 0xa2),
+   the ONLY write to that register in mod_onu.ko (the other two touches are reads).
+   ⇒ our init's 0xAA was ALSO wrong, by 8. Fixed. The stale 4.5.0 comment asserting 0xAA is
+   "the default value of 35E-06 s" is what kept it plausible; it is replaced.
+
+2. ROGUE REPEAT COUNT IS AN ENCODED MAP, NOT A RAW FIELD — a bug 680 carried forward.
+   The oracle maps API repeat 1/2/3 onto the 3-bit register field as 0x1/0x4/0x7 ("after 1, 4 or
+   7 repeats"). Set-side literals: 0x100/0x400/0x700 for GTC_RST_ROGUE bits[10:8] (0x576b8,
+   0x576c8, 0x576cc) and lui 0x100/0x400/0x700 for bits[26:24] (0x57700, 0x576f4, 0x5770c).
+   Get-side: `ext $3,$2,8,3` then raw<4 -> 1, raw==7 -> 3, else -> 2.
+   Both 4.5.0 and patch 680 packed the RAW value, so an API repeat of 2 landed as 0x2 where the
+   hardware expects 0x4. Fixed in BOTH directions via encode/decode helpers.
+   Also documented (not reproduced): the oracle has a silent no-op exit for rpt outside {1,2,3} —
+   `jr $ra` at 0x5772c with $2 never assigned, garbage return AND no register write. Unreachable
+   from gtc_cfg_set because it pre-validates; our encode helper cannot emit an invalid field.
+
+3. serial_number_request_threshold WAS PARSED AND SILENTLY DROPPED.
+   Our gtc_cfg_set carried only a `\todo serial_number_request_threshold` comment, so the field
+   never reached storage and `onu gtccg` reported **0** on the bench even though our own
+   files/etc/init.d/onu.sh passes **10** — confirmed live on r53 before this patch.
+   Oracle: stores to ctx+0x730 (gtc_cfg_set+0x154, `sw $3,0x730($4)` in a j-delay slot, so it
+   DOES execute), reads it back in gtc_cfg_get @0x3d9a8, and seeds default 10 in gtc_init
+   (@0x3d4e0 `addiu $4,$zero,0xa`, @0x3d4ec `sw $4,0x730($3)`). All three now implemented.
+   ⚠ NB the oracle's `ctx` here is *(p_dev+0x2d84) = onu_control+0xE9A0, NOT the usual ctrl at
+   +0x2d94 (30 vs 278 call sites; the two are stored as different values at 0x20660/0x20664).
+   Our struct ploam_context IS the equivalent of that context — its sf_threshold/sd_threshold are
+   already uint8_t, matching the oracle's byte storage at ctx+0x6c7/0x6c8 — so the new field goes
+   there, after emergency_stop_state, mirroring the oracle's 0x714 -> 0x730 order. The absolute
+   offset deliberately does NOT match: our onu_control layout diverges and the project rule is to
+   keep such state struct-local rather than fake an offset.
+
+4. dying_gasp_hyst NEEDED A RANGE CHECK. Oracle gtc_dying_gasp_cfg_set @0x3e590:
+   `sltiu $3,$3,0x4` / `bnez` -> else print "param->dying_gasp_hyst >
+   ONU_GTC_DYING_GASP_HYST_0MV" and `addiu $2,$zero,-0x5`. So valid range is 0..3 and
+   ONU_GTC_DYING_GASP_HYST_0MV == 3 is the largest enum member. We had no check; 680 added the
+   field but not its validation. Now returns literal -5, ordered first as in the oracle.
+
+5. cli_gtc_status_get NEVER PRINTED onu_response_time OR start_offset_enable.
+   struct gtc_status has carried both since the D65a widening, and patch 680 started populating
+   onu_response_time — but the CLI printer stopped at gtc_ds_delay, so `onu gtcsg` on the clone
+   emitted neither (measured on r53: the field is simply absent from the output, while the live
+   stock unit prints it). The oracle's own help lists
+   `gtc_ds_delay / onu_response_time / start_offset_enable` and its printer ends
+   `...gtc_ds_delay=%u onu_response_time=%u start_offset_enable=%u`. Both added.
+   ⚠ onu_response_time remains RAW MRT UNITS (680's caveat stands): the oracle's value is the
+   5-source computation in item 1, so ours is DIAGNOSTIC ONLY and must not be compared
+   numerically against stock until 0x56b48 is ported. start_offset_enable is still unpopulated
+   (it comes from a ctrl+0xf08a byte) — it will print 0 until wired.
+
+ACCEPTANCE (bench):
+ · `onu onurg 32 0xBDC00108` -> 0xA2 (was 0xAA on r53, 0 before 680).
+ · `onu gtccg` -> serial_number_request_threshold = 10 (was 0 on r53).
+ · `onu gtccs ... <rpt=2> ...` then `gtccg` -> repeat reads back 2, and the raw register field
+   holds 0x4 not 0x2 (check bits 10:8 of `onu onurg 32 0xBDC000a8`).
+ · `onu gtcdgcs 4 0 "<12 bytes>"` -> errorcode=-5 (hyst out of range); 0..3 accepted.
+ · `onu gtcsg` -> now prints onu_response_time and start_offset_enable.
+ · Regression bar unchanged: both ping directions, SSH, rx_dropped=0, IRQ-92 delta 0.
+
+NOT REPRODUCED-AS-A-CHANGE, but recorded because it is surprising and load-bearing on fiber:
+gtc_dying_gasp_message_set @0x5554c pushes only msg[0], msg[4], msg[8] to gtc+0x12c/0x130/0x134
+using **LBU** (raw opcode 92 25 ..), so NINE of the twelve dying-gasp message bytes never reach
+hardware. The contrast is the sibling gtc_no_message_set @0x554a8, which programs the SAME three
+registers from a 12-byte buffer using **LW** (8e 25 ..); strobes also differ (gtc+0x128 bit 8 vs
+bit 12). Plausibly an upstream Lantiq bug — we are cloning, so it stays. This also REFUTES the
+4.5.0 doc claim that "the first two bytes are ignored for the set function": it is nine, not two,
+and the two-byte folklore actually belongs to gtc_no_message_cfg_set @0x3e258, which descrambles
+only bytes +2..+11 by XORing ctrl+0xFD62..0xFD6B with
+{0xFE,0x04,0x18,0x51,0xE4,0x59,0xD4,0xFA,0x1C,0x49}.
+
+diff -urN a/src/drv_onu_api.h b/src/drv_onu_api.h
+--- a/src/drv_onu_api.h	2026-07-30 15:02:27.456605555 +0100
++++ b/src/drv_onu_api.h	2026-07-30 15:03:44.048128983 +0100
+@@ -272,6 +272,20 @@
+ 	uint32_t ploam_timeout_2;
+ 	/** set to 1 to force emergency stop state (O7) */
+ 	uint32_t emergency_stop_state;
++	/** Threshold for ONU-activated power levelling / serial-number request.
++	    ⚠ ADDED BY PATCH 690. Before it, gtc_cfg_set PARSED this wire field (+0x0c) and then
++	    silently DROPPED it — drv_onu_gtc.c carried only a `\todo
++	    serial_number_request_threshold` comment — so `onu gtccg` reported 0 on the bench even
++	    though our own onu.sh passes 10. The oracle stores it at ctx+0x730
++	    (gtc_cfg_set+0x154, `sw $3,0x730($4)` in a j-delay slot so it DOES execute), reads it
++	    back in gtc_cfg_get @0x3d9a8, and seeds the default 10 in gtc_init @0x3d4ec.
++	    NB `ctx` there is *(p_dev+0x2d84) = onu_control+0xE9A0, NOT the usual ctrl at +0x2d94 —
++	    and this struct ploam_context IS our equivalent of that context (its sf_threshold /
++	    sd_threshold are already uint8_t, matching the oracle's byte storage at ctx+0x6c7/0x6c8).
++	    Placed after emergency_stop_state to mirror the oracle's 0x714 -> 0x730 ordering; the
++	    absolute offset deliberately does NOT match (our onu_control layout diverges — the
++	    project rule is to keep such state file-local/struct-local rather than fake offsets). */
++	uint32_t serial_number_request_threshold;
+ 	/** points to the control structure */
+ 	void *ctrl;
+ };
+diff -urN a/src/drv_onu_cli.c b/src/drv_onu_cli.c
+--- a/src/drv_onu_cli.c	2026-07-30 15:02:27.460175301 +0100
++++ b/src/drv_onu_cli.c	2026-07-30 15:04:04.426628715 +0100
+@@ -567,7 +567,7 @@
+ 		return ret;
+ 	}
+ 	fct_ret = gtc_status_get(p_dev, &param);
+-	return sprintf(p_out, "errorcode=%d ds_fec_enable=%u us_fec_enable=%u ds_ploam_waiting=%u ds_ploam_overflow=%u ds_state=%u ds_sf_state=%u ds_physical_equipment_error=%u onu_id=%u gtc_ds_delay=%u " ONU_CRLF, (int)fct_ret, param.ds_fec_enable, param.us_fec_enable, param.ds_ploam_waiting, param.ds_ploam_overflow, param.ds_state, param.ds_sf_state, param.ds_physical_equipment_error, param.onu_id, param.gtc_ds_delay);
++	return sprintf(p_out, "errorcode=%d ds_fec_enable=%u us_fec_enable=%u ds_ploam_waiting=%u ds_ploam_overflow=%u ds_state=%u ds_sf_state=%u ds_physical_equipment_error=%u onu_id=%u gtc_ds_delay=%u onu_response_time=%u start_offset_enable=%u " ONU_CRLF, (int)fct_ret, param.ds_fec_enable, param.us_fec_enable, param.ds_ploam_waiting, param.ds_ploam_overflow, param.ds_state, param.ds_sf_state, param.ds_physical_equipment_error, param.onu_id, param.gtc_ds_delay, param.onu_response_time, param.start_offset_enable);
+ }
+ 
+ /** Handle command
+diff -urN a/src/drv_onu_gtc.c b/src/drv_onu_gtc.c
+--- a/src/drv_onu_gtc.c	2026-07-30 15:02:27.457793530 +0100
++++ b/src/drv_onu_gtc.c	2026-07-30 15:03:44.048456331 +0100
+@@ -51,6 +51,11 @@
+ 	if (gtc_ll_init(p_dev->ploam_ctx, param) != 0)
+ 		return ONU_STATUS_ERR;
+ 
++	/* #FAITHFUL patch 690: the oracle's gtc_init seeds this default BEFORE any gtc_cfg_set,
++	   so a gtc_cfg_get issued before the first SET returns 10 rather than 0.
++	   Oracle @0x3d4e0 `addiu $4,$zero,0xa` then @0x3d4ec `sw $4,0x730($3)`. */
++	p_dev->ploam_ctx->serial_number_request_threshold = 10;
++
+ 	return ONU_STATUS_OK;
+ }
+ 
+@@ -111,14 +116,19 @@
+ 	   oracle's gtc_cfg_set@0x3d6e8 does not touch this register at all — every one of
+ 	   its 12 input-field reads is individually accounted for (ABI_DRIFT_COMPLETION.md
+ 	   §D61), leaving no slot the value could arrive in.
+-	   THE DELETION IS SUFFICIENT, NOT JUST CORRECT — three independent facts:
+-	     1. gtc_ll_init() already programs the right value: drv_onu_ll_gtc.c:174,
+-	        `gtc_w32(0x000000AA, upstr_gtc_rtime_3)`, "Minimum response time - set to
+-	        the default value of 35E-06 s".
+-	     2. The LIVE STOCK unit measures `onu gtcsg` -> onu_response_time = 34991 ns
+-	        (2026-07-30, read-only). 34991 / 205.7613 ns-per-32-byte-unit = 170.06,
+-	        i.e. MRT = 0xAA — exactly what our own init writes.
+-	     3. So on the clone the ONLY effect of this line was DESTRUCTIVE: init set 0xAA,
++	   THE DELETION IS SUFFICIENT, NOT JUST CORRECT:
++	     1. gtc_ll_init() programs this register (drv_onu_ll_gtc.c:174) and is the only
++	        writer, matching the oracle, which writes it only from gtc_ll_init @0x56a10.
++	     2. ⚠ CORRECTED BY PATCH 690 — patch 680 justified this with "the live unit's
++	        onu_response_time = 34991 ns / 205.7613 = 170.06, i.e. MRT = 0xAA, exactly what
++	        our init writes." THAT WAS NUMEROLOGY AND IS RETRACTED: onu_response_time is not
++	        a scaled read of one register (gtc_onu_resp_time_ds_bit_get @0x56b48 combines
++	        rtime_3, rtime_2&3, start_offset, dsdelstat&0x1f and three mod_optic delay
++	        imports), and the agreement with the value already in our tree is exactly what
++	        made the error feel confirmed. Reading the register settled it:
++	        `onu onurg 32 0xBDC00108` on the live stock unit -> 0xA2. Our init said 0xAA and
++	        was ALSO wrong; 690 fixes it to 0xA2.
++	     3. So on the clone the ONLY effect of this line was DESTRUCTIVE: init set its value,
+ 	        then our files/etc/init.d/onu.sh ran `onu gtccs ...` whose CLI wrapper
+ 	        hardcoded onu_response_time = 0, and this store overwrote 0xAA with ZERO on
+ 	        every single boot. The ONU minimum response time governs upstream burst
+@@ -145,6 +155,11 @@
+ 
+ 	p_dev->ploam_ctx->emergency_stop_state = param->emergency_stop_state;
+ 
++	/* #FAITHFUL patch 690: was parsed and DROPPED (only a \todo comment existed).
++	   Oracle gtc_cfg_set+0x154: `sw $3,0x730($4)` with $4 = ctx. */
++	p_dev->ploam_ctx->serial_number_request_threshold =
++		param->serial_number_request_threshold;
++
+ 	return ONU_STATUS_OK;
+ }
+ 
+@@ -184,6 +199,10 @@
+ 
+ 	param->emergency_stop_state = p_dev->ploam_ctx->emergency_stop_state;
+ 
++	/* #FAITHFUL patch 690: oracle gtc_cfg_get @0x3d9a8 reads ctx+0x730 back to wire +0x0c. */
++	param->serial_number_request_threshold =
++		p_dev->ploam_ctx->serial_number_request_threshold;
++
+ 	return ONU_STATUS_OK;
+ }
+ 
+@@ -513,6 +532,15 @@
+ {
+ 	struct onu_control *ctrl = p_dev->ctrl;
+ 
++	/* #FAITHFUL patch 690: the oracle validates the hysteresis FIRST and rejects the whole
++	   call with the literal -5 if it is out of range. gtc_dying_gasp_cfg_set @0x3e590:
++	   `sltiu $3,$3,0x4` / 0x3e594 `bnez` -> else onu_debug_print(... "param->dying_gasp_hyst >
++	   ONU_GTC_DYING_GASP_HYST_0MV") and 0x3e5c8 `addiu $2,$zero,-0x5`.
++	   ⇒ valid range is 0..3, and ONU_GTC_DYING_GASP_HYST_0MV == 3 is the largest enum member.
++	   We had no check at all. */
++	if (param->dying_gasp_hyst >= 4)
++		return ONU751_VALUE_RANGE_ERR;
++
+ 	memcpy(&ctrl->dying_gasp_msg[0], &param->dying_gasp_msg[0], 12);
+ 
+ 	if (gtc_dying_gasp_message_set(param) != 0)
+diff -urN a/src/drv_onu_ll_gtc.c b/src/drv_onu_ll_gtc.c
+--- a/src/drv_onu_ll_gtc.c	2026-07-30 15:02:27.458695565 +0100
++++ b/src/drv_onu_ll_gtc.c	2026-07-30 15:03:44.048037493 +0100
+@@ -169,9 +169,25 @@
+ 	   - GTC_DSCNTRSTAT = 0xFFFF FFFF */
+ 	gtc_w32(0xFFFFFFFF, downstr_gtc_dscntrstat);
+ 
+-	/* Minimum response time - set to the default value of 35E-06 s
+-	   - GTC_RTIME_3 = 0x0000 00AA */
+-	gtc_w32(0x000000AA, upstr_gtc_rtime_3);
++	/* Minimum response time.
++	   ⚠ THE VALUE IS 0xA2, NOT 0xAA — corrected in patch 690 after being MEASURED, and the
++	   4.5.0 comment claiming "the default value of 35E-06 s" for 0xAA is what made the wrong
++	   value look right for years.
++	     · Oracle gtc_ll_init @0x56a10: `addiu $5,$zero,0xa2` then
++	       onu_register_write(gtc + 0x108, 0xa2). This is the ONLY write to GTC_RTIME_3 in the
++	       whole of mod_onu.ko; the only other two touches are reads
++	       (gtc_onu_resp_time_ds_bit_get @0x56bd0, gtc_dump @0x57d34).
++	     · LIVE STOCK UNIT, read-only: `onu onurg 32 0xBDC00108` -> value=0xa2. (GTC MMIO base
++	       0xBDC00000 comes from the oracle's own register-block table at .rodata+0x1CE40:
++	       {&gtc, 0xBDC00000, 0x2D5, "onu|gtc"}, so rtime_3 = 0xBDC00108.)
++	   ⚠ DO NOT "derive" this value from gtc_status.onu_response_time. That field is NOT a
++	   scaled read of this register — the oracle computes it in gtc_onu_resp_time_ds_bit_get
++	   @0x56b48 from rtime_3 AND rtime_2&3 AND start_offset AND dsdelstat&0x1f AND three
++	   mod_optic imports (optic_ll_gtc_dsdly_get / optic_ll_tx_fifo_get /
++	   optic_ll_tx_laserdelay_get). Dividing the live unit's 34991 ns by 205.7613 gives 170.06,
++	   which looks exactly like 0xAA and is pure numerology — that mistake was made and
++	   retracted while writing 680. Read the register. */
++	gtc_w32(0x000000A2, upstr_gtc_rtime_3);
+ 
+ 	/* Clear status registers that are clear-on-read by reading each once
+ 	   - GTC_USESTAT
+@@ -1374,14 +1390,50 @@
+    (:1456-1462) and referenced by nothing, which is the strongest kind of corroboration
+    that the oracle's 5-argument gtc_rogue_set is the right shape: the register map was
+    annotated for it all along and only the 4.5.0 caller was short. */
++/* ⚠ THE REPEAT COUNT IS NOT STORED RAW (patch 690). The oracle maps the API's repeat count
++   1/2/3 onto the 3-bit register field as 0x1/0x4/0x7 — i.e. "after 1, 4 or 7 repeats" — and
++   decodes it back the same way. Evidence, gtc_rogue_set @0x57698: the upstream field is built
++   from the literals 0x100 / 0x400 / 0x700 (0x576b8, 0x576c8, 0x576cc) and the device field from
++   lui 0x100 / 0x400 / 0x700 (0x57700, 0x576f4, 0x5770c). Decode in gtc_rogue_get @0x57734:
++   `ext $3,$2,8,3` then raw<4 -> 1 (0x57784/0x5778c), raw==7 -> 3 (0x57798/0x577a8), else -> 2.
++   Both 4.5.0 AND patch 680 packed the RAW value, so an API repeat of 2 landed as 0x2 in a field
++   where the hardware expects 0x4. Inert fiber-less (rogue-ONU detection needs an OLT) but
++   load-bearing the moment fiber is attached. Corrected here in BOTH directions. */
++static uint32_t gtc_rogue_rpt_encode(const uint32_t rpt)
++{
++	switch (rpt) {
++	case 1:  return 0x1;
++	case 2:  return 0x4;
++	case 3:  return 0x7;
++	default: return 0x1;	/* unreachable: gtc_cfg_set range-checks {1,2,3} first */
++	}
++}
++
++static uint32_t gtc_rogue_rpt_decode(const uint32_t raw)
++{
++	if (raw < 4)
++		return 1;
++	if (raw == 7)
++		return 3;
++	return 2;
++}
++
+ void gtc_rogue_set(const uint32_t msg_id_usrst, const uint32_t msg_rpt_usrst,
+                   const uint32_t msg_id_rst, const uint32_t msg_rpt_rst,
+                   const uint32_t msg_enable)
+ {
+ 	uint32_t val = msg_id_usrst & GTC_RST_ROGUE_MSG_USRST_MASK;
+-	val |= ((msg_rpt_usrst << GTC_RST_ROGUE_RPT_USRST_OFFSET) & GTC_RST_ROGUE_RPT_USRST_MASK);
++
++	/* ⚠ The oracle ALSO has a silent no-op exit here: for rpt outside {1,2,3} it does
++	   `jr $ra` at 0x5772c with $2 never assigned — a garbage return AND no register write
++	   at all. gtc_cfg_set pre-validates both repeat counts (-5), so that path is
++	   unreachable from the ioctl. We do not reproduce the garbage return; we do not
++	   "improve" on it either — the encode helper simply cannot emit an invalid field. */
++	val |= ((gtc_rogue_rpt_encode(msg_rpt_usrst) << GTC_RST_ROGUE_RPT_USRST_OFFSET)
++		& GTC_RST_ROGUE_RPT_USRST_MASK);
+ 	val |= ((msg_id_rst << GTC_RST_ROGUE_MSG_RST_OFFSET) & GTC_RST_ROGUE_MSG_RST_MASK);
+-	val |= ((msg_rpt_rst << GTC_RST_ROGUE_RPT_RST_OFFSET) & GTC_RST_ROGUE_RPT_RST_MASK);
++	val |= ((gtc_rogue_rpt_encode(msg_rpt_rst) << GTC_RST_ROGUE_RPT_RST_OFFSET)
++		& GTC_RST_ROGUE_RPT_RST_MASK);
+ 	if(msg_enable)
+ 		val |= GTC_RST_ROGUE_EN;
+ 	gtc_w32(val, downstr_gtc_rst_rogue);
+@@ -1394,9 +1446,11 @@
+ 	uint32_t val;
+ 	val = gtc_r32(downstr_gtc_rst_rogue);
+ 	*msg_id_usrst = val & GTC_RST_ROGUE_MSG_USRST_MASK;
+-	*msg_rpt_usrst = (val & GTC_RST_ROGUE_RPT_USRST_MASK) >> GTC_RST_ROGUE_RPT_USRST_OFFSET;
++	*msg_rpt_usrst = gtc_rogue_rpt_decode(
++		(val & GTC_RST_ROGUE_RPT_USRST_MASK) >> GTC_RST_ROGUE_RPT_USRST_OFFSET);
+ 	*msg_id_rst = (val & GTC_RST_ROGUE_MSG_RST_MASK) >> GTC_RST_ROGUE_MSG_RST_OFFSET;
+-	*msg_rpt_rst = (val & GTC_RST_ROGUE_RPT_RST_MASK) >> GTC_RST_ROGUE_RPT_RST_OFFSET;
++	*msg_rpt_rst = gtc_rogue_rpt_decode(
++		(val & GTC_RST_ROGUE_RPT_RST_MASK) >> GTC_RST_ROGUE_RPT_RST_OFFSET);
+ 	if(val & GTC_RST_ROGUE_EN)
+ 		*msg_enable = true;
+ 	else

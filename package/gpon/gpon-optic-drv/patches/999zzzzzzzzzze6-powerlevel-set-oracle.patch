@@ -1,0 +1,406 @@
+Make optic_bosa_powerlevel_set branch-for-branch the oracle's (mode gate, unconditional store,
+debug rejoin, narrow TIA primitive, strict ladder)
+
+Task #349. Closes the FOUR pre-existing divergences W256 §2 rows 8/10/11/12 filed and left, plus a
+FIFTH the same measurement exposed (the callee set). Stage-B specs: W251_OTA_RECAL_TIMER2_ARM.md,
+W66 §10 residual 1. Reconcile spec (this patch): port_scoping/a4_specs/W260_RECONCILE_POWERLEVEL_SET.md.
+Drafted against the frozen snapshot port_scoping/snapshots/src_r489/gpon_optic_drv-4.5.0/src and
+port_scoping/snapshots/mod_optic.r489.ko.
+
+WHAT THE ORACLE DOES — optic_bosa_powerlevel_set @0xfc74, 280 B, bounded from `readelf -sW`
+(st_value 0xfc74, st_size 280 -> 0xfd8c, which is exactly the next symbol bosa_powerlevel_set) and
+disassembled in ONE span with `llvm-objdump-18 -d -r --start-address=0xfc74 --stop-address=0xfd8c`.
+Delay slots read as belonging to their branch. Full listing in the in-code header of the new body;
+the control flow is:
+
+    powerlevel >= 3 (UNSIGNED, sltiu @0xfc78)            -> return -4014          @0xfd68
+    ctrl+0x558 = powerlevel                              UNCONDITIONAL, delay slot @0xfca8
+    ctrl+0x77c == 1 -> optic_debug_switch(ctrl, 1)                                @0xfcc4
+        rc != 0 -> return rc verbatim @0xfcd0 ; rc == 0 -> REJOIN @0xfccc
+    ctrl+0x5fc != 2 (OPTIC_BOSA)                         -> return +4017          @0xfcb8
+    optic_ll_mpd_gain_tia_set(ctrl->u8[0x690 + powerlevel])  OUTSIDE the mutex    @0xfce4
+    IFXOS_MutexGet(ctrl+0x108) != 0                      -> return +1             @0xfce8
+    optic_mpd_tia_offset_set(ctrl, powerlevel)                                    @0xfd00
+    IFXOS_MutexRelease(ctrl+0x108)   BEFORE the calibration                       @0xfd0c
+    rc != 0 -> return rc                                                          @0xfd14
+    optic_mpd_ota_calibration(ctrl)      ; rc != 0 -> return rc                   @0xfd1c/@0xfd24
+    optic_mpd_biasmod_update(ctrl, 0)    ; rc != 0 -> return rc                   @0xfd30/@0xfd38
+    optic_mpd_biasmod_update(ctrl, 1)    ; rc != 0 -> return rc                   @0xfd44/@0xfd4c
+    optic_timer_start(2, 1000)           ; return 0                               @0xfd58
+
+FIELD MAP — OUR offsets read from OUR DWARF with ./struct_offset.py --ko
+port_scoping/snapshots/mod_optic.r489.ko, never by carrying an oracle displacement across:
+    ctrl+0x558  calibrate.powerlevel                    ours 0x748
+    ctrl+0x5fc  config.mode (OPTIC_BOSA == 2)           ours 0x800
+    ctrl+0x690  config.monitor.tia_gain_selector[]      ours 0x8c8   (uint8_t, indexed by LEVEL)
+    ctrl+0x77c  config.debug_mode                       ours 0x9d4
+    ctrl+0x108  access.dac_lock                         ours 0x304
+The middle-three bias corroboration for 0x67c/0x680/0x684 is in drv_optic_common.c's
+optic_bosa_powerlevel_hysteresis header (oracle anon@0xfdc8, the THIRD caller of this function —
+already ported, unchanged by this patch, and the reason removing our internal equality guard costs
+nothing on the servo path: it guards at its own level, oracle @0xfdf8).
+
+WHAT OURS DID — drv_optic_bosa.c:1781-1930 in the snapshot. Five divergences, each measured:
+  1. NO mode gate anywhere in the function; 999zzzzzzzzzze2 gated only the timer arm. Our arm
+     condition was a strict SUBSET of the oracle's; everything else ran in OMU/BOSA_2 too.
+  2. The whole body wrapped in `if (cal->powerlevel != powerlevel)'. The oracle's 280-byte span
+     contains no such compare.
+  3. The debug arm returned OPTIC_STATUS_OK on SUCCESS instead of rejoining.
+  4. Callee set (./re_callees.py, both sides): ours had optic_powerlevel2gainbank,
+     optic_fcsi_predriver_update and optic_mpd_gainctrl_set and LACKED
+     optic_ll_mpd_gain_tia_set — ko_audit_baseline_optic.txt:75 (OURS-EXTRA-CALLEE) and :144
+     (MISSING-CALLEE). The identical trio was adjudicated and removed from optic_debug_switch by
+     999zzzzzz6 (W66 §3 rows 2/3/4).
+  5. `== OK' then `>= OK' around the two biasmod updates; the oracle aborts on ANY non-zero, and
+     OPTIC_STATUS_MPD_UPDATE_THRES_NOT_REACHED is +4305.
+
+WHY THIS IS FAITHFUL. Every branch, every literal and every callee above is read from the oracle
+binary in this patch's own disassembly run. The three removed callees are removed at THIS SITE
+only and none is orphaned: optic_fcsi_predriver_update keeps optic_bosa_init (drv_optic_bosa.c:1193),
+optic_powerlevel2gainbank keeps six callers, optic_mpd_gainctrl_set keeps five. Nothing about the
+timer arm, the workqueue deferral or optic_timer_handler changes.
+
+GATE CLAUSE PROPOSED (two-binary, asserted on the EMITTED code; the orchestrator lands it):
+  2ey(a) callee-NAME-SET equality: the set of distinct R_MIPS_26 targets inside
+         optic_bosa_powerlevel_set is IDENTICAL on $FRESHOPTIC and $ORACLE_OPTIC (8 names:
+         optic_debug_switch, optic_ll_mpd_gain_tia_set, IFXOS_MutexGet, optic_mpd_tia_offset_set,
+         IFXOS_MutexRelease, optic_mpd_ota_calibration, optic_mpd_biasmod_update, optic_timer_start).
+         SET, not multiset: GCC duplicates the MutexRelease block at will (ours emitted it twice at
+         r489 from ONE source call), so a count assertion would fail on correct code.
+  2ey(b) the two POSITIVE literals: within the function span, on BOTH binaries, at an IMMEDIATE
+         operand position (register matched as \$\w+, never \$\d+): one instruction whose immediate
+         is 0xfb1 and one whose immediate is 0x1 feeding a return, plus the -0xfae reject.
+         Encoding-agnostic: accept addiu/ori/li forms, match the operand POSITION.
+  2ey(c) property of the mode gate: the function reads the config.mode offset (ours 0x800, oracle
+         0x5fc) and branches on it, and NO optic_powerlevel2gainbank / optic_fcsi_predriver_update /
+         optic_mpd_gainctrl_set relocation remains in the span.
+  BROKEN PROBE on any unreadable side; never a verdict from an empty disassembly (guard on the
+  literal `Disassembly of section' line, and use --start-address= WITH the `='.)
+
+BLAST RADIUS
+  · ret_set (gate 6u): ORACLE-ONLY loses const:1, const:4017 and prop:optic_mpd_tia_offset_set;
+    OURS-ONLY loses const:0 and the three prop: rows of the removed callees. Expected post-patch
+    buckets ours = oracle = const 3 / prop 4.
+  · ko_audit (gate 6l): baseline rows :75 (OURS-EXTRA-CALLEE) and :144 (MISSING-CALLEE) for
+    optic_bosa_powerlevel_set both go to zero findings and must be MOVED into ko_audit.py's LEDGER
+    with a written verdict, not deleted. A SIZE row will move: ours 356 B -> smaller.
+  · caller_diff (gate 6af): a new edge (optic_ll_mpd_gain_tia_set, optic_bosa_powerlevel_set)
+    appears and three ours-only edges disappear. The already-retired timer_start edge is untouched.
+  · reg_effect (gate 6t): this function stops writing PMA gain_ctrl [4:3] (bfd_calibration, via
+    optic_mpd_gainctrl_set) and the eight FCSI predriver registers, and starts writing
+    gain_ctrl [2:0] directly. All three moves are TOWARD the oracle.
+  · gate 2ex is UNAFFECTED: it reads a0/a1 at the single jal optic_timer_start site and requires
+    exactly one such site. Both still hold; the arm keeps id 2 / 1000 ms and stays on the success
+    path, now reached through the oracle's own mode gate instead of a duplicated local test.
+  · DEVIATIONS.md: W66 §10 residual 1 and W256 §4's three deferred rows can be closed.
+
+RISKS
+  · BEHAVIOURAL, and it is the point: a repeat SET of the same power level now redoes the gain, the
+    TIA offset, the OTA calibration and both currents, and re-arms timer 2. That is stock. On the
+    servo path it cannot fire (the hysteresis helper's own equality guard); on the OLT path it is
+    exactly the Change_Power_Level re-issue stock services.
+  · A positive return (+4017, +1) now crosses the ioctl boundary. drv_optic_devio.c stores it in
+    p_exchange->error verbatim and still copies the reply out; all three mod_onu callers of
+    optic_powerlevel_set discard the value (drv_onu_ploam.c:397/899/1548).
+  · Lock discipline unchanged and re-checked: dac_lock is taken and released around
+    optic_mpd_tia_offset_set only, and released BEFORE optic_mpd_ota_calibration, which retakes it.
+  · No new sleep, no new IRQ-off region, no optic_ll_mpd_* busy-waiter added.
+
+diff -urN a/src/drv_optic_bosa.c b/src/drv_optic_bosa.c
+--- a/src/drv_optic_bosa.c	2026-09-08 21:04:23.172161604 +0100
++++ b/src/drv_optic_bosa.c	2026-09-08 21:04:23.172509055 +0100
+@@ -1782,153 +1782,153 @@
+                                                  const enum optic_powerlevel
+                                                  powerlevel )
+ {
+-	enum optic_errorcode ret = OPTIC_STATUS_OK;
++	/* #FAITHFUL-999zzzzzzzzzze6 — THE WHOLE FUNCTION IS NOW THE ORACLE'S, BRANCH FOR BRANCH
++	   (task #349, spec W260).  Oracle `optic_bosa_powerlevel_set' @0xfc74, 280 B, re-decoded
++	   here instruction by instruction rather than taken from a spec:
++
++	       fc78  sltiu $2, $5, 0x3        the argument, UNSIGNED < 3
++	       fc90  beqz  $2, 0xfd68         out of range -> fd68 addiu $18,$zero,-0xfae = -4014
++	       fca8  sw    $5, 0x558($16)     DELAY SLOT of the debug branch => UNCONDITIONAL store
++	       fca4  beq   $3(=0x77c), 1, 0xfcc4
++	       fcc4  jal   optic_debug_switch   with fcc8 addiu $5,$zero,0x1 in the DELAY SLOT
++	       fccc  beqz  $2, 0xfcac         rc == 0 -> REJOIN; fcd0 move $18,$2 -> failure returned
++	       fcac  lw    $3, 0x5fc($16)     config.mode
++	       fcb4  bne   $3, 2, 0xfd6c      not BOSA -> return
++	       fcb8  addiu $18, $zero, 0xfb1  DELAY SLOT: +4017, POSITIVE
++	       fcc0  addu  $2, $16, $17       ctrl + powerlevel
++	       fcdc  lbu   $4, 0x690($2)      tia_gain_selector[powerlevel], an 8-BIT load
++	       fce4  jal   optic_ll_mpd_gain_tia_set     <-- OUTSIDE the mutex, see below
++	       fce8  addiu $18, $zero, 0x1    DELAY SLOT: the MutexGet-failure return, +1
++	       fce0  addiu $19, $16, 0x108    &access.dac_lock
++	       fcec  jal   IFXOS_MutexGet
++	       fcf4  bnez  $2, 0xfd70         failed -> return $18 = +1
++	       fd00  jal   optic_mpd_tia_offset_set   (a1 = $17, the POWER LEVEL, fd04)
++	       fd0c  jal   IFXOS_MutexRelease         released BEFORE the calibration
++	       fd14  bnez  $18, 0xfd70        tia_offset_set rc propagated
++	       fd1c  jal   optic_mpd_ota_calibration
++	       fd24  bnez  $2, 0xfd6c         ANY non-zero aborts (fd28 move $18,$2)
++	       fd30  jal   optic_mpd_biasmod_update (a1 = 0 = OPTIC_BIAS, fd34)
++	       fd38  bnez  $2, 0xfd6c         ANY non-zero aborts
++	       fd44  jal   optic_mpd_biasmod_update (a1 = 1 = OPTIC_MOD, fd48)
++	       fd4c  bnez  $2, 0xfd6c         ANY non-zero aborts
++	       fd54  addiu $4, $zero, 0x2     timer id 2
++	       fd58  jal   optic_timer_start
++	       fd5c  addiu $5, $zero, 0x3e8   DELAY SLOT: 1000 ms
++	       fd70  move  $2, $18            the single return point
++
++	   FIVE DIVERGENCES CLOSED HERE.  All five were filed and LEFT by W256 §2 (rows 8/10/11/12)
++	   and W66 §10 residual 1; the user's ruling is that a divergence is not a resting place.
++
++	   1. THE MODE GATE.  The oracle gates EVERYTHING from the gain_tia load onwards on
++	      `config.mode == OPTIC_BOSA' (== 2, `ctrl+0x5fc'; ours 0x800 by ./struct_offset.py) and
++	      otherwise returns the POSITIVE literal +4017 = OPTIC_STATUS_IGNORE.  Ours had no mode
++	      test at all until 999zzzzzzzzzze2, which gated only the timer arm.  ⚠ THE GATE IS NOT
++	      COSMETIC: in OMU / BOSA_2 mode stock programs no TIA gain, takes no dac_lock, runs no
++	      OTA calibration and updates neither current — it records the level and leaves.
++	   2. THE STORE IS UNCONDITIONAL.  There is no `changed?' compare anywhere in the 280-byte
++	      span; ours wrapped the whole body in `if (cal->powerlevel != powerlevel)', so a repeat
++	      SET of the SAME level — which is exactly what an OLT Change_Power_Level re-issue is —
++	      did nothing where stock redoes the gain, the calibration and both currents.  The one
++	      caller that DOES want the equality guard already has its own
++	      (`optic_bosa_powerlevel_hysteresis', drv_optic_common.c, oracle anon@0xfdc8 @0xfdf8).
++	   3. THE DEBUG ARM REJOINS.  `beqz $2, 0xfcac' — on SUCCESS the oracle continues into the
++	      mode gate and the rest of the function.  Ours returned OPTIC_STATUS_OK there.
++	   4. THE NARROW PRIMITIVE, AND IT IS OUTSIDE THE LOCK.  The oracle's callee set is
++	      {debug_switch, ll_mpd_gain_tia_set, MutexGet, mpd_tia_offset_set, MutexRelease,
++	      ota_calibration, biasmod_update x2, timer_start} — measured with
++	      `./re_callees.py --ko port_scoping/oracle_751/ko/mod_optic.ko optic_bosa_powerlevel_set'.
++	      Ours called `optic_powerlevel2gainbank', `optic_fcsi_predriver_update' and
++	      `optic_mpd_gainctrl_set' and NOT `optic_ll_mpd_gain_tia_set' — the identical three-way
++	      divergence W66 §3 rows 2/3/4 already adjudicated and fixed in `optic_debug_switch'
++	      (999zzzzzz6).  `optic_mpd_gainctrl_set' additionally zeroes PMA gain_ctrl [4:3] via
++	      bfd_calibration; `optic_fcsi_predriver_update' writes eight FCSI predriver registers.
++	      The oracle writes gain_ctrl [2:0] and nothing else here.  ⚠ AND THE ORDER DIFFERS FROM
++	      `optic_debug_switch': there the gain write is INSIDE the mutex (@0xfc18, after
++	      MutexGet @0xfc04); here it is BEFORE MutexGet (@0xfce4 vs @0xfcec).  Reproduced as
++	      measured — do not "harmonise" the two.
++	   5. THE LADDER.  The oracle's three `bnez' abort on ANY non-zero, positive included; our
++	      `== OK' / `>= OK' pair let a POSITIVE from biasmod_update(OPTIC_BIAS) — e.g.
++	      OPTIC_STATUS_MPD_UPDATE_THRES_NOT_REACHED, which is +4305 — fall through into
++	      biasmod_update(OPTIC_MOD).
++
++	   ⚠ TWO POSITIVE RETURNS ARE INTENTIONAL AND ARE THE ORACLE'S OWN.  +4017 and +1 reach
++	     userland verbatim (`drv_optic_devio.c': `p_exchange->error = table[nr].p_entry1(...)',
++	     with the read-back copy unconditional) and are discarded by all three mod_onu callers
++	     of `optic_powerlevel_set' (drv_onu_ploam.c:397/899/1548, none assigns the result).
++	     `./ret_set.py --ours <ko> --fn optic_bosa_powerlevel_set --diff' listed `const:1' and
++	     `const:4017' as ORACLE-ONLY before this patch.  ⛔ Do NOT "tidy" either into a negative:
++	     the enum already carries 4004/4005/4011/4012/4017 as positive sentinels and
++	     drv_optic_mm.c already returns OPTIC_STATUS_IGNORE.
++	   ⚠ The bound is the oracle's UNSIGNED `sltiu $5,0x3', hoisted ABOVE the store exactly as
++	     @0xfc78/@0xfc90 places it; the switch it replaces reached its `default' only after the
++	     three good cases, which is the same outcome by a different route.  Its -4014 (999zzzza0)
++	     is unchanged, and so is the lesson that came with it: `ret_set --diff --strong' had
++	     classified that row **WEAK** and it was a real defect anyway — WEAK orders the queue and
++	     exonerates nothing (TOOLS.md ret_set, `optic_gpio_init' is the other of the two).
++	   ⚠ Indexing `tia_gain_selector' by the POWER LEVEL is deliberate and is the oracle's own
++	     `lbu 0x690($2)'; `optic_bosa_init' does the same three hundred lines up.  ⛔ Do NOT route
++	     it through `optic_powerlevel2gainbank': our array is [OPTIC_GAINBANK_MAX] = 4 and the
++	     oracle's is [3], the index is provably in [0,2] because of the bound above, and the two
++	     dimensions both being "3-ish" is the trap that kept this row open.
++	   ⚠ THE RELEASE MUST PRECEDE optic_mpd_ota_calibration (@0xfd0c before @0xfd1c).  The callee
++	     takes the SAME count-1 semaphore through optic_ll_set_calibration_mode, and
++	     IFXOS_MutexGet is down() — an uninterruptible sleep — so holding it here self-deadlocks.
++	   ⬜ NOT CHANGED: the timer arm itself (999zzzzzzzzzze2, gate 2ex) — id 2, 1000 ms, one-shot,
++	     on the success path.  It is now reached only through the oracle's own mode gate instead
++	     of a locally duplicated `config.mode == OPTIC_BOSA' test, so its ARM CONDITION is
++	     unchanged in BOSA mode and the deferral to process context (FINISH_PLAN §0 row 7) is
++	     untouched. */
++
++	enum optic_errorcode ret;
+ 	struct optic_calibrate *cal = &(p_ctrl->calibrate);
+-	struct optic_config_fcsi *fcsi = &(p_ctrl->config.fcsi);
+-	enum optic_gainbank gainbank;
++	struct optic_config_monitor *monitor = &(p_ctrl->config.monitor);
++
++	if ((unsigned int) powerlevel >= (unsigned int) OPTIC_POWERLEVEL_MAX)
++		return OPTIC_STATUS_INVAL;	/* -4014, oracle @0xfd68 */
+ 
+-	switch (powerlevel) {
+-	case OPTIC_POWERLEVEL_0:
+-	case OPTIC_POWERLEVEL_1:
+-	case OPTIC_POWERLEVEL_2:
+-		if (cal->powerlevel != powerlevel) {
+-			cal->powerlevel = powerlevel;
+-
+-			/* ⭐⭐ 999zzzzzz6 (a) — W66 EDIT ROW MA-8, WHICH NEVER LANDED: THE 19 DEBUG
+-			   SHADOWS DESCRIBED THE OLD POWER LEVEL. The oracle refreshes them here.
+-			   ORACLE, `optic_bosa_powerlevel_set' @0xfc74:
+-			       fca4  beq   $3, $2, 0xfcc4   ctrl->u32@0x77c == 1 -> the debug arm
+-			       fca8  sw    $5, 0x558($16)   DELAY SLOT: the powerlevel store, BOTH paths
+-			       fcc4  jal   optic_debug_switch
+-			       fcc8  addiu $5, $zero, 0x1   DELAY SLOT: a1 = the LITERAL 1
+-			       fccc  beqz  $2, 0xfcac       success -> rejoin
+-			       fcd0  move  $18, $2          failure -> returned VERBATIM
+-			   ⇒ our store already precedes the test, so this is exactly the one-liner W66 §7.4
+-			     specified, and MA-3 applies: pass the LITERAL 1, exact equality.
+-			   ⚠⚠ W66'S ONE-LINER WAS `return optic_debug_switch(p_ctrl, 1);' AND THAT IS WRONG
+-			     — decoded here rather than trusted. `beqz $2, 0xfcac' means the oracle
+-			     CONTINUES on success; a bare `return' of the callee would discard the rest.
+-			     Only its FAILURE is returned, and verbatim.
+-			   🔴 THE RESIDUAL, STATED RATHER THAN SMUGGLED: we keep the short-circuit on
+-			     SUCCESS. The oracle rejoins at `0xfcac', which is ITS mode check
+-			     (`lw $3,0x5fc' / `bne $3,2' / `+4017' in the delay slot) — NOT our
+-			     gainbank/predriver/mutex chain. "Continue" means different work on the two
+-			     sides, so falling through would run laser-path code in debug mode that we have
+-			     never run there. That is W66 §10 residual 1 and stays open; this closes the
+-			     missing CALL EDGE and the stale-shadow defect without gambling on the
+-			     surrounding structure. */
+-			if (p_ctrl->config.debug_mode == true) {
+-				ret = optic_debug_switch ( p_ctrl, 1 );
+-				if (ret != OPTIC_STATUS_OK)
+-					return ret;	/* VERBATIM, oracle @0xfcd0 */
+-				return OPTIC_STATUS_OK;
+-			}
+-
+-			ret = optic_powerlevel2gainbank ( powerlevel,
+-							  &gainbank );
+-			if (ret != OPTIC_STATUS_OK)
+-				return ret;
+-			ret = optic_fcsi_predriver_update ( powerlevel, fcsi );
+-			if (ret != OPTIC_STATUS_OK)
+-				return ret;
+-
+-			if (IFXOS_MutexGet(&p_ctrl->access.dac_lock) !=
+-			    IFX_SUCCESS)
+-				return ret;
+-
+-			ret = optic_mpd_gainctrl_set ( p_ctrl,
+-				                       gainbank,
+-				                       OPTIC_CAL_OFF );
+-			if (ret == OPTIC_STATUS_OK)
+-				ret = optic_mpd_tia_offset_set ( p_ctrl,
+-							         gainbank );
+-			IFXOS_MutexRelease(&p_ctrl->access.dac_lock);
+-			if (ret != OPTIC_STATUS_OK)
+-				return ret;
+-			/* #FAITHFUL-999zzzzfb -- the oracle calls optic_mpd_ota_calibration here
+-			   (@0xfd1c, W78 SS16 row 8), not our 4.5.0 pair: the two share ZERO
+-			   callees with it and both are ABSENT from the oracle. This was the LAST
+-			   remaining user of that pair.
+-			   Guards, and three of the four were already right: (u)level < 3 is the
+-			   enclosing switch, MutexGet == 0 and tia_offset_set == 0 are checked
+-			   above, and the lock is RELEASED before the call -- which the oracle also
+-			   does, 3 instructions before it (@0xfd0c), because the callee takes the
+-			   same mutex itself.
+-			   The return is TESTED and PROPAGATED, aborting the two biasmod updates
+-			   below, which is what the existing `== OK' / `>= OK' ladder already does.
+-
+-			   ✅ #FAITHFUL-999zzzzzzzzzze2 — THE `optic_timer_start(2, 1000)` AFTER THIS IS
+-			   NOW PORTED (task #336, spec W256).  It used to be a sanctioned deviation
+-			   (DEVIATIONS B19) whose stated reason was that reproducing it puts a SLEEP IN
+-			   SOFTIRQ.  That reason was CORRECT and is unchanged; what changed is that the
+-			   softirq is no longer where the calibration runs — optic_timer_handler's id-2
+-			   arm now queues a work item and the calibration runs in PROCESS context.
+-			   ⇒ The DEFERRAL is FINISH_PLAN §0 row 7, the one row that must differ; the ARM
+-			     below is oracle-exact.  Nothing else about this function changed.
+-			   ORACLE, re-disassembled here rather than taken from the spec:
+-			     fd38  bnez  $2, 0xfd6c      biasmod_update(BIAS) != 0 -> return it
+-			     fd4c  bnez  $2, 0xfd6c      biasmod_update(MOD)  != 0 -> return it
+-			     fd54  addiu $4, $zero, 0x2  a0 = timer id 2
+-			     fd58  jal   optic_timer_start
+-			     fd5c  addiu $5, $zero, 0x3e8  DELAY SLOT: a1 = 1000 ms
+-			   and the mode gate that dominates it, twenty instructions earlier:
+-			     fcac  lw    $3, 0x5fc($16)  config.mode
+-			     fcb4  bne   $3, $2(=2), 0xfd6c   not BOSA -> return
+-			     fcb8  addiu $18, $zero, 0xfb1    DELAY SLOT: +4017, POSITIVE
+-			   ⚠ WE GATE THE ARM ON config.mode, NOT THE WHOLE FUNCTION.  The oracle's mode
+-			     test guards everything from the gain_tia load onwards and returns +4017;
+-			     ours has never had it, and adding it here would change what this function
+-			     does in OMU/BOSA_2 mode — a separate, larger change (W66 §10 residual 1).
+-			     Gating only the arm makes OUR arm condition a strict SUBSET of the oracle's:
+-			     it can never fire where stock would not.  The remaining gap is the other
+-			     direction and is pre-existing — our enclosing `cal->powerlevel != powerlevel'
+-			     test (the oracle has no such compare; it stores unconditionally @0xfca8) means
+-			     a repeat SET of the SAME level arms nothing here and does arm in stock.
+-			   ⚠ `ret == OPTIC_STATUS_OK', not `>= ': the oracle's two `bnez' above abort on ANY
+-			     non-zero, positive included, so a MPD_UPDATE_THRES_NOT_REACHED that our `>= OK'
+-			     ladder tolerates must still suppress the arm. */
+-			ret = optic_mpd_ota_calibration ( p_ctrl );
+-			/* update can throw
+-			   OPTIC_STATUS_MPD_UPDATE_THRES_NOT_REACHED */
+-			if (ret == OPTIC_STATUS_OK)
+-				ret = optic_mpd_biasmod_update ( p_ctrl,
+-							         OPTIC_BIAS );
+-			if (ret >= OPTIC_STATUS_OK)
+-				ret = optic_mpd_biasmod_update ( p_ctrl,
+-							         OPTIC_MOD );
+-
+-			if ((ret == OPTIC_STATUS_OK) &&
+-			    (p_ctrl->config.mode == OPTIC_BOSA))
+-				optic_timer_start ( OPTIC_TIMER_ID_OTA_RECAL,
+-				                    1000 );
+-		}
+-		break;
+-	default:
+-		/* 🔴 999zzzza0 — 7.5.1 REJECTS AN OUT-OF-RANGE POWER LEVEL WITH -4014, NOT -4001.
+-		   optic_bosa_powerlevel_set @0xfc74 (280 B) bounds its argument in the PROLOGUE and
+-		   the reject literal is unambiguous:
+-		       fc78  sltiu $2, $5, 0x3          the powerlevel argument, unsigned < 3
+-		       fc90  beqz  $2, 0xfd68           out of range -> the reject epilogue
+-		       fd68  addiu $18, $zero, -0xfae   = -4014
+-		       fd70  move  $2, $18              returned
+-		   -0xfae is `OPTIC_STATUS_INVAL' ("Parameter invalid"), not `OPTIC_STATUS_POOR'
+-		   (-4001, "Parameter Out Of Range"). The two names read almost identically in English,
+-		   which is exactly why this needed the binary rather than judgement.
+-		   ⚠ THIS ROW WAS CLASSIFIED **WEAK** BY `ret_set --diff --strong`, AND IT WAS STILL A
+-		     REAL DEFECT — the second such case after `optic_gpio_init` (three defects, also
+-		     WEAK). WEAK means "the oracle side has a prop:/unk: so the constant COULD be
+-		     reachable transitively", never "clean". Do not treat that classification as a
+-		     filter; it orders the queue and nothing more.
+-		   ⚠ Note the oracle bounds the argument BEFORE any other work, where our switch reaches
+-		     the default only after the three good cases. Same outcome for every input — the
+-		     three accepted values are identical and every other value returns the code — so
+-		     only the literal changes here. */
+-		return OPTIC_STATUS_INVAL;		/* -4014, oracle @0xfd68 */
++	/* oracle @0xfca8, the delay slot of the debug branch: BOTH paths store */
++	cal->powerlevel = powerlevel;
++
++	if (p_ctrl->config.debug_mode == true) {
++		ret = optic_debug_switch ( p_ctrl, 1 );
++		if (ret != OPTIC_STATUS_OK)
++			return ret;		/* VERBATIM, oracle @0xfcd0 */
++		/* success REJOINS below, oracle @0xfccc */
+ 	}
+ 
++	if (p_ctrl->config.mode != OPTIC_BOSA)
++		return OPTIC_STATUS_IGNORE;	/* +4017, oracle @0xfcb8 */
++
++	/* the NARROW primitive — PMA gain_ctrl [2:0] only, and OUTSIDE the lock (oracle @0xfce4) */
++	optic_ll_mpd_gain_tia_set ( monitor->tia_gain_selector[powerlevel] );
++
++	if (IFXOS_MutexGet(&p_ctrl->access.dac_lock) != IFX_SUCCESS)
++		return OPTIC_STATUS_WRN;	/* +1, oracle @0xfce8 */
++
++	ret = optic_mpd_tia_offset_set ( p_ctrl,
++					 (enum optic_gainbank) powerlevel );
++
++	/* ⛔⛔ BEFORE the calibration — see the deadlock note above (oracle @0xfd0c). */
++	IFXOS_MutexRelease(&p_ctrl->access.dac_lock);
++	if (ret != OPTIC_STATUS_OK)
++		return ret;
++
++	ret = optic_mpd_ota_calibration ( p_ctrl );
++	if (ret != OPTIC_STATUS_OK)
++		return ret;
++
++	ret = optic_mpd_biasmod_update ( p_ctrl, OPTIC_BIAS );
++	if (ret != OPTIC_STATUS_OK)
++		return ret;
++
++	ret = optic_mpd_biasmod_update ( p_ctrl, OPTIC_MOD );
++	if (ret != OPTIC_STATUS_OK)
++		return ret;
++
++	optic_timer_start ( OPTIC_TIMER_ID_OTA_RECAL, 1000 );
++
+ 	return ret;
+ }
+-
+ /**
+ 	Read the power level
+ */

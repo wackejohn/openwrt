@@ -1,0 +1,116 @@
+cal_actual_{bias,mod}_current_get: the predriver gate — we reported a stale DAC reading where stock reports 0
+
+Two `cal` getters userland calls directly. Oracle `cal_actual_bias_current_get` @0x118e8 is 108 B and
+`cal_actual_mod_current_get` @0x11954 is 100 B; ours were 36 B each, and the whole delta is one gate:
+
+  0x1190c / 0x11970  jal optic_ll_fcsi_predriver_switch_get(&local)
+  0x11914 / 0x11978  bnez $2  -> `move $2,$zero'       ; a FAILED read reports OK, param zeroed
+  0x1191c / 0x11980  beqz $3  -> epilogue with $2 = 0  ; predriver OFF reports OK, param zeroed
+  then                          optic_mpd_{bias,mod}_get
+
+⇒ 7.5.1 asks whether the FCSI predriver is switched on BEFORE reading the current, and reports **zero**
+when it is not. Ours read the DAC unconditionally, so with the laser predriver off userland got a
+stale reading instead of 0. That is a wrong VALUE on a getter, not a missing feature — and it is
+exactly the class `getter_field` (gate 6o) exists to catch but cannot, because the value is non-zero.
+
+⚠ BOTH EARLY EXITS RETURN OK, NOT AN ERROR. The zeroed out-param IS the answer. A port that
+propagated the predriver read's failure code would make a normal "laser off" look like a driver fault.
+Confirmed from the two return paths: `move $2,$zero` on the failed-read arm, and the `beqz` arm
+falling into the epilogue with `$2` already 0.
+
+⚠ The NULL-param path returns **-1** in the oracle (`addiu $2,$zero,-0x1` in the `j`'s delay slot
+@0x11938), and our `OPTIC_STATUS_ERR` is -1 — already matching, so it is untouched.
+
+⚠ ADDRESSES READ OFF THE DISASSEMBLY, NOT COMPUTED BY OFFSET. My first draft derived the mod
+function's three addresses from its start address and every one was an instruction out (0x11978 /
+0x11980 / 0x11988 vs the guessed 0x11978 / 0x11980 / 0x11988 for the bias offsets). Cheap to check,
+and a wrong address in a comment is a wrong citation forever.
+
+⬜ Untouched residual: ours passes the 4.5.0 `init` flag to `optic_mpd_{bias,mod}_get` (3 args vs the
+oracle's 2) — a separate ledgered arity row (#182), not part of this gate.
+
+
+⚠ BUILD NOTE: `drv_optic_cal.c` did not include `drv_optic_ll_fcsi.h`, so the first build failed
+with an implicit declaration (GCC helpfully suggested the unrelated `optic_fcsi_predriver_get`). The
+include is added by this patch.
+
+diff -urN a/src/drv_optic_cal.c b/src/drv_optic_cal.c
+--- a/src/drv_optic_cal.c	2026-08-23 18:21:33.444545903 +0100
++++ b/src/drv_optic_cal.c	2026-08-23 18:21:33.458089741 +0100
+@@ -33,6 +33,7 @@
+ #include "drv_optic_dcdc_ddr.h"
+ #include "drv_optic_mpd.h"
+ #include "drv_optic_ll_mpd.h"
++#include "drv_optic_ll_fcsi.h"
+ #include "drv_optic_ll_status.h"
+ #include "drv_optic_ll_tx.h"
+ #include "drv_optic_ll_rx.h"
+@@ -817,12 +818,33 @@
+ 					           struct optic_bias *param )
+ {
+ 	struct optic_control *p_ctrl = p_dev->p_ctrl;
++	enum optic_activation predrv = OPTIC_DISABLE;
++	enum optic_errorcode ret;
+ 
+ 	if (param == NULL)
+ 		return OPTIC_STATUS_ERR;
+ 
+ 	memset ( param, 0, sizeof(struct optic_bias) );
+ 
++	/* #FAITHFUL-PORT THE PREDRIVER GATE, oracle @0x118e8 — ours read the DAC unconditionally.
++	   7.5.1 asks optic_ll_fcsi_predriver_switch_get FIRST and reports ZERO unless the
++	   predriver is on:
++	     0x1190c  jal optic_ll_fcsi_predriver_switch_get(&local)
++	     0x11914  bnez $2   -> `move $2,$zero'       ; a FAILED read reports OK, param zeroed
++	     0x1191c  beqz $3   -> epilogue with $2 = 0  ; predriver OFF reports OK, param zeroed
++	   ⇒ With the predriver off, stock hands userland 0 and we handed it a stale DAC reading.
++	   That is a wrong VALUE on a `cal' getter, not a missing feature.
++	   ⚠ BOTH early exits return OPTIC_STATUS_OK, not an error — the zeroed param IS the
++	     answer.  A port that propagated the predriver read's failure code would make a normal
++	     "laser off" look like a driver fault to userland.
++	   ⚠ Addresses read off the disassembly, not computed by offset: my first draft guessed them
++	     from the function start and every one was an instruction out. */
++	ret = optic_ll_fcsi_predriver_switch_get ( &predrv );
++	if (ret != OPTIC_STATUS_OK)
++		return OPTIC_STATUS_OK;
++	if (predrv == OPTIC_DISABLE)
++		return OPTIC_STATUS_OK;
++
+ 	/* read (actual) bias current */
+ 	return optic_mpd_bias_get ( p_ctrl, false, &(param->bias_current) );
+ }
+@@ -837,13 +859,33 @@
+ 					          struct optic_mod *param )
+ {
+ 	struct optic_control *p_ctrl = p_dev->p_ctrl;
+-
++	enum optic_activation predrv = OPTIC_DISABLE;
++	enum optic_errorcode ret;
+ 
+ 	if (param == NULL)
+ 		return OPTIC_STATUS_ERR;
+ 
+ 	memset ( param, 0, sizeof(struct optic_mod) );
+ 
++	/* #FAITHFUL-PORT THE PREDRIVER GATE, oracle @0x11954 — ours read the DAC unconditionally.
++	   7.5.1 asks optic_ll_fcsi_predriver_switch_get FIRST and reports ZERO unless the
++	   predriver is on:
++	     0x11970  jal optic_ll_fcsi_predriver_switch_get(&local)
++	     0x11978  bnez $2   -> `move $2,$zero'       ; a FAILED read reports OK, param zeroed
++	     0x11980  beqz $3   -> epilogue with $2 = 0  ; predriver OFF reports OK, param zeroed
++	   ⇒ With the predriver off, stock hands userland 0 and we handed it a stale DAC reading.
++	   That is a wrong VALUE on a `cal' getter, not a missing feature.
++	   ⚠ BOTH early exits return OPTIC_STATUS_OK, not an error — the zeroed param IS the
++	     answer.  A port that propagated the predriver read's failure code would make a normal
++	     "laser off" look like a driver fault to userland.
++	   ⚠ Addresses read off the disassembly, not computed by offset: my first draft guessed them
++	     from the function start and every one was an instruction out. */
++	ret = optic_ll_fcsi_predriver_switch_get ( &predrv );
++	if (ret != OPTIC_STATUS_OK)
++		return OPTIC_STATUS_OK;
++	if (predrv == OPTIC_DISABLE)
++		return OPTIC_STATUS_OK;
++
+ 	/* read (actual) modulation current */
+ 	return optic_mpd_mod_get ( p_ctrl, false,
+ 					   &(param->modulation_current) );

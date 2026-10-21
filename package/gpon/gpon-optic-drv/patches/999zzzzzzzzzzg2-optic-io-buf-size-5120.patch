@@ -1,0 +1,70 @@
+Subject: [999zzzzzzzzzzg2] OPTIC_IO_BUF_SIZE 4096 -> 5120 — the oracle's own per-device ioctl/CLI buffer size (#345, W301)
+
+ONE MACRO VALUE. `OPTIC_IO_BUF_SIZE` is our tree's 4096; 7.5.1's is 0x1400 = 5120. Changing the
+define fixes SIX sites at once, every one of which is currently off by 1024 against the oracle:
+  · `drv_optic_common.h` `uint8_t io_buf[OPTIC_IO_BUF_SIZE]` (the buffer itself)
+  · `drv_optic_common.c` `optic_cli_command_execute(p_dev, param, OPTIC_IO_BUF_SIZE)`
+  · `drv_optic_devio.c:263` / `drv_optic_linux.c:816`   `if (size >= OPTIC_IO_BUF_SIZE)`
+  · `drv_optic_devio.c:335,338` / `drv_optic_linux.c:1078,1083` `< (OPTIC_IO_BUF_SIZE - 1)`
+
+THE ORACLE VALUE, three independent witnesses in `mod_optic.ko` (llvm-objdump-18 -d -r):
+  · `optic_cli` @.text+0x16a8 is a two-instruction tail call:
+        16a8  j     optic_cli_command_execute          (R_MIPS_26)
+        16ac  addiu $6,$zero,0x1400                    (delay slot = the length argument)
+  · `optic_ioctl`'s CLI arm, nr 0x64 (`bne $7,$2,…` @0x1b6e4 with $2 = 0x64):
+        1b6f0  sltiu $3,$2,0x13ff   -> beqz 0x1b910 (-EINVAL @0x1b6e8)   [copy-IN  bound]
+        1b738  sltiu $3,$2,0x13ff   -> beqz 0x1b780                      [copy-OUT bound]
+    0x13ff = 0x1400 - 1, i.e. `length < OPTIC_IO_BUF_SIZE - 1` with OPTIC_IO_BUF_SIZE = 5120.
+  · the buffer's extent inside `struct optic_device`: `memset(dev,0,0x1470)` in
+    `optic_device_open` @0x1604 and `IFXOS_MemAlloc(0x1470)` in `optic_open` @0x1a4a4 give
+    sizeof = 0x1470; `optic_device_open` @0x161c takes `addiu $4,$16,0x1408` as the fifo_nfc
+    address ⇒ the buffer occupies [device+0x08, device+0x1408) = 0x1400 bytes.
+
+WHY IT IS NOT COSMETIC. The CLI verb (ioctl nr 100) is the ONE optic path whose copy length is
+user-controlled — W76 says so in as many words. With 4096 our tree rejects a CLI command line of
+4095..5118 characters that stock accepts, and truncates a CLI reply of 4096..5118 bytes that stock
+delivers. Both are userland-visible on an unprivileged `ioctl()`.
+
+WHAT THIS SUPERSEDES. `AUDIT_FIX_LOG.md` (2026-08-23) recorded this as "A real constant divergence —
+and UNREACHABLE ... the maximum `_IOC_SIZE` across all `*_function_table` entries is 160 on BOTH
+sides ... Not patched; changing it would be churn." That method examined only the 169 table rows'
+`_IOC_SIZE`/`size_in`/`size_out`. The CLI arm does not read its length from those fields, so the
+population the method swept could not contain the reachable case. The absence claim was sound about
+the table and silent about the one verb that matters.
+
+MECHANICAL CHECK AFTER THIS PATCH (both computed from OUR DWARF, `struct_offset.py --dump`):
+  · `optic_device.io_buf` spans [0x08, 0x1408)  ⇒ `fifo_nfc` at **0x1408**, the oracle's own offset
+  · `optic_device` byte_size 4716 -> 5740 (0x166c). It is NOT 0x1470 because `struct optic_fifo`
+    still embeds its 512-byte ring inline where the oracle heap-allocates it (DEVIATIONS B11,
+    +508 B). Porting B11 as well would make the byte_size exactly the oracle's 0x1470.
+
+Sorts after 999zzzzzzzzzzg1 under LC_ALL=C. `patch_gen --validate` GUARD 6: no later-sorting
+sibling patch name is referenced.
+
+diff -urN a/src/include/drv_optic_interface.h b/src/include/drv_optic_interface.h
+--- a/src/include/drv_optic_interface.h	2026-09-09 22:50:35.778976726 +0100
++++ b/src/include/drv_optic_interface.h	2026-09-09 22:50:35.779172915 +0100
+@@ -117,8 +117,21 @@
+ #define _IOWR(a,b,c) ((a)<<8 | (b))
+ #endif
+ 
+-/** Device-specific buffer size used for ioctl(). */
+-#define OPTIC_IO_BUF_SIZE                4096
++/** Device-specific buffer size used for ioctl().
++    #FAITHFUL-PORT(999zzzzzzzzzzg2) 4096 -> 5120: 7.5.1's own value, measured three ways in
++    mod_optic.ko and NOT an ABI number we may pick.  (a) optic_cli @.text+0x16a8 tail-calls
++    optic_cli_command_execute with a2 = 0x1400 (`addiu $6,$zero,0x1400' in the j's delay slot).
++    (b) optic_ioctl's CLI arm (nr 0x64) bounds the user length `sltiu $3,$2,0x13ff' @0x1b6f0 on
++    copy-in and @0x1b738 on copy-out, i.e. 0x1400-1.  (c) the buffer's own extent: optic_device
++    is memset 0x1470 in optic_device_open @.text+0x1604 and IFXOS_MemAlloc(0x1470) in optic_open
++    @0x1a4a4, with fifo_nfc at device+0x1408 (`addiu $4,$16,0x1408' @0x161c) => the buffer spans
++    [+0x08,+0x1408) = 0x1400 bytes.  At 4096 a CLI line of 4095..5118 characters is rejected by
++    us and accepted by stock, and a reply of 4096..5118 bytes is truncated by us and delivered by
++    stock -- a userland-visible divergence on the one path whose length IS user-controlled.
++    The 2026-08-23 "measured non-finding" that called this unreachable only examined the 169
++    function-table rows' _IOC_SIZE/size_in/size_out (max 160 on both sides); the CLI verb does not
++    take its length from those fields at all. */
++#define OPTIC_IO_BUF_SIZE                5120
+ /** Size of the notification FIFO. */
+ #define OPTIC_FIFO_SIZE                  512
+ 

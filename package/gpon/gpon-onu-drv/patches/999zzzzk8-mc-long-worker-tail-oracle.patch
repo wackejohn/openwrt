@@ -1,0 +1,180 @@
+The LONG mc delete worker's tail: both teardown helpers run, and the port map test is 4 bits
+
+TASK #351(a) — the divergence W258 §4 residual 2 found in passing and explicitly did not
+file ("One of the two is wrong ... somebody should own it"). Decoded here: OURS is wrong.
+
+WHAT THE ORACLE DOES (port_scoping/oracle_751/ko/mod_onu.ko, anon@0x38594, 540 B, the single
+unresolved local callee of gpe_long_fwd_ipv6_mc_port_delete @0x387b0; tail disassembled with
+llvm-objdump-18 -d -r --start-address=0x386d0 --stop-address=0x387b0)
+
+    386fc lw   $2,0xc0($sp)     gate
+    38700 lhu  $3,0x36($sp)     port_map  (data+0x0e = low halfword of data[3])
+    38704 nor  $2,$zero,$2
+    38708 and  $2,$2,$3         port_map & ~gate
+    3870c andi $3,$2,0xf        ONLY the low four bits
+    38710 bnez $3,0x3876c       -> WRITE arm: jal gpe_table_entry_intcmd(ctrl,&row,4)
+    38714 sh   $2,0x36($sp)     DELAY SLOT — the cleared map is stored on BOTH paths
+    38718 lbu  $2,0x32($sp) / andi 0x8 / bnez 0x38740      msf_enable (999zzzzi8, unchanged)
+    38740 addiu $5,$zero,6 / jal 0x3769c  release; delay slot ext $6,$6,0xc,0x9
+    3874c beqz $2,0x38728       release rc==0 -> fall into A;  38754 j 0x38794 otherwise
+    38728 jal  0x37540          A = ipv6_reduction_unuse_row (a1 = sp+0x6c, the 16-byte key)
+    38730 bnez $2,0x38790       A's rc != 0 -> return it
+    38738 j    0x3875c          UNCONDITIONAL -> B
+    3875c jal  0x35ea8          B (a1 = sp+0x18 = &row)
+    38764 j    0x38794          return B's rc
+
+WHAT OURS DID (snapshot port_scoping/snapshots/src_r489, drv_onu_gpe.c:3826-3843)
+  (i)  `if ((port_map & ~gate[0]) != 0)` — all SIXTEEN bits of a `uint32_t port_map:16`
+       bitfield, where the oracle masks with 0xf. Four UNI ports exist; a stray bit in 15..4
+       would send ours to WRITE where 7.5.1 tears the entry down.
+  (ii) the cleared map was stored only inside the WRITE arm. The oracle's `sh` is in a delay
+       slot, so it always executes — and it is observable, because anon@0x35ea8 copies the
+       row's 32 data bytes (`lwl/lwr` off a1+0x10, @0x35eb8-0x35ef8) before probing with it.
+  (iii) `if (a3_check != 0) return unuse_row(...); else { probe; EXEC; }` — an if/else where
+       the oracle runs A then B in sequence with only an error check between them. Exactly
+       one of the two teardown steps ever ran, and which one depended on a value the oracle
+       does not consult at this point at all.
+
+WHY THIS IS FAITHFUL
+  Rule 2: the oracle's control flow is the specification, and here it is unambiguous —
+  @0x38738 is an unconditional `j`. The consequence of (iii) is not cosmetic: on the
+  a3_check != 0 path the short-forward entry was never probed/EXEC'd, and on the == 0 path
+  the ipv6-reduction refcount was never dropped. Both leak, in opposite directions.
+  The `andi 0xf` is corroborated by an INDEPENDENT decode: W258 read the SHORT worker
+  anon@0x38838 and found the same `andi $3,$2,0xf` at @0x389b0-0x389c4. Two witnesses.
+
+GATE CLAUSE PROPOSED (property, two-binary where possible)
+  (a) SOURCE, and it can fail: in `mc_port_lookup_insert_age_commit` there must be NO
+      `a3_check` inside the teardown tail (between the msf_enable guard and the closing
+      brace) — assert `grep -c a3_check` in that span == 0 (today 1). Pair it with a
+      positive control: `a3_check` must still appear exactly once in the function (the
+      CONFIG_MISMATCH test), so a clause that deleted the parameter would also fail.
+  (b) EMITTED: in our UNSTRIPPED mod_onu.ko, the call sites reached from
+      `mc_port_lookup_insert_age_commit` must include BOTH `ipv6_reduction_unuse_row` and
+      `sub359e4_probe` on one path — i.e. its callee multiset must contain each ≥ 1 and the
+      function must contain no branch that skips one of them. ⚠ Do NOT assert the branch
+      count or an `andi 0xf` encoding: a 4-bit bitfield test has no canonical emission
+      (`andi`, `ext`, `srl`+`andi` are all legal) and GCC may fold the mask into the
+      bitfield load. Assert the CALLS, not the mask.
+  (c) NEGATIVE CONTROL via ./mutate_test.sh: restore the `else`, and (b) must fail.
+
+BLAST RADIUS
+  ko_audit: a SIZE row on `mc_port_lookup_insert_age_commit` is likely (one branch removed,
+    one call added on each path). No name appears or disappears.
+  caller_diff (6af): the edges `-> ipv6_reduction_unuse_row` and `-> sub359e4_probe` /
+    `-> gpe_table_entry_intcmd` already exist from this function; only their reachability
+    changes, so the edge set is UNCHANGED. Nothing should move.
+  ret_set (6u): the reachable value set can only SHRINK-or-stay per path and is a subset of
+    what both helpers already returned. No new code.
+  reg_effect: no MMIO in this function. byte_account / coverage_ledger: no symbol change.
+  Confined to ONE function of drv_onu_gpe.c (two hunks, lines ~3789 and ~3836 of the
+  snapshot). W259 is editing lock calls in the same FILE — no overlap with these two hunks,
+  and this function takes no lock of its own, so the two drafts apply in either order.
+
+RISKS / WHAT THIS PATCH DOES NOT FIX
+  · Helper B's modelling is unchanged and still unverified. anon@0x35ea8 is the unlocked body
+    of gpe_short_fwd_delete: it copies the row and calls anon@0x359e4 with (0xb, 9, 10) then
+    anon@0x2c6a4 with (&entry, 5). Ours builds a `key8` from the ipv6-reduction row's own
+    data and probes with (MC_SHORT_FWD_HASH_ID, MC_SHORT_FWD_LIST_ID, key8, 64). The
+    in-source ⚠ note above the memcpy already flags that key as "likely wrong, not fixed";
+    this patch deliberately leaves it alone rather than guessing.
+  · A SECOND divergence found in the same span and NOT fixed here, because closing it needs
+    the worker's HEAD decoded (the provenance of $20) and that is a different task: at
+    @0x386f4 the oracle does `ext $2,$6,0x15,0x1` — bit 21 of data[2], i.e. the `igmp` flag —
+    and `bne $2,$20,0x3878c` -> -0xbc4 CONFIG_MISMATCH. OURS tests
+    `port_map != a3_check` for the same return code. Different field entirely. Filed as a
+    residual in W261 §4.
+
+DRAFTED AGAINST SNAPSHOT src_r489. Re-run --validate and the dry-run against the live tree.
+
+diff -urN a/src/drv_onu_gpe.c b/src/drv_onu_gpe.c
+--- a/src/drv_onu_gpe.c	2026-09-08 21:10:42.719219818 +0100
++++ b/src/drv_onu_gpe.c	2026-09-08 21:10:42.722822047 +0100
+@@ -3786,14 +3786,33 @@
+ 	if ((mac_row.data.short_fwd_table_mac_mc.port_map & gate[0]) == 0)	/* second bit check */
+ 		return GPE_STATUS_NOT_AVAILABLE;
+ 
+-	/* 3-way tail (PORT_SPEC.md §2.5, all three arms now resolved):
+-	 *  - if more than one port remains: WRITE (remove just this port)
+-	 *  - if this port_index==... : ipv6_reduction_unuse_row (drop the ref)
+-	 *  - else: anon@0x35ea8-equivalent, i.e. probe(9,10)+EXEC on id=10 */
+-	if ((mac_row.data.short_fwd_table_mac_mc.port_map & ~gate[0]) != 0) {
+-		mac_row.data.short_fwd_table_mac_mc.port_map &= ~gate[0];
++	/* #FAITHFUL-999zzzzk8 (W261, task #351(a)).  THE TAIL IS TWO-WAY, NOT THREE-WAY, AND THE
++	 * PORT-MAP TEST IS FOUR BITS WIDE.  This block used to read "3-way tail (PORT_SPEC.md
++	 * §2.5, all three arms now resolved)" and to branch on a3_check below; both halves are
++	 * refuted by the oracle's own control flow, disassembled for this patch:
++	 *     ORACLE anon@0x38594 (the LONG delete worker, 540 B, the single unresolved callee of
++	 *     gpe_long_fwd_ipv6_mc_port_delete @0x387b0)
++	 *       386fc  lw   $2,0xc0($sp)      gate
++	 *       38700  lhu  $3,0x36($sp)      port_map  (entry+0x18 -> data+0x0e, i.e. the LOW
++	 *                                     halfword of data[3]; the mac_mc bitfield sequence
++	 *                                     puts valid:1 end:1 next_entry:14 port_map:16 there)
++	 *       38704  nor  $2,$zero,$2       ~gate
++	 *       38708  and  $2,$2,$3          port_map & ~gate
++	 *       3870c  andi $3,$2,0xf         <-- ONLY THE LOW FOUR BITS ARE TESTED
++	 *       38710  bnez $3,0x3876c        -> WRITE arm (jal gpe_table_entry_intcmd, a2 = 4)
++	 *       38714  sh   $2,0x36($sp)      <-- DELAY SLOT: the store happens on BOTH paths
++	 * Two divergences, both closed here.  (i) ours tested all SIXTEEN bits of port_map, so a
++	 * set bit in 15..4 -- which no UNI port can be, there are four -- would take the WRITE arm
++	 * where 7.5.1 tears the entry down.  (ii) ours stored the cleared map only inside the WRITE
++	 * arm; the oracle's `sh' is in a delay slot and therefore ALWAYS executes, so the row that
++	 * reaches the teardown helper below already has this port cleared.  That is observable:
++	 * anon@0x35ea8 copies the row's 32 data bytes into its own buffer (`lwl/lwr' 0x0..0x1c off
++	 * a1+0x10, @0x35eb8-0x35ef8) before probing with it.
++	 * ⚠ The SHORT worker anon@0x38838 uses the identical `andi $3,$2,0xf' predicate
++	 * (@0x389b0-0x389c4, decoded independently in W258) -- two witnesses, one shape. */
++	mac_row.data.short_fwd_table_mac_mc.port_map &= ~gate[0];
++	if ((mac_row.data.short_fwd_table_mac_mc.port_map & 0xf) != 0)
+ 		return gpe_table_entry_intcmd(ctrl, &mac_row, ONU_GPE_COP_WRITE);
+-	}
+ 
+ 	/* #FAITHFUL-999zzzx3 (W127 B12, caller "anon@0x38594+0x1b0 @0x38744" -- the ONE B12 site
+ 	 * inside this body; W135 sec Q2.2/Q3-M3.2). BOTH remaining arms below DROP the forwarding
+@@ -3843,14 +3862,38 @@
+ 			return ret;
+ 	}
+ 
+-	if (a3_check != 0) {
+-		return ipv6_reduction_unuse_row(p_dev, key16);
+-	} else {
+-		ret = sub359e4_probe(p_dev, MC_SHORT_FWD_HASH_ID, MC_SHORT_FWD_LIST_ID, key8, 64, &mac_row);
+-		if (ret != ONU_STATUS_OK)
+-			return ret;
+-		return gpe_table_entry_intcmd(ctrl, &mac_row, ONU_GPE_COP_EXEC);
+-	}
++	/* #FAITHFUL-999zzzzk8 (W261, task #351(a); the divergence W258 §4 found and did not file).
++	 * THE TWO TEARDOWN HELPERS RUN SEQUENTIALLY.  Ours ran them as `if (a3_check) A; else B;'
++	 * -- so exactly one of the two ever executed, and which one depended on a value the oracle
++	 * does not consult here at all.  ORACLE anon@0x38594, tail, every branch disassembled:
++	 *     38718  lbu  $2,0x32($sp) / andi 0x8 / bnez -> 0x38740   msf_enable (999zzzzi8)
++	 *     38740  addiu $5,$zero,0x6 / jal 0x3769c  (release, a2 = ext $6,$6,0xc,0x9)
++	 *     3874c  beqz $2,0x38728        release rc == 0 -> FALL INTO the unuse call
++	 *     38754  j    0x38794           release rc != 0 -> epilogue, rc in $2
++	 *     38728  jal  0x37540           HELPER A = ipv6_reduction_unuse_row
++	 *                                   (a0 = $16 p_dev, a1 = sp+0x6c = the 16-byte key)
++	 *     38730  bnez $2,0x38790        A's rc != 0 -> epilogue, rc in $2
++	 *     38738  j    0x3875c           A's rc == 0 -> UNCONDITIONALLY on to B
++	 *     3875c  jal  0x35ea8           HELPER B (a0 = $16 p_dev, a1 = sp+0x18 = &mac_row)
++	 *     38764  j    0x38794           return B's rc
++	 * There is no test between A and B: `j 0x3875c' @0x38738 is unconditional.  So the correct
++	 * shape is A, propagate A's error, then B and return B's rc -- which is what this now is.
++	 * ⚠ HELPER B's MODELLING IS UNCHANGED AND STILL UNVERIFIED.  anon@0x35ea8 is the unlocked
++	 * body of gpe_short_fwd_delete (@0x35f60 wraps it in _onu_lock_get/onu_lock_release): it
++	 * copies the row's id and 32 data bytes into a local entry, calls anon@0x359e4 with
++	 * (0xb, 9, 10) @0x35f38 and, on rc 0, anon@0x2c6a4 with (&entry, 5) @0x35f4c.  Our
++	 * `sub359e4_probe(... key8 ...) + intcmd(EXEC)' pair models that with a key built from the
++	 * ipv6-reduction row -- see the flagged note further up this function, which this patch
++	 * does NOT resolve.  a3_check keeps its other use (the CONFIG_MISMATCH test above), so the
++	 * parameter stays. */
++	ret = ipv6_reduction_unuse_row(p_dev, key16);
++	if (ret != ONU_STATUS_OK)
++		return ret;
++
++	ret = sub359e4_probe(p_dev, MC_SHORT_FWD_HASH_ID, MC_SHORT_FWD_LIST_ID, key8, 64, &mac_row);
++	if (ret != ONU_STATUS_OK)
++		return ret;
++	return gpe_table_entry_intcmd(ctrl, &mac_row, ONU_GPE_COP_EXEC);
+ }
+ 
+ /* ===========================================================================

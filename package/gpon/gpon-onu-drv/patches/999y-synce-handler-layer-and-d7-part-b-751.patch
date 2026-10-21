@@ -1,0 +1,373 @@
+#110 D7 Part B / #68: THE SyncE HANDLER LAYER — five functions, one patch, one reason
+=====================================================================================
+Spec: port_scoping/SYNCE_HANDLER_LAYER_ORACLE_SPEC_2026-08-07.md. Every address below was
+re-verified against the oracle before writing, not taken from the spec.
+
+WHAT LANDS
+  onu_gpio_val_set        @0x4df80   40 B   drv_onu_gpe.c
+  onu_los_pin_update      @0x1fc40   48 B   drv_onu_gpe.c
+  onu_synce_teardown      @0x1eed8   76 B   drv_onu_gpe.c   (anon in the oracle)
+  lan_synce_fail_handle   @0x4a4ec  152 B   drv_onu_gpe.c
+  onu_synce_gtc_lof_handle@0x20d3c  212 B   drv_onu_gpe.c
+plus the caller side in drv_onu_common.c: the @0x4abc4 call site, and the TWO ctrl+0x1364E
+stores that 999v/999w deliberately deferred for want of a reader.
+
+⛔ WHY IT HAD TO BE ONE PATCH. Every function here is called only from inside the set, so a
+partial landing is code GCC proves dead and deletes — invisible, not merely inert. That is
+exactly why 999v deferred the flag store rather than writing it without a consumer.
+
+⭐ WHAT THIS ACTUALLY CLOSES, and why the scoping kept coming out wrong
+The SyncE STATE layer has been complete since 930/940 — every ctrl field declared and written.
+What was missing was the READERS. Five statics sat in static_audit's baseline as
+WRITE-ONLY-ABSENT, which is not noise: it is the SIGNATURE of a missing consumer.
+⚠ HONEST SCORE: I predicted 5 rows would retire. TWO did (synce_b13510 gained a reader;
+synce_b13511 became global). The other three — synce_b13508, synce_w1350c, synce_w13524 — are
+read by the RSSI/timer layer this patch does NOT port, so they correctly still fire.
+
+🔴 THREE ORACLE READINGS THAT WOULD HAVE BEEN WRONG WITHOUT DISASSEMBLING THE EXACT INSTRUCTION
+1. `sb $zero,0x3510($16)` @0x4a554 in lan_synce_fail_handle is in the DELAY SLOT of the `beqz`
+   @0x4a550, so `synce_b13510 = 0` is UNCONDITIONAL — it happens on both arms. Transcribing the
+   C from the branch structure alone puts it inside the `if` and silently loses the quiet path.
+2. `beq $2,$20` @0x21678 in the sync leg LOOKS like a comparison against a constant. `$20` is
+   `lw $20,-0x1660($18)` @0x21600 = ploam_ctx->curr_state — but GCC knows curr_state is provably
+   1 (O1) on that path, so it reuses the register both as the sync-latch value stored @0x21638
+   and as the literal 1 here. The arm is `synce_mode == 1`. Read the other way it would have been
+   a test that is almost never true.
+3. The two ctrl+0x1364E stores are gated DIFFERENTLY and it is not visible in the C:
+   @0x216bc is the DELAY SLOT of an unconditional `j`, so the clear happens on every arm of the
+   sync leg INCLUDING the one still deferred; @0x21778 is a plain instruction inside the
+   `curr_state != O1` block, so the set is genuinely gated. Same function, same field, opposite
+   answers.
+
+⬜ THE ONE PART STILL DEFERRED, and it is the only one
+The `synce_mode == 0` arm gates `onu_los_pin_update(0)` on the predicate anon@0x1e9b0, which
+reads ctrl+0x1364D — a field whose only writers are the mod_optic RSSI callbacks
+(onu_rssi_los_handle, onu_rssi_synce_los_handle) that we deliberately do not register. Porting
+the predicate now would hand GCC a provably-constant input and it would fold the arm away.
+Re-file under #68's SyncE/RSSI layer.
+⚠ CONSEQUENCE WORTH STATING: because no live caller passes val = 0, GCC folds
+onu_gpio_val_set's `gpio_direction_output` branch away entirely. That branch is correct and
+unreachable today; it comes alive with the deferred arm.
+
+⚠ TWO OBJECTS BECAME GLOBAL, deliberately and minimally
+`onu_synce_gtc_lof_flag` (ctrl+0x1364E), `synce_b13511` (ctrl+0x13511) and `synce_cfg_store`
+(ctrl+0x13512) are written/read from BOTH drv_onu_gpe.c and drv_onu_common.c. The DURABLE RULE
+("divergent ctrl+0x1xxxx -> FILE-STATIC") assumes one TU; a file-static would give each TU its
+own copy and the two writers would never see each other. A global is the multi-TU form of the
+same rule, not an exception to it.
+
+VERIFICATION
+· gate 2bn, 8 clauses, ratchet 8/8 against r107wip999x (1 MARKER_SYM + 2 presence + 5 callees).
+· `lan_synce_fail_handle` emits at exactly the oracle's 152 B. Pleasing, and deliberately NOT
+  asserted — a size clause would break on any toolchain change.
+· ⛔ NOT BENCH-OBSERVABLE. `onu_los_pin_value` is -1 on this bench (no pin_cfg.sh, #111), so
+  onu_los_pin_update returns immediately; and GTCLOF is clear fiber-less, so
+  onu_synce_gtc_lof_handle early-returns. The boot proves only that the DS interrupt path did
+  not regress.
+
+--- a/src/drv_onu_gpe.c
++++ b/src/drv_onu_gpe.c
+@@ -4287,7 +4287,9 @@
+ static uint8_t  tod_pin_store[20];		/* oracle ctrl+0x12ef8 */
+ static uint8_t  ntr_pin_store[8];		/* oracle ctrl+0x12f0c */
+ static uint32_t synce_status_word;		/* oracle ctrl+0x1352c */
+-static uint8_t  synce_cfg_store[8];		/* oracle ctrl+0x13512 */
++/* ⚠ GLOBAL since 999y — onu_gtc_ds_handle (drv_onu_common.c) reads the mode field at
++   ctrl+0x13512 in the sync leg @0x21668, so this crosses a TU boundary in our split. */
++uint8_t  synce_cfg_store[8];			/* oracle ctrl+0x13512 */
+ static uint8_t  synce_pin_store[8];		/* oracle ctrl+0x1351a */
+ /* ===== #FAITHFUL-PORT (task #68, patch 930): the rest of the oracle's SyncE state region =====
+    Field map: port_scoping/SYNCE_CFG_SET_ORACLE_SPEC.md §2. All are reached in the oracle off a
+@@ -4296,7 +4298,11 @@
+ static uint8_t  synce_b13508;			/* oracle ctrl+0x13508 — cleared by mode 0 @0x4a42c */
+ static uint32_t synce_w1350c;			/* oracle ctrl+0x1350c — cleared by mode 0 @0x4a430 */
+ static uint8_t  synce_b13510;			/* oracle ctrl+0x13510 — cleared by mode 0 @0x4a434 */
+-static uint8_t  synce_b13511;			/* oracle ctrl+0x13511 — cleared by mode 0 @0x4a43c */
++/* ⚠ GLOBAL, not file-static, since patch 999y — same reason as onu_synce_gtc_lof_flag: the
++   oracle writes ctrl+0x13511 from onu_gtc_ds_handle (@0x216ac, drv_onu_common.c) as well as
++   from here, and a file-static would give each TU its own copy so the writers would never
++   see each other. */
++uint8_t  synce_b13511;				/* oracle ctrl+0x13511 — cleared by mode 0 @0x4a43c */
+ static uint8_t  synce_lol_irq_shadow;		/* oracle ctrl+0x13528 — bit0 = LOL IRQ enabled */
+ 
+ /** The SyncE capability gate — oracle ctrl+0x13530.
+@@ -4356,6 +4362,43 @@
+ 	return gpio_direction_input(gpio & 0xff);
+ }
+ 
++/** Drive or float a GPIO.
++    #FAITHFUL-PORT (#110/#68, patch 999y): oracle onu_gpio_val_set@0x4df80, 40 B.
++        4df88 beqz $6 -> output      (dir == 0)
++        4df90 beqz $5 -> output      (val == 0)
++        4df98 j gpio_direction_input     ($4 still = pin)
++        4dfa0 j gpio_direction_output    ($4 = pin restored in the delay slot, $5 = val)
++    ⚠ THE ASYMMETRY IS THE WHOLE FUNCTION AND IT READS LIKE A BUG UNTIL YOU SEE THE CALLER:
++    asserting the signal makes the pin an INPUT (floats it, so an external pull-up wins) and
++    deasserting DRIVES it low. `onu_los_pin_update` always passes dir = 1, so on the LOS pin the
++    mapping is: val -> float, !val -> drive 0. Do not "simplify" this into a plain set-value. */
++static int onu_gpio_val_set(const uint32_t pin, const uint8_t val, const uint8_t dir)
++{
++	if ((dir & 0xff) && (val & 0xff))
++		return gpio_direction_input(pin);		/* @0x4df98 */
++
++	return gpio_direction_output(pin, val & 0xff);		/* @0x4dfa0 */
++}
++
++/** Assert or deassert the LOS pin, if one is configured.
++    #FAITHFUL-PORT (#110/#68, patch 999y): oracle onu_los_pin_update@0x1fc40, 48 B.
++    `lw $2,0x2fb4($2)` @0x1fc48 = onu_control+0x12FB4 = onu_los_pin_value; `beq $2,-1` @0x1fc50
++    returns early; `sltu $5,$zero,$5` @0x1fc5c normalises the argument to 0/1; the tail jump
++    @0x1fc60 passes dir = 1 in its delay slot (@0x1fc64).
++    ⚠ ON OUR BENCH THIS RETURNS IMMEDIATELY. `onu_los_pin_value` is -1 until something calls
++    onu_los_pin_cfg_set, and none of the 7 init scripts we ship does (r103 probe P1 measured
++    `pin=-1` on the clone). That is FAITHFUL — stock ships pin_cfg.sh and we do not (#111) — so do
++    NOT "helpfully" default the pin to 5: GPIO5 is the fiber-less RX_LOS override this bench
++    depends on. */
++static void onu_los_pin_update(const uint32_t val)
++{
++	if (onu_los_pin_value == -1)				/* @0x1fc50 */
++		return;
++
++	(void)onu_gpio_val_set((uint32_t)onu_los_pin_value,
++			       (uint8_t)(val != 0), 1);		/* @0x1fc5c / @0x1fc64 */
++}
++
+ /** Enable or disable the FX700 Loss-of-Lock GPIO interrupt.
+ 
+     #FAITHFUL-PORT: oracle onu_irq_fx700_lol_set@0x4c998 (116 B).
+@@ -4983,6 +5026,114 @@
+ 	return ONU_STATUS_OK;				/* @0x4a49c move $2,$17 with $17 == 0 */
+ }
+ 
++/* ============================================================================================
++   #FAITHFUL-PORT (#110 D7 Part B / #68, patch 999y): THE SyncE HANDLER LAYER.
++   Spec: port_scoping/SYNCE_HANDLER_LAYER_ORACLE_SPEC_2026-08-07.md
++
++   ⭐ WHAT THIS CLOSES, and why the scoping kept being wrong: the SyncE STATE layer has been
++   complete since patches 930/940 — every ctrl field is declared and written. What was missing is
++   the READERS. Five of those statics sat in static_audit's baseline as WRITE-ONLY-ABSENT, which
++   is not noise: it is the SIGNATURE of a missing consumer, and porting these retires them.
++   🔴 The package was twice recorded as bigger than it is. `onu_gpio_dir_input_set` and
++   `onu_irq_fx700_lol_set` were scored ABSENT from `readelf` output when both were already ported
++   — they are `static` with one caller, so GCC INLINES them and no ELF symbol survives.
++   **Symbol absence is not function absence.**
++   ⛔ ALL OF THIS MUST LAND TOGETHER. Each function's only callers are inside the set, so a
++   partial landing is code GCC proves dead and deletes — invisible, not merely inert. That is
++   exactly why 999v deferred the ctrl+0x1364E store instead of writing it without a reader.
++   ============================================================================================ */
++
++/** ORACLE ctrl+0x1364E — "the LOS pin is currently asserted because of GTC LOF".
++    GLOBAL rather than file-static, and that is a deliberate, minimal divergence from the DURABLE
++    RULE ("divergent ctrl+0x1xxxx offsets -> FILE-STATIC"): the oracle writes this field from
++    BOTH onu_synce_gtc_lof_handle (here) and onu_gtc_ds_handle (drv_onu_common.c), which in our
++    tree are different translation units. A file-static would silently give each TU its own copy —
++    the two writers would stop seeing each other and the flag would never do its job. */
++uint8_t onu_synce_gtc_lof_flag;			/* oracle ctrl+0x1364E */
++
++/* onu_synce_teardown calls it; defined below in oracle address order (@0x1eed8 < @0x4a4ec). */
++void lan_synce_fail_handle(struct onu_control *ctrl);
++
++/** Tear the SyncE recovery down and hand the reference clock back.
++    #FAITHFUL-PORT: oracle anon@0x1eed8, 76 B. Name-stripped in the oracle — it sits EXACTLY at
++    `onu_los_pin_cfg_set`'s end (0x1ee0c + 204 = 0x1eed8), so it is a separate static, not a jump
++    into the middle of that function. Called from onu_synce_gtc_lof_handle @0x20dc0. */
++static void onu_synce_teardown(struct onu_control *ctrl)
++{
++	lan_synce_fail_handle(ctrl);					/* @0x1eee4 */
++	/* @0x1eefc, arg from ctrl+0x1351E = the TS pin (synce_pin_store's SECOND u32) */
++	(void)onu_gpio_dir_input_set(synce_u32(&synce_pin_store[4]) & 0xff);
++	(void)optic_ntr_enable(0);					/* @0x1ef04 */
++	synce_b13511 = 0;						/* @0x1ef0c */
++	synce_status_word = 0;						/* @0x1ef10 */
++}
++
++/** Ethernet synchronization has been lost — assert LOS, squelch, disable the LOL interrupt.
++    #FAITHFUL-PORT: oracle lan_synce_fail_handle@0x4a4ec, 152 B.
++    🔴 THE TRAP, and it is CLAUDE.md's very first MIPS rule: `sb $zero,0x3510($16)` @0x4a554 is in
++    the DELAY SLOT of `beqz $2,0x4a574` @0x4a550, so **`synce_b13510 = 0` is UNCONDITIONAL** — it
++    happens on both arms, not only when synce_status_word is set. Transcribing the C from the
++    branch structure alone puts it inside the `if` and silently loses the clear on the quiet path.
++    ⚠ The oracle calls `onu_irq_fx700_lol_set(ctrl, 0)` (2 args, @0x4a538/@0x4a540). OURS is the
++    1-arg `(enable)` form because our SyncE state is file-static rather than a ctrl field — the
++    ctrl argument is unused in the oracle's body too. Keep ours; do not "restore" the argument.
++    ⚠ $LC71 prints at level 1 = ONU_DBG_WRN, which is SILENT by default (onu_debug_lvl = ERR).
++    **Do not build a falsification condition on seeing this line.** */
++void lan_synce_fail_handle(struct onu_control *ctrl)
++{
++	(void)ctrl;
++
++	onu_los_pin_update(1);						/* @0x4a4fc, a0 = 1 */
++
++	if (synce_u32(&synce_cfg_store[4])) {				/* @0x4a50c-@0x4a514 */
++		if (synce_u32(&synce_cfg_store[0]) == 1)		/* @0x4a51c-@0x4a528 */
++			lan_sgmii_intf_squelch_force(1);		/* @0x4a530, a0 = 1 */
++	}
++
++	onu_irq_fx700_lol_set(0);					/* @0x4a53c, a1 = 0 */
++
++	/* UNCONDITIONAL — delay slot @0x4a554. See the trap note above. */
++	synce_b13510 = 0;
++
++	if (synce_status_word)						/* @0x4a54c-@0x4a550 */
++		ONU_DEBUG_WRN("Ethernet synchronization has been lost.");	/* $LC71 */
++}
++
++/** GTC loss-of-frame handler on the SyncE side — the piece D7 Part B was waiting for.
++    #FAITHFUL-PORT: oracle onu_synce_gtc_lof_handle@0x20d3c, 212 B. The oracle calls it from the
++    gtc_ds PRIMARY (hardirq) handler anon@0x4abac, immediately after onu_gtc_ds_ploam_handle; ours
++    is the COMBINED handler, so drv_onu_common.c calls it at the equivalent point.
++    ⚠ THE `else` PREDICATE IS EASY TO INVERT. Emitted form @0x20da8-@0x20db8: call the teardown if
++    `synce_b13510 != 0`, ELSE return early only if `synce_b13511 != 0`. So the early return needs
++    BOTH `b13510 == 0` AND `b13511 != 0`.
++    ⚠ $LC51 is also level 1 = WRN ⇒ silent by default. Absence is not evidence. */
++void onu_synce_gtc_lof_handle(struct onu_control *ctrl)
++{
++	uint32_t mode;
++
++	/* @0x20d58-@0x20d64: re-read dsistat_1 and test GTCLOF (0x40) only. */
++	if (!(gtc_r32(downstr_gtc_dsistat_1) & GTC_DSISTAT_1_GTCLOF))
++		return;
++
++	mode = synce_u32(&synce_cfg_store[0]);				/* @0x20d70, ctrl+0x13512 */
++
++	if (mode == 2)							/* @0x20d7c */
++		return;
++
++	if (mode == 0) {
++		onu_los_pin_update(1);					/* @0x20d8c, a0 = 1 */
++	} else {
++		if (synce_b13510 == 0 && synce_b13511 != 0)		/* @0x20da8-@0x20db8 */
++			return;
++		onu_synce_teardown(ctrl);				/* @0x20dc0 */
++	}
++
++	if (!onu_synce_gtc_lof_flag)					/* @0x20d94 / @0x20dd0 */
++		ONU_DEBUG_WRN("LOS pin asserted by GTC LOF");		/* $LC51 @0x20de4 */
++
++	onu_synce_gtc_lof_flag = 1;					/* @0x20df8 */
++}
++
+ /* ===== #FAITHFUL-PORT (task #68, patch 940): the SyncE PIN setter and its two gpio claim helpers.
+    Oracle decode: port_scoping/SYNCE_CFG_SET_ORACLE_SPEC.md §ADDENDUM B. =====
+ 
+--- a/src/drv_onu_common.c
++++ b/src/drv_onu_common.c
+@@ -464,6 +464,18 @@
+ extern void ploam_fsm_state_set(struct ploam_context *ploam_ctx,
+ 				enum ploam_state new_state);
+ 
++/* #FAITHFUL-PORT (#110 D7 Part B, patch 999y): the SyncE GTC-LOF handler and the flag it owns.
++   The oracle calls `onu_synce_gtc_lof_handle` from the gtc_ds PRIMARY (hardirq) handler
++   anon@0x4abac, immediately after `onu_gtc_ds_ploam_handle` (@0x4abc4). Ours is the COMBINED
++   collect+FSM handler, so the equivalent point is straight after the DS-PLOAM drain block below.
++   ⚠ `onu_synce_gtc_lof_flag` is ctrl+0x1364E and is GLOBAL, not file-static, because the oracle
++   writes it from BOTH this file and drv_onu_gpe.c — a file-static would give each TU its own copy
++   and the two writers would never see each other. Defined in drv_onu_gpe.c. */
++extern void onu_synce_gtc_lof_handle(struct onu_control *ctrl);
++extern uint8_t onu_synce_gtc_lof_flag;		/* ctrl+0x1364E */
++extern uint8_t synce_b13511;			/* ctrl+0x13511, written @0x216ac */
++extern uint8_t synce_cfg_store[8];		/* ctrl+0x13512, mode read @0x21668 */
++
+ /* Iteration bound for the DS-PLOAM drain loop. OURS-EXTRA and deliberately so — see the
+    rationale at the loop itself. 2x the ring size: the ring-full arm already caps a run of
+    SUCCESSFUL reads at PLOAM_DS_RING_SIZE-1, so this can only be reached by a gtc_ploam_rd that
+@@ -477,6 +489,8 @@
+ 	int read_msg = -1;
+ 	/* #FAITHFUL-PORT (#152): ring producer indices, oracle $3/$17 @0x1fce0 */
+ 	uint8_t oldprod, newprod;
++	/* #110 D7 Part B (999y): the SyncE mode read by the sync leg, oracle $2 @0x21668. */
++	uint32_t synce_mode;
+ #if 0				/* (defined(LINUX) && defined(__KERNEL__)) */
+ 	static unsigned long old_jiffies;
+ #endif
+@@ -532,16 +546,38 @@
+ 				/* SECOND sighting: now it counts. */
+ 				gtc_sync_latch = 0;			/* @0x2165c */
+ 				ploam_ctx->event |= PLOAM_GTC_FRAME_SYNC; /* @0x21660 */
+-				/* ⬜ Part B, deliberately NOT here: the oracle also runs a
+-				   LOS-pin / SyncE leg @0x21668-0x216bc — anon@0x1e9b0 (a
+-				   predicate), onu_los_pin_update(0) @0x21698, synce_b13511 = 5
+-				   @0x216ac and the SyncE GTC-LOF flag ctrl+0x1364E = 0 @0x216bc.
+-				   It needs onu_los_pin_update (48 B) + onu_gpio_val_set (40 B),
+-				   neither of which exists in our tree yet, and the LOF flag has
+-				   no consumer here until onu_synce_gtc_lof_handle is ported —
+-				   a store to it would be a never-READ static that GCC deletes
+-				   outright (the static_audit trap), i.e. invisible, not merely
+-				   inert. Tracked on #110. */
++				/* #FAITHFUL-PORT (#110 D7 Part B, patch 999y): the LOS-pin /
++				   SyncE leg @0x21668-0x216bc, which 999v deferred because the
++				   flag had no reader. `onu_synce_gtc_lof_handle` is that
++				   reader, so it lands now.
++				   ⚠⚠ `$20` IN THE ORACLE'S `beq $2,$20` @0x21678 IS NOT A
++				   CONSTANT AND READS LIKE ONE. It is `lw $20,-0x1660($18)`
++				   @0x21600 = ploam_ctx->curr_state — but GCC knows curr_state
++				   is provably 1 (O1) on this path, so it reuses the register
++				   both as the sync-latch value stored @0x21638 and as the
++				   literal 1 compared here. The arm is `synce_mode == 1`, not a
++				   comparison against the PLOAM state. Reading it the other way
++				   would have produced a test that is almost never true. */
++				memcpy(&synce_mode, &synce_cfg_store[0],
++				       sizeof(synce_mode));	/* @0x21668 lwl/lwr */
++				if (synce_mode == 0) {
++					/* ⬜ STILL DEFERRED, and this is the ONLY part that is:
++					   the oracle gates onu_los_pin_update(0) @0x21698 on the
++					   predicate anon@0x1e9b0, which reads ctrl+0x1364D — a
++					   field whose only writers are the mod_optic RSSI
++					   callbacks (`onu_rssi_los_handle`,
++					   `onu_rssi_synce_los_handle`) that we deliberately do
++					   not register (drv_onu_gpe.c:5089/:5109). Porting the
++					   predicate now would give GCC a provably-constant input
++					   and it would fold the whole arm away. Re-file under
++					   #68's SyncE/RSSI layer, not here. */
++				} else if (synce_mode == 1) {
++					synce_b13511 = 5;		/* @0x216a8/@0x216ac */
++				}
++				/* UNCONDITIONAL — `sb $zero,0x364e($2)` @0x216bc is the DELAY
++				   SLOT of the `j 0x216dc` @0x216b8, so every arm above reaches
++				   it, including the deferred one. */
++				onu_synce_gtc_lof_flag = 0;
+ 			}
+ 		} else {
+ 			onu_timer_stop(ONU_TIMER_TO0);			/* @0x216c0 */
+@@ -597,13 +633,15 @@
+ 	   state whose job is to acquire sync. */
+ 	if (downstr_gtc_dsistat_1 & GTC_DSISTAT_1_GTCLOF) {	/* @0x21750 */
+ 		if (ploam_ctx->curr_state != PLOAM_STATE_O1) {	/* @0x2176c */
++			/* #FAITHFUL-PORT (999y): the SyncE GTC-LOF flag, held back by 999w
++			   because it had no reader and GCC would have deleted it along with
++			   every store. `onu_synce_gtc_lof_handle` is now that reader.
++			   ⚠ Unlike its sibling in the sync leg, `sb $3,0x364e($2)` @0x21778 is
++			   a PLAIN instruction inside the `curr_state != O1` block — NOT a delay
++			   slot — so it is correctly gated here. Checked, because the other one
++			   in this same function is a delay slot and therefore unconditional. */
++			onu_synce_gtc_lof_flag = 1;			/* @0x21778 */
+ 			ploam_ctx->event |= (PLOAM_LOS | PLOAM_LOF);	/* @0x2177c */
+-			/* ⬜ the oracle also sets the SyncE GTC-LOF flag ctrl+0x1364E = 1
+-			   @0x21778. Held back: ctx_access.py shows its only other users are
+-			   onu_synce_gtc_lof_handle (3 sites) and gtc_init, and we have NEITHER,
+-			   so the store would be to a never-READ static that GCC deletes along
+-			   with the variable — invisible, not merely inert. It lands with its
+-			   consumer. Tracked on #110. */
+ 		}
+ 	}
+ 
+@@ -755,6 +793,19 @@
+ 			}
+ 		}
+ 	}
++
++	/* #FAITHFUL-PORT (#110 D7 Part B, patch 999y): the oracle's gtc_ds PRIMARY handler
++	   anon@0x4abac calls `onu_synce_gtc_lof_handle(ctrl)` @0x4abc4 IMMEDIATELY AFTER
++	   `onu_gtc_ds_ploam_handle` @0x4abbc, so this is the faithful position relative to the DS-PLOAM
++	   work above.
++	   ⚠ ORDERING CAVEAT, stated rather than glossed: in the oracle the PLOAM handle and this call
++	   both run in the HARDIRQ primary, strictly BEFORE any of onu_gtc_ds_handle (the threaded
++	   half). Ours is the COMBINED handler, so the sync/GTCLOF legs above — which are the threaded
++	   half's work — have already run by the time we get here. The relative order of ploam-handle
++	   then lof-handle IS preserved, which is what this call site is about; the absolute
++	   interleaving with the A-half differs by construction and is the standing consequence of the
++	   combined decomposition, not something this patch introduces. */
++	onu_synce_gtc_lof_handle(ctrl);				/* @0x4abc4 */
+ 	/* BER interval expired */
+ 	if ((downstr_gtc_dsistat_1 & ploam_ctx->
+ 	     dsimask) & GTC_DSISTAT_1_BERINTV) {

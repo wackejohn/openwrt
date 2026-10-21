@@ -1,0 +1,142 @@
+mod_optic: DCDC APD F3+F4 — ARM A, and make the 10-strike escape actually escape
+
+Depends on 999zzzzzzzzz1 (F0): F4 CANNOT WORK without the oracle 4-argument leaf, because we
+reach the escape precisely when abs(regulation_error) >= 129 — the condition our ramp machine
+returns +4503 on WITHOUT touching a register.
+
+F3 restores ARM A (@0x12734-0x127e0), which we had NONE of: on every unsettled 10 ms tick 7.5.1
+re-derives the duty-cycle saturation from the voltage the rail is ACTUALLY at, clamps it into the
+calibrated window and reprograms the APD current limit. We only counted the tick — so while the
+regulator hunts, which is the whole reason the arm exists, stock tracks the saturation and we left
+whatever was last programmed.
+⛔ BOTH bounds in ARM A; ARM B clamps against vapd_min only. The asymmetry is the oracle`s.
+⛔ The search-failure path RETURNS rather than breaking: the oracle jumps PAST the timer re-arm,
+so a persistent failure stops the loop instead of spinning it at 100 Hz, and it does so BEFORE
+the strike counter moves.
+
+F4: the escape re-aims and REPROGRAMS (@0x1291c-0x12954) — target := measured -/+ 512 on the old
+target`s side — instead of only reporting. A rail that failed to converge stayed aimed at the same
+diff -urN a/src/drv_optic_dcdc_apd.c b/src/drv_optic_dcdc_apd.c
+--- a/src/drv_optic_dcdc_apd.c	2026-09-01 23:56:05.990367993 +0100
++++ b/src/drv_optic_dcdc_apd.c	2026-09-01 23:56:05.991269629 +0100
+@@ -275,7 +275,7 @@
+ {
+ 	struct optic_fuses *fuses = &(p_ctrl->config.fuses);
+ 	struct optic_config *config = &(p_ctrl->config);
+-	uint16_t vapd_actual;
++	uint16_t vapd_actual = 0;	/* F3: ramp_step now fills it on the WAIT path too */
+ 	/* #FAITHFUL-PORT(999zzzzzzzz7 / F6): the strike counter moved into optic_control so
+ 	   optic_ctrl_reset can clear it, as the oracle's does. See the member's own comment. */
+ 	uint8_t sat_target = sat;
+@@ -357,6 +357,46 @@
+ 
+ 	switch(ret) {
+ 	case OPTIC_STATUS_DCDC_APD_RAMP_WAIT:
++		/* ⭐ #FAITHFUL-PORT(999zzzzzzzzz2 / F3): THIS IS THE ORACLE'S ARM A
++		   (@0x12734-0x127e0) AND WE HAD NONE OF IT. On every unsettled 10 ms tick 7.5.1
++		   re-derives the duty-cycle saturation from the voltage the rail is ACTUALLY at,
++		   clamps it into the calibrated window, and reprograms the APD current limit. We
++		   only counted the tick — so while the regulator is hunting, which is the entire
++		   reason this arm exists, stock tracks the saturation and we left whatever was last
++		   programmed.
++		   ⛔ BOTH BOUNDS HERE. ARM A clamps the MEASURED voltage against vapd_min AND
++		   vapd_max (@0x1273c `sltu $3,$2,$5` / @0x12758 `sltu $2,$3,$2`), where ARM B clamps
++		   the COMPUTED target against vapd_min ONLY. That asymmetry is the oracle's; do not
++		   unify them.
++		   ⛔ AND THE CLAMP IS IN PLACE, overwriting `vapd_actual` — the oracle writes the
++		   clamped value back over its own stack slot (@0x1274c/@0x12764) and the 10-strike
++		   escape below re-reads THAT slot @0x1291c. F4 depends on this. */
++		if (vapd_actual < p_ctrl->config.range.vapd_min)
++			vapd_actual = p_ctrl->config.range.vapd_min;	/* oracle @0x1273c */
++		if (vapd_actual > p_ctrl->config.range.vapd_max)
++			vapd_actual = p_ctrl->config.range.vapd_max;	/* oracle @0x12758 */
++
++		ret = optic_search_apd_saturation ( p_ctrl, vapd_actual,
++						    &sat_target );	/* oracle @0x12770 */
++		if (ret != OPTIC_STATUS_OK) {
++			/* oracle @0x12798 print, then `j 0x12974` @0x127a0 — which lands PAST the
++			   `optic_timer_start` at 0x12968. A persistent search failure therefore
++			   STOPS the adaptation loop instead of spinning it at 100 Hz, and it does so
++			   BEFORE the strike counter moves (@0x127e8). Both properties are
++			   load-bearing; a `break` here would have neither. */
++			OPTIC_DEBUG_ERR("search_apd_saturation(%d): v=%d s=%d",
++					ret, vapd_actual, sat_target);
++			return ret;
++		}
++
++		if (sat_target < p_ctrl->config.range.sat_min)
++			sat_target = p_ctrl->config.range.sat_min;	/* oracle @0x127b0 */
++		if (sat_target > p_ctrl->config.range.sat_max)
++			sat_target = p_ctrl->config.range.sat_max;	/* oracle @0x127cc */
++
++		/* rc DISCARDED — the oracle's delay slot @0x127e4 is a `nop`. */
++		(void) optic_ll_dcdc_apd_saturation_set ( sat_target );	/* oracle @0x127e0 */
++
+ 		p_ctrl->vapd_regulation_strikes++;
+ 		/* If the HW loop does not converge, we
+ 		   cannot wait too much, therefore we wait up to 10*10ms
+@@ -367,6 +407,43 @@
+ 					"error after %d tries",
+ 					p_ctrl->vapd_regulation_strikes);
+ 			p_ctrl->vapd_regulation_strikes = 0;
++			/* ⭐ #FAITHFUL-PORT(999zzzzzzzzz2 / F4): 7.5.1 DOES NOT JUST GIVE UP HERE —
++			   @0x1291c-0x12954 it RE-AIMS AND REPROGRAMS. `vapd_actual` is the measured
++			   voltage, already clamped into [vapd_min, vapd_max] by ARM A above. The new
++			   target is placed one ramp step on the OLD target's side of it:
++			     T <  v  ->  target := v - 512   (@0x12924 `sltu $3,$3,$2`, @0x12930)
++			     T >= v  ->  target := v + 512   (@0x1293c)
++			   i.e. abandon a target the regulator could not reach, settle for one it can,
++			   and PROGRAM IT. We left both the target and the rail alone, so a rail that
++			   failed to converge stayed aimed at the same unreachable voltage until
++			   something else moved it.
++			   ⛔ THE CODEWORD WRITE MUST GO THROUGH THE 4-ARGUMENT LEAF, NOT through
++			   `optic_ll_dcdc_apd_ramp_step`. We are here precisely BECAUSE
++			   `abs(regulation_error) >= 129`, which is the condition ramp_step returns
++			   +4503 on WITHOUT touching a register — calling it would re-measure, re-fail
++			   and program nothing: a silent no-op that looks like a faithful port. This is
++			   why F0 had to land first.
++			   ⛔ AND THE VOLTAGE ARGUMENT IS READ AFTER THE STORE: the oracle's a3 is
++			   `lhu $7,0x5ac($16)` in the jal's DELAY SLOT @0x12954 — the NEW target, not
++			   the one we were called with. Passing `vapd_desired` would program the
++			   unreachable value we just abandoned.
++			   ⚠ STILL NO TIMER RE-ARM: @0x12958 jumps to 0x12974, PAST the
++			   `optic_timer_start` at 0x12968. The adaptation loop stops here on both
++			   sides — that is the escape hatch, not an omission. */
++			if (p_ctrl->calibrate.vapd_target < vapd_actual)
++				p_ctrl->calibrate.vapd_target =
++					vapd_actual - (1 << OPTIC_FLOAT2INTSHIFT_VOLTAGE);
++			else
++				p_ctrl->calibrate.vapd_target =
++					vapd_actual + (1 << OPTIC_FLOAT2INTSHIFT_VOLTAGE);
++
++			/* rc DISCARDED, as the oracle discards it (@0x12958 loads -0x11fc into $2). */
++			(void) optic_ll_dcdc_apd_voltage_set (
++					fuses->offset_dcdc_apd,		/* @0x12944 lb  0x60e */
++					fuses->gain_dcdc_apd,		/* @0x12948 lbu 0x60f */
++					config->dcdc_apd.ext_att,	/* @0x1294c lhu 0x648 */
++					p_ctrl->calibrate.vapd_target );/* @0x12954 lhu 0x5ac, AFTER */
++
+ 			return OPTIC_STATUS_REGULATION;
+ 		}
+ 
+diff -urN a/src/drv_optic_ll_dcdc_apd.c b/src/drv_optic_ll_dcdc_apd.c
+--- a/src/drv_optic_ll_dcdc_apd.c	2026-09-01 23:56:05.990285478 +0100
++++ b/src/drv_optic_ll_dcdc_apd.c	2026-09-01 23:56:05.990479233 +0100
+@@ -410,6 +410,17 @@
+ 
+ 	/* DCDC APD not ready for next step: regulation error < threshold */
+ 	if (abs(regulation_error) > vapd_regulation) {
++		/* #FAITHFUL-PORT(999zzzzzzzzz2 / F3): THE CALLER NEEDS THE MEASURED VOLTAGE. 7.5.1
++		   keeps this decision in `optic_dcdc_apd_voltage_set`, where the measurement is a
++		   stack slot the caller already owns (`sp[0x1a]`, filled by its own
++		   `optic_ll_dcdc_apd_voltage_get` @0x12710) and ARM A @0x12734 reads it directly.
++		   Our split puts the measurement in HERE, so it has to be handed back explicitly or
++		   ARM A cannot exist at all.
++		   ⚠ RAW, NOT CLAMPED: the oracle clamps in the CALLER (@0x1273c/@0x12758) and writes
++		   the clamped value BACK over the same slot, because the 10-strike escape re-reads
++		   it @0x1291c. Clamping here would silently change which value F4's ±1 V move is
++		   measured from. */
++		*vapd_actual = vapd_read;
+ 		return OPTIC_STATUS_DCDC_APD_RAMP_WAIT;
+ 	}
+ 

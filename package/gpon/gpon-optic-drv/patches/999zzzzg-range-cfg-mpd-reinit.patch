@@ -1,0 +1,103 @@
+# #FAITHFUL-PORT — `goi_range_cfg_set` NEVER RE-INITIALISED THE MPD after a range-config change.
+# Real functional gap: the handler reallocates and re-fills the four temperature tables that ARE the
+# MPD's working set, then returned OK and left the MPD programmed from the range it just replaced.
+#
+# ORACLE `goi_range_cfg_set` @`0x7498` (1044 B). The tail, re-derived from the disassembly — every
+# line here is DATA, read off `llvm-objdump-18 -d -r`:
+#     `77c8  lw   $2, 0x788($16)`      ; the temptrans table pointer
+#     `77cc  beqz $2, 0x7880`          ; NULL -> 0x7880, which computes the count and `j 0x7808`
+#                                        (the MemAlloc), i.e. ALLOC WITHOUT FREE — not an exit
+#     `77d4  lw   $3, 0x78c($16)`      ; the FSM state
+#     `77dc  bne  $3, $2, 0x7844`      ; $2 = 1 = OPTIC_STATE_INIT
+#     `77e0  sw   $2, 0x7d4($16)`      ; DELAY SLOT -> config_read[] = 1 on BOTH arms
+#     `77e4  j    0x7834`              ; the `== INIT' arm
+#     `7834  jal  optic_state_set`     ; a1 = 2 (CONFIG) @`0x7838`; `7840 move $2,$zero` returns 0
+#     `7860  j    optic_mpd_init`      ; the `!= INIT' arm: TAIL CALL, a0 = ctrl set @`0x7858`
+#
+# `optic_mpd_init` has exactly THREE callers in the oracle (`re_callees.py --ko mod_optic --callers`):
+# `optic_bosa_init` (jal), `mpd_cfg_set` (tail) and this one (tail). We had the first two and not the
+# third, which is exactly the `ko_audit` MISSING-CALLEE row for this function.
+#
+# ⚠ `0x7860` is a `j`, not a `jal`, so `optic_mpd_init`'s rc IS this handler's rc and reaches userland
+# unmodified. Identical shape to `mpd_cfg_set`, which our tree already has at `drv_optic_mpd.c:173`,
+# so the calling context (synchronous ioctl, no lock held) is one we already ship and have blessed.
+#
+# ⛔ NOT unconditional, and this is the trap. On the INIT arm the oracle only advances the FSM: the
+# normal CONFIG->TABLE_INIT->TABLE_CALC->CALIBRATE walk reaches `optic_mpd_init` anyway through
+# `optic_bosa_init`. Adding an unconditional call here would DOUBLE-INIT the MPD during initial
+# configuration.
+#
+# ⭐ MEASURED AND FOUND FAITHFUL WHILE HERE — the realloc half needs no change. I checked it because
+# a "missing callee" row can be the visible end of a larger divergence:
+#   · the oracle's FIRST `optic_init_temptable` site @`0x7798` is a LOOP (`77a8 bne $17,$18,0x7798`
+#     with `$18 = 6`), so it walks selectors up to 5 inclusive. Ours loops
+#     `OPTIC_TABLETYPE_TEMP_CORR_MIN..MAX` = `IBIASIMOD(2)..RSSI1490(5)`. IDENTICAL.
+#   · the SECOND site @`0x781c` is a single call with `a1 = 6` @`0x7820`. Ours loops
+#     `TEMP_NOM_MIN..MAX` = `TEMPTRANS(6)..TEMPTRANS(6)` = one call. IDENTICAL.
+#   · the element count is `(max + 1) - min` from the NEW range on both sides. The oracle's two
+#     entries into the alloc block reach it from different registers (`$3/$6` = the freshly stored
+#     `0x614/0x616` on the differ path; `$19/$20` = the saved pair @`0x7880` on the equal-but-NULL
+#     path) but old == new on the second path, so the value is the same. IDENTICAL.
+# ⇒ The ONLY divergence in this 1044-byte function is the missing tail call.
+#
+# GATE: 2ed, and it deliberately guards ONLY ONE THING.
+# The call's PRESENCE needs no clause of mine: `goi_range_cfg_set` now has NO ko_audit baseline row
+# and NO ledger entry, so deleting the call makes ko_audit emit a NEW MISSING-CALLEE row and the gate
+# fails on a two-binaries comparison with zero literals I typed. That is strictly stronger than any
+# text match, per the 2ea lesson.
+# What the ratchet is BLIND to is making the call UNCONDITIONAL — the callee set is identical either
+# way — so 2ed asserts the one property that discriminates: OUR INIT ARM TERMINATES.
+# ⚠ 2ed reads SOURCE, not emitted code, on purpose: an unconditional call compiles to the same tail
+# `j`, so an object-code clause would be VACUOUS, and a vacuous clause is not evidence (METHOD 17).
+#
+# 🔴 TWO BUGS FOUND WHILE MUTATION-TESTING 2ed, AND EITHER ALONE WOULD HAVE SHIPPED A DEAD CLAUSE:
+#   1. THE CLAUSE WAS VACUOUS. Its line range ended AT the `return optic_mpd_init` line, which itself
+#      matches the `^[[:space:]]+return ` being counted, so the count was always >= 1.
+#   2. THE NEGATIVE CONTROL WAS ALSO WRONG. It located the INIT guard with a FILE-WIDE search, and
+#      four handlers in drv_optic_goi.c carry that same guard — so it deleted a `return ret;` from an
+#      EARLIER function and the clause was right to stay quiet.
+#   ⇒ Fixing only the control would have shown a green PASS on a clause that cannot fail. Both were
+#     isolated by re-running with the range reverted: old range = passes (vacuous), new range = fails.
+#     Final mutation matrix: clean passes · drop-INIT-return FAILS · drop-mpd-call FAILS ·
+#     rename-the-function FAILS (BROKEN CLAUSE refusal).
+diff -urN a/src/drv_optic_goi.c b/src/drv_optic_goi.c
+--- a/src/drv_optic_goi.c	2026-08-25 13:44:56.918594964 +0100
++++ b/src/drv_optic_goi.c	2026-08-25 13:44:56.918910795 +0100
+@@ -360,10 +360,35 @@
+ 	   it executes on both arms. Moving the flag inside the `if' would be a real behaviour
+ 	   change: the table/config readers gate on these flags, and a config that arrived but
+ 	   did not trigger a transition must still be marked as read. */
+-	if (p_ctrl->state.current_state == OPTIC_STATE_INIT)
++	if (p_ctrl->state.current_state == OPTIC_STATE_INIT) {
+ 		optic_state_set ( p_ctrl, OPTIC_STATE_CONFIG );
++		return ret;
++	}
+ 
+-	return ret;
++	/* 999zzzzg range_cfg_mpd_reinit -- THE MISSING TAIL CALL. A range-config change taken
++	   OUTSIDE state INIT must RE-INITIALISE THE MPD, and we never did it.
++	   ORACLE goi_range_cfg_set, re-derived from the disassembly (every line below is DATA):
++	     77dc  bne  $3, $2, 0x7844   ; $3 = ctrl[0x78c] = FSM state, $2 = 1 = INIT
++	     77e0  sw   $2, 0x7d4($16)   ; DELAY SLOT -- config_read[] = 1 on BOTH arms
++	     77e4  j    0x7834           ; the `== INIT' arm
++	     7834  jal  optic_state_set  ; a1 = 2 (CONFIG), set in the delay slot @0x7838
++	     7840  move $2, $zero        ; ...and returns 0, DISCARDING state_set's own rc
++	     7844  ...epilogue restores $ra/$16-$20...
++	     7860  j    optic_mpd_init   ; the `!= INIT' arm: TAIL CALL, a0 = ctrl set @0x7858
++	   `optic_mpd_init' has exactly THREE callers in the oracle (re_callees.py --callers):
++	   `optic_bosa_init' (jal), `mpd_cfg_set' (tail) and this one (tail). We had the first two
++	   and not this one -- which is precisely the ko_audit MISSING-CALLEE row.
++	   ⚠ 0x7860 is a `j', not a `jal', so `optic_mpd_init's rc IS this handler's rc and reaches
++	   userland unmodified. Same shape `mpd_cfg_set' already uses at drv_optic_mpd.c:173.
++	   WHY IT MATTERS: the temperature tables this handler just freed, re-allocated and re-filled
++	   ARE the MPD's working set. Stock re-programs the MPD from the new range; we returned OK and
++	   left it running on thresholds derived from the range that was just replaced.
++	   ⛔ NOT unconditional. On the INIT arm the oracle only advances the FSM, because the normal
++	   CONFIG->TABLE_INIT->TABLE_CALC->CALIBRATE walk reaches `optic_mpd_init' anyway through
++	   `optic_bosa_init'. Calling it here too would double-init the MPD during initial config.
++	   ⚠ `ret' is provably OPTIC_STATUS_OK on the INIT arm (every earlier error path returns
++	   early), so returning it here matches the oracle's literal `move $2,$zero'. */
++	return optic_mpd_init ( p_ctrl );
+ }
+ 
+ enum optic_errorcode goi_range_cfg_get ( struct optic_device *p_dev,

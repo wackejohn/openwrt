@@ -1,0 +1,321 @@
+ioctl serialisation: the oracle's per-open semaphore, WITHOUT its one leak (task #314)
+
+⚠ NAMED i6, NOT i4. The assignment allocated i4/i5 to this agent, but a concurrent stage-C
+agent published `999zzzzi4-cop-table34-struct.patch' into the same drafts directory while this
+was being written, so i4 AND i5 are treated as taken. Renumber freely — the file contains no
+self-reference other than the #FAITHFUL-999zzzzi6 markers, which must be renamed with it.
+⚠ LC_ALL=C order: 999zzzzhw < 999zzzzi4 < 999zzzzi6, so this applies after the existing series.
+
+WHAT THE ORACLE DOES.  mod_onu's unlocked_ioctl is the UNNAMED 1456-byte function at
+.text+0x4c1b0 -- fops slot +0x20, resolved from the .rel.rodata addend at .rodata+0x1cfd0.
+readelf -sW shows the nearest FUNC symbols are onu_mod_open @0x4b9a0 (188 B, ends 0x4ba5c) and
+onu_register_read @0x4c760, so llvm-objdump's `<onu_mod_open+0xd90>' labels in this range are
+the label-carry trap, not this function's name.
+
+    4c1dc  lw    $20,0x70($4)        $20 = filp->private_data
+    4c1e8  lw    $2,0x2d84($20)      the "context valid" test
+    4c200  bnez  $2,0x4c220
+    4c204  addiu $22,$20,0x2970      DELAY SLOT -- the semaphore, set on BOTH arms
+    4c218  j     0x4c730 / -22       context invalid: returns BEFORE the acquire
+    4c224  jal   IFXOS_MutexGet      a0 = $22        <<< ACQUIRE
+    4c22c  bnez  $2,0x4c724 / -5     acquire failed: nothing to release
+    4c274  __copy_user(sp+0x18, arg, 12)             the header IN
+    4c280..4c430                                     the seven-table _IOC_TYPE dispatch
+    4c438  jal   anon@0x4bee0                        the per-command handler
+    4c6e8  __copy_user(arg, sp+0x18, 12)             the header OUT
+    4c6f0  jal   IFXOS_MutexRelease  a0 = $22        <<< RELEASE
+    4c6fc..4c720                                     the jiffies profiler, UNLOCKED
+
+IFXOS_MutexGet in drv_ifxos.ko @0x1968 is `jal down' @0x1998 and IFXOS_MutexRelease @0x19b0 is
+`jal up' @0x19e0 -- a real, UNINTERRUPTIBLE semaphore pair returning -1 only when the object is
+NULL or has bValid != 1.  Our own ifxos-ugw_8.5.2.10 build compiles the byte-identical bodies
+(src/linux/ifxos_linux_mutex_drv.c: sema_init/down/up under the same two guards), so this is a
+1:1 available primitive, not a substitution.
+
+WHAT OURS DID.  Nothing.  onu_ioctl (drv_onu_linux.c) contained no IFXOS_Mutex*, no
+_onu_lock_get and no onu_spin_lock_get; the two pre-checks and the whole dispatch ran unlocked.
+
+⚠ IT IS PER-OPEN, AND THAT CHANGES WHAT #314 SHOULD PORT.  IFXOS_MutexInit @0x20668 runs inside
+onu_device_open, i.e. once per open(), on p_dev+0x2970 -- and the ioctl takes
+private_data+0x2970, the same object (onu_mod_open stores its MemAlloc into filp+0x70 with
+`sw $2,0x70($16)' @0x4ba80, and onu_device_open writes ploam_ctx to that same base's +0x2d84
+@0x20660, which is the field the ioctl then tests at 0x4c1e8).  So it serialises threads sharing
+ONE fd; it does NOT serialise omcid against the CLI, which hold different fds and therefore
+different semaphores.  A GLOBAL ioctl mutex -- the obvious reading of "the oracle holds a mutex"
+-- would be strictly MORE restrictive than 7.5.1.  ⛔ Do not "improve" this into one.
+
+🔴 THE ONE LEAK, AND WE DO NOT REPRODUCE IT.  #FAITHFUL-DEVIATION(ioctl mutex leak).
+`hdr.len != 4' on type 2 / nr 0xc9 (FIO_ONU_EVENT_ENABLE_SET) returns -22 with the semaphore
+still held:
+
+    4c5ec  bne   $16,$2(=0xc9)   nr == 0xc9 falls through
+    4c5fc  bne   $3,$2(=4)       hdr.len != 4  -->  0x4c72c
+    4c72c  addiu $2,$zero,-0x16  -22, FALLING THROUGH into
+    4c730  lw    $ra,0x54($sp)   the epilogue -- no MutexRelease anywhere between
+
+METHOD + SPAN for "exactly one": every j/jal/jr/b* in 0x4c1b0..0x4c760 was enumerated.  0x4c72c
+has exactly ONE predecessor (0x4c5fc) and cannot be fallen into, because 0x4c724 is an
+unconditional j.  Every other terminal path reaches 0x4c6c8 (from 0x4c440, 0x4c464, 0x4c524,
+0x4c534, 0x4c5d4, 0x4c698) or 0x4c6cc (from 0x4c640), and both flow unconditionally into the
+release at 0x4c6f0.  POSITIVE CONTROL: the same census found the one acquire and the one
+release, so it demonstrably resolves this class of edge.
+⛔ DO NOT "restore faithfulness" by dropping our extra release.  down() is uninterruptible, so a
+single `ioctl(fd, FIO_ONU_EVENT_ENABLE_SET, <hdr.len != 4>)' from an unprivileged process wedges
+every later ioctl on that fd in permanent D state -- no signal breaks it, and the fd cannot be
+closed while a thread is stuck inside ->unlocked_ioctl.  Same family as the six sanctioned bound
+checks: it removes an attacker-reachable denial of service and removes no functionality.  The
+residual is stated, not hidden: stock leaves the semaphore down and we do not; the -22 the caller
+sees is identical.
+
+🔴🔴 THIS ALSO REFUTES A WRITTEN VERDICT IN build_verify.sh, AND THE MECHANISM IS THE REUSABLE
+PART.  Gate 6ao's ledger note (the "165 -> 164 (2026-09-06)" entry) retires the
+"can't init io_buf_lock mutex" string row on the grounds that "onu_device+0x2970 has exactly TWO
+referrers in all of mod_onu.ko: IFXOS_MutexInit @0x2066c and IFXOS_MutexDelete @0x20724.  There
+is NO IFXOS_MutexGet on that address ... so 7.5.1 never serialises anything with it", and draws
+the conclusion "porting the mutex would have added a lock ... in exchange for exactly zero
+behaviour".  There IS a third referrer: `jal IFXOS_MutexGet' @0x4c224 takes $22, and $22 was set
+to $20+0x2970 twenty-eight bytes earlier, in a BRANCH DELAY SLOT (`addiu $22,$20,0x2970'
+@0x4c204).  A probe that reads the displacement adjacent to the call cannot see an argument
+computed into a callee-saved register a basic block earlier, so the absence claim is an artefact
+of the probe's span -- and its positive control (10 MutexGet sites, reproduced here exactly:
+0x1fab4 0x1feb0 0x1ff44 0x206ec 0x21084 0x21280 0x248a0 0x24984 0x4c224 plus one outside .text)
+could not detect it, because the probe DID find those ten.  ⇒ The 6ao note must be rewritten.
+The row itself stays closed, for the opposite reason: after this patch we emit the literal.
+
+WHAT THIS PATCH DOES -- the oracle's own three sites and no more:
+  · struct onu_device gains `IFXOS_mutex_t io_buf_lock' between the io buffers and the
+    notification FIFO -- the oracle's RELATIVE order (io_buf +0x8, lock +0x2970, fifo data
+    +0x2d80).  The NAME is the oracle's own, from its own failure literal.  ⛔ The absolute
+    offset is NOT matched and must never be asserted: onu_device is kernel-private and no field
+    of it crosses to userland.
+  · onu_device_open: IFXOS_MutexInit after the ploam_ctx/ctrl stores and before
+    onu_device_list_add, with the oracle's level-2 failure print and -1 return.  That ordering is
+    the oracle's (0x20660/0x20664 -> 0x20668 -> 0x20690) and is FINISH_PLAN §0 row 6.
+  · onu_device_close: IFXOS_MutexDelete immediately before IFXOS_MemFree(p_dev).
+  · onu_ioctl: acquire after the two pre-checks, release after the header copy-out and before
+    the profiler, plus the one extra release at the leak site, both through one helper.
+
+GATE CLAUSE PROPOSED (two-binary, recomputed every run, never a count typed here):
+  a) resolve the oracle's entry span 0x4c1b0..0x4c760 at gate time and count its R_MIPS_26
+     IFXOS_MutexGet / IFXOS_MutexRelease relocations; assert the oracle reads (1, 1).
+  b) count the same two reachable from OUR onu_ioctl at depth <= 1 via re_callees.py -- which
+     resolves section+addend, the class a named grep misses -- so the clause holds whether or not
+     GCC inlines onu_ioctl_lock_release; assert ours == (oracle_get, oracle_release + 1).  The +1
+     IS the sanctioned deviation, written here so the clause cannot drift silently.
+  c) assert IFXOS_MutexInit appears exactly once in onu_device_open and IFXOS_MutexDelete exactly
+     once in onu_device_close, both against the oracle's own recomputed counts.
+  d) NEGATIVE control: onu_ioctl must call NEITHER onu_spin_lock_get NOR _onu_lock_get.  An
+     IRQ-off lock on this path is the hazard the phy_mmd_access post-mortem exists to warn about.
+  e) route every lookup through build_verify.sh's re_callees_probe(), so a missing symbol reads
+     BROKEN PROBE rather than "the property is absent" (the gate-2cd lesson).
+
+BLAST RADIUS, measured before writing:
+  · ko_audit_baseline_onu.txt:382 `MISSING-CALLEE onu_device_open' SHOULD RETIRE.  Oracle callees
+    {memset, IFXOS_DrvSelectQueueInit, IFXOS_MutexInit, onu_debug_print, onu_device_list_add};
+    ours were {memset, onu_fifo_init, IFXOS_DrvSelectQueueInit, IFXOS_MutexGet,
+    IFXOS_MutexRelease}.  The two missing are exactly IFXOS_MutexInit and onu_debug_print, and
+    both land here.  Pre-registered: that row clears.
+  · ko_audit_baseline_onu.txt:203 `SIZE-UNDERSIZE onu_device_close' shrinks but probably does NOT
+    clear: ours 68 B against the oracle's 140 B, and IFXOS_MutexDelete adds ~12 B.  The rest of
+    the gap is the oracle's list_lock bracket, which ours performs in onu_release.
+  · ko_audit_baseline_onu.txt:174 `OURS-EXTRA-CALLEE onu_device_open' is UNCHANGED -- it is
+    onu_fifo_init plus the IFXOS_MutexGet/Release contributed when GCC inlines
+    onu_device_list_add.
+  · NO new ko_audit row on onu_ioctl: 7.5.1's entry is anonymous, so the pair cannot be formed
+    (`already_done.py onu_ioctl' -> "ORACLE has it: NO").  Ours is 1804 B and grows here.
+  · gate 6ao / string_diff: "can't init io_buf_lock mutex" stops being oracle-only.  Its
+    FAMILY_LEDGER note must be rewritten (see the refutation above); the ceiling does not move.
+  · sizeof(struct onu_device) grows by sizeof(IFXOS_mutex_t).  It is allocated by
+    IFXOS_MemAlloc(sizeof(struct onu_device)) in onu_open, is kernel-private, and no wire
+    baseline names it (wire_layout_baseline_onu.txt has no onu_device row).
+  · lock_audit (gate 6d): a sleeping lock taken at the OUTERMOST level of a process-context entry
+    point.  After this patch the member is referenced in exactly three places (init, delete, the
+    ioctl bracket) and nothing takes it while holding another lock, so no inversion can exist.
+
+RISKS, each checked rather than asserted:
+  · A handler that spins now blocks same-fd peers uninterruptibly.  The two unbounded polls left
+    in mod_onu are the TMU accessors (DEVIATIONS A11, ledger #264) and sys_eth_gphy_reboot (task
+    #335).  Both are already ioctl-reachable today; the semaphore does not create the wedge, it
+    extends it to other threads on the same fd -- which is exactly what stock does.
+  · close-vs-ioctl: the VFS holds the file reference for the whole of ->unlocked_ioctl, so
+    ->release cannot run concurrently and MutexDelete-then-MemFree cannot race a live call.
+  · read/write/poll deliberately do NOT take it.  All ten IFXOS_MutexGet relocation sites in the
+    oracle were enumerated and none lies inside onu_read (0x4a598), onu_write (0x4a590) or
+    onu_poll (0x4afb4).  Do not add it there.
+  · drv_onu_base.c and drv_onu_devio.c carry their own onu_ioctl chains and are NOT live: both
+    objects compile to ZERO FUNC symbols (readelf -sW on drv_onu_base.o / drv_onu_devio.o), so
+    only the drv_onu_linux.c chain reaches onu_fops.  Left untouched on purpose.
+  · is_cmd_allowed is unaffected: GCC inlines it into onu_io_copy, which is entirely inside the
+    new critical section, and it reads ctrl->gpe_init only.
+
+diff -urN a/src/drv_onu_api.h b/src/drv_onu_api.h
+--- a/src/drv_onu_api.h	2026-09-08 10:13:03.639457708 +0100
++++ b/src/drv_onu_api.h	2026-09-08 10:13:03.639812343 +0100
+@@ -449,6 +449,17 @@
+ 	/** buffer for ioctl trace dump*/
+ 	char io_trace_buf[ONU_IOCTL_TRACE_MAX_SIZE_BYTE];
+ #endif
++#ifndef ONU_LIBRARY
++	/** #FAITHFUL-999zzzzi6 ORACLE p_dev+0x2970 — the PER-OPEN ioctl semaphore.
++	    The oracle NAMES it itself: onu_device_open's failure literal is
++	    "can't init io_buf_lock mutex" ($LC48, level 2), so this is the vendor's
++	    own member name, not one we invented. It sits between the io buffers and
++	    the notification FIFO on the oracle side too (io_buf at +0x8, this at
++	    +0x2970, nfc fifo data at +0x2d80), so the RELATIVE order is preserved;
++	    the absolute offset is not, and must never be asserted — struct onu_device
++	    is kernel-private and no field of it crosses to userland. */
++	IFXOS_mutex_t io_buf_lock;
++#endif
+ 	/** notification FIFO */
+ 	struct onu_fifo nfc_fifo;
+ 	/** */
+diff -urN a/src/drv_onu_common.c b/src/drv_onu_common.c
+--- a/src/drv_onu_common.c	2026-09-08 10:13:03.639562815 +0100
++++ b/src/drv_onu_common.c	2026-09-08 10:13:03.641914416 +0100
+@@ -1324,6 +1324,24 @@
+ 	/*ctrl->cnt_cfg.disable_update = true;*/
+ 
+ #ifndef ONU_LIBRARY
++	/* #FAITHFUL-999zzzzi6 ORACLE onu_device_open @0x20620: the ioctl semaphore is
++	   created HERE, per open(), immediately after the ploam_ctx/ctrl stores and
++	   BEFORE onu_device_list_add — that is the oracle's own order, and init ORDER
++	   is FINISH_PLAN §0 row 6:
++	     20660  sw    $2,0x2d84($16)     ploam_ctx
++	     20664  sw    $17,0x2d94($16)    ctrl
++	     20668  jal   IFXOS_MutexInit    a0 = p_dev+0x2970 (delay slot @0x2066c)
++	     20670  beqz  $2,0x20690         ok -> onu_device_list_add
++	     20680  jal   onu_debug_print    $LC48, level 2 (a0 = 2 @0x2067c)
++	     2068c  addiu $2,$zero,-0x1      the failure return, in the j's delay slot
++	   ⚠ `move $4,$17' @0x20674 is the beqz's DELAY SLOT and belongs to the TAKEN
++	   arm (a0 = ctrl for onu_device_list_add); it is dead on the print arm, which
++	   reloads a0 with the level. So the print takes NO vararg. */
++	if (IFXOS_MutexInit(&p_dev->io_buf_lock) != IFX_SUCCESS) {
++		ONU_DEBUG_ERR("can't init io_buf_lock mutex");
++		return ONU_STATUS_ERR;
++	}
++
+ 	if (onu_device_list_add(ctrl, p_dev) != ONU_STATUS_OK)
+ 		return ONU_STATUS_ERR;
+ #endif
+@@ -1338,6 +1356,18 @@
+ 
+ 	onu_fifo_delete(&p_dev->nfc_fifo);
+ #ifndef ONU_LIBRARY
++	/* #FAITHFUL-999zzzzi6 ORACLE onu_device_close @0x206bc: the last act before the
++	   p_dev free is IFXOS_MutexDelete(p_dev+0x2970) —
++	     20718  jal IFXOS_MutexDelete   a0 = p_dev+0x2970 (delay slot @0x20724)
++	     20728  jal IFXOS_MemFree       a0 = p_dev        (delay slot @0x2072c)
++	   and 0x20720 is the module's ONLY IFXOS_MutexDelete site.
++	   IFXOS_MutexDelete only clears bValid, so a MutexGet arriving on a torn-down
++	   p_dev returns IFX_ERROR instead of sleeping — which is what makes onu_ioctl's
++	   -EIO arm reachable, and why this runs before the free rather than not at all.
++	   ⚠ The IFXOS_MutexGet/Release pair @0x206ec/@0x20718 in the oracle's own copy
++	   of this function is ctrl+0xE94C (our ctrl->list_lock), NOT this object; ours
++	   takes that lock in onu_release/onu_device_list_delete. Not touched here. */
++	IFXOS_MutexDelete(&p_dev->io_buf_lock);
+ 	IFXOS_MemFree(p_dev);
+ #endif
+ 	return ONU_STATUS_OK;
+diff -urN a/src/drv_onu_linux.c b/src/drv_onu_linux.c
+--- a/src/drv_onu_linux.c	2026-09-08 10:13:03.639648386 +0100
++++ b/src/drv_onu_linux.c	2026-09-08 10:13:03.654553283 +0100
+@@ -787,6 +787,16 @@
+ 	}
+ }
+ 
++/* #FAITHFUL-999zzzzi6 ONE release helper, so that adding an early return to
++   onu_ioctl cannot silently skip the release. The oracle has a single release site
++   (`jal IFXOS_MutexRelease' @0x4c6f0) reached from every non-leaking exit; ours has
++   two CALLS to one helper, which is the same property expressed in C. The extra one
++   is the sanctioned deviation documented at its own site below. */
++STATIC void onu_ioctl_lock_release(struct onu_device *p_dev)
++{
++	(void)IFXOS_MutexRelease(&p_dev->io_buf_lock);
++}
++
+ /**
+    Configuration and control interface of the device.
+ 
+@@ -827,6 +837,36 @@
+ 		return (-EINVAL);
+ 	}
+ 
++	/* #FAITHFUL-999zzzzi6 (#314) THE ORACLE SERIALISES THE WHOLE ioctl BODY ON A
++	   PER-FD SEMAPHORE AND WE TOOK NO LOCK AT ALL. Its unlocked_ioctl is the UNNAMED
++	   1456-byte function at .text+0x4c1b0 (fops slot +0x20, from the .rel.rodata
++	   addend at .rodata+0x1cfd0 — there is no onu_ioctl symbol in 7.5.1):
++	     4c1dc  lw    $20,0x70($4)       $20 = filp->private_data (onu_mod_open stores
++	                                     its MemAlloc there, `sw $2,0x70($16)' @0x4ba80)
++	     4c200  bnez  $2,0x4c220         the ploam-ctx-valid test on +0x2d84
++	     4c204  addiu $22,$20,0x2970     DELAY SLOT: the semaphore, set on BOTH arms
++	     4c224  jal   IFXOS_MutexGet     a0 = $22 (delay slot @0x4c220)   ACQUIRE
++	     4c22c  bnez  $2,0x4c724         acquire failed -> -5, nothing to release
++	     4c6f0  jal   IFXOS_MutexRelease a0 = $22, AFTER the header copy_to_user
++	                                     @0x4c6e8 and BEFORE the jiffies profiler
++	   IFXOS_MutexGet in drv_ifxos.ko @0x1968 is `jal down' @0x1998 and
++	   IFXOS_MutexRelease @0x19b0 is `jal up' @0x19e0 — a real, UNINTERRUPTIBLE
++	   semaphore. Our own ifxos-ugw_8.5.2.10 build compiles the byte-identical bodies,
++	   so this is a 1:1 primitive and not a substitution.
++	   ⚠ IT IS PER-OPEN, NOT GLOBAL. IFXOS_MutexInit @0x20668 runs inside
++	   onu_device_open, i.e. once per open(), so this serialises threads sharing ONE
++	   fd and does NOT serialise omcid against the CLI, which hold different fds. A
++	   global ioctl mutex would be strictly MORE restrictive than 7.5.1 — do not
++	   "improve" it into one.
++	   ⚠ -EIO, NOT -EINVAL: the oracle's acquire-failure arm is `addiu $2,$zero,-0x5'
++	   @0x4c728. IFXOS_MutexGet fails only on a NULL or uninitialised object, i.e. the
++	   torn-down-p_dev case.
++	   ⚠ NOT down_interruptible. The oracle HAS that primitive — _onu_lock_get @0x4cdd4
++	   tail-jumps it and onu_lock_release @0x4ce14 jumps `up' — and did not choose it
++	   here. Substituting it would swap one oracle primitive for another. */
++	if (IFXOS_MutexGet(&p_dev->io_buf_lock) != IFX_SUCCESS)
++		return (-EIO);
++
+ 	ONU_DEBUG_MSG("ioctl (cmd 0x%x, type 0x%x, nr 0x%x)", cmd, type, nr);
+ 	ONU_COPY_FROM_USER(exchange, (void *)arg, sizeof(struct fio_exchange));
+ 	if ((type == ONU_MAGIC) && (nr < common_function_table_size)
+@@ -898,6 +938,31 @@
+ 			onu_event_enable_set(p_dev,
+ 					(struct onu_event_mask *) & buf[0]);
+ 		} else {
++			/* 🔴 #FAITHFUL-999zzzzi6 #FAITHFUL-DEVIATION(ioctl mutex leak) —
++			   THE ORACLE LEAKS THE SEMAPHORE HERE AND WE DO NOT. This is the
++			   ONLY early return past the release in all 1456 bytes of 7.5.1's
++			   ioctl entry:
++			     4c5ec  bne   $16,$2(=0xc9)  nr == EVENT_ENABLE_SET falls through
++			     4c5f4  lw    $3,0x1c($sp)   hdr.len
++			     4c5fc  bne   $3,$2(=4)      len != 4 -> 0x4c72c
++			     4c72c  addiu $2,$zero,-0x16 -22, and it FALLS THROUGH into the
++			     4c730  lw    $ra,0x54($sp)  epilogue — no MutexRelease between
++			   METHOD + SPAN for "exactly one": every j/jal/jr/b* in
++			   0x4c1b0..0x4c760 was enumerated. 0x4c72c has exactly ONE
++			   predecessor (0x4c5fc) and cannot be fallen into, because 0x4c724
++			   is an unconditional j. Every other terminal path reaches 0x4c6c8
++			   or 0x4c6cc, and both flow into the release at 0x4c6f0. POSITIVE
++			   CONTROL: the same census found the one acquire and the one
++			   release, so it resolves this class of edge.
++			   ⛔ DO NOT "restore faithfulness" by deleting this release. The
++			   acquire is down(), which is UNINTERRUPTIBLE, so one such call
++			   from an unprivileged process wedges every later ioctl on that fd
++			   in permanent D state — no signal breaks it. Same family as the
++			   six sanctioned bound checks: it removes an attacker-reachable
++			   denial of service and removes no functionality. The residual is
++			   stated, not hidden: stock leaves the semaphore down and we do
++			   not; the -22 the caller sees is identical. */
++			onu_ioctl_lock_release(p_dev);
+ 			return (-EINVAL);
+ 		}
+ 	} else if ((type == _IOC_TYPE(FIO_ONU_EVENT_ENABLE_GET))
+@@ -918,6 +983,13 @@
+ 	}
+ 	ONU_COPY_TO_USER((void *)arg, exchange, sizeof(struct fio_exchange));
+ 
++	/* #FAITHFUL-999zzzzi6 release AFTER the header copy-out and BEFORE the jiffies
++	   profiler, which is exactly where the oracle puts it: `jal IFXOS_MutexRelease'
++	   @0x4c6f0 sits between `__copy_user(arg, sp+0x18, 12)' @0x4c6e8 and the
++	   onu_control+0x688/+0x68c max-duration update @0x4c6fc..0x4c720, which runs
++	   UNLOCKED on both sides. */
++	onu_ioctl_lock_release(p_dev);
++
+ 	diff = (long)jiffies - (long)t;
+ 	if (diff > onu_control[0].ioctrl_duration) {
+ 		onu_control[0].ioctrl_duration = diff;

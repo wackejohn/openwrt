@@ -1,0 +1,178 @@
+Faithful 7.5.1: dying-gasp message/config path, and the MTX_CTRL FLUSH bit
+
+Five corrections in the GTC PLOAMu transmit path, all decoded from the unstripped
+stock 7.5.1 mod_onu.ko. Paired with kernel patch 901-falcon-gpon-dgasp-cfg, which
+exports the two platform accessors this path needs.
+
+1. gtc_no_message_set + gtc_dying_gasp_message_set: the oracle clears
+   GTC_MTX_CTRL_FLUSH (0x8) when it arms NM_WR / DG_WR, NOT the REPEAT field
+   (0x7). We cleared REPEAT -- destroying the configured PLOAMu repeat factor --
+   and left a pending FLUSH armed.
+     oracle gtc_no_message_set     @0x55500 `addiu $3,$zero,-0x1008` / `ori 0x1000`
+     oracle gtc_dying_gasp_msg_set @0x555ac `addiu $3,$zero,-0x108`  / `ori 0x100`
+
+2. gtc_dying_gasp_message_set reads the message at BYTE offsets 8/4/0, not 2/1/0.
+
+3. ...and it reads a BYTE (`lbu`) where its own sibling gtc_no_message_set reads a
+   WORD (`lw`) at the same 8/4/0 offsets. That sibling is the control that proves
+   the decode: the stride is a 32-bit word, and stock's dying-gasp path writes only
+   one byte into each of MTX_1/2/3 (landing in MB1/MB5/MB9), leaving the other ten
+   message bytes zero. This is a stock quirk and a faithful port reproduces it.
+
+4. The enable predicate is `!= 0`, not `== true`. The caller booleanises with
+   `sltu $5,$zero,$5` before the callee's `beqz`, so a userland dying_gasp_enable
+   of 2 enables the detector on stock and DISABLED it on our old `== true`.
+
+5. gtc_dying_gasp_cfg_set/_get reach SYS1_INFRAC through the platform:
+     set: message_set -> ltq_sysctl_dgasp_cfg_set(enable, hyst) -> cache 12 B,
+          and the cache write is on the SUCCESS PATH ONLY (we cached first, so a
+          failed message_set left a GET reporting a message the hardware never got)
+     get: enable = platform DGASPEN **AND** bit 10 of GTC_USCON (`ext`+`movz`),
+          and hyst comes from the accessor's 2nd out-param -- we hardcoded 0.
+   hyst is the 2-bit INFRAC_DGASPHYS field, which is exactly why the driver's
+   range check is `< 4` and rejects with the literal -5.
+
+Closes #112 item 4 (the two "genuinely missing, failing silently" DYING-GASP
+symbols) and the reason they were unreachable: patch 900 exported 7 of the
+ltq_sysctl_* set, not these two.
+
+diff -urN a/src/drv_onu_gtc.c b/src/drv_onu_gtc.c
+--- a/src/drv_onu_gtc.c	2026-08-20 09:43:13.570371789 +0100
++++ b/src/drv_onu_gtc.c	2026-08-20 09:43:13.573961694 +0100
+@@ -19,6 +19,8 @@
+ #include "drv_onu_gtc_interface.h"
+ #include "drv_onu_ll_gtc.h"
+ #include "drv_onu_gtc_api.h"
++/* ltq_sysctl_dgasp_cfg_set/_get, exported by kernel patch 901 */
++#include <asm/mach-lantiq/falcon/lantiq_soc.h>
+ #include "drv_onu_register.h"
+ #include "drv_onu_ll_octrlg.h"
+ #include "drv_onu_ll_ictrlg.h"
+@@ -786,11 +788,25 @@
+ 	if (param->dying_gasp_hyst >= 4)
+ 		return ONU751_VALUE_RANGE_ERR;
+ 
+-	memcpy(&ctrl->dying_gasp_msg[0], &param->dying_gasp_msg[0], 12);
+-
++	/* #FAITHFUL 999zzzi: the oracle's ORDER is message_set -> sysctl -> cache,
++	   and the cache write is on the SUCCESS path only. gtc_dying_gasp_cfg_set
++	   @0x3e5dc `jal gtc_dying_gasp_message_set`, 0x3e5e4 `bnez $2` -> return
++	   -1 WITHOUT touching ctrl, 0x3e5f8 `jal ltq_sysctl_dgasp_cfg_set`, then
++	   0x3e620..0x3e634 the 12-byte copy into ctrl+0xfd6c. We cached FIRST, so
++	   a failed message_set left the cache updated and a later GET reported a
++	   message the hardware never received. */
+ 	if (gtc_dying_gasp_message_set(param) != 0)
+ 		return ONU_STATUS_ERR;
+ 
++	/* The hysteresis and the platform-side enable live in SYS1_INFRAC
++	   (DGASPEN / DGASPHYS), not in any GTC register -- which is why hyst has
++	   no GTC bit and why the range check above is `< 4` (a 2-bit field).
++	   Exported by kernel patch 901-falcon-gpon-dgasp-cfg. */
++	ltq_sysctl_dgasp_cfg_set(param->dying_gasp_enable,
++				 param->dying_gasp_hyst);
++
++	memcpy(&ctrl->dying_gasp_msg[0], &param->dying_gasp_msg[0], 12);
++
+ 	return ONU_STATUS_OK;
+ }
+ 
+@@ -803,15 +819,28 @@
+ {
+ 	struct onu_control *ctrl = p_dev->ctrl;
+ 
+-	/* D65c: `dying_gasp_auto` became `dying_gasp_enable` and moved to wire offset 0.
+-	   The oracle sources it from ltq_sysctl_dgasp_cfg_get + a bit-10 extraction of a
+-	   gtc+0x114 read; we keep our existing GTC_USCON.EN_DG_EN read, which is the same
+-	   underlying enable concept, because the platform accessor is not exported to us.
+-	   `dying_gasp_hyst` has NO known GTC register bit and no available sysctl call, so
+-	   it is reported as 0 rather than invented. Flagged follow-up, task #112 item 4. */
++	/* #FAITHFUL 999zzzi -- gtc_dying_gasp_cfg_get@0x3e1ac, decoded:
++	     0x3e1d4 `jal onu_register_read` on gtc+0x114 (GTC_USCON)
++	     0x3e1d8 delay slot `sw $zero,0x10($sp)` -- the local is PRE-ZEROED
++	     0x3e1e4 `jal ltq_sysctl_dgasp_cfg_get($4=&local, $5=&param->hyst)`
++	     0x3e1e8 delay slot `move $18,$2` -- USCON saved BEFORE the call
++	     0x3e1f0 `ext $18,$18,0xa,0x1`  -- bit 10 == GTC_USCON_EN_DG_EN
++	     0x3e1f8 `movz $18,$zero,$2`    -- ANDed with the platform flag
++	   So the reported enable is the platform DGASPEN **and** the GTC upstream
++	   enable, and it is the extracted BIT (0/1), not a `bool` cast. hyst comes
++	   straight out of the platform accessor's 2nd out-param; we used to report
++	   a hardcoded 0. Kernel patch 901 exports both accessors.
++	   ⚠ `param->dying_gasp_hyst` is a member of a __PACKED__ struct, so we do
++	   NOT take its address (that trips -Waddress-of-packed-member); the local
++	   copy is observably identical because 901's getter always writes it. */
++	uint32_t uscon = gtc_r32(upstr_gtc_uscon);
++	unsigned int dgasp_en = 0, dgasp_hyst = 0;
++
++	ltq_sysctl_dgasp_cfg_get(&dgasp_en, &dgasp_hyst);
++
+ 	param->dying_gasp_enable =
+-	    gtc_r32(upstr_gtc_uscon) & GTC_USCON_EN_DG_EN ? true : false;
+-	param->dying_gasp_hyst = 0;
++	    dgasp_en ? ((uscon & GTC_USCON_EN_DG_EN) ? 1 : 0) : 0;
++	param->dying_gasp_hyst = dgasp_hyst;
+ 
+ 	memcpy(&param->dying_gasp_msg[0], &ctrl->dying_gasp_msg[0], 12);
+ 
+diff -urN a/src/drv_onu_ll_gtc.c b/src/drv_onu_ll_gtc.c
+--- a/src/drv_onu_ll_gtc.c	2026-08-20 09:43:13.570247395 +0100
++++ b/src/drv_onu_ll_gtc.c	2026-08-20 09:43:13.572953707 +0100
+@@ -573,7 +573,12 @@
+ 	gtc_w32(msg->data[2], upstr_gtc_mtx_3);
+ 	gtc_w32(msg->data[1], upstr_gtc_mtx_2);
+ 	gtc_w32(msg->data[0], upstr_gtc_mtx_1);
+-	gtc_w32_mask(GTC_MTX_CTRL_REPEAT_MASK, GTC_MTX_CTRL_NM_WR,
++	/* #FAITHFUL 999zzzi: the oracle clears GTC_MTX_CTRL_FLUSH (0x8), NOT the
++	   REPEAT field (0x7). gtc_no_message_set@0x554f0..0x55510 reads mtx_ctrl,
++	   `and $2,$2,-0x1008` then `ori $5,$2,0x1000` -> clear {0x1000|0x8}, set
++	   0x1000. Clearing REPEAT_MASK instead DESTROYS the configured PLOAMu
++	   message repeat factor and LEAVES a pending FLUSH set. */
++	gtc_w32_mask(GTC_MTX_CTRL_FLUSH | GTC_MTX_CTRL_NM_WR, GTC_MTX_CTRL_NM_WR,
+ 		     upstr_gtc_mtx_ctrl);
+ 	gtc_w32_mask(GTC_MTX_CTRL_NM_WR, 0, upstr_gtc_mtx_ctrl);
+ 
+@@ -582,17 +587,38 @@
+ 
+ int gtc_dying_gasp_message_set(const struct gtc_dgasp_msg *msg)
+ {
+-	gtc_w32(msg->dying_gasp_msg[2], upstr_gtc_mtx_3);
+-	gtc_w32(msg->dying_gasp_msg[1], upstr_gtc_mtx_2);
++	/* #FAITHFUL 999zzzi -- THREE separate corrections, all from
++	   gtc_dying_gasp_message_set@0x5554c, whose caller passes
++	   `param + 8` (= &dying_gasp_msg[0]) as its 1st arg and
++	   `sltu $5,$zero,$5` (= dying_gasp_enable != 0) as its 2nd.
++
++	   (a) THE BYTE OFFSETS ARE 8/4/0, NOT 2/1/0. The oracle loads at
++	       +0x8/+0x4/+0x0 of the message and stores to mtx_3/mtx_2/mtx_1 in
++	       that order (0x134, 0x130, 0x12c). We were reading bytes 2, 1, 0.
++	   (b) THE WIDTH IS A BYTE, AND THAT IS A STOCK QUIRK WE REPRODUCE. The
++	       oracle uses `lbu` here (0x55570 `lbu $5,0x8($17)`) while its own
++	       sibling gtc_no_message_set@0x554c4 uses `lw` at the SAME 8/4/0
++	       offsets. So the stride is a 32-bit word and dying-gasp writes only
++	       one byte of each -- MTX_1.MB1, MTX_2.MB5, MTX_3.MB9, with the other
++	       ten message bytes left at zero. The sibling is the control that
++	       proves the decode: same offsets, different load width. A `uint8_t`
++	       array element promotes exactly like the oracle's zero-extending
++	       `lbu`, so the C below IS the property.
++	   (c) mtx_ctrl clears GTC_MTX_CTRL_FLUSH (0x8), not REPEAT_MASK (0x7):
++	       0x555ac `addiu $3,$zero,-0x108` / `and` / `ori $5,$2,0x100`. */
++	gtc_w32(msg->dying_gasp_msg[8], upstr_gtc_mtx_3);
++	gtc_w32(msg->dying_gasp_msg[4], upstr_gtc_mtx_2);
+ 	gtc_w32(msg->dying_gasp_msg[0], upstr_gtc_mtx_1);
+-	gtc_w32_mask(GTC_MTX_CTRL_REPEAT_MASK, GTC_MTX_CTRL_DG_WR,
++	gtc_w32_mask(GTC_MTX_CTRL_FLUSH | GTC_MTX_CTRL_DG_WR, GTC_MTX_CTRL_DG_WR,
+ 		     upstr_gtc_mtx_ctrl);
+ 	gtc_w32_mask(GTC_MTX_CTRL_DG_WR, 0, upstr_gtc_mtx_ctrl);
+ 
+-	/* D65c rename: was dying_gasp_auto. GTC_USCON.EN_DG_EN stays our mechanism for the
+-	   enable bit; the oracle additionally routes enable+hyst through
+-	   ltq_sysctl_dgasp_cfg_set, which is not exported to us (#112 item 4). */
+-	if (msg->dying_gasp_enable == true)
++	/* D65c rename: was dying_gasp_auto. GTC_USCON.EN_DG_EN is the oracle's
++	   mechanism too (0x555f8 `ori $5,$2,0x400` / 0x55614 `and` with ~0x400).
++	   ⚠ The predicate is `!= 0`, not `== true`: the caller booleanises with
++	   `sltu` before the `beqz`, so a userland dying_gasp_enable of 2 ENABLES
++	   on stock and DISABLED on our old `== true`. */
++	if (msg->dying_gasp_enable != 0)
+ 		gtc_w32_mask(0, GTC_USCON_EN_DG_EN, upstr_gtc_uscon);
+ 	else
+ 		gtc_w32_mask(GTC_USCON_EN_DG_EN, 0, upstr_gtc_uscon);

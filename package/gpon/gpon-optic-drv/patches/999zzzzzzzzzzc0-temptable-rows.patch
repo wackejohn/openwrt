@@ -1,0 +1,219 @@
+Restore 7.5.1's /proc/driver/optic temptable rows
+
+Our temptable printed FOUR rows per temperature; 7.5.1 (optic_proc_temptable_get
+@0x2830, 996 B) prints THREE, and the split is different:
+
+  ours    %03dK: Ibias/Imod [ref|-3dB|-6dB]:   ...
+          Pth factor, Ith/SE, age:             ...
+          MPDrespCorr factor, Vapd/sat:        ...
+          factor [RX1490|RX1550|RF1550]:       ...
+
+  stock   %03dK: Ibias/Imod [normal|low|v.low]:  ...
+          Vapd/sat, Ith/SE, age:                 ...   (two variants)
+          RX1490 factor:                         ...
+
+So stock folds Vapd/sat in with Ith/SE and age, and publishes exactly one
+correction factor where we published four.  Format strings taken byte-for-byte
+from the oracle's $LC43/$LC44/$LC45/$LC46 at .rodata.str1.4+0x3d0/+0x438/+0x49c/
++0x4fc; "[normal|low|v.low]" and "not available" are LITERAL TEXT inside those
+formats, not %s arguments.
+
+THE SECOND ROW HAS TWO VARIANTS AND THE SELECTOR IS NOT A REGISTER.  7.5.1
+branches on ctrl+0x644 (`lw $3,0x644($19)` @0x2a3c, `addiu $2,$zero,1` @0x2a40,
+`bne $3,$2,0x2b08` @0x2a44); when it is not 1 the four Vapd/sat columns are
+replaced by the literal "not available".  That field is our
+config.dcdc_apd.enable -- our own drv_optic_common.h already records the
+identity, and both sides normalise it to exactly 0 or 1.  We had no such branch
+and printed Vapd unconditionally.
+
+WHY THIS IS A FORMAT PORT AND NOT A STRUCT CHANGE, measured rather than assumed:
+our loop already reads the oracle's own table.  7.5.1 takes
+tbl = *(void**)(ctrl+0x784), skips the whole table when it is NULL (@0x28a0),
+indexes row = tbl + idx*32 with idx = T - ctrl[0x610], and runs T to ctrl[0x612]
+INCLUSIVE in 1 K steps.  Ours does exactly that through
+p_ctrl->table_temperature_corr and config.range.tabletemp_extcorr_min/_max.  The
+field mapping lines up too: laserref.ith/se/age, ibiasimod.ibias[3]/imod[3], and
+vapd.vref/sat sit in the same order as the oracle's row[0x04]/[0x06]/[0x08],
+row[0x0c..0x16] and row[0x18]/[0x1a] -- vapd measured at vref +0x00, sat +0x02.
+And our quality[] is the oracle's four flag bytes: OPTIC_TABLETYPE_IBIASIMOD(2),
+LASERREF(3), VAPD(4), RSSI1490(5) map onto row[0x1c], [0x1d], [0x1e], [0x1f] in
+that order.
+
+Our shift constants are already the oracle's per-row shifts -- CURRENT 8
+(Ibias/Imod/Ith, 8/100), SLOPEEFFICIENCY 6 (SE, 6/100), VOLTAGE 9 (Vapd, 9/100),
+CORRFACTOR 11 (RX1490, 11/1000).  Nothing here changes a scaling.
+
+ONE TRAP WORTH RECORDING: the oracle reads its RX1490 factor from row[0x00],
+which is factor slot 0 on ITS side.  Slot 0 on OUR side is OPTIC_CFACTOR_PTH,
+because our factor[] carries six entries where the oracle's carries two --
+measured, sizeof(struct optic_table_temperature_corr) is 40 here against the
+oracle's 32, with factor 12 bytes vs 4 and everything after shifted by exactly
+8.  Mapping row[0x00] onto factor[0] would therefore have printed Pth under the
+RX1490 label.  The patch indexes by OPTIC_CFACTOR_RSSI1490.
+
+That size difference is internal only: table_temperature_corr is heap-allocated
+per instance and populated field-by-field by the table setters; no wire struct
+embeds it, so it is not an on-flash or ioctl ABI.  The four factors we stop
+DISPLAYING (Pth, MPDrespCorr, RSSI1550, RF1550) still exist and are still
+computed -- consistent with the #FAITHFUL-710 note already in this function,
+which moved those four table types out of TEMP_CORR to 7..10 and left
+quality[] four wide.
+
+ONE CONSTRUCTION DETAIL THAT IS NOT COSMETIC FOR string_diff: all four of the
+oracle's temptable formats END IN "%s" and take "\n" as an argument ($LC3),
+rather than carrying the newline inside the literal.  The first version of this
+patch concatenated OPTIC_CRLF instead -- same rendered output, but a different
+.rodata string, and gate 6ao correctly reported all four as OURS-ONLY (the open
+count went 238 -> 239 rather than down).  Matching the idiom makes the literals
+identical, which is what the string axis is measuring.
+
+Display-only: no register write, no ioctl, no datapath.
+
+diff -urN a/src/drv_optic_linux.c b/src/drv_optic_linux.c
+--- a/src/drv_optic_linux.c	2026-09-05 23:00:48.269277120 +0100
++++ b/src/drv_optic_linux.c	2026-09-05 23:00:48.270414567 +0100
+@@ -1109,10 +1109,10 @@
+ {
+ 	int i, temp;
+ 	struct optic_control *p_ctrl;
+-	int16_t bias_high[3], mod_high[3], vapd_high, corr_high, pth_high,
+-	        ith_high, se_high, power_high[3];
+-	uint16_t bias_low[3], mod_low[3], vapd_low, corr_low, pth_low,
+-	         ith_low, se_low, power_low[3];
++	int16_t bias_high[3], mod_high[3], vapd_high,
++	        ith_high, se_high, rx1490_high;
++	uint16_t bias_low[3], mod_low[3], vapd_low,
++	         ith_low, se_low, rx1490_low;
+ 	struct optic_table_temperature_corr *tab;
+ 	uint8_t *quality;
+ 	uint8_t j;
+@@ -1154,11 +1154,6 @@
+ 						  &(mod_low[j]) );
+ 			}
+ 
+-			optic_float2int ( tab[i].factor[OPTIC_CFACTOR_PTH].
+-					  corr_factor,
+-					  OPTIC_FLOAT2INTSHIFT_CORRFACTOR,
+-					  1000, &pth_high, &pth_low );
+-
+ 			optic_float2int ( tab[i].laserref.ith,
+ 					  OPTIC_FLOAT2INTSHIFT_CURRENT,
+ 					  100, &ith_high, &ith_low );
+@@ -1167,31 +1162,28 @@
+ 					  OPTIC_FLOAT2INTSHIFT_SLOPEEFFICIENCY,
+ 					  100, &se_high, &se_low );
+ 
+-			optic_float2int ( tab[i].factor[OPTIC_CFACTOR_MPDRESP].
+-					  corr_factor,
+-					  OPTIC_FLOAT2INTSHIFT_CORRFACTOR,
+-					  1000, &corr_high, &corr_low );
+-
+ 			optic_float2int ( tab[i].vapd.vref,
+ 					  OPTIC_FLOAT2INTSHIFT_VOLTAGE,
+ 					  100, &vapd_high, &vapd_low );
+ 
++			/* #FAITHFUL-999zzzzzzzzzzc0: the oracle's third row is the
++			   RX1490 factor and NOTHING else.  Do NOT map its row[0x00]
++			   onto our factor[0]: our factor[] is indexed by
++			   OPTIC_CFACTOR_*, whose slot 0 is PTH, and the LABEL is what
++			   identifies the quantity.  7.5.1 scales it Q11/1000, which is
++			   our OPTIC_FLOAT2INTSHIFT_CORRFACTOR.
++			   ⚠ Every one of 7.5.1's four temptable formats ENDS IN "%s" and is
++			   passed "
++" as an argument ($LC3), rather than carrying the newline
++			   in the literal.  Matching that makes the .rodata strings identical
++			   instead of merely rendering the same -- string_diff reported all
++			   four as OURS-ONLY when they were concatenated. */
+ 			optic_float2int ( tab[i].factor[OPTIC_CFACTOR_RSSI1490].
+ 					  corr_factor,
+ 					  OPTIC_FLOAT2INTSHIFT_CORRFACTOR,
+-					  1000, &power_high[0], &power_low[0] );
+-
+-			optic_float2int ( tab[i].factor[OPTIC_CFACTOR_RSSI1550].
+-					  corr_factor,
+-					  OPTIC_FLOAT2INTSHIFT_CORRFACTOR,
+-					  1000, &power_high[1], &power_low[1] );
++					  1000, &rx1490_high, &rx1490_low );
+ 
+-			optic_float2int ( tab[i].factor[OPTIC_CFACTOR_RF1550].
+-					  corr_factor,
+-					  OPTIC_FLOAT2INTSHIFT_CORRFACTOR,
+-					  1000, &power_high[2], &power_low[2] );
+-
+-			seq_printf(s, "%03dK: Ibias/Imod [ref|-3dB|-6dB]:   %2d.%02d/%2d.%02d   %2d.%02d/%2d.%02d   %2d.%02d/%2d.%02d (%d)" OPTIC_CRLF,
++			seq_printf(s, "%03dK: Ibias/Imod [normal|low|v.low]:  %2d.%02d/%2d.%02d   %2d.%02d/%2d.%02d   %2d.%02d/%2d.%02d (%d)%s",
+ 					temp, bias_high[0], bias_low[0],
+ 					mod_high[0], mod_low[0],
+ 					bias_high[1], bias_low[1],
+@@ -1199,39 +1191,47 @@
+ 					bias_high[2], bias_low[2],
+ 					mod_high[2], mod_low[2],
+ 					quality[OPTIC_TABLETYPE_IBIASIMOD-
+-						OPTIC_TABLETYPE_TEMP_CORR_MIN]);
++						OPTIC_TABLETYPE_TEMP_CORR_MIN],
++					OPTIC_CRLF);
+ 
+-			/* #FAITHFUL-710: quality[] is now 4 wide (TEMP_CORR = types 2..5),
+-			   and PTH / MPDRESP / RSSI1550 / RF1550 have moved to 7..10.
+-			   Printing quality[X - TEMP_CORR_MIN] for those would index 5/6/7/8
+-			   on a 4-element array -- a genuine out-of-bounds READ, found by
+-			   enumerating every arithmetic (not case-label) use of the moved
+-			   constants BEFORE renumbering. Their VALUES stay in the dump because
+-			   the OPTIC_CFACTOR_* slots still exist and still hold their seeded
+-			   defaults; only the per-type quality byte is gone, because with no
+-			   ioctl to set these tables there is no quality to report. */
+-			seq_printf(s, "      Pth factor, Ith/SE, age:       %d.%03d          %2d.%02d/%3d.%02d (%1d)  %4d:%02d:%02d" OPTIC_CRLF,
+-					pth_high, pth_low,
++			/* #FAITHFUL-999zzzzzzzzzzc0: 7.5.1 prints Vapd/sat, Ith/SE and
++			   age on ONE row with TWO variants, chosen by ctrl+0x644
++			   (`lw $3,0x644($19)` @0x2a3c, `bne $3,1` @0x2a44).  That field
++			   is our config.dcdc_apd.enable -- our own header already records
++			   the identity, and both sides normalise it to 0/1.  When the APD
++			   rail is disabled the four Vapd/sat columns are replaced by the
++			   LITERAL text "not available"; it is not a %s argument. */
++			if (p_ctrl->config.dcdc_apd.enable == 1) {
++				seq_printf(s, "      Vapd/sat, Ith/SE, age:          %2d.%02d/%d (%1d) %2d.%02d/%3d.%02d (%1d)   %4d:%02d:%02d%s",
++					vapd_high, vapd_low,
++					tab[i].vapd.sat,
++					quality[OPTIC_TABLETYPE_VAPD-
++						OPTIC_TABLETYPE_TEMP_CORR_MIN],
+ 					ith_high, ith_low,
+ 					se_high, se_low,
+ 					quality[OPTIC_TABLETYPE_LASERREF-
+ 						OPTIC_TABLETYPE_TEMP_CORR_MIN],
+ 					tab[i].laserref.age / 3600,
+ 					(tab[i].laserref.age / 60) % 60,
+-					tab[i].laserref.age % 60);
++					tab[i].laserref.age % 60,
++					OPTIC_CRLF);
++			} else {
++				seq_printf(s, "      Vapd/sat, Ith/SE, age:         not available  %2d.%02d/%3d.%02d (%1d)   %4d:%02d:%02d%s",
++					ith_high, ith_low,
++					se_high, se_low,
++					quality[OPTIC_TABLETYPE_LASERREF-
++						OPTIC_TABLETYPE_TEMP_CORR_MIN],
++					tab[i].laserref.age / 3600,
++					(tab[i].laserref.age / 60) % 60,
++					tab[i].laserref.age % 60,
++					OPTIC_CRLF);
++			}
+ 
+-			seq_printf(s, "      MPDrespCorr factor, Vapd/sat:  %1d.%03d          %2d.%02d/%d (%1d)    " OPTIC_CRLF,
+-				   	corr_high, corr_low,
+-					vapd_high, vapd_low,
+-					tab[i].vapd.sat,
+-					quality[OPTIC_TABLETYPE_VAPD-
+-				        	OPTIC_TABLETYPE_TEMP_CORR_MIN]);
+-			seq_printf(s, "      factor [RX1490|RX1550|RF1550]: %1d.%03d (%1d)     %1d.%03d         %1d.%03d        " OPTIC_CRLF,
+-				   	power_high[0], power_low[0],
+-				   	quality[OPTIC_TABLETYPE_RSSI1490-
++			seq_printf(s, "      RX1490 factor:                   %1d.%03d (%1d)%s",
++					rx1490_high, rx1490_low,
++					quality[OPTIC_TABLETYPE_RSSI1490-
+ 						OPTIC_TABLETYPE_TEMP_CORR_MIN],
+-				   	power_high[1], power_low[1],
+-				   	power_high[2], power_low[2]);
++					OPTIC_CRLF);
+ 
+ 		}
+ 

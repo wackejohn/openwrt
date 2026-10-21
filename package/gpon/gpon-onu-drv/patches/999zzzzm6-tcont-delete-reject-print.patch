@@ -1,0 +1,82 @@
+gpe_tcont_delete: the oracle PRINTS on the range reject (the last ko_audit baseline-debt row)
+
+TASK #315. `./ko_audit.py <mod_onu.ko> --debt` held exactly one row suppressed only by the baseline:
+  [MISSING-CALLEE] gpe_tcont_delete (MEDIUM): oracle @0x2b074 calls ['onu_debug_print']; we do not.
+
+WHAT THE ORACLE DOES (port_scoping/oracle_751/ko/mod_onu.ko, gpe_tcont_delete @0x2b074, 132 B,
+llvm-objdump-18 -d -r --start-address=0x2b074 --stop-address=0x2b0f8):
+
+  2b07c  lw    $5,0x0($5)              param->tcont_idx
+  2b080  sltiu $2,$5,0x20              ONU_GPE_MAX_TCONT == 32 (ours: drv_onu_resource.h:152)
+  2b084  bnez  $2,0x2b0b8              in range -> no print
+  2b088/8c  $2   = $LC150 = "param->tcont_idx >= ONU_GPE_MAX_TCONT"   -> stored at sp+0x10 (arg 5)
+  2b09c     $4   = 2                   THE LEVEL
+  2b090/a0  $5   = $LC1  = "%s [%d] : %s"
+  2b094/a4  $6   = .rodata+0x19248 = "gpe_tcont_delete"
+  2b0a8     jal onu_debug_print
+  2b0ac     $7   = 0x4ff = 1279        the oracle's __LINE__ (delay slot)
+  2b0b4     $2   = -0x5                the return we already produce
+
+THE LEVEL QUESTION THE TASK ASKED, ANSWERED: level 2.  drv_onu_debug.h enumerates ONU_DBG_MSG(0),
+ONU_DBG_WRN(1), ONU_DBG_ERR(2), and onu_init leaves onu_debug_lvl at 2 -- so 2 is ONU_DBG_ERR, the
+ONE level that is NOT silent on stock.  This print is visible on 7.5.1 and porting it is a real
+behaviour match, not a no-op.  (Had it decoded as 0 or 1 the correct outcome would have been a
+ledger row saying "silent at level", per the task text.)
+
+WHAT WE DIVERGE ON, DELIBERATELY AND ALREADY-ADJUDICATED: the oracle's ONU_DEBUG_ERR macro wraps
+every message in "%s [%d] : %s" with __FUNCTION__ and __LINE__; ours passes the message straight to
+onu_debug_print(ONU_DBG_ERR, fmt, ...).  That is the module-wide decomposition difference already
+recorded at drv_onu_gpe.c:15013/17109/18281 and drv_onu_gpe_tables.c:1344 -- neither "%s [%d] : %s"
+nor any of the bare function-name strings exists in mod_onu.r492.ko (grep -c -a "%s \[%d\] : %s" = 0).
+This patch does not reopen it; it adds the MESSAGE at the oracle's LEVEL, which is what the row is
+about.  The nearest precedent in this same file is gpe_exception_profile_cfg_set (999zzzr,
+drv_onu_gpe.c:18362) -- identical shape, identical justification.
+
+GATE (proposed): retire the ko_audit baseline-debt row rather than gate a new clause -- move
+  gpe_tcont_delete's [MISSING-CALLEE] entry into ko_audit.py's LEDGER with the verdict
+  "FIXED 999zzzzm6: ONU_DEBUG_ERR at ONU_DBG_ERR (oracle level 2 @0x2b09c)".  ko_audit then
+  recomputes the callee set from the built .ko, so the row cannot come back green if the print is
+  later deleted.  If a build_verify clause is wanted anyway, the two-binary form is:
+  `./re_callees.py --ko <fresh mod_onu.ko> gpe_tcont_delete` must list onu_debug_print, exactly as
+  the oracle's does -- assert the CALLEE, never the string (ONU_DEBUG_DISABLE compiles the literal
+  away and a string-keyed clause would then read 0 on a legitimately-configured build).
+
+BLAST RADIUS: one function, +1 call edge and +1 .rodata literal in mod_onu.  ko_audit MISSING-CALLEE
+count -1 (this is the last baseline-only row).  byte_account: gpe_tcont_delete's body grows; it is a
+SHARED function so the row moves, not appears.  No MMIO (reg_effect 6t unchanged), no wire struct
+(6p/6z/6y unchanged), no symbol added or removed, ret_set (6u) unchanged -- -5 was and is the value.
+string_diff (6ao) gains one OURS row for the new literal; the same literal exists in the oracle
+($LC150 @.rodata.str1.4+0xcf58), so it lands in SHARED, not in ours-only.
+
+diff -urN a/src/drv_onu_gpe.c b/src/drv_onu_gpe.c
+--- a/src/drv_onu_gpe.c	2026-09-09 08:00:00.445603423 +0100
++++ b/src/drv_onu_gpe.c	2026-09-09 08:00:00.447831718 +0100
+@@ -9169,8 +9169,27 @@
+ {
+ 	enum onu_errorcode ret = ONU_STATUS_OK;
+ 
+-	if (param->tcont_idx >= ONU_GPE_MAX_TCONT)
++	if (param->tcont_idx >= ONU_GPE_MAX_TCONT) {
++		/* #FAITHFUL-999zzzzm6 (#315): the oracle PRINTS before returning -5 and we did not --
++		   the last row ko_audit --debt held open on mod_onu ([MISSING-CALLEE] gpe_tcont_delete,
++		   oracle @0x2b074 calls ['onu_debug_print']).  Decoded from the binary:
++		     2b07c  lw    $5,0x0($5)          ; param->tcont_idx
++		     2b080  sltiu $2,$5,0x20          ; ONU_GPE_MAX_TCONT == 32, matches ours
++		     2b084  bnez  $2,0x2b0b8          ; in range -> skip the print
++		     2b09c  addiu $4,$zero,0x2        ; LEVEL 2 == ONU_DBG_ERR -- the one level that is
++		                                        NOT silent (onu_init sets onu_debug_lvl = 2)
++		     2b0a0  $5 = $LC1  "%s [%d] : %s" ; the module-wide wrapper format
++		     2b0a4  $6 = .rodata+0x19248 "gpe_tcont_delete"
++		     2b0ac  $7 = 0x4ff = 1279         ; the oracle's __LINE__
++		     sp+0x10 = $LC150 "param->tcont_idx >= ONU_GPE_MAX_TCONT"   (the message)
++		     2b0b4  addiu $2,$zero,-0x5       ; then the literal -5 we already returned
++		   Our ONU_DEBUG_ERR passes the message straight to onu_debug_print without the
++		   "%s [%d] : %s" function/line wrapper -- the module-wide decomposition difference
++		   already adjudicated at drv_onu_gpe.c:15013/17109/18281 and drv_onu_gpe_tables.c:1344,
++		   not a new deviation.  Same shape as gpe_exception_profile_cfg_set (999zzzr) below. */
++		ONU_DEBUG_ERR("param->tcont_idx >= ONU_GPE_MAX_TCONT");
+ 		return ONU751_VALUE_RANGE_ERR;
++	}
+ 
+ 
+ 	if(param->tcont_idx == OMCI_TCIX) {

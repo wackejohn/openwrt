@@ -1,0 +1,422 @@
+cal slot 39/40 WIRE ABI + the mpd_actual/variation field set + optic_calc_mpd_tx_power (#192).
+
+🔴 A REAL WIRE-ABI DEFECT: slot 40 (FIO_CAL_MPD_LEVEL_GET) declared **6** bytes out where the
+oracle declares and writes **12**. `optic_wire_check` has been reporting it as
+"cal_function_table[40] ours 1/6 vs ORACLE 1/12" the whole time. Stock userland reading this verb
+got the first 6 bytes and nothing valid after. Same class as #186.
+The oracle's layout, and __PACKED__ is LOAD-BEARING (12 is only achievable packed; unpacked the
+struct is 16 and THREE OF FOUR FIELDS MOVE):
+    +0x00 uint16_t gain_correction   %hu
+    +0x02 int32_t  mpd_target        %d   sign-extended from 16-bit ctrl+0x5b0/0x5b2
+    +0x06 int32_t  mpd_actual        %d   sign-extended from 16-bit ctrl+0x5b4/0x5b6
+    +0x0a int16_t  variation         %hd  from ctrl+0x548/0x54a
+Proven three independent ways: the oracle's `swl 0x2`+`swr 0x5` / `swl 0x6`+`swr 0x9` stores (a
+compiler that believed the field 4-aligned would have emitted a plain `sw`); the CLI wrapper's
+read-back `lhu 0x20 / lwl 0x22+lwr 0x25 / lwl 0x26+lwr 0x29 / lh 0x2a`; and the dump format
+`errorcode=%d gain_correction=%hu mpd_target=%d mpd_actual=%d variation=%hd`, which fixes all four
+signednesses independently of the loads.
+Slot 39 needed only a field RENAME (`level_value` -> `mpd_target`): it is already 5 bytes, which is
+itself the cleanest proof this header uses packed payload structs — natural alignment would put the
+int32 at +4 and make sizeof 8.
+
+⚠⚠ THE NEW FIELDS ARE DELIBERATELY WRITE-DEAD, AND THAT IS FAITHFULNESS, NOT AN OMISSION.
+`./ctx_access.py 0x5b4 --optic` (and 0x5b6 / 0x548 / 0x54a) enumerates every accessor in the
+oracle, and all four look the same:
+    optic_ctrl_reset                  zeroes it
+    optic_calc_mpd_current_variation  WRITES it   <-- ORACLE-DEAD
+    optic_calc_mpd_tx_power           reads it
+    cal_mpd_level_get                 reads it
+`optic_calc_mpd_current_variation` has **ZERO relocations naming it anywhere in mod_optic**
+(verified twice, positive control `optic_calc_mpd_tx_power` returns 1), and is verdicted
+ORACLE-DEAD in port_scoping/coverage_ledger_optic.txt.
+⇒ In the ORACLE ITSELF these four values are zeroed at reset and never updated: the vendor left the
+  READERS wired and the WRITER unreachable. So stock reports mpd_actual=0 / variation=0, and
+  `optic_calc_mpd_tx_power` computes 0 ON STOCK.
+⭐ CONFIRMED ON THE BENCH, not merely argued: both the r147 clone and STOCK report
+  `meas_power_1490_rssi=0` in `optic goiesg`.
+⇒ The 7.5.1 TX-power path is VESTIGIAL. Porting it faithfully is therefore CHEAP AND EXACT, and
+  porting optic_calc_mpd_current_variation to "fix" it would make us DIVERGE from stock.
+⛔ Do NOT delete the fields as dead either: slot 40's 12-byte payload requires them and reading 0
+  IS the stock behaviour.
+
+🔴 AND THIS CORRECTS MY OWN r147 NOTE. That note said mpd_target/mpd_actual are "the servo's own
+set-point and feedback, exactly the state needed to check the formula against its own concurrent
+input" and proposed them as the route to closing the residual bias/modulation delta. WRONG about
+mpd_actual: it is dead state on stock, so it carries no calibration information and cannot help.
+mpd_target is real (16 accessors, written by optic_mpd_p_calibration / _codeword_set / _p0_correct).
+
+optic_calc_mpd_tx_power: ALL SIX MPD inputs are `lh` = SIGN-EXTENDED int16_t (the #186 shape, which
+cost this project two weeks). 32-bit throughout is CORRECT — an explicit refute attempt grepping the
+FULL .text for maddu|dmultu|dmult|ddiv|__div64_32|__udivdi3 returns ZERO hits, unlike #159 where the
+oracle genuinely used maddu + __div64_32. `raw` is a 16-bit UNSIGNED truncation (`andi 0xffff`), and
+raw << 13 <= 0x1FFFE000 < 2^31 so optic_shift_i32's overflow arm is unreachable from this site.
+
+⬜ DEFERRED, DELIBERATELY, AND FILED (#194): our `digit_codeword_p0/p1` backing store stays int32_t
+where the oracle's ctrl+0x5b0/0x5b2 is 16-bit (`sh` in, `lh` out). It is ALSO an accumulator (`+=`
+in drv_optic_mpd.c) with two comparison readers, so narrowing it needs the accumulator path decoded
+first; doing it inside a payload patch would mix two risks. The truncation IS applied at both places
+the oracle's 16-bit storage is user-observable — the wire read in cal_mpd_level_get and the divisor
+in optic_calc_mpd_tx_power — via an explicit (int16_t) cast, so behaviour already matches.
+
+⬜ ALSO DEFERRED: cal slots 34-38. Measured and it is NOT a rename — our arrays index by
+`enum optic_gainbank` (FOUR values, including a GLOBAL bank) where the oracle indexes purely by
+`enum optic_powerlevel` (THREE, `ctrl+0x4f0 + 2*pl`, stride proven by a count-3 loop in
+optic_ctrl_reset). And we carry only 4 of the oracle's 6 int16 offset fields — `delta_offset_p0_*`
+is absent entirely. That is a 4.5.0-vs-7.5.1 calibration MODEL difference and it deserves its own
+patch, not a corner of this one.
+
+⭐ AND THE RENAME HAD TO REACH THE CLI LAYER — the build caught it, which is the point of
+compiling every patch: drv_optic_cli.c referenced `level_value` in a usage[] block and an
+optic_cli_sscanf for slot 39, and in a usage[] block plus the sprintf for slot 40. While fixing
+those, slot 40's dump format is now BYTE-IDENTICAL to the oracle's $LC23:
+    "errorcode=%d gain_correction=%hu mpd_target=%d mpd_actual=%d variation=%hd %s"
+Ours printed only TWO of the four fields. That format is the artefact ./dump_fmt_check.py compares
+against (#191), and it is also what fixes the signedness of all four fields independently of the
+loads — %hu unsigned, %d signed 32, %hd signed 16.
+
+--- a/src/include/drv_optic_cal_interface.h
++++ b/src/include/drv_optic_cal_interface.h
+@@ -491,8 +491,15 @@
+ 	    - 0: "zero" level.
+ 	    - 1: "one" level. */
+ 	uint8_t level_select;
+-	/** Codeword P0 / P1, << OPTIC_FLOAT2INTSHIFT_DREF */
+-	int32_t level_value;
++	/** +0x01 codeword P0/P1 target, << OPTIC_FLOAT2INTSHIFT_DREF. Renamed from 4.5.0's
++	    `level_value` to the 7.5.1 name (#192, patch 930).
++	    ⚠ The struct is 5 bytes and that is ONLY possible PACKED — natural alignment would
++	    put this at +4 and make sizeof 8. It is the cleanest single proof that this header
++	    uses packed payload structs, so do not "tidy" the __PACKED__ away.
++	    ⚠ Only the LOW 16 BITS reach ctrl: the oracle stores `sh $2,0x5b0($16)` (level 0,
++	    in a delay slot ⇒ unconditional) / `sh $2,0x5b2($16)` (level 1). Our backing store
++	    is still int32_t — see the note in cal_mpd_level_set. */
++	int32_t mpd_target;
+ } __PACKED__;
+ 
+ /** MPD level input value. */
+@@ -504,11 +511,33 @@
+ } __PACKED__;
+ 
+ /** MPD level output value. */
++/** 7.5.1 FIO_CAL_MPD_LEVEL_GET output — slot 40, size_out **12** (#192, patch 930).
++    🔴 OURS WAS 6 BYTES. The oracle declares 12 and writes all 12, so stock userland reading
++    this verb got the first 6 bytes and garbage/short data for the rest — a real wire-ABI
++    defect of the #186 class, and `optic_wire_check` has been reporting it as
++    "cal_function_table[40] ours 1/6 vs ORACLE 1/12" the whole time.
++    ⚠⚠ `__PACKED__` IS LOAD-BEARING HERE, NOT COSMETIC. 12 bytes is ONLY achievable packed;
++    unpacked this struct is 16 and THREE OF FOUR FIELDS MOVE. The oracle proves the packed
++    offsets directly: it stores mpd_target with `swl $4,0x2($6)` + `swr $4,0x5($6)` and
++    mpd_actual with `swl 0x6` + `swr 0x9` — a compiler that believed the field 4-aligned
++    would have emitted a plain `sw`. Independently confirmed by the CLI wrapper's read-back
++    (`lhu 0x20` / `lwl 0x22`+`lwr 0x25` / `lwl 0x26`+`lwr 0x29` / `lh 0x2a`).
++    ⚠ mpd_target and mpd_actual are 32-bit ON THE WIRE but 16-bit IN ctrl, SIGN-EXTENDED on
++    the way out (`lh`, not `lhu`). Zero-extending turns a negative target into +65xxx.
++    ⭐ The signedness of all four is fixed independently of the loads by the oracle's own dump
++    format `errorcode=%d gain_correction=%hu mpd_target=%d mpd_actual=%d variation=%hd`. */
+ struct optic_level_get_out {
+-	/** P0/P1 gain correction factor (<< OPTIC_FLOAT2INTSHIFT_CORRFACTOR) */
++	/** +0x00 P0/P1 gain correction factor (<< OPTIC_FLOAT2INTSHIFT_CORRFACTOR), `%hu` */
+ 	uint16_t gain_correction;
+-	/** Codeword P0 / P1, << OPTIC_FLOAT2INTSHIFT_DREF */
+-	int32_t level_value;
++	/** +0x02 codeword P0/P1 target, << OPTIC_FLOAT2INTSHIFT_DREF. `%d`, sign-extended
++	    from the 16-bit ctrl+0x5b0/0x5b2. Renamed from 4.5.0's `level_value`. */
++	int32_t mpd_target;
++	/** +0x06 measured MPD level, `%d`, sign-extended from ctrl+0x5b4/0x5b6.
++	    ⚠ Always 0 — its only oracle writer is ORACLE-DEAD; see drv_optic_common.h. */
++	int32_t mpd_actual;
++	/** +0x0a MPD current variation, `%hd`, from ctrl+0x548/0x54a.
++	    ⚠ Always 0, same reason. */
++	int16_t variation;
+ } __PACKED__;
+ 
+ /** MPD "zero" or "one" level. Used by \ref FIO_CAL_MPD_LEVEL_GET */
+--- a/src/drv_optic_common.h
++++ b/src/drv_optic_common.h
+@@ -518,6 +518,31 @@
+ 	int32_t digit_codeword_p0;
+ 	/** digital codeword for P1 << OPTIC_FLOAT2INTSHIFT_DREF */
+ 	int32_t digit_codeword_p1;
++	/* ── 7.5.1 ctrl+0x5b4/0x5b6 and +0x548/0x54a (#192, patch 930) ─────────────────
++	   ⚠⚠ THESE ARE DELIBERATELY WRITE-DEAD, AND THAT IS FAITHFUL, NOT AN OMISSION.
++	   `./ctx_access.py 0x5b4 --optic` (and 0x5b6/0x548/0x54a) enumerates EVERY accessor
++	   in the oracle, and the picture is the same for all four:
++	     optic_ctrl_reset                  zeroes it
++	     optic_calc_mpd_current_variation  WRITES it   <-- and this function is ORACLE-DEAD
++	     optic_calc_mpd_tx_power           reads it
++	     cal_mpd_level_get                 reads it
++	   `optic_calc_mpd_current_variation` has **ZERO relocations naming it anywhere in
++	   mod_optic** (verified twice; positive control optic_calc_mpd_tx_power returns 1), so
++	   it is verdicted ORACLE-DEAD in port_scoping/coverage_ledger_optic.txt.
++	   ⇒ In the ORACLE ITSELF these four values are zeroed at reset and never updated. The
++	     vendor left the READERS wired and the WRITER unreachable.
++	   ⇒ So `cal_mpd_level_get` reports mpd_actual=0 / variation=0 on STOCK, and
++	     `optic_calc_mpd_tx_power` computes 0 on STOCK. Confirmed on the bench: both the
++	     r147 clone and stock report `meas_power_1490_rssi=0`.
++	   ⛔ DO NOT "complete" this by inventing a writer, and do not delete the fields as
++	     dead: slot 40's 12-byte payload requires them, and reading 0 IS the stock
++	     behaviour. Porting optic_calc_mpd_current_variation would make us DIVERGE. */
++	/** 7.5.1 ctrl+0x5b4/0x5b6 — measured MPD level, `lh` SIGN-EXTENDED on the wire. */
++	int16_t mpd_actual_p0;
++	int16_t mpd_actual_p1;
++	/** 7.5.1 ctrl+0x548/0x54a — MPD current variation. Dump format is `%hd` ⇒ SIGNED. */
++	int16_t variation_p0;
++	int16_t variation_p1;
+ 
+ 	/** flag for current dualloop control: 0: P0, 1: P1
+ 					       (in these cases toggling)
+@@ -1372,6 +1397,14 @@
+ /** read a GPIO, NORMALISED to 0/1 (7.5.1 optic_gpio_get @0x14d0c, 32 B: the raw
+     __gpio_get_value result is squashed by `sltu $2,$zero,$2`). */
+ int optic_gpio_get ( const uint8_t pin );
++
++/** TX optical power from the MPD readings (7.5.1 optic_calc_mpd_tx_power, 328 B).
++    ⚠ Returns 0 on stock AND on ours — both mpd_actual inputs are written only by an
++    ORACLE-DEAD function. Confirmed on the bench (`meas_power_1490_rssi=0` on both images).
++    ⭐ 100% 32-bit: a grep of the FULL .text for maddu/dmultu/ddiv/__div64_32/__udivdi3
++    returns ZERO hits, so a 32-bit port is CORRECT here. */
++enum optic_errorcode optic_calc_mpd_tx_power ( struct optic_control *p_ctrl,
++					       uint32_t *power );
+ /** register the LOS-pin update callback (7.5.1 optic_register_los_pin_update) */
+ void optic_register_los_pin_update ( void (*cb)(uint32_t los) );
+ /** register the laser-age update callback (7.5.1 optic_register_laser_age_update @0x12da0) */
+--- a/src/drv_optic_common.c
++++ b/src/drv_optic_common.c
+@@ -2508,6 +2508,13 @@
+ 		(1 << OPTIC_FLOAT2INTSHIFT_CORRFACTOR);
+ 	p_ctrl->calibrate.digit_codeword_p0      = 0;
+ 	p_ctrl->calibrate.digit_codeword_p1      = 0;
++	/* 7.5.1 optic_ctrl_reset zeroes 0x5b0/0x5b2/0x5b4/0x5b6/0x548/0x54a as SIX
++	   consecutive `sh $zero` (@0x1eb0-0x1ec4) — which is also what proves they are
++	   [2]-element arrays. The first two are digit_codeword_p0/p1 above. */
++	p_ctrl->calibrate.mpd_actual_p0          = 0;
++	p_ctrl->calibrate.mpd_actual_p1          = 0;
++	p_ctrl->calibrate.variation_p0           = 0;
++	p_ctrl->calibrate.variation_p1           = 0;
+ 	p_ctrl->calibrate.dbias                  = 0;
+ 	p_ctrl->calibrate.dmod                   = 0;
+ 	p_ctrl->calibrate.vapd_target            = 0;
+--- a/src/drv_optic_cal.c
++++ b/src/drv_optic_cal.c
+@@ -1331,13 +1331,23 @@
+ 	enum optic_errorcode ret;
+ 	bool p0;
+ 
++	/* #FAITHFUL-PORT 7.5.1 cal_mpd_level_set (slot 39). The oracle narrows the 32-bit wire
++	   value to 16 bits on the way in — `sh $2,0x5b0($16)` / `sh $2,0x5b2($16)` — so
++	   ctrl+0x5b0/0x5b2 hold only the low half.
++	   ⬜ OUR BACKING STORE IS STILL int32_t AND THAT IS A KNOWN, FILED DIVERGENCE, not an
++	   oversight: `digit_codeword_p0` is also an ACCUMULATOR (`+=` in drv_optic_mpd.c) and
++	   two comparison sites read it, so narrowing it is a separate change that needs the
++	   accumulator path decoded first. Doing it inside this payload patch would mix two
++	   risks. The truncation IS applied at the two places the oracle's 16-bit storage is
++	   observable — the wire reads in cal_mpd_level_get and optic_calc_mpd_tx_power — so the
++	   user-visible behaviour already matches. Task #194. */
+ 	switch (param->level_select) {
+ 	case 0:
+-		p_ctrl->calibrate.digit_codeword_p0 = param->level_value;
++		p_ctrl->calibrate.digit_codeword_p0 = param->mpd_target;
+ 		p0 = true;
+ 		break;
+ 	case 1:
+-		p_ctrl->calibrate.digit_codeword_p1 = param->level_value;
++		p_ctrl->calibrate.digit_codeword_p1 = param->mpd_target;
+ 		p0 = false;
+ 		break;
+ 	default:
+@@ -1377,14 +1387,31 @@
+ 
+ 	memset ( param_out, 0, sizeof(struct optic_level_get_out) );
+ 
++	/* #FAITHFUL-PORT 7.5.1 cal_mpd_level_get (slot 40), all FOUR output fields.
++	   ⚠ The oracle reads mpd_target/mpd_actual with `lh` = SIGN-EXTENDED from 16-bit ctrl
++	   storage and widens to int32 on the wire. The (int16_t) cast below reproduces exactly
++	   that: it truncates our still-32-bit accumulator to the 16 bits the oracle keeps, then
++	   the assignment to int32_t sign-extends. Dropping the cast would report values stock
++	   cannot produce.
++	   ⚠ mpd_actual and variation are ALWAYS 0 — their only oracle writer is ORACLE-DEAD
++	   (see drv_optic_common.h). Reporting 0 is stock parity, confirmed on the bench.
++	   ⚠ The oracle also has a DEBUG arm reading ctrl+0x544/0x546 for gain_correction when
++	   debug mode is on; we keep the normal arm only, matching our existing behaviour. That
++	   is pre-existing and unchanged by this patch. */
+ 	switch (level_select) {
+ 	case 0:
+ 		param_out->gain_correction = p_ctrl->calibrate.gain_correct_p0;
+-		param_out->level_value = p_ctrl->calibrate.digit_codeword_p0;
++		param_out->mpd_target =
++			(int16_t) p_ctrl->calibrate.digit_codeword_p0;
++		param_out->mpd_actual = p_ctrl->calibrate.mpd_actual_p0;
++		param_out->variation  = p_ctrl->calibrate.variation_p0;
+ 		break;
+ 	case 1:
+ 		param_out->gain_correction = p_ctrl->calibrate.gain_correct_p1;
+-		param_out->level_value = p_ctrl->calibrate.digit_codeword_p1;
++		param_out->mpd_target =
++			(int16_t) p_ctrl->calibrate.digit_codeword_p1;
++		param_out->mpd_actual = p_ctrl->calibrate.mpd_actual_p1;
++		param_out->variation  = p_ctrl->calibrate.variation_p1;
+ 		break;
+ 	default:
+ 		return OPTIC_STATUS_POOR;
+@@ -2087,6 +2114,20 @@
+ 
+ /* ------------------------------------------------------------------------- */
+ 
++/* ⭐⭐ COMPILE-TIME SIZE ASSERTS for the two slot-39/40 payloads (#192, patch 930).
++   These are STRONGER than a build_verify gate clause and they belong here rather than there,
++   because the cal table's declared size_in/size_out come from `sizeof` via the TE1in/TE2
++   macros — so if a sizeof drifts, the ioctl declares the wrong length and stock userland
++   reads short. Pinning the sizeof pins the wire.
++   🔴 AND THEY GUARD THE EXACT THING THAT WOULD SILENTLY BREAK: `__PACKED__`. Slot 40 is 12
++   bytes ONLY packed (unpacked it is 16 and three of four fields move); slot 39 is 5 bytes
++   ONLY packed (unpacked, 8). A future tidy-up that drops the attribute compiles fine and
++   produces a wrong ABI — this turns that into a build failure.
++   The project already uses this idiom; ten such asserts are live in drv_onu_gpe.c. */
++typedef char optic_level_set_is_5[(sizeof (struct optic_level_set) == 5) ? 1 : -1];
++typedef char optic_level_get_out_is_12[
++	(sizeof (struct optic_level_get_out) == 12) ? 1 : -1];
++
+ const struct optic_entry cal_function_table[OPTIC_CAL_MAX] =
+ {
+ /*  0 */  TE0    (FIO_CAL_DEBUG_ENABLE,                 cal_debug_enable),
+--- a/src/drv_optic_calc.c
++++ b/src/drv_optic_calc.c
+@@ -3500,6 +3500,93 @@
+ 
+ 
+ 
++/* #FAITHFUL-PORT 7.5.1 optic_calc_mpd_tx_power (328 B) — #192, patch 930.
++   TX optical power from the two MPD loops. Net scale = 2^13 / 125 = 65.536.
++
++   ⚠⚠ ON STOCK THIS RETURNS 0, AND SO DOES OURS — BY DESIGN, NOT BY OMISSION.
++   Both mpd_actual inputs come from ctrl+0x5b4/0x5b6, whose ONLY writer in the whole oracle
++   is `optic_calc_mpd_current_variation` — a function with ZERO relocations naming it
++   anywhere, i.e. ORACLE-DEAD. So the actuals are zeroed at reset and never updated,
++   term1 = term2 = 0, raw = 0 and *power = 0.
++   ⭐ CONFIRMED ON THE BENCH, not just argued: both the r147 clone and STOCK report
++     `meas_power_1490_rssi=0` in `optic goiesg`.
++   ⇒ The 7.5.1 TX-power path is VESTIGIAL: the vendor left the readers wired and the writer
++     unreachable. Porting it faithfully is therefore cheap AND exact — and porting
++     optic_calc_mpd_current_variation to "fix" it would make us DIVERGE from stock.
++
++   ⚠ ALL SIX MPD INPUTS ARE `lh` = SIGN-EXTENDED int16_t. Using uint16_t turns a negative
++   target or reference into +65xxx. This is the #186 shape, which cost this project two
++   weeks, so each type below is deliberate.
++   ⭐ 32-bit throughout is CORRECT, verified by an explicit refute attempt: a grep of the
++   FULL .text for maddu|dmultu|dmult|ddiv|__div64_32|__udivdi3 returns ZERO hits. (Contrast
++   #159, where the oracle genuinely used maddu + __div64_32.)
++   ⚠ `raw` is a 16-bit UNSIGNED truncation of the sum (`andi 0xffff`), not a cast of the
++   signed sum. And raw << 13 <= 0x1FFFE000 < 2^31, so optic_shift_i32's overflow arm is
++   unreachable from this call site — which is why no error is expected from it. */
++enum optic_errorcode optic_calc_mpd_tx_power ( struct optic_control *p_ctrl,
++					       uint32_t *power )
++{
++	enum optic_errorcode ret = OPTIC_STATUS_OK;
++	enum optic_powerlevel pl;
++	int32_t a, b, p, term1, term2, v;
++	uint16_t raw;
++
++	/* @ctrl+0x730 loop_mode, `lw` u32. Anything but the dual loop and the answer is 0. */
++	if (p_ctrl->config.bosa.loop_mode != OPTIC_BOSA_DUALLOOP) {
++		*power = 0;
++		return OPTIC_STATUS_OK;
++	}
++
++	pl = p_ctrl->calibrate.powerlevel;               /* ctrl+0x558, `lw` u32 */
++
++	/* ── term 1 = mpd_actual[P0] * dref_p0[pl] / mpd_target[P0] ────────────────────── */
++	a = (int32_t) p_ctrl->calibrate.mpd_actual_p0;                    /* lh ctrl+0x5b4 */
++	b = (int32_t) p_ctrl->config.monitor.dref_p0[pl];                 /* lh ctrl+0x6ca+2pl */
++	if ((a != 0) && (b != 0)) {
++		p = optic_mult_i32 ( a, b, &ret );
++		if (ret != OPTIC_STATUS_OK)
++			return ret;
++	} else {
++		p = 0;
++	}
++	term1 = optic_div_round_i32 ( p,
++			(int32_t) (int16_t) p_ctrl->calibrate.digit_codeword_p0,
++			&ret );                                  /* lh ctrl+0x5b0 */
++	if (ret != OPTIC_STATUS_OK)
++		return ret;
++
++	/* ── term 2 = the P1 loop, same shape ──────────────────────────────────────────── */
++	a = (int32_t) p_ctrl->calibrate.mpd_actual_p1;                    /* lh ctrl+0x5b6 */
++	b = (int32_t) p_ctrl->config.monitor.dref_p1[pl];                 /* lh ctrl+0x6d0+2pl */
++	if ((a != 0) && (b != 0)) {
++		p = optic_mult_i32 ( a, b, &ret );
++		if (ret != OPTIC_STATUS_OK)
++			return ret;
++	} else {
++		p = 0;
++	}
++	term2 = optic_div_round_i32 ( p,
++			(int32_t) (int16_t) p_ctrl->calibrate.digit_codeword_p1,
++			&ret );                                  /* lh ctrl+0x5b2 */
++	if (ret != OPTIC_STATUS_OK)
++		return ret;
++
++	/* ── scale: (uint16)(term1+term2) << 13 / 125 ──────────────────────────────────── */
++	raw = (uint16_t) (term1 + term2);
++	if (raw != 0) {
++		v = optic_shift_i32 ( (int32_t) raw, 13, &ret );
++		if (ret != OPTIC_STATUS_OK)
++			return ret;
++	} else {
++		v = 0;
++	}
++
++	/* The oracle reaches the store only on the no-error path. */
++	*power = (uint32_t) optic_div_round_i32 ( v, 125, &ret );
++
++	return ret;
++}
++
+ /*! @} */
+ 
+ /*! @} */
+--- a/src/drv_optic_cli.c
++++ b/src/drv_optic_cli.c
+@@ -5093,7 +5093,7 @@
+ 		OPTIC_CRLF
+ 		"Input Parameter" OPTIC_CRLF
+ 		"- uint8_t level_select" OPTIC_CRLF
+-		"- int32_t level_value" OPTIC_CRLF
++		"- int32_t mpd_target" OPTIC_CRLF
+ 		OPTIC_CRLF
+ 		"Output Parameter" OPTIC_CRLF
+ 		"- enum optic_errorcode errorcode" OPTIC_CRLF
+@@ -5106,7 +5106,7 @@
+ 	if ((ret = optic_cli_check_help(p_cmd, usage, bufsize_max, p_out)) >= 0) {
+ 		return ret;
+ 	}
+-	ret = optic_cli_sscanf(p_cmd, "%bu %d", &param.level_select, &param.level_value);
++	ret = optic_cli_sscanf(p_cmd, "%bu %d", &param.level_select, &param.mpd_target);
+ 	if (ret != 2) {
+ 		return optic_cli_check_help("-h", usage, bufsize_max, p_out);
+ 	}
+@@ -5142,7 +5142,9 @@
+ 		"Output Parameter" OPTIC_CRLF
+ 		"- enum optic_errorcode errorcode" OPTIC_CRLF
+ 		"- uint16_t gain_correction" OPTIC_CRLF
+-		"- int32_t level_value" OPTIC_CRLF
++		"- int32_t mpd_target" OPTIC_CRLF
++		"- int32_t mpd_actual" OPTIC_CRLF
++		"- int16_t variation" OPTIC_CRLF
+ 		OPTIC_CRLF;
+ #else
+ #undef usage
+@@ -5157,7 +5159,12 @@
+ 		return optic_cli_check_help("-h", usage, bufsize_max, p_out);
+ 	}
+ 	fct_ret = cal_mpd_level_get(p_dev, &param_in, &param_out);
+-	return sprintf(p_out, "errorcode=%d gain_correction=%hu level_value=%d " OPTIC_CRLF, (int)fct_ret, param_out.gain_correction, param_out.level_value);
++	/* Format is now BYTE-IDENTICAL to the oracle's $LC23:
++	     "errorcode=%d gain_correction=%hu mpd_target=%d mpd_actual=%d variation=%hd %s"
++	   which is what fixes the SIGNEDNESS of all four fields independently of the loads
++	   (%hu unsigned, %d signed 32, %hd signed 16) and is the artefact ./dump_fmt_check.py
++	   compares against. Ours printed only two of the four. */
++	return sprintf(p_out, "errorcode=%d gain_correction=%hu mpd_target=%d mpd_actual=%d variation=%hd " OPTIC_CRLF, (int)fct_ret, param_out.gain_correction, (int)param_out.mpd_target, (int)param_out.mpd_actual, param_out.variation);
+ }
+ 
+ /** Handle command

@@ -1,0 +1,61 @@
+PSM: hold the control-block lock across both words of psm_fsm_state_get.
+
+The oracle acquires ctrl+0x135CC (PSM block +0x98) at 0x3f934 and holds it across
+both loads — +0x3c (state) and +0x40 (previous state) — releasing at 0x3f964.
+Ours read them unlocked.
+
+That is harmless today because no writer exists, and it stops being harmless the
+moment the FSM thread lands: an unlocked pair is a torn read, and userland can see
+the new state beside the stale previous-state.  Landed ahead of the thread so the
+getter is already correct when the writer appears.
+
+The block base is confirmed independently of psm_init: 0x13534 + 0x98 = 0x135CC.
+
+⚠ Scope note: an earlier draft of this patch also declared psm_word04,
+psm_wait_timeout_ms and state_time_ms[11] ready for the thread.  static_audit
+correctly failed it with three DEAD-DECL rows — GCC deletes state nothing uses,
+and a declaration is not an implementation.  Those fields now land with the
+increment that consumes them.
+diff -urN a/src/drv_onu_gpe.c b/src/drv_onu_gpe.c
+--- a/src/drv_onu_gpe.c	2026-09-01 12:50:57.780087410 +0100
++++ b/src/drv_onu_gpe.c	2026-09-01 12:50:57.784264105 +0100
+@@ -1238,6 +1238,17 @@
+ static uint16_t psm_event_pending_store;		/* +0x34 pending events; psm_init: 0 */
+ static uint32_t psm_state_store[2];			/* +0x3c/+0x40 FSM state words; idle = 0 */
+ 
++/* #FAITHFUL-PORT(999zzzza9): the PSM control-block LOCK, oracle block +0x98.
++   The oracle's PSM block sits at `onu_control+0x13534`, above the 0x10000 line where our layout
++   diverges, so it becomes a file-static per PROCESS 17. Base confirmed independently of psm_init:
++   the oracle's own `psm_fsm_state_get` locks `ctrl+0x135CC`, and 0x13534 + 0x98 = 0x135CC.
++   ⚠ In the ORACLE this is `onu_spin_lock_get(., 1, .)`, whose mode-1 arm is only the CP0-Count
++   hold-time profiler (W152) — so stock's PSM critical sections are NOT actually mutually
++   exclusive. Ours takes a real lock: strictly stronger, and it cannot deadlock because no holder
++   calls anything (the oracle's own span @0x40034->@0x40064 contains no calls either).
++   Decode: a4_specs/W160_PSM_THREAD_LOOP.md §4.2. */
++static onu_lock_t psm_lock = __SPIN_LOCK_UNLOCKED(psm_lock);
++
+ /* oracle psm_event_set@0x3fce8: OR-merge an event into the pending register (masked by
+    event_mask), with a bit0 debounce while FSM state1 < 3. The FSM tick that would consume
+    pending events / advance the state words is NOT ported (bench-inert, fiber-less), so state
+@@ -1335,10 +1346,21 @@
+ enum onu_errorcode psm_fsm_state_get(struct onu_device *p_dev, void *buf)
+ {
+ 	uint32_t *out = (uint32_t *)buf;
++	unsigned long flags = 0;
+ 
+ 	(void)p_dev;				/* oracle: out[0]=*(base+0x3c), out[1]=*(base+0x40) */
++	/* #FAITHFUL-PORT(999zzzza9): HOLD THE LOCK ACROSS BOTH WORDS, as the oracle does — it
++	   acquires ctrl+0x135CC @0x3f934 and holds it across BOTH `lw 0x3570` (+0x3c) and
++	   `lw 0x3574` (+0x40), releasing only @0x3f964.
++	   Reading them unlocked is harmless ONLY while nothing writes them, which is true today
++	   because the FSM thread is not ported. It stops being true the moment that thread lands:
++	   an unlocked pair is then a TORN READ and userland can see the new state beside the stale
++	   previous-state. Landed ahead of the thread so the getter is already correct when the
++	   writer appears. */
++	onu_spin_lock_get(&psm_lock, &flags);
+ 	out[0] = psm_state_store[0];
+ 	out[1] = psm_state_store[1];
++	onu_spin_lock_release(&psm_lock, flags);
+ 	return ONU_STATUS_OK;
+ }
+ 

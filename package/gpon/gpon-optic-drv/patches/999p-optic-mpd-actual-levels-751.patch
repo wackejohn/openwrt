@@ -1,0 +1,365 @@
+Port optic_mpd_actual_levels (7.5.1 @0xb694, 900 B) — unblocked by 999n
+
+Measures the actual P0 and P1 MPD levels and leaves the level DACs as it found them.  Its ONLY
+stated blocker was the oracle's 7-arg optic_ll_mpd_level_find, which 999n landed, so this is the
+first function in the calibration chain to become portable.
+
+ALSO LANDS THE STATE IT READS: the two debug cfratio overrides (ctrl+0x540/0x542) and the settle
+byte (ctrl+0x90d).
+
+⭐ ctrl+0x540 SETTLES A QUESTION 999h LEFT OPEN.  That patch noted stock's /proc prints FOUR
+columns for " P0 coarse/fine ratio:" while ours prints one, and attributed the 4th to array-ness.
+It is not an array slot: the oracle's print loop runs exactly THREE iterations over ctrl+0x51a and
+then does a SEPARATE `lhu $4,0x540($16)` @0x355c.  The 4th column is this debug override, which is
+why stock reads 0.00 there.  ⬜ The genuine array-ness of ratio_p0/p1 is now #206.
+
+⭐⭐ ctrl+0x90d IS DEAD IN THE ORACLE ITSELF, so it is added and deliberately left unwritten.
+MEASURED over all of mod_optic .text: `0x90d(` gives 16 accesses, EVERY ONE `lbu`, ZERO stores.
+Negative control in the same command: ctrl+0x558 gives 38 `lw` + 2 `sw`, so the probe does
+discriminate.  ⇒ stock runs settle == 0, and level_search_fine reads 0 as "default to 32 rounds" —
+so the 32-round path is what stock ACTUALLY EXECUTES.  A port must not invent a writer.
+⚠ My first attempt at that measurement was a BROKEN PROBE that returned the answer I expected: I
+counted mnemonics in ctx_access output, which has none, and got "0 stores / 0 loads".  The tell was
+the LOAD count also being 0 right after 16 accesses had been listed.
+
+🔴🔴 THE FAILURE MODEL IS A SENTINEL TABLE, NOT AN ERROR RETURN, AND THAT IS THE WHOLE ABI.
+When level_find fails this function classifies the code, writes a sentinel to ALL THREE outputs of
+that channel, logs, and CONTINUES — returning 0.  The error is never propagated: the oracle's $18,
+the only register that survives to the return, is never assigned from level_find's result (verified
+across all five of its writes).
+    -4310 too low           -> -32700   level 0
+    -4309 too high          -> +32700   level 0
+    -4302 comparator silent -> +32767   level 1
+    anything else           -> -32768   level 2
+    channel deselected      -> +32767   silent, and NO DAC restore
+⚠⚠ +32767 IS AMBIGUOUS BY CONSTRUCTION — "comparator never counted" AND "channel not selected"
+emit the same literal.  Its two callers depend on that; do not "improve" it.
+⭐ The sentinels cannot collide with a real reading because optic_ll_mpd_level_to_cf clamps both
+outputs to [-255,+255].
+
+🔴 A FOOTGUN THIS PATCH NAMES RATHER THAN STEPS ON: TWO CHANNEL NUMBERINGS COEXIST.
+  · optic_ll_mpd_dac_get/_dac_set take `enum optic_dac_type`: TIA_OFFSET=0, P0_LEVEL=1, P1_LEVEL=2
+  · optic_ll_mpd_level_find takes the ORACLE's raw id: 0,1 = TIA halves, 2 = P0, 3 = P1
+So the oracle's `dac_get(2,…)` means P0 while our enum's 2 means P1 — reading the spec's literals
+straight into our calls would have SILENTLY SWAPPED P0 AND P1.  The oracle gets away with one
+number because its dac_get switches on `ch<2 / ==2 / ==3`; ours switches on a symbolic enum.
+⇒ New macros OPTIC_LL_LEVEL_FIND_CH_P0/_P1 make the distinction explicit at every call site.
+
+THREE MORE SHAPES REPRODUCED DELIBERATELY:
+ · A SKIPPED channel is NOT DAC-restored; a FAILED SEARCH IS.  Correct — only the search perturbs
+   the DAC — so the restores are not tidied into one exit path.
+ · ctrl+0x914 (bert_mode) is a THREE-WAY selector: ==1 skips P0, ==0 skips P1, anything else runs
+   BOTH.  An if/else would lose the "run both" case.
+ · optic_ll_mpd_bfd_calibration_set's return is DISCARDED at both call sites, and the teardown call
+   is CONDITIONAL on the argument being non-zero.
+
+LOCKING, and it is why this must never run in atomic context: the IFXOS mutex is taken by
+optic_ll_set_calibration_mode and released ONLY by optic_ll_reset_calibration_mode, and it is held
+across BOTH multi-second level searches.  Every exit past the acquire releases — including the
+acquire's own failure, which is what the oracle does.  The two dac_get failures return WITHOUT
+releasing, correctly: the mutex is not held yet.  Stock does all of this; a mutex is sleepable,
+which is exactly why it must not become a spinlock here.
+
+Spec: port_scoping/OPTIC_MPD_ACTUAL_LEVELS_ORACLE_SPEC_2026-08-13.md
+Task #192.
+diff -urN a/src/drv_optic_common.h b/src/drv_optic_common.h
+--- a/src/drv_optic_common.h	2026-08-13 11:47:12.481908618 +0100
++++ b/src/drv_optic_common.h	2026-08-13 11:47:12.482405665 +0100
+@@ -529,7 +529,34 @@
+ 	/** fine offset (level 1 DAC delta) */
+ 	int16_t dbg_dac_offset_delta_p1_f;
+ 
+-	/** coarse/fine ratio for P0 << OPTIC_FLOAT2INTSHIFT_COARSEFINERATIO */
++	/** 999p / #192 — the DEBUG cfratio override for P0.  7.5.1 ctrl+0x540.
++	    ⭐ THIS IS THE FIELD STOCK'S /proc PRINTS AS THE 4th COLUMN of " P0 coarse/fine
++	      ratio:", NOT a 4th array slot — the oracle's print loop runs exactly THREE
++	      iterations over ctrl+0x51a and then does a SEPARATE `lhu $4,0x540($16)` @0x355c.
++	      Stock reads 0.00 there because nothing sets it unless cal_dbg_cfratio_set is called.
++	    Written by cal_dbg_cfratio_set (absent, one of the cal 42..67 verbs); read by
++	    optic_mpd_actual_levels when config.debug_mode is set. */
++	uint16_t dbg_ratio_p0;
++	/** 999p — the DEBUG cfratio override for P1.  7.5.1 ctrl+0x542. */
++	uint16_t dbg_ratio_p1;
++	/** 999p — MPD settle rounds, forwarded verbatim as optic_ll_mpd_level_find's `settle`.
++	    7.5.1 ctrl+0x90d, an 8-bit field.
++	    ⭐⭐ IT IS DEAD IN THE ORACLE ITSELF AND THAT IS WHY IT IS LEFT UNWRITTEN HERE.
++	      MEASURED over all of mod_optic's .text: `0x90d(` -> 16 accesses, EVERY ONE `lbu`,
++	      ZERO stores of any width.  Negative control in the same command: ctrl+0x558 shows
++	      38 `lw` + 2 `sw`, so the probe does discriminate loads from stores.
++	      ⇒ stock runs with settle == 0, and optic_ll_mpd_level_search_fine treats 0 as
++	        "default to 32 rounds".  So the 32-round path is what stock ACTUALLY EXECUTES,
++	        not a fallback it avoids, and a faithful port must NOT invent a writer.
++	    ⚠ The scanned span is mod_optic's .text only.  If a writer is ever found (in mod_onu,
++	      or via the argument-aliasing form ctx_access is documented as blind to), revisit
++	      §10 of OPTIC_LL_MPD_LEVEL_FIND_ORACLE_SPEC_2026-08-13.md with it. */
++	uint8_t mpd_settle;
++	/** coarse/fine ratio for P0 << OPTIC_FLOAT2INTSHIFT_COARSEFINERATIO
++	    ⬜ #206: the oracle has this as an int16_t[3] indexed by POWERLEVEL (ctrl+0x51a,
++	    stride 2, a 3-iteration seeding loop).  Ours is DE-ARRAYED to a scalar — a knowing
++	    deferral first recorded by 999h.  Benign today because calibrate.powerlevel is 0 on
++	    our bench, so the scalar IS slot [0] in every path that runs. */
+ 	uint16_t ratio_p0;
+ 	/** coarse/fine ratio for P1 << OPTIC_FLOAT2INTSHIFT_COARSEFINERATIO */
+ 	uint16_t ratio_p1;
+diff -urN a/src/drv_optic_ll_mpd.h b/src/drv_optic_ll_mpd.h
+--- a/src/drv_optic_ll_mpd.h	2026-08-13 11:47:12.482021187 +0100
++++ b/src/drv_optic_ll_mpd.h	2026-08-13 11:47:12.482558232 +0100
+@@ -170,6 +170,20 @@
+                                                 const int16_t fine,
+                                                 const uint16_t cfratio,
+                                                 int16_t *level );
++/** 999p — THE CHANNEL NUMBERS optic_ll_mpd_level_find TAKES.
++    🔴🔴 THESE ARE **NOT** `enum optic_dac_type`, AND CONFUSING THE TWO SILENTLY SWAPS P0 AND P1.
++      Two different numberings coexist in this driver:
++        · optic_ll_mpd_dac_get / _dac_set take `enum optic_dac_type`:
++              OPTIC_DAC_TIA_OFFSET = 0 · OPTIC_DAC_P0_LEVEL = 1 · OPTIC_DAC_P1_LEVEL = 2
++        · optic_ll_mpd_level_find takes the ORACLE's raw channel id:
++              0 and 1 = the two halves of the TIA-offset DAC · 2 = P0 level · 3 = P1 level
++      So the oracle's `dac_get(2, …)` means P0 while our enum's 2 means P1.  The oracle can use
++      one number for both because its dac_get switches on `ch<2 / ==2 / ==3`; ours switches on a
++      symbolic enum.  ⇒ ALWAYS use these macros for level_find and the enum for dac_get/dac_set,
++      never a bare literal for either. */
++#define OPTIC_LL_LEVEL_FIND_CH_P0 2
++#define OPTIC_LL_LEVEL_FIND_CH_P1 3
++
+ /** 999n — the bisection iteration cap.  See the SAFETY DEVIATION note on
+     optic_ll_mpd_level_find: the oracle's boundary re-check blocks can spin forever, so the
+     loop is bounded.  512 is far above any legitimate path (a converging golden section needs
+diff -urN a/src/drv_optic_mpd.c b/src/drv_optic_mpd.c
+--- a/src/drv_optic_mpd.c	2026-08-13 11:47:12.482072998 +0100
++++ b/src/drv_optic_mpd.c	2026-08-13 11:47:12.482680543 +0100
+@@ -1329,6 +1329,210 @@
+ 	- OPTIC_STATUS_ERR - MPD not calibrated
+ */
+ 
++/**
++   The level-search failure classifier of optic_mpd_actual_levels.
++   #FAITHFUL-PORT the ECLASS_P0 / ECLASS_P1 chains (oracle @0xb7a4 and @0xb8e8), which are exact
++   mirrors of each other — hence one helper for both, where the oracle emits the chain twice.
++
++   ⚠ THE SENTINEL GOES TO ALL THREE OUTPUTS of the channel, not just one.
++   ⚠ THE DEBUG LEVELS ARE THE ORACLE'S AND THEY ARE NOT UNIFORM: the two "level too low/high"
++     cases print at level 0 (the QUIETEST), "comparator not counting" at 1, and the catch-all
++     "not found" at 2 (ERR).  So only the last is visible at our default level — which makes its
++     absence usable evidence and the other three unusable.  Do not normalise them.
++   ⚠ IT RETURNS void ON PURPOSE.  The oracle discards the classified code: after this chain it
++     falls into the DAC restore and the function ultimately returns 0.  Propagating `err` here
++     would change the ABI its two callers depend on.
++*/
++static void optic_mpd_level_sentinel ( const enum optic_errorcode err,
++                                       const char *chan,
++                                       int16_t *coarse,
++                                       int16_t *fine,
++                                       int16_t *level )
++{
++	int16_t sentinel;
++	enum optic_debug_levels lvl;
++	const char *what;
++
++	switch (err) {
++	case OPTIC_STATUS_MPD_LEVEL_TOO_LOW:            /* -4310 */
++		sentinel = -32700;
++		lvl = OPTIC_DBG_MSG;
++		what = "level too low";
++		break;
++	case OPTIC_STATUS_MPD_LEVEL_TOO_HIGH:           /* -4309 */
++		sentinel = 32700;
++		lvl = OPTIC_DBG_MSG;
++		what = "level too high";
++		break;
++	case OPTIC_STATUS_MPD_COMPTIMEOUT:              /* -4302 */
++		sentinel = 32767;
++		lvl = OPTIC_DBG_WRN;
++		what = "level comparator not counting";
++		break;
++	default:
++		sentinel = -32768;
++		lvl = OPTIC_DBG_ERR;
++		what = "level not found!";
++		break;
++	}
++
++	*coarse = sentinel;
++	*fine = sentinel;
++	*level = sentinel;
++
++	optic_debug_print ( lvl, "%s: %s %s", __func__, chan, what );
++}
++
++
++/**
++   Measure the ACTUAL P0 and P1 MPD levels, leaving the DACs as they were found.
++   #FAITHFUL-PORT 7.5.1 optic_mpd_actual_levels @0xb694 (900 B, frame 0x50, NINE arguments).
++   Spec: port_scoping/OPTIC_MPD_ACTUAL_LEVELS_ORACLE_SPEC_2026-08-13.md
++
++   ⛔⛔ NEVER FROM ATOMIC CONTEXT.  It holds an IFXOS MUTEX across two
++     optic_ll_mpd_level_find calls, and that function busy-waits for a bounded but
++     multi-second worst case (999n).  Stock does exactly this — a mutex is sleepable — which is
++     precisely why the mutex must NOT be turned into a spinlock on our side.
++   ⚠ THE MUTEX IS ACQUIRED AND RELEASED BY DIFFERENT FUNCTIONS: optic_ll_set_calibration_mode
++     takes p_ctrl->access.dac_lock, optic_ll_reset_calibration_mode is the ONLY release site.
++     Every exit past the acquire calls the resetter — INCLUDING the acquire's own failure path,
++     which is what the oracle does (spec §8.4).  The two dac_get failures return WITHOUT
++     releasing, and that is correct rather than a leak: the mutex is not held yet.
++
++   🔴 THE FAILURE MODEL IS A SENTINEL TABLE, NOT AN ERROR RETURN — reproduce it exactly.
++     When optic_ll_mpd_level_find fails, this function CLASSIFIES the code, writes a sentinel to
++     ALL THREE outputs of that channel, logs, and then CONTINUES NORMALLY — returning 0.  The
++     error code is never propagated (the oracle's $18, the only register that survives to the
++     return, is never assigned from level_find's result — verified over all five of its writes).
++       -4310 (too low)            -> -32700
++       -4309 (too high)           -> +32700
++       -4302 (comparator silent)  -> +32767   at debug level 1
++       anything else              -> -32768   at debug level 2
++       channel deselected         -> +32767   silently, and NO DAC restore
++     ⚠⚠ +32767 IS AMBIGUOUS BY CONSTRUCTION — it means BOTH "the comparator never counted" and
++       "this channel was not selected".  A consumer cannot tell them apart from the output alone.
++       That is the oracle's ABI and its two callers depend on it; do not "improve" it.
++     ⭐ The sentinels cannot collide with a real result: optic_ll_mpd_level_to_cf clamps both of
++       its outputs to [-255, +255], so a legitimate value is always well inside them.
++
++   ⚠ A SKIPPED CHANNEL IS NOT DAC-RESTORED, and a FAILED SEARCH IS.  That asymmetry is correct:
++     only the search perturbs the DAC.  Do not tidy the restores into one exit path.
++   ⚠ optic_ll_mpd_bfd_calibration_set's return is DISCARDED at both call sites, faithfully.
++     Adding a check changes behaviour on a path stock ignores.
++   ⚠ ctrl+0x914 (bert_mode) IS A 3-WAY SELECTOR, NOT A BOOLEAN: ==1 skips P0, ==0 skips P1,
++     anything else runs BOTH.  Writing it as if/else gets the "run both" case wrong.
++   ⚠ The four saved DAC values are read back SIGNED (`lh`).  optic_ll_mpd_dac_set rejects a
++     sign-mismatched pair with -4307, so zero-extending here would make the restore fail.
++   ⚠ THE OUT POINTERS ARE NOT NULL-CHECKED, faithfully — the oracle dereferences them
++     unconditionally once past its gates.
++*/
++enum optic_errorcode optic_mpd_actual_levels ( struct optic_control *p_ctrl,
++                                               const uint32_t bfd_current,
++                                               const uint32_t cal_mode,
++                                               int16_t *p0_coarse,
++                                               int16_t *p0_fine,
++                                               int16_t *p0_level,
++                                               int16_t *p1_coarse,
++                                               int16_t *p1_fine,
++                                               int16_t *p1_level )
++{
++	uint16_t cfr_p0, cfr_p1;
++	int16_t dac_p0_c = 0, dac_p0_f = 0, dac_p1_c = 0, dac_p1_f = 0;
++	uint32_t cal_state = 0;
++	enum optic_errorcode ret;
++	enum optic_errorcode held = OPTIC_STATUS_OK;
++
++	/* B0..B2 — the cfratio source.  debug_mode selects the ctrl+0x540/0x542 overrides;
++	   otherwise the per-powerlevel table (a scalar on our side, see #206). */
++	if (p_ctrl->config.debug_mode == true) {
++		cfr_p0 = p_ctrl->calibrate.dbg_ratio_p0;
++		cfr_p1 = p_ctrl->calibrate.dbg_ratio_p1;
++	} else {
++		cfr_p0 = p_ctrl->calibrate.ratio_p0;
++		cfr_p1 = p_ctrl->calibrate.ratio_p1;
++	}
++
++	/* B3..B6 — snapshot both level DACs BEFORE anything perturbs them.
++	   ⚠ These take `enum optic_dac_type`, NOT the level_find channel ids. */
++	ret = optic_ll_mpd_dac_get ( OPTIC_DAC_P0_LEVEL, &dac_p0_c, &dac_p0_f );
++	if (ret != OPTIC_STATUS_OK)
++		return ret;             /* no mutex held yet — see the header note */
++	ret = optic_ll_mpd_dac_get ( OPTIC_DAC_P1_LEVEL, &dac_p1_c, &dac_p1_f );
++	if (ret != OPTIC_STATUS_OK)
++		return ret;
++
++	/* B7 — ACQUIRES the mutex. */
++	held = optic_ll_set_calibration_mode ( p_ctrl, cal_mode, &cal_state );
++	if (held != OPTIC_STATUS_OK)
++		goto release;
++
++	/* B9 — return DISCARDED, faithfully. */
++	(void) optic_ll_mpd_bfd_calibration_set ( bfd_current );
++
++	/* ---------------- P0 ---------------- */
++	if (p_ctrl->bert_mode == 1) {
++		/* B26 SKIP_P0 — silent, and NO DAC restore. */
++		*p0_coarse = *p0_fine = *p0_level = 32767;
++	} else {
++		ret = optic_ll_mpd_level_find ( cal_state,
++		                                OPTIC_LL_LEVEL_FIND_CH_P0,
++		                                cfr_p0, 21,
++		                                p_ctrl->calibrate.mpd_settle,
++		                                p_ctrl->config.debug_mode,
++		                                p0_level );
++		if (ret != OPTIC_STATUS_OK) {
++			optic_mpd_level_sentinel ( ret, "P0", p0_coarse, p0_fine,
++			                           p0_level );
++		} else {
++			held = optic_ll_mpd_level_to_cf ( *p0_level, cfr_p0,
++			                                  p0_coarse, p0_fine );
++			if (held != OPTIC_STATUS_OK)
++				goto release;
++		}
++
++		/* B23 RESTORE_P0 — reached from success AND from every sentinel arm. */
++		held = optic_ll_mpd_dac_set ( OPTIC_DAC_P0_LEVEL, dac_p0_c, dac_p0_f );
++		if (held != OPTIC_STATUS_OK)
++			goto release;
++	}
++
++	/* ---------------- P1 ---------------- */
++	if (p_ctrl->bert_mode == 0) {
++		/* B44 SKIP_P1 — silent, and NO DAC restore. */
++		*p1_coarse = *p1_fine = *p1_level = 32767;
++	} else {
++		ret = optic_ll_mpd_level_find ( cal_state,
++		                                OPTIC_LL_LEVEL_FIND_CH_P1,
++		                                cfr_p1, 21,
++		                                p_ctrl->calibrate.mpd_settle,
++		                                p_ctrl->config.debug_mode,
++		                                p1_level );
++		if (ret != OPTIC_STATUS_OK) {
++			optic_mpd_level_sentinel ( ret, "P1", p1_coarse, p1_fine,
++			                           p1_level );
++		} else {
++			held = optic_ll_mpd_level_to_cf ( *p1_level, cfr_p1,
++			                                  p1_coarse, p1_fine );
++			if (held != OPTIC_STATUS_OK)
++				goto release;
++		}
++
++		held = optic_ll_mpd_dac_set ( OPTIC_DAC_P1_LEVEL, dac_p1_c, dac_p1_f );
++		if (held != OPTIC_STATUS_OK)
++			goto release;
++	}
++
++	/* B45/B46 — the teardown is CONDITIONAL on the argument, and its return is DISCARDED. */
++	if (bfd_current != 0)
++		(void) optic_ll_mpd_bfd_calibration_set ( 0 );
++
++release:
++	/* B43 / B47 — the ONLY release site, on every path past the acquire. */
++	(void) optic_ll_reset_calibration_mode ( p_ctrl );
++
++	return held;
++}
++
+ enum optic_errorcode optic_mpd_codeword_set ( struct optic_control *p_ctrl,
+                                               bool p0 )
+ {
+diff -urN a/src/drv_optic_mpd.h b/src/drv_optic_mpd.h
+--- a/src/drv_optic_mpd.h	2026-08-13 11:47:12.482138084 +0100
++++ b/src/drv_optic_mpd.h	2026-08-13 11:47:12.482827637 +0100
+@@ -71,6 +71,20 @@
+ 					       type,
+ 					       bool *learn );
+ void optic_mpd_biasmod_max_set ( uint8_t *bias_max, uint8_t *mod_max );
++/** 999p — measure the actual P0/P1 MPD levels, restoring the DACs afterwards.
++    ⛔ NEVER from atomic context: holds an IFXOS mutex across two multi-second level searches.
++    ⚠ A FAILED SEARCH RETURNS 0 and signals only through a SENTINEL written to all three of that
++      channel's outputs (±32700 / +32767 / -32768), and +32767 is ambiguous between
++      "comparator silent" and "channel deselected".  See the body comment before consuming it. */
++enum optic_errorcode optic_mpd_actual_levels ( struct optic_control *p_ctrl,
++                                               const uint32_t bfd_current,
++                                               const uint32_t cal_mode,
++                                               int16_t *p0_coarse,
++                                               int16_t *p0_fine,
++                                               int16_t *p0_level,
++                                               int16_t *p1_coarse,
++                                               int16_t *p1_fine,
++                                               int16_t *p1_level );
+ enum optic_errorcode optic_mpd_saturation_set ( struct optic_control *p_ctrl,
+ 				                const uint16_t bias_sat,
+ 				                const uint16_t mod_sat );

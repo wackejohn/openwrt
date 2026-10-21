@@ -1,0 +1,565 @@
+W329 O1-§10..§14 + W330 O2-§1/§5/§6/§7/§9/§10/§14/§15/§17/§19/§20/§23 — fourteen mod_optic constant-census verdicts,
+Opus-CONFIRMED 2026-09-16 against mod_optic.r532.ko (verify runs 3-9, 35 claims -> 27 confirmed / 8 refuted). This is
+bundle 1 of 3: the low-risk class -- settle delays, one saturation bound, report literals, accepted-value sets, two
+log-line gaps, two oracle-absent chip guards, one uevent key, and the register-access width/lock.
+
+  1. optic_ctrl_reset (@0x1df4): the first_start arm brackets optic_ll_sys_gpon_clockenable with optic_udelay(500)
+     on BOTH sides (@0x20d8 and @0x2104, `addiu $4,$zero,0x1f4`) before entering OPTIC_STATE_INIT. Ours had neither.
+  2. optic_ll_pll_calibrate (@0x14e74): optic_udelay(100) before optic_ll_pll_start and 100 after it, and the
+     post-poll settle is 1000 us (@0x14f08/@0x14f30), not our 100 -- the PLL lock bit was sampled ~1.1 ms early.
+     The source comment claiming the 6-vs-4 udelay count was an inlining artefact is rewritten: the oracle's
+     optic_ll_pll_start 0x14dcc..0x14e38 contains no call at all.
+  3. optic_ll_rx_offset_cancel (@0x15aec `slti $4,$4,0x100`): the RX offset servo saturates at |level| >= 0x100, so
+     coarse DAC code 255 is legal. Our `> 0xFE` refused it and could return -4401 where stock converges.
+  4. goi_ext_status_get (@0x7d2c/0x7d44): the oracle reports the LITERALS 78<<8 and 95<<8; ours read the .bss-zero
+     monitor fields, so `optic goies` printed mod_max=0 bias_max=0 until the first optic_mpd_init.
+  5. optic_state_set (@0x175c-0x178c): TABLE_INIT does not require table_read[VAPD] when config.dcdc_apd.enable == 0.
+  6. cal_mpd_dbg_gain_set (@0x11ab0): the oracle calls optic_ll_mpd_gain_tia_set (bits[2:0] only); our
+     optic_mpd_gainctrl_set wrapper also cleared gain_ctrl bits[4:3], switching the MPD calibration current OFF.
+  7. cal_mpd_cal_current_set / cal_mpd_dbg_cal_current_set (@0x1085c, @0x108b0: `addiu -0x2` + `sltiu 0x2`): the
+     accepted set is {100UA, 1MA}; ours also accepted and STORED OFF and OPEN.
+  8. optic_dcdc_apd_voltage_get (@0x129ac-0x129d0): returns +4505 with a WRN and NO hardware read when
+     config.dcdc_apd.enable != 1; ours read the converter and returned rc 0 with a fabricated *vapd = v_ext.
+  9. optic_mm_temp_ext_get's eTemp warning is LATCHED in the oracle (.bss+0x950, set @0xa03c, cleared @0xa05c only
+     after a fully successful tick). Ours re-emitted it every measure tick -- the r194->r198 flood class.
+ 10. optic_mm_calibrate (and the sibling arm in optic_mm_control): the oracle stores the gain correction
+     unconditionally (`sh $2,0x4($16)` @0x9814; the span has 9 R_MIPS_26 and no HI16/LO16, so no global is
+     reachable from it). Ours gated it on chip_version != 0xA11 -- 4.5.0 scaffolding, inert on this 0xA22 die.
+ 11. optic_rangecheck_etemp_nom/_corr: each rejection path emits one level-2 ERR line ($LC10 with $LC11/$LC12,
+     @0x46ec/@0x4780 and @0x4904/@0x4998) naming the reading and the clamped bound in whole Kelvin. Ours was silent.
+ 12. optic_hotplug_timestamp: the oracle's uevent carries EIGHT key=value pairs including "DEVPATH=optic" ($LC24
+     @0x3678); ours broadcast seven.
+ 13. optic_register_read/write: `form` is dispatched as a FULL 32-bit word (`bne $4,0x10`/`bne $4,0x20`), so a
+     malformed form (0x110, 0x80000010) hits the default arm and touches no hardware. Our uint8_t parameter made
+     GCC mask it, so `opticrs` with a bad form performed a real FCSI or KSEG1 write. Widening, not narrowing.
+ 14. ...and the same pair takes NO lock in the oracle (no di/ei/ehb, no lock relocation in 0x1a370..0x1a468); the
+     FCSI serialisation lives inside optic_ll_fcsi_read/write on fcsi_reg_lock, which is untouched. Our reg_lock
+     ran a userland FCSI write -- up to 4 retries x 300 polls plus a printk -- with interrupts off.
+
+Refuted in the same runs and therefore NOT changed here: fcsi_cfg_set, optic_ll_int_omu_handle, goi_init_ctrl,
+optic_mm_power_get, goi_lts_cfg_get, optic_div_round_u32, bert_cfg_get, ldo_status_get.
+diff -urN a/src/drv_optic_cal.c b/src/drv_optic_cal.c
+--- a/src/drv_optic_cal.c	2026-09-16 22:01:25.859443482 +0100
++++ b/src/drv_optic_cal.c	2026-09-16 22:01:25.864317275 +0100
+@@ -1118,13 +1118,13 @@
+ 	   the THREE debug-gate ordering fixes above, not this tail. The annotation column ROUTES,
+ 	   it does not decide; read what the marker actually says before treating a row as closed.
+ 
+-	   ⚠ AND OUR CALLEE IS NOT THE ORACLE'S: we call the higher-level optic_mpd_gainctrl_set
+-	   where the oracle calls optic_ll_mpd_gain_tia_set directly. That callee-set difference is
+-	   a SEPARATE question (ko_audit's), deliberately not touched here -- this patch changes the
+-	   RETURN SURFACE only, which is the property that is gated. If our wrapper can fail in a
+-	   way stock's leaf cannot, the right fix is to match the CALLEE, not to reinstate a return
+-	   code stock never emits. */
+-	(void) optic_mpd_gainctrl_set ( p_ctrl, OPTIC_GAINBANK_MAX, OPTIC_CAL_OFF );
++	   #FAITHFUL-999zzzzzzzzzzh1 (W330 O2-§1): the callee IS the oracle's now. ORACLE cal_mpd_dbg_gain_set @0x11ab0
++	   `jal optic_ll_mpd_gain_tia_set` with delay slot `lbu $4,0x714($16)` = the debug selector just
++	   stored -- ONE read-modify-write of gain_ctrl bits[2:0]. Our optic_mpd_gainctrl_set wrapper did
++	   that AND a second RMW that cleared bits[4:3], the BFD/MPD calibration current, which the
++	   oracle leaves alone here (W90/W66 record the identical extra write on the siblings). A
++	   debug-gain set therefore silently switched the calibration current OFF. */
++	optic_ll_mpd_gain_tia_set ( p_ctrl->config.debug.tia_gain_selector );
+ 
+ 	return OPTIC_STATUS_OK;
+ }
+@@ -1178,9 +1178,11 @@
+ 	if (gainbank >= OPTIC_MPD_WIRE_GAINBANKS)
+ 		return OPTIC_STATUS_POOR;
+ 
+-	if ((param->cal_current != OPTIC_CAL_OFF) &&
+-	    (param->cal_current != OPTIC_CAL_OPEN) &&
+-	    (param->cal_current != OPTIC_CAL_100UA) &&
++	/* #FAITHFUL-999zzzzzzzzzzh1 (W330 O2-§6/§9): ORACLE `addiu $4,$3,-0x2` + `sltiu $4,$4,0x2` -> -0xfa1 (cal_mpd_cal_current_set
++	   @0x1085c/0x10860/0x10894; cal_mpd_dbg_cal_current_set @0x108b0/0x108b4/0x108d4): the accepted set is
++	   {2 = 100 uA, 3 = 1 mA}. Ours also accepted 0 (OFF) and 1 (OPEN) and STORED them, arming a
++	   calibration current stock refuses with -4001. */
++	if ((param->cal_current != OPTIC_CAL_100UA) &&
+ 	    (param->cal_current != OPTIC_CAL_1MA))
+ 		return OPTIC_STATUS_POOR;
+ 
+@@ -1285,11 +1287,13 @@
+ 	if (p_ctrl->config.debug_mode == false)
+ 		return OPTIC_STATUS_CAL_DEBUG_DISABLED;		/* +4801, @0x108a8 */
+ 
+-	if ((param->cal_current != OPTIC_CAL_OFF) &&
+-	    (param->cal_current != OPTIC_CAL_OPEN) &&
+-	    (param->cal_current != OPTIC_CAL_100UA) &&
++	/* #FAITHFUL-999zzzzzzzzzzh1 (W330 O2-§6/§9): ORACLE `addiu $4,$3,-0x2` + `sltiu $4,$4,0x2` -> -0xfa1 (cal_mpd_cal_current_set
++	   @0x1085c/0x10860/0x10894; cal_mpd_dbg_cal_current_set @0x108b0/0x108b4/0x108d4): the accepted set is
++	   {2 = 100 uA, 3 = 1 mA}. Ours also accepted 0 (OFF) and 1 (OPEN) and STORED them, arming a
++	   calibration current stock refuses with -4001. */
++	if ((param->cal_current != OPTIC_CAL_100UA) &&
+ 	    (param->cal_current != OPTIC_CAL_1MA))
+-		return OPTIC_STATUS_POOR;			/* -4001, @0x108cc */
++		return OPTIC_STATUS_POOR;			/* -4001, @0x108d4 */
+ 
+ 	p_ctrl->config.debug.cal_current = param->cal_current;
+ 
+diff -urN a/src/drv_optic_calc.c b/src/drv_optic_calc.c
+--- a/src/drv_optic_calc.c	2026-09-16 22:01:25.859954977 +0100
++++ b/src/drv_optic_calc.c	2026-09-16 22:01:25.871048517 +0100
+@@ -643,6 +643,13 @@
+ 	if (etemp_nom < etemp_nom_min) {
+ 		if (temp_index != NULL)
+ 			*temp_index = 0;
++		/* #FAITHFUL-999zzzzzzzzzzh1 (W330 O2-§15): oracle @0x46ec, level 2 ($LC10 fmt, $LC11 msg), AFTER the out-param
++		   store @0x4684; the K values are optic_div_round_i32(raw, 16), which on a u16 equals our
++		   (raw + 8) >> 4 helper (the oracle's div-error arm substitutes 0 and is unreachable here). */
++		OPTIC_DEBUG_ERR("%s (%d --> %dK), use %d --> %dK",
++				"ext temperature is too low!", etemp_nom,
++				optic_shift_temp_back ( etemp_nom ), etemp_nom_min,
++				optic_shift_temp_back ( etemp_nom_min ));
+ 	     	return OPTIC_STATUS_EXTTEMP_UNDERRUN;
+ 	}
+ 
+@@ -650,6 +657,11 @@
+ 		if (temp_index != NULL)
+ 			*temp_index = range->tabletemp_extnom_max -
+ 			              range->tabletemp_extnom_min;
++		/* #FAITHFUL-999zzzzzzzzzzh1: oracle @0x4780, $LC12, after the store @0x4718 */
++		OPTIC_DEBUG_ERR("%s (%d --> %dK), use %d --> %dK",
++				"ext temperature is too high!", etemp_nom,
++				optic_shift_temp_back ( etemp_nom ), etemp_nom_max,
++				optic_shift_temp_back ( etemp_nom_max ));
+ 	     	return OPTIC_STATUS_EXTTEMP_OVERFLOW;
+ 	}
+ 
+@@ -696,12 +708,13 @@
+ 	   configured table bound above 4095 K. No physical temperature range reaches that, so on real
+ 	   configuration data the behaviour is UNCHANGED and only the faithfulness improves. It is the
+ 	   absurd-config path that stops being silent.
+-	   ⛔ NOT TOUCHED HERE: the etemp pair's DIAGNOSTIC paths. The oracle's etemp_corr/etemp_nom are
+-	   536 B against our 112 B, and the bulk of that is two optic_debug_print calls plus four
+-	   optic_div_round_i32(x, 16) calls that exist only to format whole-Kelvin values INTO those
+-	   messages before returning -4008/-4009. That is the eTemp family which produced the 1012-line
+-	   flood in the r194->r198 incident; restoring those prints needs rate limiting and a better
+-	   reason than a callee-set match. See the MISSING-CALLEE ledger verdict. */
++	   #FAITHFUL-999zzzzzzzzzzh1 (W330 O2-§14/§15): the etemp pair's DIAGNOSTIC paths are ported below. The oracle's
++	   etemp_corr/etemp_nom are 536 B against our 112 B because each carries two level-2
++	   optic_debug_print calls plus four optic_div_round_i32(x, 16) whole-Kelvin conversions for
++	   their arguments. This is the family behind the r194->r198 1012-line flood -- but that flood
++	   was a WRONG INPUT (the temperature_ext seed, closed by 999zzzzzzzzzzd8/d9, DEVIATIONS B14):
++	   with the correct input the lines fire only on a genuinely out-of-range case temperature,
++	   once per call, exactly as stock's dmesg does. Level 2 = ERR, which mod_optic prints. */
+ 	enum optic_errorcode sret = OPTIC_STATUS_OK;
+ 	uint16_t etemp_corr_min = 0;
+ 	uint16_t etemp_corr_max = 0;
+@@ -750,6 +763,11 @@
+ 	if (etemp_corr < etemp_corr_min) {
+ 		if (temp_index != NULL)
+ 			*temp_index = 0;
++		/* #FAITHFUL-999zzzzzzzzzzh1 (W330 O2-§14): oracle @0x4904 ($LC10/$LC11, level 2), after the store @0x489c */
++		OPTIC_DEBUG_ERR("%s (%d --> %dK), use %d --> %dK",
++				"ext temperature is too low!", etemp_corr,
++				optic_shift_temp_back ( etemp_corr ), etemp_corr_min,
++				optic_shift_temp_back ( etemp_corr_min ));
+ 	     	return OPTIC_STATUS_EXTTEMP_UNDERRUN;
+ 	}
+ 
+@@ -757,6 +775,11 @@
+ 		if (temp_index != NULL)
+ 			*temp_index = range->tabletemp_extcorr_max -
+ 			              range->tabletemp_extcorr_min;
++		/* #FAITHFUL-999zzzzzzzzzzh1: oracle @0x4998 ($LC12), after the store @0x4930 */
++		OPTIC_DEBUG_ERR("%s (%d --> %dK), use %d --> %dK",
++				"ext temperature is too high!", etemp_corr,
++				optic_shift_temp_back ( etemp_corr ), etemp_corr_max,
++				optic_shift_temp_back ( etemp_corr_max ));
+ 	     	return OPTIC_STATUS_EXTTEMP_OVERFLOW;
+ 	}
+ 
+diff -urN a/src/drv_optic_common.c b/src/drv_optic_common.c
+--- a/src/drv_optic_common.c	2026-09-16 22:01:25.859099219 +0100
++++ b/src/drv_optic_common.c	2026-09-16 22:01:25.865906944 +0100
+@@ -1428,6 +1428,11 @@
+ 	struct optic_control *p_ctrl = (struct optic_control *) param->nArg1;
+ 	enum optic_errorcode ret = OPTIC_STATUS_OK;
+ 	static uint8_t cnt_temp = 0;
++	/* #FAITHFUL-999zzzzzzzzzzh1 (W330 O2-§5): the oracle's eTemp-warning latch, .bss+0x950 (u8): tested @0x9ff4 before the
++	   WRN, set @0xa03c after it, cleared @0xa05c only on a fully successful external-temperature
++	   tick. Ours re-emitted the line on EVERY measurement tick while eTemp stayed out of range --
++	   the r194-r198 flood class (string_diff.py _CKARITH header). One line per excursion, as stock. */
++	static uint8_t etemp_range_warned = 0;
+ 	uint8_t i;
+ 	uint16_t check_time = p_ctrl->config.temperature_check_time;
+ 
+@@ -1682,9 +1687,20 @@
+ #endif
+ 			/* get external temperature */
+ 			ret = optic_mm_temp_ext_get ( p_ctrl );
++			/* #FAITHFUL-999zzzzzzzzzzh1: oracle @0xa05c clears the latch iff nom2corr AND the itemp rangecheck both
++			   passed, which is exactly our OPTIC_STATUS_OK. */
++			if (ret == OPTIC_STATUS_OK)
++				etemp_range_warned = 0;
+ #if (OPTIC_EXT_TEMP_REACTION == ACTIVE)
+-			if ((ret == OPTIC_STATUS_EXTTEMP_OVERFLOW) ||
+-			    (ret == OPTIC_STATUS_EXTTEMP_UNDERRUN)) {
++			/* ⚠ THE ACCEPTANCE SET IS NOT WIDENED, and that is a correction: the oracle's
++			   optic_mm_temp_ext_get ALSO prints on nom2corr's -1 (a NULL table_temperature_nom),
++			   which this pair of codes misses, but the arm our print lives in is optic_mm_calculate's
++			   ext arm @0xa344-0xa380, whose predicate is `addiu $2,$2,0xfa9; sltiu $2,$2,0x2` =
++			   exactly {-4009,-4008} (patch 740, #182, pinned by gate 2ck). Widening it here failed
++			   that gate, correctly: the -1 case belongs to the other site and is filed, not folded in. */
++			if (((ret == OPTIC_STATUS_EXTTEMP_OVERFLOW) ||
++			     (ret == OPTIC_STATUS_EXTTEMP_UNDERRUN)) &&
++			    (etemp_range_warned == 0)) {
+ 				/* #FAITHFUL-999zzzzzzzzzzd3 the ORACLE'S literal and LEVEL.
+ 				   optic_mm_temp_ext_get @0x9eb0, printed @0xa030:
+ 				     a024  addiu $4,$zero,0x1     LEVEL 1, not 0
+@@ -1710,6 +1726,7 @@
+ 					p_ctrl->calibrate.temperature_ext,
+ 					p_ctrl->config.range.tabletemp_extnom_max <<
+ 						OPTIC_FLOAT2INTSHIFT_TEMPERATURE);
++				etemp_range_warned = 1;	/* oracle `sb $2,0x950` @0xa03c */
+ 			}
+ #endif
+ 			/* ⭐⭐ 999zzzzzzz9 — FOUND BY THE r270 BOOT TEST, WHICH NO STATIC GATE COULD
+@@ -3065,12 +3082,24 @@
+ 				return OPTIC_STATUS_NO_STATECHANGE;
+ 		break;
+ 	case OPTIC_STATE_TABLE_INIT:
++		/* #FAITHFUL-999zzzzzzzzzzh1 (W329 O1-§14): ORACLE optic_state_set @0x175c-0x178c skips the table_read[VAPD]
++		   requirement when config.dcdc_apd.enable == 0 (the APD converter disabled means no VAPD
++		   table is ever pushed -- our own cal_vapd_table_set refuses with +4505 in that case). Ours
++		   demanded it unconditionally, so such a configuration parked the FSM at CONFIG forever and
++		   goi_init_ctrl then rejected with -0xfa2. This unit runs with APD enabled and all five
++		   tables loaded (stock and clone goiesg both read table_read = 1 1 1 1 1), so the arm is
++		   not exercised here; it is the oracle's gate nonetheless. */
+ 		for (i=OPTIC_TABLETYPE_INTERN_MIN;
+-		     i<=OPTIC_TABLETYPE_INTERN_MAX; i++)
+-			if ((i != OPTIC_TABLETYPE_IBIASIMOD) &&
+-			    (p_ctrl->state.table_read[i -
+-			     OPTIC_TABLETYPE_INTERN_MIN] == false))
++		     i<=OPTIC_TABLETYPE_INTERN_MAX; i++) {
++			if (i == OPTIC_TABLETYPE_IBIASIMOD)
++				continue;
++			if ((i == OPTIC_TABLETYPE_VAPD) &&
++			    (p_ctrl->config.dcdc_apd.enable == 0))
++				continue;
++			if (p_ctrl->state.table_read[i -
++			    OPTIC_TABLETYPE_INTERN_MIN] == false)
+ 				return OPTIC_STATUS_NO_STATECHANGE;
++		}
+ 		break;
+ 	case OPTIC_STATE_TABLE_CALC:
+ 		/* #FAITHFUL-620: this indexed config_read[] with a TABLETYPE constant --
+@@ -3997,12 +4026,19 @@
+ 
+ 	/* first call */
+ 	if (first_start == true) {
++		/* #FAITHFUL-999zzzzzzzzzzh1 (W329 O1-§10): ORACLE optic_ctrl_reset @0x1df4, first_start arm -- `jal optic_udelay`
++		   @0x20d8 with `addiu $4,$zero,0x1f4` (500 us) BEFORE optic_ll_sys_gpon_clockenable @0x20e0, and
++		   again @0x2104 (a0 = 0x1f4) AFTER it, before optic_state_set(INIT) @0x2110; the error print sits
++		   between the two delays, not around them. Ours enabled the GPON clock domain straight after the
++		   FCSI init burst and entered STATE_INIT with no settle at all. Process context, no lock held. */
++		optic_udelay(500);
+ 		/* activate clocks */
+ 		ret = optic_ll_sys_gpon_clockenable();
+ 		if (ret != OPTIC_STATUS_OK) {
+ 			OPTIC_DEBUG_ERR("optic_ll_sys_gpon_clockenable: %d",
+ 					ret);
+ 		}
++		optic_udelay(500);
+ 
+ 		ret = optic_state_set ( p_ctrl, OPTIC_STATE_INIT );
+ 		if (ret != OPTIC_STATUS_OK)
+diff -urN a/src/drv_optic_common.h b/src/drv_optic_common.h
+--- a/src/drv_optic_common.h	2026-09-16 22:01:25.859796231 +0100
++++ b/src/drv_optic_common.h	2026-09-16 22:01:25.868485029 +0100
+@@ -2224,8 +2224,8 @@
+ int optic_context_init ( void *ctrl, uint8_t nr );
+ int optic_context_free ( void *ctrl);
+ 
+-uint32_t optic_register_read ( uint8_t form, void *reg);
+-enum optic_errorcode optic_register_write ( uint8_t form,
++uint32_t optic_register_read ( uint32_t form, void *reg);
++enum optic_errorcode optic_register_write ( uint32_t form,
+ 					    void *reg,
+ 					    uint32_t value );
+ 
+diff -urN a/src/drv_optic_dcdc_apd.c b/src/drv_optic_dcdc_apd.c
+--- a/src/drv_optic_dcdc_apd.c	2026-09-16 22:01:25.859538630 +0100
++++ b/src/drv_optic_dcdc_apd.c	2026-09-16 22:01:25.864580767 +0100
+@@ -306,10 +306,9 @@
+ 	     ⭐ Caught by a MODULE-SCOPE vocabulary diff (every const our return sets can produce vs
+ 	     every const the oracle materialises anywhere), not by review — the duplicate is invisible
+ 	     at the call site and only shows up when the NUMBER is the key instead of the name.
+-	   ⛔ NOT DONE HERE: `optic_dcdc_apd_voltage_get' gates on the HARDWARE mode via
+-	   optic_ll_dcdc_apd_get, where W81 §6.1 says the oracle's getter uses this SAME ctrl+0x644 == 1
+-	   predicate, the same string and the same +0x1199. That is a second divergence in the same
+-	   family and it needs its own decode of 0x12994..0x12a57 first. */
++	   ⭐ DONE by 999zzzzzzzzzzh1 (W330 O2-§7): `optic_dcdc_apd_voltage_get' below now carries this SAME
++	   ctrl+0x644 == 1 gate, string and +0x1199 BEFORE its hardware read, as the oracle's getter
++	   @0x129ac-0x129d0 does. */
+ 	if (p_ctrl->config.dcdc_apd.enable != 1) {
+ 		OPTIC_DEBUG_WRN("VAPD not enabled");
+ 		return OPTIC_STATUS_DCDC_APD_DISABLED;	/* +4505, oracle @0x106ec/@0x10e4c */
+@@ -679,6 +678,17 @@
+ 	   ⛔ DO NOT INVERT IT. Reading the shadow as "the current state" turns every healthy
+ 	   converter into a permanent failure — the hazard our own `dcdc_apd_shadow` comment in
+ 	   drv_optic_common.h spells out. */
++	/* #FAITHFUL-999zzzzzzzzzzh1 (W330 O2-§7): ORACLE optic_dcdc_apd_voltage_get @0x129ac-0x129d0 -- `lw ctrl+0x644`,
++	   `bne ..., 1`, level-1 print "VAPD not enabled", return +0x1199 = +4505, BEFORE any hardware
++	   read and without writing either out-parameter. Ours skipped the gate, read the converter,
++	   returned 0 and handed back *vapd = v_ext: cal_dcdc_apd_voltage_get reported a fabricated
++	   voltage with rc 0, and optic_calc_offset_and_thresh computed RSSI-1490 offsets from it
++	   where the oracle aborts on +4505. Same enumerator as the setter (4505 already exists). */
++	if (p_ctrl->config.dcdc_apd.enable != 1) {
++		OPTIC_DEBUG_WRN("VAPD not enabled");
++		return OPTIC_STATUS_DCDC_APD_DISABLED;	/* +4505, oracle @0x129d0 */
++	}
++
+ 	(void) optic_ll_dcdc_apd_get ( &mode );			/* rc discarded, as the oracle does */
+ 
+ 	if (p_ctrl->dcdc_apd_shadow == (uint32_t) mode)
+diff -urN a/src/drv_optic_goi.c b/src/drv_optic_goi.c
+--- a/src/drv_optic_goi.c	2026-09-16 22:01:25.859378841 +0100
++++ b/src/drv_optic_goi.c	2026-09-16 22:01:25.862324583 +0100
+@@ -745,10 +745,13 @@
+ 
+ 	param->mode = p_ctrl->config.mode;
+ 	param->rx_offset = p_ctrl->calibrate.rx_offset;
+-	param->bias_max = p_ctrl->config.monitor.bias_max <<
+-			  OPTIC_FLOAT2INTSHIFT_CURRENT;
+-	param->mod_max = p_ctrl->config.monitor.mod_max <<
+-	                 OPTIC_FLOAT2INTSHIFT_CURRENT;
++	/* #FAITHFUL-999zzzzzzzzzzh1 (W329 O1-§13): ORACLE goi_ext_status_get @0x7d2c/0x7d3c and @0x7d44/0x7d4c emits the
++	   LITERALS 78<<8 = 0x4e00 (payload +0x20) and 95<<8 = 0x5f00 (+0x1e); it never reads
++	   monitor.bias_max/mod_max. Ours read the monitor fields, which are .bss-zero until the first
++	   optic_mpd_init -- so `optic goies` reported mod_max=0 bias_max=0 for the whole insmod-to-bring-up
++	   window and for as long as the GOI sat in INIT. Same treatment goi_ranges_get already uses. */
++	param->bias_max = OPTIC_CALC_BIASMAX << OPTIC_FLOAT2INTSHIFT_CURRENT;
++	param->mod_max = OPTIC_CALC_MODMAX << OPTIC_FLOAT2INTSHIFT_CURRENT;
+ 
+ 	/* 🔴🔴 #FAITHFUL-PORT(999zzzzzzzzzz5) — W173 GAP 2 — A STALE COPY OF goi_status_get, AND
+ 	   THE ORACLE DOES NOT OPEN-CODE THIS AT ALL.
+@@ -1180,11 +1183,11 @@
+        The oracle HARDCODES 78 (`addiu $5,$zero,0x4e` @0x5eec) and 95 (`addiu $5,$zero,0x5f`
+        @0x6104) inside the converters; ours still take them as a parameter (patch 991
+        retired that argument from bias2reg/mod2reg and not from the reverse pair).  And
+-       `optic_mpd_biasmod_max_set` fills `monitor->mod_max` with 95 only when
+-       `chip_version == 0xA21` -- otherwise DEFAULT_A12_MODMAX = 130.  Passing the monitor
+-       field would therefore make `imod_min` chip-version-dependent where the oracle's is
+-       not.  The macros are documented in drv_optic_calc.h as the one source of truth for
+-       exactly this reason.
++       (Until 999zzzzzzzzzzh0, `optic_mpd_biasmod_max_set` filled `monitor->mod_max` with 95 only when
++       `chip_version == 0xA21`; it is the oracle's unconditional 78/95 now.)  Passing the monitor
++       field would still be wrong: it is .bss-zero until the first optic_mpd_init, where the
++       oracle's converters carry the constant.  The macros are documented in drv_optic_calc.h as
++       the one source of truth for exactly this reason.
+ 
+    ⭐ AND ONE THING THAT LOOKS LIKE A BUG AND IS NOT: the oracle reads each converter's
+      result back as `lw $2,0x10($sp)` then takes bits [31:16] (`srl $3,$2,0x18` +
+diff -urN a/src/drv_optic_linux.c b/src/drv_optic_linux.c
+--- a/src/drv_optic_linux.c	2026-09-16 22:01:25.859684803 +0100
++++ b/src/drv_optic_linux.c	2026-09-16 22:01:25.868153199 +0100
+@@ -361,7 +361,13 @@
+      the shipped default faithful. */
+ enum optic_debug_levels optic_debug_level = OPTIC_DBG_ERR;
+ 
+-DEFINE_SPINLOCK(reg_lock);
++/* #FAITHFUL-999zzzzzzzzzzh1 (W330 O2-§19): `reg_lock` is GONE. ORACLE optic_register_read/write (0x1a370..0x1a468) contain
++   no di/ei/ehb and no lock relocation; the FCSI transaction they may issue is serialised INSIDE
++   optic_ll_fcsi_read/write on fcsi_reg_lock (999zzzzfe), where the oracle's optic_reg_lock lives.
++   Ours wrapped every MMIO access -- including a userland form=16 FCSI write of up to 4 x (100-poll +
++   nested read) with a possible printk -- in an interrupts-off region stock never has. Not a
++   deadlock (spin_lock_irqsave is a bare di/ei on this !SMP !PREEMPT kernel, so the nested FCSI
++   lock was re-entrant), an IRQ-latency divergence. */
+ 
+ #if (LINUX_VERSION_CODE < KERNEL_VERSION(2,6,33))
+ extern struct sock *uevent_sock;
+@@ -377,10 +383,16 @@
+ }
+ #endif
+ 
+-uint32_t optic_register_read ( uint8_t form, void *reg)
++/* #FAITHFUL-999zzzzzzzzzzh1 (W330 O2-§20/§23): `form` is the wire's uint32_t (struct optic_register, interface.h) and the
++   oracle dispatches on the FULL word -- `bne $4,0x10` @0x1a384 / `bne $4,0x20` @0x1a3c0 (read),
++   0x1a404 / 0x1a448 (write) -- so 0x110 or 0x80000010 falls to the default arm (0xFFFFFFFF / -4001,
++   no hardware touched). Our uint8_t parameter made GCC emit `andi 0xff` in optic_register_get/set
++   and a malformed form performed the FCSI or raw KSEG1 access stock refuses. Widening, not
++   narrowing: the opposite direction from every #FAITHFUL-DEVIATION(... bound). All in-tree callers
++   pass literal 8/16/32 (drv_optic_register.h). */
++uint32_t optic_register_read ( uint32_t form, void *reg)
+ {
+ 	vuint32_t *addr = (vuint32_t *) ((ulong_t) reg | KSEG1);
+-	unsigned long flags;
+ 	/* 🔴 #FAITHFUL-PORT(999zzzzzzzz2): INITIALISED. It was a bare `uint32_t value;` and on a
+ 	   FAILED FCSI read nothing ever wrote it, so this verb handed userland STACK GARBAGE.
+ 	   ORACLE: its `optic_register_read` TAIL-JUMPS to `optic_ll_fcsi_read` (`j` @0x1a3b4,
+@@ -395,8 +407,6 @@
+ 	   where it was the control function rather than one of the twelve under test. */
+ 	uint32_t value = 0xFFFFFFFF;
+ 
+-	spin_lock_irqsave(&reg_lock, flags);
+-
+ 	if ((form == 16) &&
+ 	    (optic_in_range(reg, OPTIC_FCSI_BASE, OPTIC_FCSI_END))) {
+ 		optic_ll_fcsi_read ( (vuint16_t *) ((ulong_t)reg & 0xFF),
+@@ -428,7 +438,6 @@
+ 		value = 0xFFFFFFFF;
+ 	}
+ 
+-	spin_unlock_irqrestore(&reg_lock, flags);
+ #ifdef EVENT_LOGGER_DEBUG
+ 	if (!(optic_in_range(reg, OPTIC_FCSIC_BASE, OPTIC_FCSIC_END)) &&
+ 		!in_interrupt() ) {
+@@ -443,20 +452,17 @@
+ 	return value;
+ }
+ 
+-enum optic_errorcode optic_register_write ( uint8_t form,
++enum optic_errorcode optic_register_write ( uint32_t form,
+                                             void *reg,
+                                             uint32_t value )
+ {
+ 	enum optic_errorcode ret = OPTIC_STATUS_OK;
+ 	vuint32_t *addr = (vuint32_t *) ((ulong_t) reg | KSEG1);
+-	unsigned long flags;
+ 
+ #if ((OPTIC_DEBUG == ACTIVE) && (OPTIC_DEBUG_PRINTOUT_REG_W == ACTIVE))
+ 	OPTIC_DEBUG_WRN(" reg write @0x%08X: 0x%08X", (ulong_t) reg, value );
+ #endif
+ 
+-	spin_lock_irqsave(&reg_lock, flags);
+-
+ 	if ((form == 16) &&
+ 	    (optic_in_range(reg, OPTIC_FCSI_BASE, OPTIC_FCSI_END))) {
+ 
+@@ -492,7 +498,6 @@
+ 		ret = OPTIC_STATUS_POOR;
+ 	}
+ 
+-	spin_unlock_irqrestore(&reg_lock, flags);
+ #ifdef EVENT_LOGGER_DEBUG
+ 	if (!(optic_in_range(reg, OPTIC_FCSIC_BASE, OPTIC_FCSIC_END)) &&
+ 		!in_interrupt() ) {
+@@ -2363,6 +2368,10 @@
+ 	optic_message_add(skb, "PATH=/sbin:/bin:/usr/sbin:/usr/bin");
+ 	optic_message_add(skb, "SUBSYSTEM=gpon");
+ 	optic_message_add(skb, "DEVICENAME=optic");
++	/* #FAITHFUL-999zzzzzzzzzzh1 (W330 O2-§17): oracle $LC24 @0x3678 "DEVPATH=optic", the 6th of its EIGHT skb_put/sprintf
++	   pairs (@0x1bb98/0x1bba4). Ours broadcast seven, so a hotplug rule keyed on DEVPATH never saw the
++	   OPTIC_FIFO_TIMESTAMP event. */
++	optic_message_add(skb, "DEVPATH=optic");
+ 	snprintf(buf, 128, "TIMESTAMP=%u", timestamp);
+ 	optic_message_add(skb, buf);
+ 	seq = uevent_next_seqnum();
+diff -urN a/src/drv_optic_ll_pll.c b/src/drv_optic_ll_pll.c
+--- a/src/drv_optic_ll_pll.c	2026-09-16 22:01:25.859260410 +0100
++++ b/src/drv_optic_ll_pll.c	2026-09-16 22:01:25.861741133 +0100
+@@ -169,13 +169,16 @@
+ 	      PMA_A_CTRL3_PWD;
+ 	pma_w32 ( reg, gpon_pll_slice_pdi_a_ctrl3 );
+ 
+-
+-
++	/* #FAITHFUL-999zzzzzzzzzzh1 (W329 O1-§12): ORACLE optic_ll_pll_calibrate @0x14e74 `jal optic_udelay` a0=0x64 (100 us)
++	   before optic_ll_pll_start, and @0x14e9c another 100 us after it, before the PWD clear. Ours had
++	   neither, so the analog PLL was powered and the lock poll started ~200 us early. */
++	optic_udelay(100);
+ 	ret = optic_ll_pll_start ( OPTIC_NOMODE );
+ 	if (ret != OPTIC_STATUS_OK) {
+ 		OPTIC_DEBUG_ERR("optic_ll_pll_calibrate: %d",
+ 				ret);
+ 	}
++	optic_udelay(100);
+ 
+ 	pma_w32_mask ( PMA_A_CTRL3_PWD, 0, gpon_pll_slice_pdi_a_ctrl3 );
+ 
+@@ -209,10 +212,10 @@
+ 	     14ecc  pma[0x288] = 0x20683    (our ctrl2 write above)
+ 	     14ed0  optic_udelay(100)
+ 	   With the a_ctrl2 write gone, ours is that same three-step sequence.
+-	   ⚠ WHAT IS NOT CHANGED, DELIBERATELY: the oracle makes 6 optic_udelay calls in this function
+-	   and we make 4, and it CALLS optic_ll_pll_start where GCC inlines ours. Both are structural:
+-	   our source does call optic_ll_pll_start(OPTIC_NOMODE) and the register effects match, so that
+-	   MISSING-CALLEE row is an inlining artefact, not a missing action. */
++	   ⚠ The paragraph that stood here said the oracle's 6-vs-our-4 optic_udelay count was "an inlining
++	   artefact". It was not (W329 O1-§12, 999zzzzzzzzzzh1): the oracle's optic_ll_pll_start 0x14dcc..0x14e38
++	   contains no call at all, so no delay could hide in it. The two missing 100 us delays bracket the
++	   pll_start call above, and the post-poll settle below is 1000 us (@0x14f08 / @0x14f30), not 100. */
+ 
+ 	/* wait to release reset to digital PLL */
+ 	optic_udelay(100);
+@@ -228,7 +231,10 @@
+ 		optic_udelay(10);
+ 	}
+ 
+-	optic_udelay(100);
++	/* #FAITHFUL-999zzzzzzzzzzh1 (W329 O1-§12): the oracle settles 1000 us after the STARTUP_RDY poll on BOTH exits
++	   (`addiu $4,$zero,0x3e8` @0x14f08 and @0x14f30); ours waited 100 us, so the LOCK bit was read
++	   ~0.9 ms early. */
++	optic_udelay(1000);
+ 
+ 
+ 	/* try PLL start like in phyton scrip
+diff -urN a/src/drv_optic_ll_rx.c b/src/drv_optic_ll_rx.c
+--- a/src/drv_optic_ll_rx.c	2026-09-16 22:01:25.859323959 +0100
++++ b/src/drv_optic_ll_rx.c	2026-09-16 22:01:25.861894650 +0100
+@@ -966,7 +966,12 @@
+ 		}
+ 
+ 		/* saturation check */
+-		if (abs(level_new) > 0xFE) {
++		/* #FAITHFUL-999zzzzzzzzzzh1 (W329 O1-§11): ORACLE @0x15aec `slti $4,$4,0x100` -- the servo saturates iff
++		   |level_new| >= 0x100 (W230 row 4), so coarse DAC code 255 is a LEGAL, programmable step.
++		   Ours tested `> 0xFE`, refusing 255: an offset needing full scale converged one LSB short
++		   and, once |gain| fell to 1 with the level parked at 254, ten retries returned -4401 where
++		   stock converges. */
++		if (abs(level_new) > 0xFF) {
+ 			cnt_sat --;
+ 			level_new = level_old;
+ 
+diff -urN a/src/drv_optic_ll_simulator.c b/src/drv_optic_ll_simulator.c
+--- a/src/drv_optic_ll_simulator.c	2026-09-16 22:01:25.859896798 +0100
++++ b/src/drv_optic_ll_simulator.c	2026-09-16 22:01:25.868634157 +0100
+@@ -340,7 +340,7 @@
+ 	}
+ }
+ 
+-uint32_t optic_register_read ( uint8_t form, void *reg)
++uint32_t optic_register_read ( uint32_t form, void *reg)
+ {
+ 	uint32_t value = 0;
+ 
+@@ -401,7 +401,7 @@
+ }
+ 
+ 
+-enum optic_errorcode optic_register_write ( uint8_t form,
++enum optic_errorcode optic_register_write ( uint32_t form,
+ 					    void *reg,
+                                             uint32_t value )
+ {
+diff -urN a/src/drv_optic_mm.c b/src/drv_optic_mm.c
+--- a/src/drv_optic_mm.c	2026-09-16 22:01:25.859605775 +0100
++++ b/src/drv_optic_mm.c	2026-09-16 22:01:25.866484202 +0100
+@@ -1284,8 +1284,11 @@
+ 
+ #if (OPTIC_MM_GAIN_CORRECTION == ACTIVE)
+ 			/* last measurement was "offset" */
+-			if ((!is_falcon_chip_a11()) &&
+-				(meas->measure_type[0] ==
++			/* #FAITHFUL-999zzzzzzzzzzh1 (W330 O2-§10 sibling): the oracle module reads `chip_version` at exactly two
++			   sites (0x202c the optic_ctrl_reset store, 0x7c9c the ioctl getter; 4 relocations
++			   module-wide), so no oracle function predicates on it -- the A11 guard was 4.5.0 scaffolding
++			   for silicon this die is not (chip 0xA22), inert here and absent in stock. */
++			if ((meas->measure_type[0] ==
+ 				OPTIC_MEASURE_OFFSET_GS0 +
+ 				gain_select_sequence[gain_select])) {
+ 				measure_type = OPTIC_MEASURE_GAIN_GS0 +
+@@ -1850,8 +1853,11 @@
+ 		return ret;
+ 
+ #if (OPTIC_MM_GAIN_CORRECTION == ACTIVE)
+-	if (!is_falcon_chip_a11())
+-		gain[gain_selector].correction = (int16_t) temp;
++	/* #FAITHFUL-999zzzzzzzzzzh1 (W330 O2-§10): ORACLE optic_mm_calibrate stores the correction unconditionally --
++	   `sh $2,0x4($16)` @0x9814 then `j 0x9824`; the 368-B span has 9 R_MIPS_26 and NO HI16/LO16, so
++	   no global (chip_version included) is even reachable from it. Ours gated the store on
++	   chip_version != 0xA11 (R_MIPS_HI16/LO16 chip_version @0x9c54/0x9c5c in r532). */
++	gain[gain_selector].correction = (int16_t) temp;
+ #endif
+ 
+ #if ((OPTIC_DEBUG == ACTIVE) && (OPTIC_DEBUG_PRINTOUT_MMSTACK == ACTIVE))

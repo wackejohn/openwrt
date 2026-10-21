@@ -1,0 +1,94 @@
+# 999zzzy4-net-pdu-write-psm-egress-event-751
+#
+# net_pdu_write never posted the PSM traffic-activity event. The oracle posts it as the LAST call
+# in the function, on the EGRESS path only, and only on a fully successful write.
+#
+# ORACLE net_pdu_write @0x67bd8, 776 B (decode: port_scoping/a4_specs/W146_*.md §5):
+#
+#   67ea0: jal   ssb_equeue_write
+#   67ea8: bnez  $2, 0x67ec0          <- ANY non-zero return skips the event entirely
+#   67eb0: lui   $4, 0x1              <- R_MIPS_HI16 onu_control, AHI 0x1
+#   67eb4: addiu $4, $4, 0x3534       <- R_MIPS_LO16 onu_control, ALO 0x3534  => +0x13534
+#   67eb8: jal   psm_event_set
+#   67ebc: addiu $5, $zero, 0x1       <- DELAY SLOT: a1 = 1, i.e. PSM event BIT 0
+#
+# The INGRESS arm cannot reach it: `j` @0x67e8c jumps over the whole block. None of the five
+# early-out paths reach it either. So the guard is precisely (egress) AND (rc == 0).
+#
+# WHY THE ARGUMENT IS THE MASK ALONE. Our psm_event_set() takes `uint32_t ev` (drv_onu_api.h:504,
+# patch 750) because our PSM pending state is ONE file-static rather than the oracle's per-context
+# object at onu_control+0x13534. Every other call site in our tree already follows that convention
+# (drv_onu_ploam.c 0x20/0x40, drv_onu_common.c 0x800/0x1000, drv_onu_gtc.c 0x10). Do NOT invent a
+# context pointer here -- that divergence is deliberate and documented.
+#
+# THE EVENT BITMAP, read by W146 §5.2 off all 17 oracle call sites: bit 0 (value 1) is raised by
+# exactly THREE functions -- net_pdu_write @0x67ebc, gpe_omci_send @0x24a14, and onu_mod_close
+# @0x4a730. This patch lands ONE of the three, because W146 decoded only this site's guard
+# condition; the other two are filed rather than guessed, since posting an event under the wrong
+# condition is worse than not posting it.
+#
+# ⚠ STATE-ONLY TODAY, STATED SO NOBODY MISREADS A BENCH RESULT. psm_event_set writes NO hardware
+# register -- it ORs into a file-static (#122, and CLAUDE.md's REFUTED list records that the
+# stubbed PSM FSM never grants istat2 b28). The PSM cluster is PORT-PENDING in the coverage ledger.
+# So this changes no observable behaviour now; it is landed so that when PSM is ported it sees the
+# oracle's own event stream instead of one silently missing its traffic-activity bit.
+#
+# ⚠ NOT claimed by this patch: that our queue-selection logic matches the oracle's. Ours dispatches
+# on netdev_port and the exception header's ex_dir/ex_side; the oracle tests bit31 of descriptor-A
+# word2, set from (desc[port].f10 & 0xFFFF) in {4,8} and forced by hdr[3] & 0x40. W146 §2 has the
+# full decode. That comparison is a separate task and is NOT settled here.
+#
+diff -urN a/src/drv_onu_lan.c b/src/drv_onu_lan.c
+--- a/src/drv_onu_lan.c	2026-08-29 00:03:53.229469559 +0100
++++ b/src/drv_onu_lan.c	2026-08-29 00:03:53.232144754 +0100
+@@ -4193,6 +4193,13 @@
+ 	return ret;
+ }
+ 
++/* #FAITHFUL D-wave8b: PSM event bit 0, the traffic-activity / keep-awake signal.
++   ORACLE value 1, passed as a1 at net_pdu_write+0x2e4 (@0x67ebc). Named here
++   rather than in a shared header to match how the other PSM_EVENT_* constants in
++   this tree are declared -- each at its own use site (drv_onu_ploam.c 0x20/0x40,
++   drv_onu_common.c 0x800/0x1000). */
++#define PSM_EVENT_EGRESS_TRAFFIC            0x1
++
+ int net_pdu_write(const uint8_t netdev_port, const uint32_t plen,
+ 		  const uint8_t *data)
+ {
+@@ -4264,9 +4271,35 @@
+ 		break;
+ 	}
+ 
+-	if (ret == 0 && net_is_port_up(netdev_port))
++	if (ret == 0 && net_is_port_up(netdev_port)) {
+ 		ret = ssb_write(qid, pix, GPE_PDU_TYPE_ETH, len, pkt);
+ 
++		/* #FAITHFUL D-wave8b: oracle @0x67eb8 makes psm_event_set the LAST
++		   call in net_pdu_write, and it is tightly conditioned:
++		     - EGRESS ONLY. The ingress arm jumps over it (j @0x67e8c), and
++		       none of the five early-out paths reach it.
++		     - Only when ssb_equeue_write returned EXACTLY 0 (bnez $2,0x67ec0
++		       @0x67ea8).
++		     - a1 = 1 (addiu $5,$zero,0x1 in the jal's DELAY SLOT @0x67ebc),
++		       i.e. PSM event BIT 0.
++		   a0 is onu_control+0x13534 (HI16/LO16 @0x67eb0/0x67eb4); our
++		   psm_event_set() takes the mask ALONE by the patch-750 convention,
++		   because our PSM pending state is one file-static rather than a
++		   per-context object -- do NOT invent a context pointer here.
++		   W146 5.2 reads the whole 17-site event bitmap off the oracle; bit 0
++		   is raised by exactly three functions -- this one, gpe_omci_send
++		   (@0x24a14) and onu_mod_close (@0x4a730). The other two are still
++		   missing and are filed separately; their guard conditions were not
++		   decoded, and guessing them is how a wrong event gets posted.
++		   ⚠ STATE-ONLY TODAY: psm_event_set writes NO hardware register (#122)
++		   and the PSM FSM cluster is PORT-PENDING, so this changes no
++		   observable behaviour now. It is landed so the eventual PSM port sees
++		   the oracle's own event stream rather than one missing its
++		   traffic-activity bit. */
++		if (ret == 0 && ssb_write == ssb_equeue_write)
++			(void)psm_event_set(PSM_EVENT_EGRESS_TRAFFIC);
++	}
++
+ 	return ret;
+ }
+ 

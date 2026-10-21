@@ -1,0 +1,169 @@
+Faithful 7.5.1: port `optic_bosa_tx_disable` (@0xf640, 8 B) and `optic_event_tx_disable` (@0x14c0,
+24 B) and wire the `OPTIC_FIFO_TX_DISABLE` arm our worker was missing.
+
+⭐ THIS CLOSES A REAL GAP, NOT A COSMETIC ONE: our tree already PRODUCES the event and never CONSUMED
+it. `optic_isr_tx_disable` (drv_optic_linux.c:1691-1696) samples the pin and posts
+`OPTIC_FIFO_TX_DISABLE` with a `uint32_t level` payload — and no arm in `optic_thread_worker` ever
+read id 7. So the host asserting TX_DISABLE was being enqueued and dropped.
+
+WHY THIS WAS FILED AS ARCHITECTURALLY BLOCKED, AND WHY THAT IS NOW WRONG. The ledger said "BLOCKED on
+our thread_worker event dispatch … our worker is structured differently (ours 1848 B vs the oracle's
+764 B), so there is no site to call it from", and I repeated that after reading our worker's
+`OPTIC_STATE_*` switch and concluding "ours dispatches STATES, the oracle dispatches EVENTS".
+**Both readings were wrong, and W67 corrected them by measurement:**
+· our worker IS an id if-chain on `p_src->header.id` (arms at :2085/:2090/:2093/:2097/:2123), and the
+  `OPTIC_STATE_*` switch is NESTED INSIDE the `id == 1` arm — it is the oracle's own payload
+  sub-dispatch, not a competing design;
+· `struct optic_fifo_header {u32 id; u32 len;}` already matches the oracle byte-for-byte, so no
+  element-type change is needed;
+· and **`OPTIC_FIFO_TX_DISABLE = 7` was already in our header** (include/drv_optic_event_interface.h:64)
+  with a doc comment that independently documents this exact event — "payload = ONE u32 holding
+  optic_gpio_get(tx_disable_pin), len 4", plus a warning not to confuse it with TX_FAULT (8).
+⇒ The blocker was a misreading of our own tree in two documents. ⚠ My own contribution to it was an
+oracle decode error: I read `lw $2,0x14($18)` as "the event id at element+0x14" when `$18` is
+`&optic_ctrl` and `ctrl+0x14` is the worker's run flag. The id is at `element+0x0`.
+
+THE TWO FUNCTIONS, from the binary:
+```
+optic_bosa_tx_disable @0xf640 (8 B)
+    f640: j     optic_ll_fcsi_predriver_switch
+    f644:   move  $4, $zero          ; DELAY SLOT — overwrites its own a0
+optic_event_tx_disable @0x14c0 (24 B)
+    14c0: beqz  $5, 0x14d0           ; pin_level == 0 ?
+    14c8: j     optic_bosa_tx_disable ; non-zero -> TX OFF
+    14d0: j     optic_bosa_tx_enable  ; zero     -> TX ON
+```
+Both arms of the handler are TAIL calls, so the callee's status is the handler's status.
+⚠ `optic_bosa_tx_disable`'s body is BYTE-IDENTICAL to the oracle's own `bosa_tx_disable` @0xf334,
+which we already have as the ioctl-facing verb — both are `predriver_switch(OPTIC_DISABLE)`, and
+`OPTIC_DISABLE == 0` confirms the `move $4,$zero`. 7.5.1 keeps BOTH symbols (different addresses,
+identical 8-byte bodies), so adding the `optic_`-prefixed ctrl-taking twin is faithful rather than a
+duplication of our own making. That is also why the earlier "porting it alone adds an unreachable
+duplicate" objection dissolves: its caller now exists.
+
+⚠ THE POLARITY IS THE THING TO GET RIGHT, and it is physical rather than arbitrary: the payload is
+the level sampled from the TX_DISABLE pin, which is ACTIVE HIGH — asserted means the host wants the
+transmitter OFF. Inverting it would arm the laser exactly when the host asked for silence.
+
+⛔ THE ARM'S POSITION IS LOAD-BEARING. It goes ABOVE the `p_ctrl->p_dev_head == NULL` gate, matching
+the oracle: its equivalent check (`lw $16,0x10($18)` / `beqz`, i.e. the registered-device list head —
+identified independently while decoding the worker) sits AFTER its event arms, and those arms jump
+past it. Placing ours below the gate would mean a TX_DISABLE assertion is ignored whenever no
+userland process holds /dev/optic open — silently, and only on a bench.
+
+⚠ ONE STRUCT MEMBER ADDED, ABI-NEUTRAL: `union optic_fifo_payload` gains `uint32_t pin_level`. Every
+member of that union is already 4 bytes, so neither its `sizeof` nor any offset moves; the producer
+was already writing a 4-byte payload into it via `optic_fifo_write(..., &level, sizeof(level))`.
+
+diff -urN a/src/drv_optic_bosa.c b/src/drv_optic_bosa.c
+--- a/src/drv_optic_bosa.c	2026-08-23 08:49:09.764660276 +0100
++++ b/src/drv_optic_bosa.c	2026-08-23 08:49:09.765124198 +0100
+@@ -476,6 +476,49 @@
+      Here the gate is a runtime read of a .bss struct field, so both arms are emitted; gate
+      2dl asserts exactly that.
+ */
++/**
++	Switch the transmitter OFF.
++
++	#FAITHFUL-PORT 7.5.1 `optic_bosa_tx_disable` @0xf640 (8 B).  The whole body is
++	`j optic_ll_fcsi_predriver_switch` with `move $4,$zero` in the DELAY SLOT, i.e. it
++	overwrites its own `a0` and calls `predriver_switch(OPTIC_DISABLE)` — so the p_ctrl
++	argument is genuinely unused, exactly as in the oracle.
++	⚠ BYTE-IDENTICAL to the oracle's `bosa_tx_disable` @0xf334, which we already have as
++	the ioctl-facing verb (drv_optic_bosa.c:539).  7.5.1 carries BOTH symbols; this is the
++	`optic_`-prefixed, ctrl-taking twin that the event path tail-calls.  Adding it is
++	faithful, not a duplication of our own making.
++*/
++enum optic_errorcode optic_bosa_tx_disable ( struct optic_control *p_ctrl )
++{
++	(void) p_ctrl;
++
++	return optic_ll_fcsi_predriver_switch ( OPTIC_DISABLE );
++}
++
++/**
++	Handle an OPTIC_FIFO_TX_DISABLE event.
++
++	#FAITHFUL-PORT 7.5.1 `optic_event_tx_disable` @0x14c0 (24 B):
++	```
++	14c0: beqz $5,0x14d0          ; pin_level == 0 ?
++	14c8: j    optic_bosa_tx_disable    ; non-zero -> TX OFF
++	14d0: j    optic_bosa_tx_enable     ; zero     -> TX ON
++	```
++	Both arms are TAIL calls, so the callee's return is this function's return.
++	⚠ THE POLARITY IS THE EASY THING TO INVERT, and it is physical: the payload is the
++	level sampled from the TX_DISABLE pin, which is ACTIVE HIGH — pin asserted means the
++	host wants the transmitter off.  Our producer already samples it that way
++	(drv_optic_linux.c:1691, `optic_gpio_get(tx_disable_pin)`).
++*/
++enum optic_errorcode optic_event_tx_disable ( struct optic_control *p_ctrl,
++                                              const uint32_t pin_level )
++{
++	if (pin_level == 0)
++		return optic_bosa_tx_enable ( p_ctrl );
++
++	return optic_bosa_tx_disable ( p_ctrl );
++}
++
+ enum optic_errorcode optic_bosa_tx_enable ( struct optic_control *p_ctrl )
+ {
+ 	enum optic_errorcode ret;
+diff -urN a/src/drv_optic_bosa.h b/src/drv_optic_bosa.h
+--- a/src/drv_optic_bosa.h	2026-08-23 08:49:09.764610642 +0100
++++ b/src/drv_optic_bosa.h	2026-08-23 08:49:09.764919543 +0100
+@@ -31,6 +31,16 @@
+ /* 7.5.1 body behind the 8-byte bosa_tx_enable wrapper — see drv_optic_bosa.c for the
+    TX_DISABLE interlock and the +0x778/+0x779 field mapping. */
+ enum optic_errorcode optic_bosa_tx_enable ( struct optic_control *p_ctrl );
++/** #FAITHFUL-PORT 7.5.1 optic_bosa_tx_disable @0xf640 (8 B) — the internal TX-off path:
++    a bare tail-call to optic_ll_fcsi_predriver_switch(OPTIC_DISABLE).
++    ⚠ Its body is BYTE-IDENTICAL to the oracle's own `bosa_tx_disable` @0xf334 (which we
++    already have as the ioctl-facing verb). 7.5.1 keeps BOTH symbols, so this is not a
++    duplicate we are inventing — it is the ctrl-taking twin the event path calls. */
++enum optic_errorcode optic_bosa_tx_disable ( struct optic_control *p_ctrl );
++/** #FAITHFUL-PORT 7.5.1 optic_event_tx_disable @0x14c0 (24 B) — the OPTIC_FIFO_TX_DISABLE
++    event handler.  Routes on the sampled PIN LEVEL: non-zero disables TX, zero enables it. */
++enum optic_errorcode optic_event_tx_disable ( struct optic_control *p_ctrl,
++                                              const uint32_t pin_level );
+ /** read the temperature-corrected laser threshold current / slope efficiency
+     (7.5.1 optic_bosa_ith_se_get). Both out-pointers are optional. */
+ void optic_bosa_ith_se_get ( struct optic_control *p_ctrl,
+diff -urN a/src/drv_optic_common.c b/src/drv_optic_common.c
+--- a/src/drv_optic_common.c	2026-08-23 08:49:09.764724877 +0100
++++ b/src/drv_optic_common.c	2026-08-23 08:49:09.765466451 +0100
+@@ -2124,6 +2124,19 @@
+ 			optic_hotplug_timestamp ( p_src->data.time );
+ 		}
+ 
++		/* #FAITHFUL-999zzzzd6 — the TX_DISABLE arm.  Oracle optic_thread_worker
++		   @0x1c48: `bne $2,$3' against 7 selects optic_event_tx_disable, with the
++		   payload word as a1 (loaded UNALIGNED, `lwl/lwr` @0x1c50/0x1c5c).
++		   ⛔ It must stay ABOVE the `p_dev_head == NULL' gate below: the oracle's
++		   equivalent check (`lw $16,0x10($18)' / `beqz') sits after its own event arms
++		   and those arms jump past it, so a TX_DISABLE with no open /dev/optic handle
++		   must still reach the transmitter.  Moving this below the gate would silently
++		   stop honouring the host's TX_DISABLE pin on a bench with no userland. */
++		if (p_src->header.id == OPTIC_FIFO_TX_DISABLE) {
++			(void) optic_event_tx_disable ( p_ctrl,
++							p_src->data.pin_level );
++		}
++
+ 		if (p_ctrl->p_dev_head == NULL) {
+ 			optic_fifo_read ( &p_ctrl->fifo_worker, NULL, &len );
+ 			continue;
+diff -urN a/src/include/drv_optic_event_interface.h b/src/include/drv_optic_event_interface.h
+--- a/src/include/drv_optic_event_interface.h	2026-08-23 08:49:09.764522416 +0100
++++ b/src/include/drv_optic_event_interface.h	2026-08-23 08:49:09.764843340 +0100
+@@ -127,6 +127,12 @@
+ 	enum optic_irq alarm;
+ 	/** Time stamp. */
+ 	uint32_t time;
++	/** #FAITHFUL-999zzzzd6 — the TX_DISABLE pin level carried by OPTIC_FIFO_TX_DISABLE (7).
++	    Our producer already writes it (drv_optic_linux.c:1691-1696, `uint32_t level =
++	    optic_gpio_get(tx_disable_pin)`, len 4); until now nothing CONSUMED it.
++	    ⚠ ABI-neutral: every member of this union is already 4 bytes, so adding this one
++	    changes neither sizeof nor any offset. */
++	uint32_t pin_level;
+ };
+ 
+ /**

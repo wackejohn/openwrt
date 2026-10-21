@@ -1,0 +1,130 @@
+diff -urN a/src/drv_optic_bosa.c b/src/drv_optic_bosa.c
+--- a/src/drv_optic_bosa.c	2026-08-25 20:38:11.486617744 +0100
++++ b/src/drv_optic_bosa.c	2026-08-25 20:38:11.487078869 +0100
+@@ -1222,8 +1222,15 @@
+ 			return OPTIC_STATUS_INIT_FAIL;
+ 	}
+ 
+-	/* A1.1 workaround repeat BOSA fcsi init */
+-	ret = optic_ll_fcsi_init_bosa_2nd ( );
++	/* 999zzzzo: the oracle passes TWO arguments here — `ctrl+0x704` and `ctrl+0x5fc`, the
++	   second in the jal's DELAY SLOT (@0xf878/0xf87c). They are
++	   config.monitor.old_cal_fcsi_bfd_reg (wire `struct optic_mpd_config` offset 0x54) and
++	   config.mode. Ours passed NONE, so the callee's whole second stage was unreachable.
++	   ⚠ NOT an "A1.1 workaround": the oracle has no chip predicate on this path at all. That
++	   comment was 4.5.0 provenance and is removed rather than left to mislead. */
++	ret = optic_ll_fcsi_init_bosa_2nd (
++			p_ctrl->config.monitor.old_cal_fcsi_bfd_reg,
++			p_ctrl->config.mode );
+ 	if (ret != OPTIC_STATUS_OK) {
+ 	 	OPTIC_DEBUG_ERR("optic_ll_fcsi_init: %d", ret);
+ 		if (!ignore_error)
+diff -urN a/src/drv_optic_ll_fcsi.c b/src/drv_optic_ll_fcsi.c
+--- a/src/drv_optic_ll_fcsi.c	2026-08-25 20:38:11.486555869 +0100
++++ b/src/drv_optic_ll_fcsi.c	2026-08-25 20:38:11.486891351 +0100
+@@ -482,11 +482,62 @@
+ 	return ret;
+ }
+ 
+-enum optic_errorcode optic_ll_fcsi_init_bosa_2nd ( void )
++/* 999zzzzo fcsi_bosa_2nd_stage2 — WE HAD ONLY STAGE 1 OF A TWO-STAGE FUNCTION, so the BFD
++   control register was never re-programmed after the FCSI table init.
++   The oracle takes TWO ARGUMENTS and ours took NONE, which is why the whole second stage had
++   nowhere to come from. Decoded independently in port_scoping/a4_specs/W83_FCSI_INIT_BOSA_2ND.md
++   (626 lines) — oracle @0x13fe4, 188 B, 47 instructions, `jr $ra` @0x14098.
++   ⭐ THE ARGUMENTS, established through the SHARED WIRE ABI rather than guessed. The oracle's
++   caller is `optic_bosa_init` @0xf878 (a `jal`, the only relocation naming this function
++   file-wide) passing `ctrl+0x704` and `ctrl+0x5fc`, with a1 in the jal's DELAY SLOT @0xf87c.
++   Then `mpd_cfg_set` @0xc96c-0xc97c copies `lwl $3,0x54($5)` / `lwr $3,0x57($5)` into
++   `sw $3,0x704($16)` — an UNALIGNED 4-byte load, i.e. a member of the __PACKED__ wire struct at
++   offset 0x54. Laying `struct optic_mpd_config` out by hand (GAINBANKS 3, POWERLEVELS 3, no
++   padding) puts `old_gain_correction` at 0x50 and `old_cal_fcsi_bfd_reg` at 0x54, total 0x64:
++     0x00 tia_gain_selector[3] · 0x03 cal_current[3] · 0x06 scalefactor_mod[3]
++     0x0c dcal_ref_p0[3] · 0x18 dcal_ref_p1[3] · 0x24 dref_p0[3] · 0x30 dref_p1[3]
++     0x3c powersave · 0x40 rogue_interburst · 0x44 rogue_intraburst
++     0x48 old_cal_dualloop_reg · 0x4c old_cal_offset_subst
++     0x50 old_gain_correction  -> ctrl+0x700
++     0x54 old_cal_fcsi_bfd_reg -> ctrl+0x704   <== a0
++   ⭐⭐ AND THE NAME IS THE CORROBORATION: `old_cal_fcsi_bfd_reg` is "FCSI BFD register", and the
++   only register stage 2 touches is FCSI index 0x12 = FCSI_BFD_CTRL1. The field is named for
++   exactly what this stage does. `ctrl+0x5fc` is the manage mode (written by `optic_mode_set`,
++   zeroed by `optic_context_init`), which is why the oracle tests a1 against 1 / {0,2}.
++   ⛔ THREE ORDERING REQUIREMENTS A TIDIER PORT BREAKS — all DATA from the oracle:
++   1. STAGE 1 RUNS BEFORE ANY ARGUMENT VALIDATION. Both the `a0 != 1' early-out (@0x14030) and
++      the -4001 rejection (@0x14080) sit AFTER the reg-4 read/RMW. Validating up front would skip
++      a hardware action stock performs.
++   2. rc1 IS RETURNED ON SUCCESS, not discarded and not converted (@0x14088). The stage-1 write's
++      return is NOT checked and does NOT abort (@0x14028); returning 0 unconditionally would hide
++      -4101/-4102 from `optic_bosa_init`, which aborts on any non-zero (@0xf880).
++   3. A STAGE-2 FAILURE OVERWRITES rc1 WITH -4002 (@0x1407c) — not OR-ed, not chained. Note
++      0x1407c serves TWO conditions: the reg-4 read returning -1, and the 0x12 write failing.
++   ⚠ a1 == 1 is tested FIRST and a1 ∈ {0,2} SHARE the 0x0200 write; a1 == 3 (OPTIC_BOSA_2) is the
++   -4001 path. Treating 2 as an error would be wrong.
++   ⚠ NO udelay and NO lock of its own — the oracle's 6 in-span relocations are 4 `jal` + 2 `.text`.
++   `optic_ll_fcsi_read`/`_write` each take and release `optic_reg_lock` internally, and `_write`
++   RELEASES IT BEFORE ITS OWN READ-BACK VERIFY (@0x13e8c then `jal optic_ll_fcsi_read` @0x13e94),
++   so stock is serialised PER TRANSACTION and the group is NOT atomic. ⛔ Do not wrap this
++   sequence in one lock scope: that is a deviation, not a faithfulness fix, and it lengthens the
++   worst-case hold time (each write can spin 100 polls x 4 retries).
++   ⚠ Index 0x04 is a read-modify-write of BIT 0 ONLY (`ori`, so no other bit may be disturbed);
++   the 0x12 write is a FULL 16-bit overwrite, not a read-modify-write.
++   ⭐ CROSS-CHECK WITH 999zzzzh (r241), which fixed FCSI index 0x12 in the init TABLES from 0x0200
++   to the oracle's 0x0300: the two are consistent, not contradictory. The tables set BFD_CTRL1 to
++   0x0300 (LDO field = 3) at init, and THIS function lowers it to 0x0200 (LDO = 2) afterwards —
++   but only when old_cal_fcsi_bfd_reg is enabled. Our tables having carried 0x0200 looks exactly
++   like the post-stage-2 value having been written into the init tables at some point. */
++enum optic_errorcode optic_ll_fcsi_init_bosa_2nd (
++                                     const enum optic_activation
++                                     old_cal_fcsi_bfd_reg,
++                                     const enum optic_manage_mode mode )
+ {
+ 	/* !!! changing this setting/order can cause hardware damage !!! */
+ 	enum optic_errorcode ret = OPTIC_STATUS_OK;
++	enum optic_errorcode wret;
+ 	uint32_t data;
++	uint16_t payload;
+ 
+ 	if (optic_ll_fcsi_read ( FCSI_TXBOSA_CTRL, &data) != OPTIC_STATUS_OK)
+ 		return OPTIC_STATUS_INIT_FAIL;
+@@ -495,6 +546,26 @@
+ 		ret = optic_ll_fcsi_write ( FCSI_TXBOSA_CTRL,
+ 		                                  data | TXBOSA_CTRL_FFR );
+ 
++	/* stage 2 — gated on a0, and only AFTER stage 1 has touched the hardware */
++	if (old_cal_fcsi_bfd_reg != OPTIC_ENABLE)
++		return ret;
++
++	switch (mode) {
++	case OPTIC_OMU:
++		payload = 0x0000;
++		break;
++	case OPTIC_NOMODE:
++	case OPTIC_BOSA:
++		payload = 0x0200;
++		break;
++	default:
++		return OPTIC_STATUS_POOR;
++	}
++
++	wret = optic_ll_fcsi_write ( FCSI_BFD_CTRL1, payload );
++	if (wret != OPTIC_STATUS_OK)
++		return OPTIC_STATUS_INIT_FAIL;
++
+ #if ((OPTIC_DEBUG == ACTIVE) && (OPTIC_DEBUG_PRINTOUT_FCSI == ACTIVE))
+ 	optic_ll_fcsi_dump ();
+ #endif
+diff -urN a/src/drv_optic_ll_fcsi.h b/src/drv_optic_ll_fcsi.h
+--- a/src/drv_optic_ll_fcsi.h	2026-08-25 20:38:11.486466183 +0100
++++ b/src/drv_optic_ll_fcsi.h	2026-08-25 20:38:11.486740882 +0100
+@@ -445,7 +445,10 @@
+ 
+ 
+ enum optic_errorcode optic_ll_fcsi_init ( const enum optic_manage_mode mode );
+-enum optic_errorcode optic_ll_fcsi_init_bosa_2nd ( void );
++enum optic_errorcode optic_ll_fcsi_init_bosa_2nd (
++                                     const enum optic_activation
++                                     old_cal_fcsi_bfd_reg,
++                                     const enum optic_manage_mode mode );
+ enum optic_errorcode optic_ll_fcsi_bfd_cfg ( const struct optic_config_fcsi
+                                              *fcsi );
+ enum optic_errorcode optic_ll_fcsi_tia_gain_set ( const uint16_t gain );

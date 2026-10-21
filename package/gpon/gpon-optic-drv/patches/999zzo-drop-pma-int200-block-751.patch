@@ -1,0 +1,297 @@
+A2-F6a/F7 / #247 — remove the pma_int200 (0xBDD00700) block: stock never maps or touches that page
+
+⭐ THREE INDEPENDENT WITNESSES, all on the ORACLE mod_optic:
+  1. Its register-base map has NINE bases and pma_int200 is not among them (reg_effect --bases).
+  2. Its __request_region windows are [0x000,0x400) [0x600,0x620) [0x720,0x730) [0x740,0x750),
+     so 0xBDD00620..0xBDD0071F is a HOLE — nothing in stock requests or maps it.
+  3. Its optic_probe resource-name strings are exactly "optic|pma_intrx" and "optic|pma_inttx";
+     ours additionally carried "optic|pma_int200" (strings -a on both .ko files).
+The symbol pma_int200 does not exist in the oracle at all, and the oracle's optic_ll_int_bosa_handle
+has exactly three arms — 0 = RX, 1 = TX, else return -0xfa1 with NO MMIO — touching only
+0xBDD00720/0x728/0x740/0x748. Full decode: port_scoping/OPTIC_INT_ALL_SET_ORACLE_SPEC_2026-08-18.md
+
+WHAT WAS ALREADY DONE, and what was left: patch 210 dropped the pma_200 entry from
+optic_irq_tbl_bosa[], so no handler was ever registered — optic_isr_pma_200 has been dead since, kept
+alive only by `STATIC __maybe_unused` and its own forward declaration. What remained was the register
+traffic (in optic_ll_int_all_set, the INT200 arm of optic_ll_int_bosa_handle, and optic_ll_int_poll)
+plus the ioremap itself. This removes all of it in ONE patch, which is REQUIRED: dropping the mapping
+while any writer survived would write through a NULL pointer.
+
+⚠ SEVERITY, stated honestly and LOWER than this was first filed: both int_all_set writes were
+`OPTIC_INT200_RESET` = 0 — disable-only, carrying 4.5.0's own comment "GPONSW-588, never enable HW
+interrupt for 200MHz". They were defensive writes to a page stock leaves alone, not an enable. The
+INT200 arm of int_bosa_handle could not run at all (no registered handler). So the value here is
+fidelity and dead-code removal, NOT a live-defect fix — do not read it as one.
+
+THE OBSTACLE WAS STRUCTURAL, AND IT WAS MEASURED BEFORE EDITING, NOT AFTER:
+  · `case OPTIC_IRQ_TYPE_INT200:` spans 112 source lines containing SEVEN nested #if/#else/#endif
+    regions across THREE config macros (OPTIC_BOSA_LOS_DISABLE_RX, OPTIC_BOSA_IRQ_THRESHOLD_CHECK).
+    Verified before generating: inside that span the directives balance to depth 0 with no negative
+    excursion and braces are 5/5, so it is removable as ONE exact slice. A line-range delete chosen
+    by eye would not have been safe.
+  · Two declarations become unused once the case goes and are removed with it — `ret` (14 uses inside,
+    ZERO elsewhere in the function, declared under its own #if guard) and `correctness` (12 inside,
+    zero elsewhere). `reg` and `mask` are used by the surviving RX/TX arms and STAY.
+  · optic_ll_int_poll keeps its RX and TX polling; only the int200 section (comment through #endif)
+    goes. ⚠ `re_callees --callers optic_ll_int_poll` says NONE, and that is NOT "uncalled" — the tool
+    prints that caveat itself. drv_optic_common.c:1355 calls it; GCC inlined it, so no relocation
+    names it. Checked the SOURCE before touching the function.
+  · Post-generation check: the patched drv_optic_ll_int.c and drv_optic_linux.c both come out at
+    ifdef depth 0 with no negative excursion.
+
+DELIBERATELY KEPT, so this patch touches only live code:
+  drv_optic_reg_pma_int200.h · the extern in drv_optic_register.h · OPTIC_IRQ_TYPE_INT200 in the enum ·
+  OPTIC_PMA_INT200_BASE/END/SIZE · the assignments in drv_optic_base.c and drv_optic_ll_simulator.c.
+Those three files are the SIMULATION variants (ONU_LIBRARY / OPTIC_SIMULATION), absent from the kmod;
+removing the enum member or the extern would break that build for no gain here. `pma_int200` simply
+stays NULL and is never dereferenced.
+⚠ KEEPING the enum member also keeps our numbering at INT200=0/INTRX=1/INTTX=2 versus the oracle's
+RX=0/TX=1. That is NOT a defect and must not be "fixed": all six call sites use the enum SYMBOLS, and
+both caller and callee are internal to mod_optic, so no literal ever crosses a boundary.
+
+PRE-REGISTERED GATE EXPECTATION: 0 NEW rows. No file-static is removed (`pma_int200` is a global, and
+static_audit tracks file-statics), unlike 999zzm/999zzn where a removed static could unmask a
+same-named sibling. Ours-side mod_optic register effects should DROP by the int200 accesses.
+
+VERIFY AFTER BUILD:
+    ./reg_effect.py --ko <ours mod_optic> | grep 0xbdd007   -> only 0x720/0x728/0x740/0x748
+    ./reg_effect.py --ko <ours mod_optic> --fn optic_ll_int_all_set  -> 2 writes per arm, no int200
+⚠ Touches an IRQ handler and an ioremap ⇒ this is a RAM-boot candidate, not a compile-only change.
+
+diff -urN a/src/drv_optic_linux.c b/src/drv_optic_linux.c
+--- a/src/drv_optic_linux.c	2026-08-18 12:29:26.558646661 +0100
++++ b/src/drv_optic_linux.c	2026-08-18 12:29:26.562931867 +0100
+@@ -139,7 +139,6 @@
+ /** common timer handler */
+ STATIC void optic_timer_handler ( struct timer_list *t );
+ 
+-STATIC irqreturn_t optic_isr_pma_200 ( int irq, void *ctrl );
+ STATIC irqreturn_t optic_isr_pma_rx ( int irq, void *ctrl );
+ STATIC irqreturn_t optic_isr_pma_tx ( int irq, void *ctrl );
+ STATIC irqreturn_t optic_isr_tx_disable ( int irq, void *ctrl );
+@@ -1572,18 +1571,6 @@
+ }
+ #endif
+ 
+-STATIC irqreturn_t __maybe_unused optic_isr_pma_200 ( int irq, void *ctrl )
+-{
+-	struct optic_control *p_ctrl = (struct optic_control *) ctrl;
+-	optic_ll_int_bosa_handle ( OPTIC_IRQ_TYPE_INT200,
+-			           p_ctrl->config.callback_isr,
+-			           p_ctrl->calibrate.thresh_codeword_los,
+-			           p_ctrl->calibrate.thresh_codeword_ovl,
+-			           &(p_ctrl->state.interrupts) );
+-
+-	return IRQ_HANDLED;
+-}
+-
+ STATIC irqreturn_t optic_isr_pma_rx ( int irq, void *ctrl )
+ {
+ 	struct optic_control *p_ctrl = (struct optic_control *) ctrl;
+@@ -2202,8 +2189,6 @@
+ 		OPTIC_FCSIC_SIZE, "optic|fcsic");
+ 	gtc_pma = (struct optic_reg_gtc_pma *)optic_probe (OPTIC_GTC_PMA_BASE,
+ 		OPTIC_GTC_PMA_SIZE, "optic|gtc_pma");
+-	pma_int200 = (struct optic_reg_pma_int200 *)optic_probe (OPTIC_PMA_INT200_BASE,
+-		OPTIC_PMA_INT200_SIZE, "optic|pma_int200");
+ 	pma_intrx = (struct optic_reg_pma_intrx *) optic_probe (OPTIC_PMA_INTRX_BASE,
+ 		OPTIC_PMA_INTRX_SIZE, "optic|pma_intrx");
+ 	pma_inttx =(struct optic_reg_pma_inttx *) optic_probe (OPTIC_PMA_INTTX_BASE,
+diff -urN a/src/drv_optic_ll_int.c b/src/drv_optic_ll_int.c
+--- a/src/drv_optic_ll_int.c	2026-08-18 12:29:26.558556592 +0100
++++ b/src/drv_optic_ll_int.c	2026-08-18 12:29:26.562206338 +0100
+@@ -131,15 +131,12 @@
+ 
+ 	switch (mode) {
+ 	case OPTIC_ENABLE:
+-		/* GPONSW-588, never enable HW interrupt for 200MHz */
+-		pma_int200_w32 ( OPTIC_INT200_RESET , irnen);
+ 		pma_intrx_w32 ( OPTIC_INTRX_SET , irnen);
+ 		/* rogue interrupts are separately set */
+ 		pma_inttx_w32 (PMA_INTTX_IRNCR_MODL | PMA_INTTX_IRNCR_BIASL |
+ 			PMA_INTTX_IRNICR_OV, irnen);
+ 		break;
+ 	case OPTIC_DISABLE:
+-		pma_int200_w32 ( OPTIC_INT200_RESET , irnen);
+ 		pma_intrx_w32 ( OPTIC_INTRX_RESET , irnen);
+ 		pma_inttx_w32 ( OPTIC_INTTX_RESET , irnen);
+ 		break;
+@@ -240,125 +237,20 @@
+ 					        const uint16_t thresh_cw_ovl,
+ 					        struct optic_interrupts *irq )
+ {
+-#if (OPTIC_BOSA_LOS_DISABLE_RX == ACTIVE)||(OPTIC_BOSA_IRQ_THRESHOLD_CHECK == ACTIVE)
+-	enum optic_errorcode ret;
+-#endif
+ 	uint32_t reg, mask;
+-	bool correctness;
+ 
+ 	switch (type) {
+-	case OPTIC_IRQ_TYPE_INT200:
+-		reg = pma_int200_r32 ( irncr );
+-
+-		if (reg & PMA_INT200_IRNCR_OVL) {
+-#if (OPTIC_BOSA_IRQ_THRESHOLD_CHECK == ACTIVE)
+-			ret = optic_ll_mm_check_thresh ( OPTIC_IRQ_OVL,
+-							       thresh_cw_los,
+-							       thresh_cw_ovl,
+-							       &correctness );
+-			if (ret != OPTIC_STATUS_OK)
+-				correctness = false;
+-#else
+-			correctness = true;
+-			/* avoid compiler warnings */
+-			(void)thresh_cw_los;
+-			(void)thresh_cw_ovl;
+-#endif
+-			pma_int200_w32_mask ( PMA_INT200_IRNCR_OVL, 0, irnen);
+-			    	return OPTIC_STATUS_ERR;
+-
+-			if (correctness == false)
+-			    	return OPTIC_STATUS_ERR;
+-
+-			irq->signal_overload = true;
+-			irq->signal_valid = false;
+-
+-
+-			if (callback_isr != NULL)
+-				callback_isr ( OPTIC_IRQ_OVL );
+-			else
+-				OPTIC_DEBUG_WRN("IRQ INT200: OverLoad");
+-
+-		}
+-		if (reg & PMA_INT200_IRNCR_SIGDET) {
+-#if (OPTIC_BOSA_IRQ_THRESHOLD_CHECK == ACTIVE)
+-			ret = optic_ll_mm_check_thresh ( OPTIC_IRQ_SD,
+-							       thresh_cw_los,
+-							       thresh_cw_ovl,
+-							       &correctness );
+-			if (ret != OPTIC_STATUS_OK)
+-				correctness = false;
+-#else
+-			correctness = true;
+-#endif
+-
+-			pma_int200_w32_mask ( PMA_INT200_IRNCR_SIGDET, 0,
+-					      irnen);
+-
+-			if (correctness == false)
+-			    	return OPTIC_STATUS_ERR;
+-
+-
+-			irq->signal_valid = true;
+-			irq->signal_overload = false;
+-			irq->signal_lost = false;
+-
+-#if (OPTIC_BOSA_LOS_DISABLE_RX == ACTIVE)
+-			ret = optic_ll_rx_afectrl_set ( OPTIC_ENABLE,
+-							      false );
+-			if (ret != OPTIC_STATUS_OK) {
+-				OPTIC_DEBUG_ERR("optic_ll_rx_afectrl_set: %d",
+-						ret);
+-				return ret;
+-			}
+-#endif
+-
+-			int_cnt[3]++;
+-			if (callback_isr != NULL)
+-				callback_isr ( OPTIC_IRQ_SD );
+-			else
+-				OPTIC_DEBUG_MSG("IRQ INT200: Signal Detect");
+-		}
+-		if (reg & PMA_INT200_IRNCR_LOS) {
+-#if (OPTIC_BOSA_IRQ_THRESHOLD_CHECK == ACTIVE)
+-			ret = optic_ll_mm_check_thresh ( OPTIC_IRQ_LOS,
+-							       thresh_cw_los,
+-							       thresh_cw_ovl,
+-							       &correctness );
+-			if (ret != OPTIC_STATUS_OK)
+-				correctness = false;
+-#else
+-			correctness = true;
+-#endif
+-
+-			pma_int200_w32_mask ( PMA_INT200_IRNCR_LOS, 0, irnen);
+-
+-			if (correctness == false)
+-			    	return OPTIC_STATUS_ERR;
+-
+-			irq->signal_lost = true;
+-			irq->signal_overload = false;
+-			irq->signal_valid = false;
+-
+-#if (OPTIC_BOSA_LOS_DISABLE_RX == ACTIVE)
+-			ret = optic_ll_rx_afectrl_set ( OPTIC_DISABLE,
+-							      false );
+-			if (ret != OPTIC_STATUS_OK) {
+-				OPTIC_DEBUG_ERR("optic_ll_rx_afectrl_set: %d",
+-						ret);
+-				return ret;
+-			}
+-#endif
+-
+-			int_cnt[2]++;
+-			if (callback_isr != NULL)
+-				callback_isr ( OPTIC_IRQ_LOS );
+-			else
+-				OPTIC_DEBUG_MSG("IRQ INT200: Loss of Signal");
+-		}
+-		/* quit */
+-		pma_int200_w32 ( reg, irncr );
+-		break;
++	/* pma_int200 (0xBDD00700) REMOVED — stock never maps this page. Three independent
++	 * witnesses on the ORACLE mod_optic: (1) it has 9 register bases and pma_int200 is
++	 * not among them; (2) its __request_region windows are [0x000,0x400) [0x600,0x620)
++	 * [0x720,0x730) [0x740,0x750), leaving 0x620..0x71F a HOLE; (3) its optic_probe
++	 * resource-name strings are only "optic|pma_intrx" and "optic|pma_inttx" — ours
++	 * added "optic|pma_int200". The symbol pma_int200 does not exist in the oracle at
++	 * all, and its optic_ll_int_bosa_handle has exactly three arms (0=RX, 1=TX, else
++	 * -0xfa1) touching only 0x720/0x728/0x740/0x748.
++	 * Patch 210 had already dropped the pma_200 entry from optic_irq_tbl_bosa[], so no
++	 * handler was registered; this removes the register traffic and the mapping too.
++	 * Spec: port_scoping/OPTIC_INT_ALL_SET_ORACLE_SPEC_2026-08-18.md */
+ 	case OPTIC_IRQ_TYPE_INTRX:
+ 		reg = pma_intrx_r32 ( irncr );
+ 		if (reg & PMA_INTRX_IRNCR_LOL) {
+@@ -470,40 +362,7 @@
+ /*
+ 	uint32_t reg;
+ */
+-	/** poll int200 irqs */
+-
+-	/* int 200 interrupts enable each other - no polling necessary */
+-/*
+-	reg = pma_int200_r32 ( irnicr );
+-*/
+-#if 1
+-	if (irq->signal_overload == false) {
+-		pma_int200_w32_mask ( 0, PMA_INT200_IRNCR_OVL, irnen);
+-	}
+-	if (irq->signal_valid == false) {
+-	    	pma_int200_w32_mask ( 0, PMA_INT200_IRNCR_SIGDET, irnen);
+-	}
+-	if (irq->signal_lost == false) {
+-	    	pma_int200_w32_mask ( 0, PMA_INT200_IRNCR_LOS, irnen);
+-	}
+-#else
+-	/* edge triggered */
+-	if ((irq->signal_overload == true) &&
+-	    !(reg & PMA_INT200_IRNCR_OVL)) {
+-	    	irq->signal_overload = false;
+-		pma_int200_w32_mask ( 0, PMA_INT200_IRNCR_OVL, irnen);
+-	}
+-	if ((irq->signal_valid == true) &&
+-	    !(reg & PMA_INT200_IRNCR_SIGDET)) {
+-	    	irq->signal_valid = false;
+-		pma_int200_w32_mask ( 0, PMA_INT200_IRNCR_SIGDET, irnen);
+-	}
+-	if ((irq->signal_lost == true) &&
+-	    !(reg & PMA_INT200_IRNCR_LOS)) {
+-	    	irq->signal_lost = false;
+-		pma_int200_w32_mask ( 0, PMA_INT200_IRNCR_LOS, irnen);
+-	}
+-#endif
++	/* int200 polling removed with the block — see the note above. */
+ 
+ 	/** poll rx irqs */
+ /*

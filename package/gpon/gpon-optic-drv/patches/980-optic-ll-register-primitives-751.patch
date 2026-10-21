@@ -1,0 +1,409 @@
+#192 / patch 980 — five oracle `optic_ll_*` register primitives, and TWO live defects found
+              on the way in code we already had.
+
+⭐⭐ THE FAMILY IS HALF THE SIZE THE QUEUE SAID, AND MEASURING THAT FIRST IS WHAT MADE THIS
+  PATCH SMALL. `optic_ll_*` scored 24 absent / 6,104 B. The register-layer spec then proved
+  **NINE of its 18 are ORACLE-DEAD** — zero `R_MIPS_26` sites, zero `R_MIPS_32` table
+  references, absent from `__ksymtab_strings`, over a scan of all 3568 `R_MIPS_26` in every
+  SHF_EXECINSTR section WITH a passing negative control. Porting those adds code stock never
+  executes. Real work in the register layer: **9 functions / 1,292 B**, of which this patch
+  lands 5. (`optic_ll_fuse_format_get` is BLOCKED — see below.)
+
+WHAT LANDS — all five ORACLE_FAITHFUL, each with its oracle address and size
+  · `optic_ll_mpd_gain_tia_set`        @0x16dc0,  40 B — PMA+0x1E8 [2:0], VOID
+  · `optic_ll_mpd_bfd_calibration_set` @0x16de8,  44 B — PMA+0x1E8 [4:3], VOID
+  · `optic_ll_mpd_thresholds_set`      @0x16330,  64 B — PMA+0x188/0x180/0x184, VOID
+  · `optic_ll_mpd_force_dac_transfer`  @0x16938,  92 B — PMA+0x1A0 or +0x1A4
+  · `optic_ll_fcsi_tia_gain_set`       @0x13fb8,  44 B — FCSI index 0x10 == FCSI_BFD_GVS
+
+🔴🔴 TWO DEFECTS IN CODE WE ALREADY SHIPPED, both found because the port asked "who else
+  writes this register?" rather than "is this function present?"
+
+  1. `optic_ll_mpd_init` WROTE `0xffff` TO sum_persistency; THE ORACLE WRITES `0xFFFE`
+     (`ori $3,$zero,0xfffe` @0x16358). One bit, in an over-load alarm persistency counter.
+  2. THE STORE ORDER WAS WRONG. Ours: threshold_ctrl -> sumctrl -> persistency.
+     The oracle: **persistency FIRST** @0x1635c, then ctrl @0x16360, then sumctrl @0x16364.
+     Order is only irrelevant if the persistency counter does not gate the comparators, and
+     nothing establishes that — so faithful order is the only defensible choice.
+
+  Both are fixed IN PLACE in `optic_ll_mpd_init` — one constant, one reorder, no new call.
+
+🔴🔴 AND THE GATE CAUGHT ME PUTTING THE CALL IN THE WRONG FUNCTION — worth recording,
+  because the mistake was invisible in the source and obvious in the callee set.
+  My first draft routed the block through `optic_ll_mpd_thresholds_set`, which looked like
+  the tidy thing to do. `ko_audit` returned exactly one NEW row:
+      [HIGH] OURS-EXTRA-CALLEE optic_ll_mpd_init: we call
+             ['optic_ll_mpd_thresholds_set', ...]; the oracle @0x1656c never does
+  It is right. The spec's §2.14 names the caller as **`optic_mpd_init`** — and
+  `optic_mpd_init` @0xc6d8 is a DIFFERENT FUNCTION at a different layer from
+  `optic_ll_mpd_init` @0x1656c. Two names one `ll_` apart, and I read past it.
+  ⇒ THE CALL IS DELIBERATELY NOT WIRED. `optic_ll_mpd_thresholds_set` lands present,
+  GLOBAL (declared in the header, so DCE cannot take it) and uncalled, ready for #193 to
+  wire at the correct layer. A wrong wiring in a function ko_audit CAN compare is strictly
+  worse than an honest absence — and the row it produces points straight at #193.
+
+⭐⭐ AND THAT SAME callee-set DIFF SIZED #193 EXACTLY, which no amount of reading would
+  have: our `optic_mpd_init` is missing FIVE calls the oracle makes, and we already have
+  every one of the callees.
+      callee                          oracle @0xc6d8   ours
+      optic_calc_bias2reg                     2x         0     <- exists, drv_optic_calc.c:2076
+      optic_calc_mod2reg                      2x         0     <- exists, drv_optic_calc.c:2192
+      optic_ll_mpd_init                       1x         1x
+      optic_ll_mpd_thresholds_set             1x         0     <- lands in THIS patch
+      optic_mpd_saturation_set                1x         1x
+  So the OVL threshold arithmetic lives one layer too low in our tree, and that is where
+  the two remaining defects sit:
+  · **`2^11` IS C XOR, NOT EXPONENTIATION.** `drv_optic_ll_mpd.c:228` reads
+    `bias_thr = monitor->oc_ibias_thr * 2^11 / monitor->bias_max`, and `*` `/` bind tighter
+    than `^`, so this parses as `(oc_ibias_thr * 2) ^ (11 / bias_max)` — with bias_max ~78
+    that is `oc_ibias_thr * 2`, nowhere near the intended `* 2048 / bias_max`. The comment
+    directly above it even states the intended arithmetic and its expected value (1575).
+    Line 230 has the identical bug for the modulation threshold.
+  · **THE SUM COEFFICIENT IS 122 HERE, 88 IN THE ORACLE.** The oracle's caller computes
+    `a2 = 72*out[1] + 88*out[0]` from `optic_calc_mod2reg`'s four `uint16_t` outputs
+    (spec §2.14, delay-slot `addu $6,$6,$2` @0xc7f4 completes it). Ours uses
+    `(oc_ibias_imod_thr / 2) * (122 + 72)` from a SINGLE halved field.
+  Neither is touched here. Half-changing them would destroy the only evidence of what our
+  tree currently computes, and both are one 5-call restructure away from being right.
+  ⚠ These are OVER-LOAD alarm thresholds for the bias and modulation DACs — i.e. laser
+  drive limits — so #193 is a safety-relevant task, not cosmetic arithmetic.
+
+⭐ NO NEW PARALLEL LAYER — TWO OURS-ONLY COMBINED SETTERS BECAME COMPOSITIONS.
+  `readelf -sW … | awk '$8 ~ /^optic_ll_/'` on both sides first (one command, §SEQUENCE A
+  PORT DATA-FIRST): the oracle has 148 `optic_ll_*`, we have 158, and 34 of ours have no
+  oracle twin. Two of those 34 write registers this patch now owns:
+    · `optic_ll_mpd_gainctrl_set` did ONE RMW setting gain_ctrl [2:0] AND [4:3] together.
+      The oracle has no combined setter — 5 call sites want only the TIA gain, 7 want only
+      the BFD calibration current — so it is now a two-line composition. The two RMWs it
+      emits are exactly what every oracle call site emits, and no oracle caller ever sets
+      both fields at once, so the transient state is one the hardware already sees.
+    · `optic_ll_fcsi_bfd_cfg` wrote FCSI 0x10 directly; it now calls the primitive. Same
+      register, same value, same failure code.
+  ⇒ Adding the primitives WITHOUT this would have left two writers per register, which is
+  the mistake §SEQUENCE A PORT DATA-FIRST records from the GPIO family. It also guarantees
+  the new code has a live caller instead of relying on the header to defeat DCE.
+
+⛔ `optic_ll_fuse_format_get` (@0x14810, 44 B) IS BLOCKED, WITH A NAMED BLOCKER — it calls
+  `ltq_sysctl_fuse_get(2, &w)`, an UND import present in NEITHER `.ko`, and **absent from
+  the 6.12 kernel** (`grep -rn fuse arch/mips/lantiq/` finds only a comment). Do not guess
+  the index mapping. ⭐ THE LEAD FOR THE NEXT ATTEMPT, so it is not re-derived: the kernel's
+  own `arch/mips/lantiq/falcon/sysctrl.c` defines `STATUS_CONFIG 0x0040` — commented
+  *"Configuration fuses for drivers and pll"* — and reads it with `status_r32(STATUS_CONFIG)`;
+  our tree already has `drv_optic_reg_status.h`. Whether oracle fuse INDEX 2 is that register
+  is exactly the unresolved step, and the spec marks it HARD / cross-module (RESIDUAL #2).
+  ⚠ Also worth knowing before porting it: the oracle never initialises its out-param and
+  discards the callee's status, so a failing call returns a value derived from uninitialised
+  stack. A port that pre-zeroes is SAFER than the oracle and must be labelled
+  BENCH_DEVIATION, not ORACLE_FAITHFUL.
+
+⭐ THE THREE TRAPS IN THESE FIVE BODIES, each one a delay slot or an operand order
+  · `force_dac_transfer` is a 0->1 EDGE: TWO RMWs with a FRESH READ between them
+    (`lw` @0x16948, `sw` @0x16950, **`lw` @0x16954 re-reading the address just stored**,
+    `sw` @0x16960). The tempting `(*r & ~3) | 1` single write destroys the mechanism. The
+    "GCC failed to CSE" reading is refuted by the store sitting BETWEEN the two loads.
+  · `bfd_calibration_set` SHIFTS BEFORE MASKING (`sll 3` @0x16df0, `andi 0x18` @0x16dfc), so
+    the effective input is 2 bits. Mask-then-shift accepts 5 and is a different function.
+  · `fcsi_tia_gain_set` sets `a1` BEFORE the branch and `a0 = 0x10` IN THE DELAY SLOT
+    @0x13fc8 — the classic swapped-argument shape. Its `movz $3,$zero,$2` @0x13fd4 moves when
+    rt is ZERO, i.e. on SUCCESS; `movn` there would return -4002 on every successful write.
+  · And three VOIDs that must stay VOID: `$2` holds the PMA base and is never rewritten, so
+    at `jr $ra` it is 0xBDD00000. The mechanical test is "does any instruction after the base
+    load write $2" — in `optic_ll_mpd_capture_width_set` it does (`move $2,$zero` @0x1704c),
+    which is why THAT one really returns 0. Restoring an errorcode by analogy is the trap.
+
+REGISTER NAMES — ALL ALREADY CORRECT IN OUR HEADER, verified rather than assumed:
+  PMA+0x1E8 `GAIN_TIA_MASK 0x07`/off 0 · `BFD_CALIBRATION_MASK 0x18`/off 3 · PMA+0x180
+  `BIAS_THR_MASK 0x007FF000`/off 12 · `MODULATION_THR_MASK 0x00000FFE`/off 1 · PMA+0x184
+  `SUM_THR_OFFSET 1` · PMA+0x1A0/0x1A4 `CONTROL_TYPE_MASK 0x03`. Every mask and shift the
+  oracle emits matches a define we already had; nothing was invented.
+  ⚠ `sum_thr` is stored UNMASKED on purpose — the oracle emits `sll $6,$6,0x1` with no
+  `andi`, so bits above SUM_THR are written too. Adding the mask would be the divergence.
+
+SPEC: `port_scoping/OPTIC_LL_REGISTER_LAYER_ORACLE_SPEC_2026-08-11.md` §0.2 (register bases,
+  and the `.init.text` delay-slot shift that determines all nine of them), §0.3 (the PMA
+  field map with three disjoint owners of 0x1E8 — the second site that lifts the split from
+  inferred to verified), §1 (the nine-dead proof), §2.5/2.14/2.15/2.16/2.17.
+
+diff -urN a/src/drv_optic_ll_fcsi.c b/src/drv_optic_ll_fcsi.c
+--- a/src/drv_optic_ll_fcsi.c	2026-08-11 20:36:22.311225962 +0100
++++ b/src/drv_optic_ll_fcsi.c	2026-08-11 20:36:22.314362804 +0100
+@@ -485,8 +485,10 @@
+ 	if (config_fcsi == NULL)
+ 		return OPTIC_STATUS_ERR;
+ 
+-	if (optic_ll_fcsi_write ( FCSI_BFD_GVS, config_fcsi->gvs )
+-	    != OPTIC_STATUS_OK)
++	/* 980: routed through the oracle primitive rather than writing index 0x10
++	   directly, so PMA-side FCSI register 0x10 has exactly one writer.  Same
++	   register, same value, same failure code ⇒ behaviour unchanged. */
++	if (optic_ll_fcsi_tia_gain_set ( config_fcsi->gvs ) != OPTIC_STATUS_OK)
+ 		return OPTIC_STATUS_INIT_FAIL;
+ 
+ 
+@@ -497,6 +499,38 @@
+ 	return OPTIC_STATUS_OK;
+ }
+ 
++/**
++	Set the BFD TIA gain via FCSI register 0x10 (FCSI_BFD_GVS).
++
++	ORACLE_FAITHFUL — oracle optic_ll_fcsi_tia_gain_set @0x13fb8, 44 B.
++
++	🔴 THE ARGUMENT ORDER IS SET ACROSS THE BRANCH, which is exactly the shape
++	that produces swapped arguments if read naively:
++	    andi $5,$4,0xffff  @0x13fbc   <- a1 = data, BEFORE the call
++	    jal  optic_ll_fcsi_write @0x13fc4
++	    addiu $4,$zero,0x10 @0x13fc8  <- a0 = 0x10, IN THE DELAY SLOT
++	Reading a0 from before the branch would pass the caller's gain as the
++	register address.  All three oracle call sites corroborate: each builds a
++	16-bit gain into $4 and none of them passes 0x10, so 0x10 belongs to this
++	wrapper.  In our tree FCSI_BFD_GVS == FCSI_BFD_BASE + 0 == 0x10.
++
++	The `andi 0xffff` fixes the real argument width at 16 bits.
++	Returns OPTIC_STATUS_OK, or OPTIC_STATUS_INIT_FAIL — which is the enum name
++	for the oracle's literal `addiu $2,$zero,-0xfa2` = -4002.  The selection is a
++	`movz $3,$zero,$2` @0x13fd4, and movz moves when its rt is ZERO, i.e. on
++	SUCCESS; inverting it to movn would return -4002 on every successful write.
++
++	⚠ The lock lives INSIDE optic_ll_fcsi_write (optic_spinlock_get @0x13e08),
++	not here, and that callee has its own bounded polling loop.
++*/
++enum optic_errorcode optic_ll_fcsi_tia_gain_set ( const uint16_t gain )
++{
++	if (optic_ll_fcsi_write ( FCSI_BFD_GVS, gain ) != OPTIC_STATUS_OK)
++		return OPTIC_STATUS_INIT_FAIL;
++
++	return OPTIC_STATUS_OK;
++}
++
+ /**
+ 	Write a FCSI register.
+ 
+diff -urN a/src/drv_optic_ll_fcsi.h b/src/drv_optic_ll_fcsi.h
+--- a/src/drv_optic_ll_fcsi.h	2026-08-11 20:36:22.311278540 +0100
++++ b/src/drv_optic_ll_fcsi.h	2026-08-11 20:36:22.314408389 +0100
+@@ -436,6 +436,7 @@
+ enum optic_errorcode optic_ll_fcsi_init_bosa_2nd ( void );
+ enum optic_errorcode optic_ll_fcsi_bfd_cfg ( const struct optic_config_fcsi
+                                              *fcsi );
++enum optic_errorcode optic_ll_fcsi_tia_gain_set ( const uint16_t gain );
+ enum optic_errorcode optic_ll_fcsi_write ( const vuint16_t *addr,
+                                            const uint32_t data );
+ enum optic_errorcode optic_ll_fcsi_read ( const vuint16_t *addr,
+diff -urN a/src/drv_optic_ll_mpd.c b/src/drv_optic_ll_mpd.c
+--- a/src/drv_optic_ll_mpd.c	2026-08-11 20:36:22.311080590 +0100
++++ b/src/drv_optic_ll_mpd.c	2026-08-11 20:36:22.314164534 +0100
+@@ -228,6 +228,20 @@
+ 	bias_thr = monitor->oc_ibias_thr * 2^11 / monitor->bias_max;
+ 	/* max 130 mA, default 60 / 130 * 2^11 = 945 */
+ 	mod_thr = monitor->oc_imod_thr * 2^11 / monitor->mod_max;
++	/* 🔴 980 — TWO DIVERGENCES FIXED IN PLACE, both found by asking who else
++	   writes these registers rather than whether a function was present:
++	     (a) the persistency constant was 0xffff; the oracle writes 0xFFFE
++	         (`ori $3,$zero,0xfffe` @0x16358);
++	     (b) the STORE ORDER was ctrl -> sumctrl -> persistency; the oracle
++	         writes persistency FIRST @0x1635c, then ctrl @0x16360, then
++	         sumctrl @0x16364. Order only fails to matter if the persistency
++	         counter does not gate the comparators, and nothing establishes
++	         that, so faithful order is the only defensible choice.
++	   ⚠ The call to the new primitive optic_ll_mpd_thresholds_set does NOT go
++	   here — see the patch header. The oracle calls it from optic_mpd_init
++	   @0xc6d8, one layer UP, and putting it here created a real
++	   OURS-EXTRA-CALLEE row the gate caught. Wiring it correctly is #193. */
++	pma_w32 ( 0xFFFE, gpon_bfd_slice_pdi_threshold_sum_persistency );
+ 	reg = ((bias_thr << PMA_THRESHOLD_CTRL_BIAS_THR_OFFSET) &
+ 	             PMA_THRESHOLD_CTRL_BIAS_THR_MASK) |
+ 	      ((mod_thr << PMA_THRESHOLD_CTRL_MODULATION_THR_OFFSET) &
+@@ -243,8 +257,6 @@
+ 	   sum_thr=limit_mod(10:0)*122mA+limit_bias(10:0)*72mA	*/
+ 	reg = (monitor->oc_ibias_imod_thr / 2) * (122 + 72);
+ 	pma_w32 ( reg, gpon_bfd_slice_pdi_threshold_sumctrl );
+-	/* set to maximal value */
+-	pma_w32 ( 0xffff, gpon_bfd_slice_pdi_threshold_sum_persistency );
+ 
+ 	/* flip datapath P0 */
+ 	ret = optic_ll_mpd_path_cfg_set ( OPTIC_P0, true, false );
+@@ -1424,22 +1436,152 @@
+ 	return OPTIC_STATUS_OK;
+ }
+ 
++/**
++	Set the TIA gain selector (PMA gain_ctrl bits [2:0]).
++
++	ORACLE_FAITHFUL — oracle optic_ll_mpd_gain_tia_set @0x16dc0, 40 B.
++	VOID: the oracle leaves the PMA base in $2 and never rewrites it, so this
++	function has no return value.  Do NOT "restore" an enum optic_errorcode here
++	by analogy with its siblings — the mechanical test is whether any instruction
++	after the base load writes $2, and here none does.
++	The oracle masks with andi 0x7 @0x16dcc and clears with ~0x8 @0x16dc8, i.e.
++	exactly PMA_GAIN_CTRL_GAIN_TIA_MASK at offset 0.
++
++	Five oracle call sites want ONLY this field (optic_bosa_init,
++	optic_debug_switch, optic_bosa_powerlevel_set, cal_mpd_gain_set,
++	cal_mpd_dbg_gain_set) — which is why it must exist as its own primitive
++	rather than only inside a combined setter.
++*/
++void optic_ll_mpd_gain_tia_set ( const uint32_t tia_gain_selector )
++{
++	pma_w32_mask ( PMA_GAIN_CTRL_GAIN_TIA_MASK,
++	               (tia_gain_selector << PMA_GAIN_CTRL_GAIN_TIA_OFFSET) &
++	                        PMA_GAIN_CTRL_GAIN_TIA_MASK,
++	               gpon_bfd_slice_pdi_gain_ctrl );
++}
++
++/**
++	Set the BFD calibration current (PMA gain_ctrl bits [4:3]).
++
++	ORACLE_FAITHFUL — oracle optic_ll_mpd_bfd_calibration_set @0x16de8, 44 B.
++	VOID, same evidence as optic_ll_mpd_gain_tia_set above.
++
++	The oracle SHIFTS FIRST (sll $4,$4,0x3 @0x16df0) and masks AFTERWARDS
++	(andi $4,$4,0x18 @0x16dfc), so the effective input width is TWO bits, not
++	five: a caller passing 4 writes 0, not 0x20.  Emitting the mask before the
++	shift would accept 5 bits and is a different function.
++
++	Seven oracle call sites (optic_mpd_actual_levels x2,
++	optic_mpd_ota_calibration x2, optic_mpd_p_calibration x3) set this field
++	without touching the TIA gain.
++*/
++void optic_ll_mpd_bfd_calibration_set ( const uint32_t calibration_current )
++{
++	pma_w32_mask ( PMA_GAIN_CTRL_BFD_CALIBRATION_MASK,
++	               (calibration_current <<
++	                        PMA_GAIN_CTRL_BFD_CALIBRATION_OFFSET) &
++	                        PMA_GAIN_CTRL_BFD_CALIBRATION_MASK,
++	               gpon_bfd_slice_pdi_gain_ctrl );
++}
++
++/**
++	Program the three OVL (over-load) threshold registers.
++
++	ORACLE_FAITHFUL — oracle optic_ll_mpd_thresholds_set @0x16330, 64 B.
++	VOID (the oracle returns the PMA base in $2).
++
++	THREE BLIND WRITES.  The oracle never reads any of the three registers —
++	there is no `lw` from 0x180/0x184/0x188 anywhere in [0x16330,0x16370) — so
++	these are plain stores, not read-modify-writes.
++
++	🔴 THE STORE ORDER IS PART OF THE CONTRACT AND IT IS NOT THE OBVIOUS ONE:
++	sum_persistency (0x188) is written FIRST @0x1635c, then threshold_ctrl
++	(0x180) @0x16360, then threshold_sumctrl (0x184) @0x16364.
++
++	🔴 sum_thr IS WRITTEN UNMASKED.  The oracle emits a bare `sll $6,$6,0x1`
++	@0x16354 and stores it; there is no `andi`.  Bits above the documented
++	SUM_THR field are therefore written too.  Adding PMA_THRESHOLD_SUMCTRL_
++	SUM_THR_MASK here would be a divergence, not a fix.
++*/
++void optic_ll_mpd_thresholds_set ( const uint16_t bias_thr,
++                                   const uint16_t modulation_thr,
++                                   const uint32_t sum_thr )
++{
++	/* constant 0xFFFE, not 0xFFFF — `ori $3,$zero,0xfffe` @0x16358 */
++	pma_w32 ( 0xFFFE, gpon_bfd_slice_pdi_threshold_sum_persistency );
++
++	pma_w32 ( ((bias_thr << PMA_THRESHOLD_CTRL_BIAS_THR_OFFSET) &
++	                        PMA_THRESHOLD_CTRL_BIAS_THR_MASK) |
++	          ((modulation_thr <<
++	                        PMA_THRESHOLD_CTRL_MODULATION_THR_OFFSET) &
++	                        PMA_THRESHOLD_CTRL_MODULATION_THR_MASK),
++	          gpon_bfd_slice_pdi_threshold_ctrl );
++
++	pma_w32 ( sum_thr << PMA_THRESHOLD_SUMCTRL_SUM_THR_OFFSET,
++	          gpon_bfd_slice_pdi_threshold_sumctrl );
++}
++
++/**
++	Trigger a DAC transfer on the bias (channel 0) or modulation (channel != 0)
++	regulation loop.
++
++	ORACLE_FAITHFUL — oracle optic_ll_mpd_force_dac_transfer @0x16938, 92 B.
++	Always returns 0 (`move $2,$zero` on both arms, @0x16968 and @0x16988).
++
++	🔴 TWO READ-MODIFY-WRITES WITH A FRESH HARDWARE READ BETWEEN THEM — this is
++	a deliberate 0->1 EDGE on CONTROL_TYPE, not a redundant pair of stores:
++
++	    lw  0x1a0($pma)   @0x16948      <- read 1
++	    and                @0x1694c      <- clear bits [1:0]
++	    sw  0x1a0($pma)   @0x16950      <- write 0
++	    lw  0x1a0($pma)   @0x16954      <- READ AGAIN, same address just stored
++	    ori 0x1            @0x1695c
++	    sw  0x1a0($pma)   @0x16960      <- write 1
++
++	Collapsing this into one `(*r & ~3) | 1` destroys the edge, and for a DAC
++	transfer trigger the intermediate 0 state IS the mechanism.  The alternative
++	reading — that GCC merely failed to CSE the load — is ruled out by the store
++	at 0x16950 sitting BETWEEN the two loads: a compiler treating the location as
++	non-volatile would have deleted the store, not kept it.
++
++	The `addiu $3,$zero,-0x4` mask @0x16944 is in the delay slot of the channel
++	branch, so it is set for BOTH arms.
++*/
++enum optic_errorcode optic_ll_mpd_force_dac_transfer ( const uint32_t channel )
++{
++	if (channel == 0) {
++		pma_w32_mask ( PMA_LOOP_REGULATION_BIAS_CONTROL_TYPE_MASK, 0,
++		               gpon_bfd_slice_pdi_loop_regulation_bias );
++		pma_w32_mask ( PMA_LOOP_REGULATION_BIAS_CONTROL_TYPE_MASK, 1,
++		               gpon_bfd_slice_pdi_loop_regulation_bias );
++	} else {
++		pma_w32_mask ( PMA_LOOP_REGULATION_MODULATION_CONTROL_TYPE_MASK,
++		               0,
++		               gpon_bfd_slice_pdi_loop_regulation_modulation );
++		pma_w32_mask ( PMA_LOOP_REGULATION_MODULATION_CONTROL_TYPE_MASK,
++		               1,
++		               gpon_bfd_slice_pdi_loop_regulation_modulation );
++	}
++
++	return OPTIC_STATUS_OK;
++}
++
+ enum optic_errorcode optic_ll_mpd_gainctrl_set ( const uint8_t
+ 						 tia_gain_selector,
+                                                  const uint8_t
+                                                  calibration_current )
+ {
+-	uint32_t reg;
+-
+-	/* configure gain & calibration */
+-	reg = pma_r32 ( gpon_bfd_slice_pdi_gain_ctrl );
+-	reg &= ~(PMA_GAIN_CTRL_GAIN_TIA_MASK |
+-	         PMA_GAIN_CTRL_BFD_CALIBRATION_MASK);
+-	reg |= (((tia_gain_selector << PMA_GAIN_CTRL_GAIN_TIA_OFFSET) &
+-		                       PMA_GAIN_CTRL_GAIN_TIA_MASK) |
+-	        ((calibration_current << PMA_GAIN_CTRL_BFD_CALIBRATION_OFFSET) &
+-		                         PMA_GAIN_CTRL_BFD_CALIBRATION_MASK));
+-	pma_w32 ( reg, gpon_bfd_slice_pdi_gain_ctrl );
++	/* 🔴 THIS FUNCTION HAS NO ORACLE TWIN.  The oracle sets the two gain_ctrl
++	   fields through two INDEPENDENT primitives, called from disjoint sites
++	   (5 for the TIA gain, 7 for the BFD calibration current) — so a combined
++	   single-RMW setter is a 4.5.0 abstraction, and keeping it as a SECOND
++	   writer of PMA+0x1E8 would leave two parallel paths onto one register.
++	   It is therefore re-expressed as a composition; the two RMWs it now emits
++	   are exactly what every oracle call site emits, and the transient state
++	   between them is one the hardware demonstrably tolerates (no oracle caller
++	   ever sets both fields at once). */
++	optic_ll_mpd_gain_tia_set ( tia_gain_selector );
++	optic_ll_mpd_bfd_calibration_set ( calibration_current );
+ 
+ 	return OPTIC_STATUS_OK;
+ }
+diff -urN a/src/drv_optic_ll_mpd.h b/src/drv_optic_ll_mpd.h
+--- a/src/drv_optic_ll_mpd.h	2026-08-11 20:36:22.311178984 +0100
++++ b/src/drv_optic_ll_mpd.h	2026-08-11 20:36:22.314234244 +0100
+@@ -118,6 +118,16 @@
+ 						 tia_gain_selector,
+                                                  const uint8_t
+                                                  calibration_current );
++/* 980 — oracle register primitives. gain_tia_set/bfd_calibration_set/
++   thresholds_set are VOID in the oracle (they leave the PMA base in $2);
++   force_dac_transfer always returns 0. */
++void optic_ll_mpd_gain_tia_set ( const uint32_t tia_gain_selector );
++void optic_ll_mpd_bfd_calibration_set ( const uint32_t calibration_current );
++void optic_ll_mpd_thresholds_set ( const uint16_t bias_thr,
++                                   const uint16_t modulation_thr,
++                                   const uint32_t sum_thr );
++enum optic_errorcode optic_ll_mpd_force_dac_transfer ( const uint32_t
++                                                       channel );
+ void optic_ll_mpd_az_delay_set (uint8_t p0_az, uint8_t p1_az);
+ enum optic_errorcode optic_ll_mpd_az_delay_get (uint8_t *p0_az,
+ 	uint8_t *p1_az);

@@ -1,0 +1,220 @@
+--- a/src/include/drv_optic_interface.h
++++ b/src/include/drv_optic_interface.h
+@@ -216,6 +216,44 @@
+ };
+ 
+ /** Optical interface configuration type. */
++/**
++   #FAITHFUL-620: the 7.5.1 `config_read[]` SLOT MAP, taken from the oracle.
++
++   This enum exists ONLY to index `optic_control.state.config_read[]` (verified: no
++   other use anywhere in the driver, and it is never an ioctl parameter), so it is
++   safe to renumber it to the oracle's slot assignment.
++
++   4.5.0 had ELEVEN slots and the INIT->CONFIG gate required ALL of them true. But we
++   run the byte-identical STOCK 7.5.1 userland, which only ever issues the 7.5.1 set of
++   `*_cfg_set` ioctls -- so the surplus slots stayed false FOREVER, the gate always
++   returned refusal, the optic state machine never left INIT, `goi_init_ctrl` never
++   reached its tail, and `optic_irq_set(mode, OPTIC_ENABLE)` -- its ONLY ENABLE call
++   site -- never ran. Net symptom: pma_tx(56)/pma_rx(57) never registered, while stock
++   registers both fiber-less.
++
++   The oracle's 8 slots and their exclusive owners (mod_optic.ko, each `sw 1` verified):
++       0 GOI       goi_cfg_set        @0x70cc  (sw 0x7d0 @0x71c4)
++       1 RANGE     goi_range_cfg_set  @0x7498  (sw 0x7d4 @0x77e0)
++       2 FCSI      fcsi_cfg_set       @0x84d4  (sw 0x7d8 @0x8534)
++       3 MM        mm_cfg_set         @0x86a0  (sw 0x7dc @0x885c)
++       4 MPD       mpd_cfg_set        @0xc824  (sw 0x7e0 @0xc990)
++       5 BOSA_RX   bosa_rx_cfg_set    @0xec1c  (sw 0x7e4 @0xecb4)
++       6 BOSA_TX   bosa_tx_cfg_set    @0xed94  (sw 0x7e8 @0xeec4)
++       7 DCDC_APD  dcdc_apd_cfg_set   @0x12570 (sw 0x7ec @0x1260c)
++   Gate @0x16fc: `li $4,0x20; lw $3,0x7d0($3); bnez; addiu $2,$2,4; bne $2,$4`
++   => exactly indices 0..7, no skips, and NO check of the current state.
++
++   ⛔ THREE 4.5.0 SLOTS ARE GONE, AND **OMU CAME OUT OF THE MIDDLE** -- this is NOT a
++   truncation. `omu_cfg_set` @0xe800 (size 0x6c, fully disassembled) stores only to
++   0x724/0x728/0x72a/0x72b/0x72c: it sets NO flag and never calls optic_state_set, even
++   though it IS still a live ioctl. DCDC_CORE and DCDC_DDR have no 7.5.1 handler at all.
++   So BOSA_RX/BOSA_TX/DCDC_APD shift DOWN by one; only indices 0..4 coincide with 4.5.0.
++   Deleting "the last three" would leave slot 5 permanently 0 and keep the machine stuck.
++   (⚠ DCDC was NOT deleted wholesale in 7.5.1 -- the oracle still has 27 `dcdc` symbols
++   and a live `dcdc_apd_cfg_set`. Do not "simplify" by ripping the DCDC code out.)
++
++   Full evidence + the state chain: port_scoping/OPTIC_STATE_MACHINE_ORACLE_SPEC.md
++*/
+ enum optic_configtype {
+ 	/** Global optical interface configuration. */
+ 	OPTIC_CONFIGTYPE_GOI,
+@@ -227,19 +265,13 @@
+ 	OPTIC_CONFIGTYPE_MM,
+ 	/** Monitor photo diode configuration. */
+ 	OPTIC_CONFIGTYPE_MPD,
+-	/** Optical module interface configuration. */
+-	OPTIC_CONFIGTYPE_OMU,
+ 	/** BOSA receive path configuration. */
+ 	OPTIC_CONFIGTYPE_BOSA_RX,
+ 	/** BOSA transmit path configuration. */
+ 	OPTIC_CONFIGTYPE_BOSA_TX,
+ 	/** APD supply DC/DC converter configuration. */
+ 	OPTIC_CONFIGTYPE_DCDC_APD,
+-	/** Core supply DC/DC converter configuration. */
+-	OPTIC_CONFIGTYPE_DCDC_CORE,
+-	/** DDR memory supply DC/DC converter configuration. */
+-	OPTIC_CONFIGTYPE_DCDC_DDR,
+-	/** Maximum value for configuration type. */
++	/** Maximum value for configuration type. 7.5.1 = 8 (was 11 in 4.5.0). */
+ 	OPTIC_CONFIGTYPE_MAX
+ };
+ 
+--- a/src/include/drv_optic_goi_interface.h
++++ b/src/include/drv_optic_goi_interface.h
+@@ -50,8 +50,28 @@
+ */
+ 
+ 
+-#define OPTIC_CONFIGREAD_MAX  11
+-#define OPTIC_TABLEREAD_MAX    9
++/* #FAITHFUL-620: these are the ON-THE-WIRE widths inside `struct optic_ext_status`
++   (goi_ext_status_get / CLI `goiesg`), and they are SEPARATE macros from the driver's
++   internal OPTIC_CONFIGTYPE_MAX / table_read sizing -- changing one without the other
++   silently produces an out-of-bounds copy in goi_ext_status_get().
++
++   Oracle goi_ext_status_get @0x7c6c: `memset(p_out, 0, 0x5c)` (li $6,0x5c @0x7c8c) and
++   the goi_function_table entry @.rodata+0x5ac says cmd 0x405cc90f, size_in 0,
++   size_out 0x5c = 92 bytes. Byte-packed layout, with the fill loops proving the counts:
++       +0x00 u16 chip
++       +0x02 u8  fuse_format
++       +0x03 u8  state_history[10]
++       +0x0d u8  table_read[5]    <- loop @0x7d10-0x7d20, `li $7,5`   (was 9 here)
++       +0x12 u8  config_read[8]   <- loop @0x7cec-0x7cfc, `li $7,8`   (was 11 here)
++       +0x1a u8  mode  +0x1c s16 rx_offset  +0x1e u16 mod_max  +0x20 u16 bias_max ...
++   The oracle's own CLI autogen strings (.rodata 0x2c12a-0x2c15e) independently declare
++   `uint8_t state_history[10] / table_read[5] / config_read[8]`, and the field list sums
++   to exactly 0x5c.
++   With 9/11 every field from +0x0d onward was SHIFTED, so `goiesg` returned garbage to
++   the stock 7.5.1 `optic`/`ocal` binaries. Our field ORDER already matches the oracle;
++   only these two counts were wrong. */
++#define OPTIC_CONFIGREAD_MAX   8
++#define OPTIC_TABLEREAD_MAX    5
+ 
+ 
+ /* Enumeration Type Definitions - GOI (GPON Optical Interface)
+--- a/src/drv_optic_common.c
++++ b/src/drv_optic_common.c
+@@ -1975,8 +1975,15 @@
+ {
+ 	uint8_t i;
+ 
+-	if ((p_ctrl->state.current_state==OPTIC_STATE_PLL_ERROR) && (state != OPTIC_STATE_INIT))
+-		return OPTIC_STATUS_NO_STATECHANGE;
++	/* #FAITHFUL-620: the 4.5.0 PLL_ERROR latch is NOT in 7.5.1 -- REMOVED.
++	   Oracle optic_state_set @0x16b0 (size 0x2d4) was read end to end: its body is a
++	   10-entry jump table at .rodata+0xa8 plus the per-state gates, and the COMPLETE
++	   reloc set inside 0x16b0..0x1983 is 9 named callees + $LC16/17/18 + .rodata +
++	   .text locals. There is no PLL field read, no *pll* reloc, no mutex, and no
++	   range error (state >= 10 simply commits). A latch that refuses every transition
++	   except ->INIT is exactly the kind of extra gate that can wedge the machine, so
++	   keeping it while fixing the config gate would risk trading one stall for another.
++	   See port_scoping/OPTIC_STATE_MACHINE_ORACLE_SPEC.md §3. */
+ 
+ 	/* state change allowed? */
+ 	switch (state) {
+@@ -1994,8 +2001,19 @@
+ 				return OPTIC_STATUS_NO_STATECHANGE;
+ 		break;
+ 	case OPTIC_STATE_TABLE_CALC:
+-		i = OPTIC_TABLETYPE_IBIASIMOD;
+-		if (p_ctrl->state.config_read[i] == false)
++		/* #FAITHFUL-620: this indexed config_read[] with a TABLETYPE constant --
++		   OPTIC_TABLETYPE_IBIASIMOD (=1) -- which is a different enum entirely, so it
++		   was really testing config_read[1] = the RANGE slot, by coincidence of
++		   numbering. The oracle's gate for this transition is config_read[2] = FCSI:
++		       @0x17a8  lw $2, 0x7d8($4)      ; config_read[2]
++		       @0x17ac  beqz $2, commit / else return +0xfa5
++		   (0x7d8 = config_read base 0x7d0 + 2*4, and slot 2's exclusive owner is
++		   fcsi_cfg_set @0x84d4 `sw $2,0x7d8($16)` @0x8534.)
++		   Semantically corroborated: oracle optic_init_mpdcf @0x2270/@0x2280 reads
++		   BOTH 0x7d8 (FCSI) and 0x7e0 (MPD), i.e. the table-calc path genuinely needs
++		   the FCSI register config, not a table flag.
++		   See port_scoping/OPTIC_STATE_MACHINE_ORACLE_SPEC.md §3. */
++		if (p_ctrl->state.config_read[OPTIC_CONFIGTYPE_FCSI] == false)
+ 			return OPTIC_STATUS_NO_STATECHANGE;
+ 		break;
+ 	case OPTIC_STATE_MODECHANGE:
+--- a/src/drv_optic_cli.c
++++ b/src/drv_optic_cli.c
+@@ -687,8 +687,8 @@
+ 		"- uint16_t chip" OPTIC_CRLF
+ 		"- uint8_t fuse_format" OPTIC_CRLF
+ 		"- uint8_t state_history[10]" OPTIC_CRLF
+-		"- uint8_t table_read[9]" OPTIC_CRLF
+-		"- uint8_t config_read[11]" OPTIC_CRLF
++		"- uint8_t table_read[5]" OPTIC_CRLF
++		"- uint8_t config_read[8]" OPTIC_CRLF
+ 		"- uint8_t mode" OPTIC_CRLF
+ 		"- int16_t rx_offset" OPTIC_CRLF
+ 		"- uint16_t mod_max" OPTIC_CRLF
+@@ -720,7 +720,7 @@
+ 		return ret;
+ 	}
+ 	fct_ret = goi_ext_status_get(p_dev, &param);
+-	return sprintf(p_out, "errorcode=%d chip=%hu fuse_format=%u state_history=\"%u %u %u %u %u %u %u %u %u %u\" table_read=\"%u %u %u %u %u %u %u %u %u\" config_read=\"%u %u %u %u %u %u %u %u %u %u %u\" mode=%u rx_offset=%hd mod_max=%hu bias_max=%hu rx_enable=%u tx_enable=%u bias_current=%hu modulation_current=%hu meas_power_1490_rssi=%hu meas_power_1550_rssi=%hu meas_power_1550_rf=%hu meas_voltage_1490_rssi=%hu meas_current_1490_rssi=%hu meas_current_1490_rssi_is_positive=%u meas_voltage_1550_rf=%hu meas_voltage_1550_rssi=%hu pll_lock_status=%u loss_of_signal=%u loss_of_lock=%u temp_alarm_yellow=%u temp_alarm_red=%u " OPTIC_CRLF, (int)fct_ret, param.chip, param.fuse_format, param.state_history[0], param.state_history[1], param.state_history[2], param.state_history[3], param.state_history[4], param.state_history[5], param.state_history[6], param.state_history[7], param.state_history[8], param.state_history[9], param.table_read[0], param.table_read[1], param.table_read[2], param.table_read[3], param.table_read[4], param.table_read[5], param.table_read[6], param.table_read[7], param.table_read[8], param.config_read[0], param.config_read[1], param.config_read[2], param.config_read[3], param.config_read[4], param.config_read[5], param.config_read[6], param.config_read[7], param.config_read[8], param.config_read[9], param.config_read[10], param.mode, param.rx_offset, param.mod_max, param.bias_max, param.rx_enable, param.tx_enable, param.bias_current, param.modulation_current, param.meas_power_1490_rssi, param.meas_power_1550_rssi, param.meas_power_1550_rf, param.meas_voltage_1490_rssi, param.meas_current_1490_rssi, param.meas_current_1490_rssi_is_positive, param.meas_voltage_1550_rf, param.meas_voltage_1550_rssi, param.pll_lock_status, param.loss_of_signal, param.loss_of_lock, param.temp_alarm_yellow, param.temp_alarm_red);
++	return sprintf(p_out, "errorcode=%d chip=%hu fuse_format=%u state_history=\"%u %u %u %u %u %u %u %u %u %u\" table_read=\"%u %u %u %u %u\" config_read=\"%u %u %u %u %u %u %u %u\" mode=%u rx_offset=%hd mod_max=%hu bias_max=%hu rx_enable=%u tx_enable=%u bias_current=%hu modulation_current=%hu meas_power_1490_rssi=%hu meas_power_1550_rssi=%hu meas_power_1550_rf=%hu meas_voltage_1490_rssi=%hu meas_current_1490_rssi=%hu meas_current_1490_rssi_is_positive=%u meas_voltage_1550_rf=%hu meas_voltage_1550_rssi=%hu pll_lock_status=%u loss_of_signal=%u loss_of_lock=%u temp_alarm_yellow=%u temp_alarm_red=%u " OPTIC_CRLF, (int)fct_ret, param.chip, param.fuse_format, param.state_history[0], param.state_history[1], param.state_history[2], param.state_history[3], param.state_history[4], param.state_history[5], param.state_history[6], param.state_history[7], param.state_history[8], param.state_history[9], param.table_read[0], param.table_read[1], param.table_read[2], param.table_read[3], param.table_read[4], param.config_read[0], param.config_read[1], param.config_read[2], param.config_read[3], param.config_read[4], param.config_read[5], param.config_read[6], param.config_read[7], param.mode, param.rx_offset, param.mod_max, param.bias_max, param.rx_enable, param.tx_enable, param.bias_current, param.modulation_current, param.meas_power_1490_rssi, param.meas_power_1550_rssi, param.meas_power_1550_rf, param.meas_voltage_1490_rssi, param.meas_current_1490_rssi, param.meas_current_1490_rssi_is_positive, param.meas_voltage_1550_rf, param.meas_voltage_1550_rssi, param.pll_lock_status, param.loss_of_signal, param.loss_of_lock, param.temp_alarm_yellow, param.temp_alarm_red);
+ }
+ 
+ /** Handle command
+--- a/src/drv_optic_omu.c
++++ b/src/drv_optic_omu.c
+@@ -63,9 +63,14 @@
+ 	p_ctrl->config.omu.laser_enable_single_ended =
+ 					param->laser_enable_single_ended;
+ 
+-	/* ready to read tables & read configs */
+-	p_ctrl->state.config_read[OPTIC_CONFIGTYPE_OMU] = true;
+-	optic_state_set ( p_ctrl, OPTIC_STATE_CONFIG );
++	/* #FAITHFUL-620: omu_cfg_set owns NO config_read slot in 7.5.1, and it does NOT
++	   call optic_state_set. Oracle omu_cfg_set @0xe800 (size 0x6c, fully disassembled)
++	   stores only to ctrl+0x724/0x728/0x72a/0x72b/0x72c -- it never touches the
++	   0x7d0..0x7ec flag array and contains no `jal` at all. It IS still a live ioctl
++	   (referenced by omu_function_table @.rodata+0xb44); it simply has no gate slot.
++	   4.5.0 gave OMU slot 5 and set it here, which is why removing OMU from the enum
++	   without removing this write would corrupt BOSA_RX's slot instead.
++	   See port_scoping/OPTIC_STATE_MACHINE_ORACLE_SPEC.md §1. */
+ 
+ 	return OPTIC_STATUS_OK;
+ }
+--- a/src/drv_optic_dcdc_core.c
++++ b/src/drv_optic_dcdc_core.c
+@@ -66,9 +66,13 @@
+ 	p_ctrl->config.dcdc_core.pmos_on_delay = 4;
+ 	p_ctrl->config.dcdc_core.nmos_on_delay = 7;
+ #endif
+-	/* ready to read tables & read configs */
+-	p_ctrl->state.config_read[OPTIC_CONFIGTYPE_DCDC_CORE] = true;
+-	optic_state_set ( p_ctrl, OPTIC_STATE_CONFIG );
++	/* #FAITHFUL-620: 7.5.1 has NO dcdc_core_cfg_set and no DCDC_CORE config_read slot
++	   (the oracle's 8 slots are exhausted by goi/range/fcsi/mm/mpd/bosa_rx/bosa_tx/
++	   dcdc_apd). 4.5.0's write here could never be satisfied by the stock 7.5.1
++	   userland -- which is precisely what wedged the state machine in INIT.
++	   ⚠ DCDC was NOT deleted wholesale in 7.5.1 (the oracle still carries 27 `dcdc`
++	   symbols and a live dcdc_apd_cfg_set), so the rest of this file stays; only the
++	   gate participation goes. See port_scoping/OPTIC_STATE_MACHINE_ORACLE_SPEC.md §1. */
+ 
+ 	return OPTIC_STATUS_OK;
+ }
+--- a/src/drv_optic_dcdc_ddr.c
++++ b/src/drv_optic_dcdc_ddr.c
+@@ -67,9 +67,10 @@
+ 	p_ctrl->config.dcdc_ddr.nmos_on_delay = 7;
+ #endif
+ 
+-	/* ready to read tables & read configs */
+-	p_ctrl->state.config_read[OPTIC_CONFIGTYPE_DCDC_DDR] = true;
+-	optic_state_set ( p_ctrl, OPTIC_STATE_CONFIG );
++	/* #FAITHFUL-620: 7.5.1 has NO dcdc_ddr_cfg_set and no DCDC_DDR config_read slot --
++	   same reasoning as drv_optic_dcdc_core.c. The stock userland never issues this,
++	   so the 4.5.0 write here was an unsatisfiable gate requirement.
++	   See port_scoping/OPTIC_STATE_MACHINE_ORACLE_SPEC.md §1. */
+ 
+ 	return OPTIC_STATUS_OK;
+ }

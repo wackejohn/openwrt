@@ -1,0 +1,155 @@
+W330 O2-§16 + O2-§26 — two mod_optic constant-census verdicts, Opus-CONFIRMED 2026-09-16 against mod_optic.r532.ko.
+Bundle 3 of 3: what an IOCTL DOES. Both are ioctl-surface defects rather than servo arithmetic, which is why they
+are separated from 999zzzzzzzzzzh1 (literals/timing) and 999zzzzzzzzzzh2 (servo state).
+
+  1. optic_reset — FIO_OPTIC_RESET (_IO(0xc8,5), .rodata ioctl table slot 5) IS A PLL RELOCK IN 7.5.1, AND IT
+     ALWAYS RETURNS 0. Oracle @0x644, 104 bytes:
+         0x650  jal optic_ll_pll_calibrate     (void; delay slot `lw $16,0x1460($4)` = p_dev->p_ctrl)
+         0x65c  beq $2,0x106a -> 0x674         rc == OPTIC_STATUS_PLL_LOCKED (4202) skips the print
+         0x66c  jal optic_debug_print          level 2, $LC8 " PLL not locked, error code = %d"
+         0x674  jal optic_ll_pll_start         delay slot `lw $4,0x5fc($16)` = config.mode
+         0x67c  beqz $2 -> 0x69c               rc 0 skips the print
+         0x690  jal optic_debug_print          level 2, $LC9 "optic_ll_pll_start: %d"
+         0x6a0  move $2,$zero                  return OPTIC_STATUS_OK, unconditionally
+     Ours was a one-line tail call to optic_ctrl_reset(p_ctrl, false): a full controller teardown and re-init —
+     optic_state_set(6), GPIOs freed, optic IRQs disabled, FCSI re-inited twice (~22 ms), DCDC APD off, ~76 fields
+     cleared — returning that chain's arbitrary error code. The verb is driver-registered (`optic opticr`,
+     drv_optic_cli.c) as well as reachable by ioctl, so a diagnostic poke, a fibre-day probe or an omcid/ocal
+     recovery path knocked our laser out of RUN where stock's call is near-inert. Expect this to present as an
+     unexplained O5 drop plus a non-zero return where stock returns 0. optic_reconfig is NOT touched: the oracle's
+     @0x2134 is the same 16-byte tail call to optic_ctrl_reset that ours is.
+
+  2. optic_ioctl — THE EVENT-MAGIC TABLE ARM SHADOWED ROWS 0/1/2, SO THE PER-FD OPTIC EVENT FIFO WAS DEAD.
+     The oracle (@0x1af48) services nr 0/1/2 INLINE and only indexes event_function_table above that:
+         0x1b798 `sltiu $2,$7,0x5`    nr < 5, else -EINVAL
+         0x1b7a4 `bnez $7,0x1b830`    nr == 0 -> FIFO read, under optic_spinlock_get/release (0x1b7b0/0x1b820)
+         0x1b830 `bne $7,$2(=1),..`   nr == 1 -> length check, then the enable flag store @0x1b888
+         0x1b88c `bne $7,$2(=2),..`   nr == 2 -> read the flag back, copy 4 bytes out
+         0x1b8e0 `sll $3,$7,0x5`      nr >= 3 ONLY: table index, `lbu +3` id check, `jal optic_ll_copy` @0x1b908
+     Ours tested the table arm FIRST, and rows 0/1/2 are TEinline() — all three handler words NULL — so
+     optic_ll_copy ran no handler, left p_exchange->error at whatever userland passed in, set length = 0 and
+     returned 0. FIO_OPTIC_EVENT_SET therefore never set fifo_nfc.enable: no event was ever cloned into the per-fd
+     FIFO, optic_poll never returned POLLIN, FIO_OPTIC_EVENT_FIFO always reported length 0, and FIO_OPTIC_EVENT_GET
+     could not even report that the channel was off. Every mod_optic event — LOS/signal-detect, FSM state changes,
+     laser/MPD events, and the temperature alarm bits 13/14 that CLAUDE.md notes only userland can act on — was
+     invisible to omcid and to `optic`. The in-source comment claiming rows 0/1/2 "never arrive here because
+     drv_optic_devio.c services them first" was the error: devio.c is a DIFFERENT dispatch chain (CLAUDE.md's
+     three-chain hazard) and the LIVE one is this function, reached through the fops `unlocked_ioctl`.
+     The nr == 0 body is corrected with it: the oracle removes the element UNDER the FIFO lock and copies what it
+     removed; ours peeked without the lock, copied straight out of the FIFO buffer to userland, and removed the
+     element afterwards, so a concurrent optic_fifo_write could overwrite the bytes mid-copy. optic_fifo_read does
+     the lock-held readElement plus the memcpy into a kernel buffer, so the user copy lands outside the
+     interrupts-off region instead of inside it as stock's does — same bytes, same atomicity.
+
+⚠ Neither defect is bench-visible: the bench has no omcid draining the event channel, and nothing on the bench
+issues FIO_OPTIC_RESET. Both are for the tester's fibre run to confirm.
+diff -urN a/src/drv_optic_common.c b/src/drv_optic_common.c
+--- a/src/drv_optic_common.c	2026-09-16 22:13:48.827159721 +0100
++++ b/src/drv_optic_common.c	2026-09-16 22:13:48.828723624 +0100
+@@ -3009,14 +3009,36 @@
+ 	return OPTIC_STATUS_OK;
+ }
+ 
++/* #FAITHFUL-999zzzzzzzzzzh3 (W330 O2-§16): ORACLE optic_reset @0x644 (104 B, .rodata ioctl table slot 5 =
++   FIO_OPTIC_RESET _IO(0xc8,5)) IS A PLL RELOCK THAT ALWAYS RETURNS 0:
++     0x650  jal optic_ll_pll_calibrate          (void; DS `lw $16,0x1460($4)` = p_dev->p_ctrl)
++     0x65c  beq $2,0x106a -> 0x674             rc == OPTIC_STATUS_PLL_LOCKED (4202) -> no print
++     0x66c  jal optic_debug_print              level 2, $LC8 " PLL not locked, error code = %d"
++     0x674  jal optic_ll_pll_start             DS `lw $4,0x5fc($16)` = config.mode
++     0x67c  beqz $2 -> 0x69c                   rc 0 -> no print
++     0x690  jal optic_debug_print              level 2, $LC9 "optic_ll_pll_start: %d"
++     0x6a0  move $2,$zero                      return OPTIC_STATUS_OK, unconditionally
++   Ours tail-called optic_ctrl_reset(p_ctrl, false): a FULL controller teardown and re-init --
++   optic_state_set(6), GPIOs freed, optic IRQs disabled, FCSI re-inited twice (~22 ms), DCDC APD
++   turned off, ~76 fields cleared -- and it returned that chain's arbitrary error code. So `optic
++   opticr` or any userland FIO_OPTIC_RESET (a diagnostic, a fibre-day probe, an omcid/ocal recovery
++   path) knocked our laser out of RUN where stock's call is near-inert. optic_reconfig is NOT
++   touched: the oracle's @0x2134 is the same 16-byte tail-call to optic_ctrl_reset that ours is.
++   ⚠ Use the symbolic field: our config.mode is at ctrl+0x608, not the oracle's 0x5fc. */
+ enum optic_errorcode optic_reset ( struct optic_device *p_dev )
+ {
+ 	struct optic_control *p_ctrl = p_dev->p_ctrl;
+-	enum optic_errorcode ret = OPTIC_STATUS_OK;
++	enum optic_errorcode ret;
+ 
+-	ret = optic_ctrl_reset ( p_ctrl, false );
++	ret = optic_ll_pll_calibrate ();
++	if (ret != OPTIC_STATUS_PLL_LOCKED)
++		OPTIC_DEBUG_ERR(" PLL not locked, error code = %d", ret);
+ 
+-	return ret;
++	ret = optic_ll_pll_start ( p_ctrl->config.mode );
++	if (ret != OPTIC_STATUS_OK)
++		OPTIC_DEBUG_ERR("optic_ll_pll_start: %d", ret);
++
++	return OPTIC_STATUS_OK;
+ }
+ 
+ 
+diff -urN a/src/drv_optic_linux.c b/src/drv_optic_linux.c
+--- a/src/drv_optic_linux.c	2026-09-16 22:13:48.827354917 +0100
++++ b/src/drv_optic_linux.c	2026-09-16 22:13:48.829856067 +0100
+@@ -1066,13 +1066,31 @@
+ 		optic_ll_copy ( p_dev, ldo_function_table, p_exchange, nr,
+ 				buf );
+ 	} else
+-	/* 7.5.1 event magic 0xdc. ⚠ Rows 0/1/2 never arrive here — drv_optic_devio.c services
+-	   FIO_OPTIC_EVENT_FIFO/_SET/_GET inline first, exactly as the oracle's optic_ioctl does
+-	   before it reaches its own dispatcher. What this arm exists for is slots 3 and 4, the
+-	   pin-config verbs. Row 3's handler is not ported yet, and optic_ll_copy's else-branch
+-	   rejects a handler-less row (patch 770 / #130) rather than silently succeeding, which
+-	   is what the ORACLE does here. */
++	/* 7.5.1 event magic 0xdc (220). #FAITHFUL-999zzzzzzzzzzh3 (W330 O2-§26): THIS ARM USED TO SHADOW ROWS 0/1/2
++	   AND THE OPTIC EVENT FIFO WAS THEREFORE DEAD.
++	   The comment that stood here said rows 0/1/2 "never arrive here — drv_optic_devio.c services
++	   them inline first". They do arrive here: devio.c is a DIFFERENT dispatch chain (CLAUDE.md's
++	   three-chain hazard), and the LIVE one is this function, reached through the fops
++	   `unlocked_ioctl`. Rows 0/1/2 of event_function_table are TEinline() — all three handler words
++	   NULL — so optic_ll_copy ran no handler, left p_exchange->error at whatever userland had put
++	   there, set length = size_out = 0 and returned 0. Net effect: FIO_OPTIC_EVENT_SET never set
++	   fifo_nfc.enable, so drv_optic_common.c never cloned a single event into the per-fd FIFO,
++	   optic_poll never returned POLLIN, FIO_OPTIC_EVENT_FIFO always reported length 0 and
++	   FIO_OPTIC_EVENT_GET could not even tell userland the channel was off. Every mod_optic event --
++	   LOS/signal-detect, FSM state changes, laser/MPD events, and the temperature alarm bits 13/14
++	   that only userland can act on -- was invisible.
++	   ORACLE optic_ioctl @0x1af48 services nr 0/1/2 INLINE and consults the table only above that:
++	     0x1b798 `sltiu $2,$7,0x5`   nr < 5, else -EINVAL
++	     0x1b7a4 `bnez $7,0x1b830`   nr == 0 -> the FIFO read, under optic_spinlock_get/release
++	     0x1b830 `bne $7,$2(=1),..`  nr == 1 -> length check then `sw` of the enable flag
++	     0x1b88c `bne $7,$2(=2),..`  nr == 2 -> read the flag back, copy 4 bytes out
++	     0x1b8e0 `sll $3,$7,0x5`     nr >= 3 ONLY: index event_function_table, `lbu +3` id check,
++	                                 `jal optic_ll_copy` @0x1b908
++	   The bound below is written as `> _IOC_NR(FIO_OPTIC_EVENT_GET)` rather than a literal 3 so it
++	   follows the ids; rows 3 and 4 (the pin-config verbs) are what this arm exists for, and
++	   optic_ll_copy's handler-less rejection still covers row 3 until it is ported. */
+ 	if ((type == OPTIC_EVENT_MAGIC) && (nr < OPTIC_EVENT_MAX) &&
++	    (nr > _IOC_NR(FIO_OPTIC_EVENT_GET)) &&
+ 	    (nr == _IOC_NR(event_function_table[nr].id))) {
+ 		optic_ll_copy ( p_dev, event_function_table, p_exchange, nr,
+ 				buf );
+@@ -1101,13 +1119,20 @@
+ 	if ((type == _IOC_TYPE(FIO_OPTIC_EVENT_FIFO)) &&
+ 	    (nr == _IOC_NR(FIO_OPTIC_EVENT_FIFO))) {
+ 		uint32_t len = 0;
+-		struct optic_fifo_data *p_data = (struct optic_fifo_data *)
+-			IFX_Var_Fifo_peekElement (&p_dev->fifo_nfc.data, &len);
+-		if (p_data) {
+-			OPTIC_COPY_TO_USER ( p_exchange->p_data, p_data, len );
++		/* #FAITHFUL-999zzzzzzzzzzh3 (W330 O2-§26): the oracle removes the element UNDER THE FIFO LOCK and copies
++		   what it removed (`optic_spinlock_get` @0x1b7b0, `jal IFX_Var_Fifo_readElement` @0x1b7c0,
++		   `__copy_user` @0x1b7f8, `jal optic_spinlock_release` @0x1b820). Ours PEEKED without the
++		   lock, copied straight out of the FIFO buffer to userland, and only then removed the
++		   element -- so a concurrent optic_fifo_write could overwrite the bytes mid-copy. This never
++		   ran before now, because the table arm above swallowed the ioctl. optic_fifo_read already
++		   does the lock-held readElement plus the memcpy into a kernel buffer (drv_optic_common.c),
++		   so the user copy lands outside the interrupts-off region instead of inside it as stock's
++		   does -- same bytes, same atomicity, no copy_to_user with interrupts disabled. */
++		if (optic_fifo_read ( &p_dev->fifo_nfc, buf, &len )
++		    == OPTIC_STATUS_OK) {
++			OPTIC_COPY_TO_USER ( p_exchange->p_data, buf, len );
+ 			p_exchange->length = len;
+ 			p_exchange->error = 0;
+-			optic_fifo_read ( &p_dev->fifo_nfc, NULL, &len );
+ 		} else {
+ 			p_exchange->length = 0;
+ 			p_exchange->error = -1;

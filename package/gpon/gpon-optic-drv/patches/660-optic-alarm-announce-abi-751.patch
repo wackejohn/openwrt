@@ -1,0 +1,196 @@
+#108 / optic alarm event ABI: give the alarm announce its oracle shape
+
+Our driver put a 4.5.0-encoded, HALF-WIDTH record on a userland-visible FIFO. Stock factors
+announcement into optic_alarm() and writes {code, val} in 8 bytes; we open-coded one site and
+wrote a single 4-byte `enum optic_irq`. Both the WIDTH and the CODE SPACE differed.
+
+ORACLE, decoded before writing a line — mod_optic.ko `optic_alarm` @0x132f4 (116 B):
+
+    optic_debug_print(1 /* OPTIC_DBG_WRN */, "signal: alarm %d,%d", code, val);
+    sp+0x18 = code;  sp+0x1c = val;
+    optic_fifo_write(ctrl+0x18 /*event_worker*/, ctrl+0x68 /*fifo_worker*/,
+                     4 /*OPTIC_FIFO_ALARM*/, sp+0x18, 8);
+
+THE ALARM-ID MAP, from ALL 18 `optic_alarm` call sites (not the 17 the caller counts implied):
+codes 1,3,7 (optic_bosa_tx_isr) · 5,6 (optic_temperature_alarm_check) · 8,9 (optic_check_tx_alarm) ·
+10,11,12 (optic_check_rx_alarm) · bit-index (optic_alarm_state_reset's walk-and-announce).
+`val` is a SET/CLEAR EDGE FLAG: 1 = set, 0 = clear — every threshold alarm appears as a 1-then-0
+pair on one code.
+
+  jal @0x13548 -> (5,1)   jal @0x13588 -> (5,0)      <- temperature YELLOW set / clear
+  jal @0x135ec -> (6,1)   jal @0x13634 -> (6,0)      <- temperature RED    set / clear
+
+⚠ Each `val` sits in the jal's DELAY SLOT, so it executes BEFORE the call and IS the argument.
+⚠ The operand ordering FLIPS between oracle functions (check_tx_alarm sets the code before the jal
+  and val in the delay slot; bosa_tx_isr does the reverse), so the map was extracted by a backward
+  register walk, never by eye.
+
+🔴 NEGATIVE RESULT, and it is the reason a naive port would be WRONG: the code space matches
+NEITHER our `enum optic_irq` (there 5 = OPTIC_IRQ_OV, temperature is 12-15) NOR our
+`struct optic_interrupts` field order (temperature would be 12/13). 7.5.1 reordered the ids AND
+folded four temperature entries into two codes + an edge flag — hence 4 bytes -> 8. Mapping our
+enum onto stock's codes would have emitted OPTIC_IRQ_OV where stock means temperature-yellow.
+
+WHY THIS IS NOT A HALF-CONVERSION: our tree has exactly ONE OPTIC_FIFO_ALARM writer
+(drv_optic_calc.c). Converting it converts 100% of the alarm records we emit, so the FIFO never
+carries a mix of formats. The three oracle functions that emit the other codes are absent from our
+tree and emit nothing today; their codes are deliberately NOT defined yet (#108).
+
+Read path is unaffected: optic_fifo_read() is length-generic (IFX_Var_Fifo_readElement + memcpy of
+*len), so a wider record needs no reader change.
+
+Also fixes the debug level: the oracle passes literal 1 = OPTIC_DBG_WRN; ours used OPTIC_DEBUG_MSG.
+
+Full decode + method: port_scoping/OPTIC_ALARM_ABI_FINDING_2026-08-09.md
+
+--- a/src/drv_optic_common.h	2026-08-09 12:10:20.069976788 +0100
++++ b/src/drv_optic_common.h	2026-08-09 12:11:00.036851623 +0100
+@@ -1134,6 +1134,21 @@
+ enum optic_errorcode optic_fifo_read ( struct optic_fifo *p_fifo,
+ 				       void *buf,
+ 				       uint32_t *len );
++/* 7.5.1 ALARM ID SPACE — the `code` argument of optic_alarm(), MEASURED from the oracle's own
++   call sites, NOT derived from any 4.5.0 enum. Full map + method:
++   port_scoping/OPTIC_ALARM_ABI_FINDING_2026-08-09.md
++   ⚠ This is NOT `enum optic_irq`: there 5 is OPTIC_IRQ_OV and temperature lives at 12-15.
++   7.5.1 reordered the id space AND folded the four temperature entries (yellow/red x set/clear)
++   into TWO codes plus a separate edge flag -- which is why the FIFO record is 8 bytes, not 4.
++   Only these two are PROVEN (by their emitting function, optic_temperature_alarm_check @0x134c0);
++   codes 1,3,7 (bosa_tx_isr), 8,9 (check_tx_alarm) and 10,11,12 (check_rx_alarm) are measured but
++   their MEANINGS stay `inferred` until we port those functions. Add them then, not before. */
++#define OPTIC_ALARM_TEMP_YELLOW		5
++#define OPTIC_ALARM_TEMP_RED		6
++/** announce ONE alarm on the worker FIFO (7.5.1 oracle optic_alarm @0x132f4) */
++void optic_alarm ( struct optic_control *p_ctrl,
++		   const uint32_t code,
++		   const uint8_t val );
+ /** add device to internal list */
+ enum optic_errorcode optic_devicelist_add ( struct optic_control *p_ctrl,
+ 					    struct optic_device *p_dev );
+--- a/src/drv_optic_common.c	2026-08-09 12:10:20.072141345 +0100
++++ b/src/drv_optic_common.c	2026-08-09 12:13:01.695125309 +0100
+@@ -1151,6 +1151,54 @@
+ #endif
+ }
+ 
++/**
++   Announce ONE alarm on the worker FIFO.
++
++   #FAITHFUL-PORT of 7.5.1 oracle mod_optic.ko `optic_alarm` @0x132f4 (116 B), decoded in full:
++
++       optic_debug_print(1 [OPTIC_DBG_WRN], "signal: alarm %d,%d", code, val);
++       sp+0x18 = code;  sp+0x1c = val;              -- two 32-bit words
++       optic_fifo_write(ctrl+0x18 [event_worker], ctrl+0x68 [fifo_worker],
++                        4 [OPTIC_FIFO_ALARM], sp+0x18, 8 [bytes]);
++
++   ⭐ WHY THIS FUNCTION HAS TO EXIST, rather than being open-coded per site as 4.5.0 does:
++   the oracle's alarm FIFO record is **8 bytes, {code, val}** — an alarm id PLUS a set/clear
++   edge flag (val = 1 SET, 0 CLEAR). 4.5.0 instead encodes the edge INTO the id (four separate
++   enum values for temperature alone) and writes a single 4-byte word. So the two builds put
++   DIFFERENT-WIDTH, DIFFERENTLY-ENCODED records on the same userland-visible FIFO.
++   Map decoded from all 18 `optic_alarm` call sites in the oracle
++   (port_scoping/OPTIC_ALARM_ABI_FINDING_2026-08-09.md): codes 1,3,5,6,7,8,9,10,11,12 —
++   **5 = temperature YELLOW, 6 = temperature RED** are the two PROVEN by their emitting function.
++
++   ⚠ The code space is 7.5.1's own and matches NEITHER our `enum optic_irq` (where 5 is
++   OPTIC_IRQ_OV and temperature lives at 12-15) NOR our `struct optic_interrupts` field order
++   (temperature would be 12/13). Do NOT "simplify" by passing an `enum optic_irq` here — that
++   silently emits OPTIC_IRQ_OV where stock means temperature-yellow.
++
++   ⚠ Level is **WRN**, not MSG: the oracle passes literal 1 and OPTIC_DBG_WRN == 1
++   (OPTIC_DBG_MSG == 0). Our previous open-coded site used OPTIC_DEBUG_MSG.
++*/
++void optic_alarm ( struct optic_control *p_ctrl,
++		   const uint32_t code,
++		   const uint8_t val )
++{
++	uint32_t msg[2];
++
++	OPTIC_DEBUG_WRN ( "signal: alarm %d,%d", (int) code, (int) val );
++
++	msg[0] = code;
++	msg[1] = val;
++
++#ifndef OPTIC_LIBRARY
++	(void) optic_fifo_write ( &(p_ctrl->event_worker),
++				  &(p_ctrl->fifo_worker),
++				  OPTIC_FIFO_ALARM,
++				  (void *) msg, sizeof(msg) );
++#else
++	(void) p_ctrl;
++#endif
++}
++
+ static enum optic_errorcode optic_increase_age ( struct optic_control *p_ctrl )
+ {
+ 	enum optic_errorcode ret = OPTIC_STATUS_OK;
+--- a/src/drv_optic_calc.c	2026-08-09 12:10:20.073103133 +0100
++++ b/src/drv_optic_calc.c	2026-08-09 12:10:20.083369641 +0100
+@@ -1352,6 +1352,15 @@
+ 	uint16_t temp_int = optic_shift_temp_back (p_ctrl->calibrate.
+ 					           temperature_int);
+ 	enum optic_irq alarm = OPTIC_IRQ_NONE;
++	/* 7.5.1 alarm id + edge flag; see optic_alarm() and
++	   port_scoping/OPTIC_ALARM_ABI_FINDING_2026-08-09.md.
++	   PROVEN from the oracle's optic_temperature_alarm_check @0x134c0:
++	     jal @0x13548 -> (5,1)   jal @0x13588 -> (5,0)
++	     jal @0x135ec -> (6,1)   jal @0x13634 -> (6,0)
++	   ⚠ each `val` sits in the jal's DELAY SLOT, so it executes before the call and IS the
++	   argument -- not a following statement. */
++	uint32_t acode = 0;
++	uint8_t  aval  = 0;
+ 
+ 
+ 	if ((irq->temp_alarm_yellow == false) &&
+@@ -1359,12 +1368,14 @@
+ 	    	irq->temp_alarm_yellow = true;
+ 
+ 		alarm = OPTIC_IRQ_TEMPALARM_YELLOW_SET;
++		acode = OPTIC_ALARM_TEMP_YELLOW;  aval = 1;
+ 	}
+ 	if ((irq->temp_alarm_yellow == true) &&
+ 	    (temp_int <= p_ctrl->config.temp_alarm_yellow_clear)) {
+ 	    	irq->temp_alarm_yellow = false;
+ 
+ 		alarm = OPTIC_IRQ_TEMPALARM_YELLOW_CLEAR;
++		acode = OPTIC_ALARM_TEMP_YELLOW;  aval = 0;
+ 	}
+ 
+ 	if ((irq->temp_alarm_red == false) &&
+@@ -1372,6 +1383,7 @@
+ 	    	irq->temp_alarm_red = true;
+ 
+ 		alarm = OPTIC_IRQ_TEMPALARM_RED_SET;
++		acode = OPTIC_ALARM_TEMP_RED;     aval = 1;
+ 	}
+ 
+ 	if ((irq->temp_alarm_red == true) &&
+@@ -1379,20 +1391,20 @@
+ 	    	irq->temp_alarm_red = false;
+ 
+ 		alarm = OPTIC_IRQ_TEMPALARM_RED_CLEAR;
++		acode = OPTIC_ALARM_TEMP_RED;     aval = 0;
+ 	}
+ 
+ 	if (alarm != OPTIC_IRQ_NONE) {
+ 		if (p_ctrl->config.callback_isr != NULL) {
++			/* 4.5.0-only direct-ISR hook; the oracle has no such branch. Kept
++			   because it is a published API of ours and costs nothing when NULL,
++			   which it is on every build we ship. */
+ 			p_ctrl->config.callback_isr ( alarm );
+ 		} else {
+-#ifndef OPTIC_LIBRARY
+-			optic_fifo_write ( &(p_ctrl->event_worker),
+-					   &(p_ctrl->fifo_worker),
+-					   OPTIC_FIFO_ALARM, (void*) &alarm,
+-			  		   sizeof(enum optic_irq));
+-#endif
+-			OPTIC_DEBUG_MSG("signal: temperature alarm %d",
+-					alarm);
++			/* WAS: an open-coded 4-byte optic_fifo_write of `alarm` plus an
++			   OPTIC_DEBUG_MSG. That put a 4.5.0-encoded, half-width record on a
++			   userland-visible FIFO where stock puts {code, val} in 8 bytes. */
++			optic_alarm ( p_ctrl, acode, aval );
+ 		}
+ 	}
+ 

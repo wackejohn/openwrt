@@ -1,0 +1,207 @@
+#157 + #146: the per-FD event FIFO mechanism, and the device mutex that makes it safe
+=====================================================================================
+ORACLE onu_event_enable_set @0x21054 (~300 B) and gpe_omci_mt_enable_set @0x24878 (~110 B).
+Landed together because they WRITE THE SAME PER-FD FIELD (p_dev+0x2d88) and take the SAME lock.
+
+⭐ THE IDENTIFICATION THAT UNLOCKED BOTH: oracle ctrl+0xE94C IS our ctrl->list_lock.
+`ctx_access.py --ctrl 0xe94c` reports ZERO direct accesses and correctly refuses to call that
+"unused" — the oracle builds the address in a register (`ori $N,$zero,0xe94c` + `addu`), which is
+that tool's documented blind spot (d). Searching for how the address is actually FORMED finds
+eight users: onu_worker_thread · onu_device_list_add · onu_device_list_delete · onu_device_init ·
+onu_device_close · event_add · onu_event_enable_set · gpe_omci_mt_enable_set. It is the
+device-list/event mutex. We already had the field; two functions just were not taking it.
+
+⛔ THREE SUSPECTED DEFECTS WERE REFUTED BEFORE WRITING THIS PATCH, and NOT "fixed":
+ 1. "event_add takes no lock." DECOMPOSITION DIFFERENCE. The oracle's event_add @0x21240 does the
+    per-FD device walk itself under the mutex (callees: IFXOS_MutexGet/Release, onu_fifo_write x2,
+    IFXOS_DrvSelectQueueWakeUp, event_queue_wakeup). Ours splits it, and event_clone()
+    (drv_onu_common.c:325) takes ctrl->list_lock around the identical walk. Equivalent protection.
+    Adding a lock to our event_add would nest it under itself. This is the #158 shape, where patch
+    1000 deleted a CORRECT call for the mirror-image reason.
+ 2. "onu_device_close frees p_dev unlocked and unlinked" — looked like a textbook UAF. All eight
+    call sites are safe: drv_onu_linux.c:519 and drv_onu_devio.c:182 call onu_device_list_delete
+    (which takes the lock and unlinks) FIRST; the three open_error paths run before the device is
+    ever listed; both module-teardown walks hold list_lock across the whole walk.
+ 3. "the embedded FIFO cannot be torn down safely." Given (1) it can: with list_lock held in
+    onu_event_enable_set, no reader can observe the torn-down FIFO — which is exactly what the
+    oracle's NULL-the-pointer buys it. So the embedded->pointer conversion (~15 sites, 4 files)
+    is NOT a prerequisite and is deliberately NOT in this patch.
+
+WHAT THIS PATCH DOES
+--------------------
+ · onu_device gains `int32_t omci_mt_enable` = oracle p_dev+0x2d88 (per-FD, was a file-static).
+ · onu_event_enable_set: take ctrl->list_lock; tear down the previous FIFO; on mask==0 stop there;
+   else derive the size from the mask, set omci_mt_enable = -1, re-create the FIFO, then store the
+   mask (onu_fifo_init zeroes it, so the order matters and matches the oracle's); release; return
+   the oracle's literal codes.
+ · gpe_omci_mt_enable_set: same lock, and the value goes to the PER-FD field.
+ · the file-static gpe_omci_mt_enable_store is deleted.
+
+🔴 TRAPS, ALL VERIFIED AT INSTRUCTION LEVEL
+ · `movz $19,$3,$2` @0x21114 MOVES WHEN THE TEST REGISTER IS ZERO ⇒ mask bit19 SET -> size 0x80,
+   bit19 CLEAR -> 0x200. Same inversion trap as patch 992's Sleep_Allow. Written as a plain
+   conditional so it cannot be misread again.
+ · `addiu $19,$zero,-0x1` @0x21150 and `sw $2,0x18($20)` @0x21168 are both `j` DELAY SLOTS ⇒
+   unconditional.
+ · `sw $2,0x2d88($17)` @0x248bc is the DELAY SLOT of `jal IFXOS_MutexRelease` ⇒ the store is still
+   inside the critical section. Store-then-release preserved.
+ · mutex-get failure returns -1 and does NOT release (@0x2108c -> 0x2117c, @0x248a8 -> 0x248c8).
+ · $LC57 resolves to "device" — by SYMBOL INDEX, not by .rodata proximity ($LC names repeat per TU).
+ · Return codes need no translation: ONU_STATUS_ERR is already -1 and ONU_STATUS_ALLOC_ERR is -2.
+   The oracle's -2 comes from IFXOS_MemAlloc(0x4c) for the FIFO struct, which we do not do (ours is
+   embedded); both of its codes are produced instead by the one allocation we do have, inside
+   onu_fifo_init. Same value set, one source — stated rather than glossed.
+
+⚠ NOT CHANGED, deliberately: the open-time onu_fifo_init in onu_device_open stays. The oracle has
+no FIFO until the first enable, but onu_fifo_init leaves mask = 0 and event_clone gates every clone
+on `mask & (1 << id)`, so a fresh FD delivers nothing either way; removing it would make
+onu_device_close's onu_fifo_delete run against a never-initialised spinlock.
+
+⚠ BENCH-TESTABLE: omcid opens the device and sets an event mask on EVERY boot, so a clean boot with
+omcid building its datapath and notifications flowing exercises the whole path. That is why this
+earns its own boot rather than riding a PON bundle.
+
+--- a/src/drv_onu_api.h
++++ b/src/drv_onu_api.h
+@@ -453,6 +453,13 @@
+ 	struct onu_fifo nfc_fifo;
+ 	/** */
+ 	bool nfc_need_wake_up;
++	/** #FAITHFUL-999r (#146/#157): ORACLE p_dev+0x2d88 — a PER-FD field, not a global.
++	    TWO oracle functions write it and they are the reason #146 and #157 are one wave:
++	      · gpe_omci_mt_enable_set @0x248bc  stores the user's u32 verbatim
++	      · onu_event_enable_set   @0x210d8  stores -1 when it (re-)creates the FIFO
++	    Read by the OMCI path @0x1fb08. Ours had a FILE-STATIC (gpe_omci_mt_enable_store),
++	    which is wrong in kind: one value shared by every open file descriptor. */
++	int32_t omci_mt_enable;
+ 	/** PLOAM related data */
+ 	struct ploam_context *ploam_ctx;
+ 	/** previous device */
+--- a/src/drv_onu_common.c
++++ b/src/drv_onu_common.c
+@@ -1442,11 +1442,80 @@
+ 	return ONU_STATUS_OK;
+ }
+ 
++/* #FAITHFUL-999r (#157): ORACLE onu_event_enable_set @0x21054, ~300 B, transcribed.
++   Ours was three lines: store the mask and return OK. The oracle TEARS DOWN AND RE-CREATES the
++   per-FD FIFO on every enable, at a size derived from the requested mask, under the device mutex.
++
++   ⭐ ctrl+0xE94C IS ctrl->list_lock. `ctx_access.py --ctrl 0xe94c` reports ZERO direct accesses
++   and correctly warns that is not "unused" — the oracle forms the address in a REGISTER
++   (`ori $18,$zero,0xe94c` @0x21074 + `addu`), which is that tool's documented blind spot (d).
++   Searching for the ori finds EIGHT sites: onu_worker_thread, onu_device_list_add/_delete,
++   onu_device_init, onu_device_close, event_add, gpe_omci_mt_enable_set and this function. It is
++   the device-list/event mutex, and ctrl->list_lock is the field we already model it with.
++
++   ⭐ WHY THE TEARDOWN IS SAFE WITH OUR *EMBEDDED* FIFO (the oracle's is a heap pointer it NULLs).
++   Every per-FD FIFO access is already serialised by this same lock: event_clone() (drv_onu_common.c
++   :325-348) takes ctrl->list_lock around the whole device walk before touching
++   p_dev->nfc_fifo.mask / onu_fifo_clone_entry(). The oracle reaches that walk differently — its
++   event_add @0x21240 does the walk ITSELF under the mutex (callee set: IFXOS_MutexGet/Release,
++   onu_fifo_write x2, IFXOS_DrvSelectQueueWakeUp, event_queue_wakeup) — so this is a DECOMPOSITION
++   difference with equivalent protection, not a gap. With the lock held here, no reader can observe
++   the torn-down FIFO, which is exactly what the oracle's NULL pointer buys it. The
++   embedded->pointer conversion (~15 call sites) is therefore NOT a prerequisite and is deferred.
++
++   ⚠ onu_fifo_init() sets fifo->mask = 0, so the mask store MUST come after it — which is also the
++   order the oracle uses (init @0x21134, then `sw $2,0x18($20)` @0x21168).
++   ⚠ RETURN CODES are the oracle's literal values and our enum already matches them exactly:
++   ONU_STATUS_ERR = -1, ONU_STATUS_ALLOC_ERR = -2. The oracle returns -1 on mutex-get failure
++   (@0x2108c -> 0x2117c, and note it does NOT release), -2 when IFXOS_MemAlloc(0x4c) for the FIFO
++   STRUCT fails (@0x2116c), and -1 when onu_fifo_init fails (`addiu $19,$zero,-0x1` @0x21150, the
++   DELAY SLOT of `j 0x21170`, so unconditional). We have no struct alloc — ours is embedded — so
++   both oracle failure codes are produced by the one allocation we do have, inside onu_fifo_init,
++   which already returns ALLOC_ERR for the buffer and ERR for the rest. Same value set, one source.
++   ⚠ We KEEP the open-time onu_fifo_init in onu_device_open. The oracle has no FIFO until the first
++   enable, but ours is harmless: onu_fifo_init leaves mask = 0 and event_clone gates every clone on
++   `mask & (1 << id)`, so a fresh FD delivers nothing either way. Removing it would make
++   onu_device_close's onu_fifo_delete run against a never-initialised spinlock. */
+ enum onu_errorcode onu_event_enable_set(struct onu_device *p_dev,
+ 					const struct onu_event_mask *param)
+ {
+-	p_dev->nfc_fifo.mask = param->val;
+-	return ONU_STATUS_OK;
++	struct onu_control *ctrl = p_dev->ctrl;
++	enum onu_errorcode ret = ONU_STATUS_OK;
++	uint32_t mask, size;
++
++	if (IFXOS_MutexGet(&ctrl->list_lock) != IFX_SUCCESS)
++		return ONU_STATUS_ERR;		/* oracle @0x2108c: -1, and NO release */
++
++	/* oracle @0x21094-0x210B0: delete + free + NULL the previous FIFO, unconditionally on
++	   every enable. Ours is embedded, so onu_fifo_delete() frees the buffer, NULLs it and
++	   memsets the IFX_VFIFO descriptor (patch 999d) — the same "unreachable" end state. */
++	if (p_dev->nfc_fifo.buf != NULL)
++		onu_fifo_delete(&p_dev->nfc_fifo);
++
++	mask = param->val;
++	if (mask == 0)				/* oracle @0x210bc: teardown only, ret = 0 */
++		goto out;
++
++	/* oracle @0x210E4-0x21114. 🔴 THE LAST ARM IS A movz AND movz MOVES WHEN THE TEST
++	   REGISTER IS ZERO: `ext $2,$2,0x13,0x1` isolates bit 19, `addiu $19,$zero,0x80`,
++	   `addiu $3,$zero,0x200`, `movz $19,$3,$2`. So bit19 SET -> 0x80 and bit19 CLEAR ->
++	   0x200 — the same inversion trap as patch 992's Sleep_Allow. Written as a plain
++	   conditional here so the sense cannot be misread again. */
++	size = (mask & 0x1000)     ? 0x4000 :
++	       (mask & 0x0010)     ? 0x2000 :
++	       (mask & 0x8000)     ? 0x1000 :
++	       (mask & (1u << 19)) ? 0x80   : 0x200;
++
++	p_dev->omci_mt_enable = -1;		/* oracle @0x210d4/@0x210d8: p_dev+0x2d88 = -1 */
++
++	ret = onu_fifo_init(&p_dev->nfc_fifo, "device", size);
++	if (ret != ONU_STATUS_OK)		/* -2 buffer alloc, -1 otherwise */
++		goto out;
++
++	p_dev->nfc_fifo.mask = mask;		/* oracle @0x21168, AFTER init zeroed it */
++out:
++	IFXOS_MutexRelease(&ctrl->list_lock);
++	return ret;
+ }
+ 
+ enum onu_errorcode onu_event_enable_get(struct onu_device *p_dev,
+--- a/src/drv_onu_gpe.c
++++ b/src/drv_onu_gpe.c
+@@ -1410,19 +1410,29 @@
+ 	return ret;
+ }
+ 
+-/* #FAITHFUL-PORT (task #70): OMCI multi-thread enable set. Personally .ko-verified vs oracle
+-   gpe_omci_mt_enable_set@0x24878: IFXOS_MutexGet(ctrl+0xe94c) [fail -> -1]; store buf[0] (no range
+-   check) to the flat onu_device field p_dev+0x2d88 (read by the OMCI path @0x1fb08); MutexRelease;
+-   return 0. Our onu_device has no named field there and the mutex is single-instance-decorative (as
+-   the PSM/vinax locks) -> file-static store, mutex omitted -> always the normal-path return OK. A
+-   future port of the 0x1fb08 reader must use this same static. */
+-static uint32_t gpe_omci_mt_enable_store;
+-
++/* #FAITHFUL-999r (#146 item 2): OMCI multi-thread enable set. ORACLE gpe_omci_mt_enable_set
++   @0x24878, re-verified instruction by instruction 2026-08-06.
++   🔴 THE OLD COMMENT BELOW WAS WRONG ON BOTH COUNTS AND WOULD HAVE BAKED THE DIVERGENCE IN:
++     (a) "Our onu_device has no named field there" -> so it used a FILE-STATIC, making one value
++         shared by every open FD where stock keeps one PER FD. p_dev+0x2d88 now exists as
++         onu_device.omci_mt_enable (drv_onu_api.h) — and onu_event_enable_set writes the SAME
++         field (-1, @0x210d8), which is why #146 and #157 had to land together.
++     (b) "the mutex is single-instance-decorative" -> it is NOT. ctrl+0xE94C has EIGHT users in
++         the oracle (onu_worker_thread, onu_device_list_add/_delete, onu_device_init,
++         onu_device_close, event_add, onu_event_enable_set, this) and it is the device-list/event
++         mutex = our ctrl->list_lock. It is what makes the per-FD FIFO teardown in #157 safe.
++   ⚠ `sw $2,0x2d88($17)` @0x248bc sits in the DELAY SLOT of `jal IFXOS_MutexRelease` @0x248b8, so
++     the store still happens INSIDE the critical section — store first, then release. Preserved. */
+ enum onu_errorcode gpe_omci_mt_enable_set(struct onu_device *p_dev, void *buf)
+ {
+-	(void)p_dev;
+-	gpe_omci_mt_enable_store = *(const uint32_t *)buf;	/* oracle @0x248bc: p_dev+0x2d88 = buf[0] */
+-	return ONU_STATUS_OK;
++	struct onu_control *ctrl = p_dev->ctrl;
++
++	if (IFXOS_MutexGet(&ctrl->list_lock) != IFX_SUCCESS)
++		return ONU_STATUS_ERR;			/* oracle @0x248a8 -> @0x248c8: -1 */
++
++	p_dev->omci_mt_enable = (int32_t)*(const uint32_t *)buf;	/* oracle @0x248bc */
++	IFXOS_MutexRelease(&ctrl->list_lock);
++	return ONU_STATUS_OK;				/* oracle @0x248c4 */
+ }
+ 
+ /* #FAITHFUL-PORT (task #70): GTC watchdog enable get/set. Personally .ko-verified vs oracle

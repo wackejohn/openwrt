@@ -1,0 +1,226 @@
+# 993-optic-dcdc-apd-shadow-layer-751
+# 
+# #192 — THE DCDC-APD SHADOW LAYER (optic_dcdc_apd_set / optic_dcdc_apd_get).
+# 
+# FINDING, same shape as 992 one layer down: our dcdc_apd_enable/disable call
+# `optic_ll_dcdc_apd_set` DIRECTLY. 7.5.1 routes them through `optic_dcdc_apd_set`, which holds a
+# change-detection shadow at ctrl+0x5d8 and touches the hardware ONLY on an actual state change.
+# The oracle calls that function from FIVE sites — dcdc_apd_enable/disable (tail), optic_bosa_init
+# x2, optic_ctrl_reset x1, optic_mm_calculate x2 — and the last of those is the MEASURE LOOP, so
+# without the guard the converter enable register is re-written on every measurement pass rather
+# than on transitions. That is the practical cost of the omission, not just a missing symbol.
+# 
+# 🔴🔴 THE SHADOW IS STORED **INVERTED**, AND BOTH FUNCTIONS READ BACKWARDS IF YOU MISS IT.
+# It holds "the value that must next be REQUESTED to cause a change", i.e. !hardware_state:
+#    · optic_dcdc_apd_set runs the LL setter **iff shadow == mode**, then stores **!mode**
+#    · optic_dcdc_apd_get returns **-1 when shadow == the hardware readback** — because the
+#      shadow is SUPPOSED to be the inverse, equality means INCONSISTENT
+# Reading it as "the current state" turns every enable into a silent no-op and makes the
+# consistency check report every healthy converter as broken.
+# 
+# ⚠ VERIFIED TWICE, INDEPENDENTLY, BECAUSE OF THAT INVERSION. The decode came from an agent
+# (port_scoping/OPTIC_DCDC_APD_ORACLE_SPEC_2026-08-12.md, 629 lines) and was then re-derived by
+# hand from the disassembly before a line was written — per the standing rule that agent output is
+# .ko-verified personally before it is applied. Both passes agree on all four load-bearing points:
+#    @0x12cbc `bne $4,$2`($2=1) with `addiu $16,$zero,-0xfa1` IN ITS DELAY SLOT
+#                                   ⇒ a shadow that is neither 0 nor 1 returns **-4001**
+#    @0x12ce0 `bne $4,$5`           ⇒ the LL setter runs iff shadow == mode
+#    @0x12d1c `sw $18,0x5d8($17)`   ⇒ shadow := !mode, in the delay slot of the success `j`
+#    @0x12d88 `xor`/`sltiu 1`/`negu` ⇒ _get returns -1 exactly when shadow == readback
+# 
+# ⚠⚠ THE PRIMING IN optic_ctrl_reset IS LOAD-BEARING AND IS PART OF THIS PATCH, NOT A DETAIL.
+# The struct is .bss so the shadow starts 0. optic_ctrl_reset calls optic_dcdc_apd_set(ctrl, 0)
+# (oracle @0x1e68, `move $5,$zero` in the delay slot); that matches 0 == 0, drives the converter
+# DISABLED, and leaves the shadow at 1 — which is the ONLY reason a later dcdc_apd_enable reaches
+# the hardware. Land the wrappers without the priming and every FIO_DCDC_APD_ENABLE returns
+# success having done nothing. This is exactly the DATA-FIRST ordering rule: the state must land
+# with, or before, the handlers that read it.
+# 
+# ⚠ THE RANGE CHECK IS ON THE SHADOW, NOT THE ARGUMENT. No `sltiu`/`sltu` exists anywhere in the
+# oracle's 168-byte span, so `mode` is never bounds-checked. Do not "improve" that: a caller that
+# gets 0 today would start getting an error.
+# 
+# ⚠ NO UNIT TRANSFORM in either function — zero shift/multiply/divide instructions in either
+# span. The 8.8-looking `sll 8`/`srl 8` two functions away in dcdc_apd_status_get is big-endian
+# u16 -> 2x sb splitting and must not be imported here.
+# 
+# ⛔ THE OTHER FIVE `optic_ll_dcdc_apd_set` CALL SITES ARE DELIBERATELY LEFT ALONE.
+# Ours has seven direct callers; only dcdc_apd_enable/disable have an unambiguous oracle
+# counterpart. optic_bosa_init x2 is #194's territory (that whole function is still the 4.5.0
+# body), optic_mm_calculate is absent from our tree entirely, and the linux.c/common.c shutdown
+# paths need their oracle counterparts identified first. Rewiring them blind would change
+# boot-path behaviour with no oracle citation behind it.
+# 
+# ⬜ BENCH EXPECTATION, stated up front: the APD converter is actually enabled at boot by
+# drv_optic_bosa.c:790's direct optic_ll_dcdc_apd_set(OPTIC_ENABLE) inside optic_bosa_init, which
+# this patch does NOT touch. So the observable behaviour after 993 should be UNCHANGED, and the
+# new layer only affects the FIO_DCDC_APD_ENABLE/_DISABLE verbs (unused by omcid on our bench).
+# A change in RX behaviour would therefore be a REGRESSION, not an expected effect — the APD bias
+# feeds the receiver, so that is the thing to watch.
+#
+diff -urN a/src/drv_optic_common.c b/src/drv_optic_common.c
+--- a/src/drv_optic_common.c	2026-08-12 01:02:21.469660985 +0100
++++ b/src/drv_optic_common.c	2026-08-12 01:02:21.470404406 +0100
+@@ -2545,9 +2545,17 @@
+ 			OPTIC_DEBUG_ERR("optic_ll_int_all_set: %d", ret);
+ 		}
+ 
+-		ret = optic_ll_dcdc_apd_set ( OPTIC_DISABLE );
++		/* 993: route through the shadow layer, exactly as the oracle's
++		   optic_ctrl_reset does @0x1e68 (`move $5,$zero` in the delay slot ⇒ mode 0).
++		   ⚠ THIS CALL IS WHAT PRIMES THE SHADOW AND IT IS NOT OPTIONAL. The struct is
++		     .bss so dcdc_apd_shadow starts 0; this call matches (0 == 0), drives the
++		     converter DISABLED and leaves the shadow at 1 — which is the only reason a
++		     later dcdc_apd_enable reaches the hardware at all. Reverting it to the bare
++		     optic_ll_dcdc_apd_set would leave the shadow at 0 forever, and every
++		     FIO_DCDC_APD_ENABLE would return success having done nothing. */
++		ret = optic_dcdc_apd_set ( p_ctrl, OPTIC_DISABLE );
+ 		if (ret != OPTIC_STATUS_OK) {
+-	 		OPTIC_DEBUG_ERR("optic_ll_dcdc_apd_set: %d", ret);
++	 		OPTIC_DEBUG_ERR("optic_dcdc_apd_set: %d", ret);
+ 		}
+ 
+ 		/* reset dual loop regulation -> MPD calibration */
+diff -urN a/src/drv_optic_common.h b/src/drv_optic_common.h
+--- a/src/drv_optic_common.h	2026-08-12 01:02:21.469539208 +0100
++++ b/src/drv_optic_common.h	2026-08-12 01:02:21.470037314 +0100
+@@ -1233,6 +1233,24 @@
+ 	      (@0xd00c) — so landing the field now is the DATA-FIRST step that unblocks both.
+ 	      That is the whole reason it is here rather than as a static beside bert_mode_get. */
+ 	uint32_t bert_mode;
++	/** 7.5.1 ctrl+0x5d8 — the DCDC-APD change-detection shadow, 32-bit (`lw`/`sw` at all
++	    seven accessors; ctx_access 0x5d8 --optic).
++	    🔴🔴 IT STORES THE **INVERSE** OF THE HARDWARE STATE, and that is the whole mechanism:
++	      it holds "the value that must next be REQUESTED in order to cause a change".
++	        optic_dcdc_apd_set runs the LL setter **iff shadow == arg**, then stores **!arg**
++	        optic_dcdc_apd_get returns **-1 when shadow == the hardware readback** (i.e. the
++	          shadow is INCONSISTENT — it is supposed to be the inverse)
++	      Reading it as "the current state" inverts both, which turns every enable into a
++	      silent no-op and every consistency check into a permanent failure.
++	    ⚠ THE INITIAL VALUE IS LOAD-BEARING AND IT COMES FROM optic_ctrl_reset, NOT FROM AN
++	      INITIALISER. The struct is .bss, so the shadow starts 0; optic_ctrl_reset calls
++	      optic_dcdc_apd_set(ctrl, 0) (oracle @0x1e68, `move $5,$zero` in the delay slot),
++	      which matches (0 == 0), drives the hardware DISABLED, and leaves the shadow at 1 —
++	      which is exactly what makes the FIRST enable reach the hardware. Remove that call
++	      and dcdc_apd_enable becomes a no-op that returns success.
++	    ⚠ `name_source = none`. The MECHANISM is verified at seven sites; the name is a
++	      description of what it does, not a recovered vendor identifier. */
++	uint32_t dcdc_apd_shadow;
+ };
+ /* driver context */
+ 
+diff -urN a/src/drv_optic_dcdc_apd.c b/src/drv_optic_dcdc_apd.c
+--- a/src/drv_optic_dcdc_apd.c	2026-08-12 01:02:21.469752424 +0100
++++ b/src/drv_optic_dcdc_apd.c	2026-08-12 01:02:21.470168969 +0100
+@@ -98,16 +98,90 @@
+ 	return OPTIC_STATUS_OK;
+ }
+ 
++/**
++   Drive the DCDC-APD converter, but ONLY on an actual state change.
++   #FAITHFUL-PORT 7.5.1 optic_dcdc_apd_set @0x12c98 (168 B).
++
++   🔴🔴 THE SHADOW IS INVERTED. `p_ctrl->dcdc_apd_shadow` holds the value that must be
++     REQUESTED to cause a change, i.e. the inverse of the hardware state. Decoded instruction
++     by instruction from the oracle (and re-verified by hand before this was written):
++       @0x12cb4 `beqz $4` / @0x12cbc `bne $4,$2` with $2 = 1
++                                     ⇒ shadow that is neither 0 nor 1 returns **-4001**,
++                                       the literal loaded @0x12cc0 IN THE bne's DELAY SLOT
++       @0x12ce0 `bne $4,$5`          ⇒ the LL setter runs **iff shadow == mode**
++       @0x12d1c `sw $18,0x5d8($17)`  ⇒ on success shadow := **!mode**  (delay slot of the
++                                       `j` @0x12d18, so unconditional on the success path)
++       @0x12d14 `addiu $16,$zero,-0x1` ⇒ **-1** if the LL setter failed
++     Requesting the state the hardware is already in is therefore a NO-OP returning 0 — that
++     idempotence guard is the point of the function, and it matters because the oracle calls
++     it from optic_mm_calculate, i.e. from the measure loop, not just from userland.
++
++   ⚠ THE RANGE CHECK IS ON THE SHADOW, NOT ON THE ARGUMENT. There is no `sltiu`/`sltu`
++     anywhere in the oracle's 168-byte span, so `mode` is never bounds-checked; an
++     out-of-range mode simply fails the `bne $4,$5` and returns 0 having done nothing.
++     Do not "improve" this by validating the argument — a caller that today gets 0 would
++     start getting an error.
++
++   ⚠ NO UNIT TRANSFORM. Zero shift/multiply/divide instructions in the span. The 8.8-style
++     `sll 8`/`srl 8` two functions away in dcdc_apd_status_get is big-endian u16 -> 2x sb
++     splitting; it does not belong here.
++*/
++enum optic_errorcode optic_dcdc_apd_set ( struct optic_control *p_ctrl,
++                                          const enum optic_activation mode )
++{
++	enum optic_errorcode ret;
++
++	if ((p_ctrl->dcdc_apd_shadow != 0) && (p_ctrl->dcdc_apd_shadow != 1))
++		return OPTIC_STATUS_POOR;		/* oracle literal -0xfa1 = -4001 */
++
++	if (p_ctrl->dcdc_apd_shadow != (uint32_t) mode)
++		return OPTIC_STATUS_OK;			/* no change requested -> no-op */
++
++	ret = optic_ll_dcdc_apd_set ( mode );
++	if (ret != OPTIC_STATUS_OK) {
++		OPTIC_DEBUG_ERR("optic_dcdc_apd_set/optic_ll_dcdc_apd_set: %d", ret);
++		return OPTIC_STATUS_ERR;		/* oracle literal -1, NOT the LL rc */
++	}
++
++	p_ctrl->dcdc_apd_shadow = (mode != OPTIC_ENABLE) ? 1 : 0;   /* := !mode */
++
++	return OPTIC_STATUS_OK;
++}
++
++/**
++   Report whether the DCDC-APD shadow is CONSISTENT with the hardware.
++   #FAITHFUL-PORT 7.5.1 optic_dcdc_apd_get @0x12d58 (72 B).
++
++   ⚠ THIS IS NOT A PLAIN GETTER AND THE RETURN CODE IS THE INTERESTING HALF. It fills
++     *p_mode from optic_ll_dcdc_apd_get (the LL call's own rc is DISCARDED — @0x12d74 passes
++     the caller's pointer straight through in the `jal` delay slot) and then returns
++       @0x12d88 `xor $2,$3,$2` / @0x12d8c `sltiu $2,$2,0x1` / @0x12d94 `negu $2,$2`
++     = **-1 when shadow == readback, 0 otherwise**. Because the shadow is the INVERSE of the
++     hardware state, "equal" means inconsistent — so -1 is the error and 0 is healthy.
++     Inverting this reports every healthy converter as broken.
++*/
++enum optic_errorcode optic_dcdc_apd_get ( struct optic_control *p_ctrl,
++                                          enum optic_activation *p_mode )
++{
++	(void) optic_ll_dcdc_apd_get ( p_mode );
++
++	if (p_ctrl->dcdc_apd_shadow == (uint32_t) *p_mode)
++		return OPTIC_STATUS_ERR;		/* oracle: negu of a set flag = -1 */
++
++	return OPTIC_STATUS_OK;
++}
++
++/* #FAITHFUL-PORT 7.5.1 dcdc_apd_enable @0x12dac / dcdc_apd_disable — 8-byte TAIL CALLS into
++   optic_dcdc_apd_set. They stay the FIO_DCDC_APD_ENABLE / _DISABLE table entries; routing
++   them through the shadow is what stops a repeat enable re-writing the converter. */
+ enum optic_errorcode dcdc_apd_enable ( struct optic_device *p_dev )
+ {
+-	(void) p_dev;
+-	return optic_ll_dcdc_apd_set ( OPTIC_ENABLE );
++	return optic_dcdc_apd_set ( p_dev->p_ctrl, OPTIC_ENABLE );
+ }
+ 
+ enum optic_errorcode dcdc_apd_disable ( struct optic_device *p_dev )
+ {
+-	(void) p_dev;
+-	return optic_ll_dcdc_apd_set ( OPTIC_DISABLE );
++	return optic_dcdc_apd_set ( p_dev->p_ctrl, OPTIC_DISABLE );
+ }
+ 
+ bool dcdc_apd_disabled (void) {
+diff -urN a/src/drv_optic_dcdc_apd.h b/src/drv_optic_dcdc_apd.h
+--- a/src/drv_optic_dcdc_apd.h	2026-08-12 01:02:21.469800804 +0100
++++ b/src/drv_optic_dcdc_apd.h	2026-08-12 01:02:21.470213221 +0100
+@@ -34,6 +34,13 @@
+ 						  uint16_t *vapd,
+ 						  int16_t *regulation_error );
+ enum optic_errorcode optic_dcdc_apd_update ( struct optic_control *p_ctrl );
++/* The shadow layer — see drv_optic_dcdc_apd.c. The shadow at p_ctrl->dcdc_apd_shadow is the
++   INVERSE of the hardware state; _set acts only when shadow == mode, _get returns -1 when
++   they are EQUAL (i.e. inconsistent). */
++enum optic_errorcode optic_dcdc_apd_set ( struct optic_control *p_ctrl,
++                                          const enum optic_activation mode );
++enum optic_errorcode optic_dcdc_apd_get ( struct optic_control *p_ctrl,
++                                          enum optic_activation *p_mode );
+ 
+ /*! @} */
+ 

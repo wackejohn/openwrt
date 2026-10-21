@@ -1,0 +1,270 @@
+Faithful 7.5.1: optic_ll_mpd_init — dual-loop presets, store order, and the DAC pulse
+
+Six corrections in optic_ll_mpd_init, all decoded from the unstripped stock 7.5.1
+mod_optic.ko (@0x1656c, 420 bytes). The oracle performs ELEVEN plain writes and
+ZERO MMIO reads in this function, then pulses three DACs; we performed thirteen
+writes, two of them read-modify-write, two of them to registers the oracle never
+touches here, and no DAC pulses at all.
+
+1+2. THE DUAL-LOOP WORD. 7.5.1 hard-codes two whole presets and selects on
+     old_cal_dualloop_reg (`16588 bne $4,$3(=1),0x166c8`):
+         == 1 -> 0x001E31DA      != 1 -> 0x000270DE
+     and writes the SAME word to p0_dual_loop (0x1b8) and p1_dual_loop (0x1c0).
+     We always built the 0x1E31DA shape from fields AND ORed in TRACEREG_EN
+     (bit 28), which is clear in both presets. Both presets decompose against our
+     own field masks with zero residue, and they differ in five fields: MIN_AZ
+     15 vs 1, MIN_DET_BITS 1 vs 3, CAPTURE_WIDTH 7 vs 3, AZ_DELAY 1 vs 3, plus
+     bit 28. The arm we never implemented is the OPTIC_DISABLE case, and a stock
+     `optic mpdcg` read already recorded in our own header shows
+     old_cal_dualloop_reg = 0 -- so the unimplemented arm is the live one.
+
+3.   STORE ORDER. The oracle writes p0_dual_loop, p1_dual_loop, THEN data_delay
+     (0x1e0). We wrote data_delay between the two.
+
+4.   data_delay is UNCONDITIONAL 0x18 (`165a0`). Our is_falcon_chip_a2x() arm
+     already computed 0 | (6 << 2) == 0x18, so only the dead `else` (which wrote
+     0) and the chip test are removed -- there is no chip predicate in the oracle.
+
+5.   TWO OURS-ONLY WRITES REMOVED: comparepattern (0x1c4) and threshold_sumctrl
+     (0x184). The oracle's only writer of 0x1c4 is optic_ll_mpd_exit, and 0x184
+     belongs to optic_ll_mpd_thresholds_set called from optic_mpd_init one layer
+     up. The 0x184 line here also carried the 4.5.0 coefficient 122 instead of
+     the oracle's 88, so it briefly programmed a wrong laser over-current sum
+     threshold. This finally completes patch 991's own stated intent, which is
+     written three lines above the code that violated it.
+
+6.   THE DATAPATH WRITES ARE ABSOLUTE, NOT RMW. `165e4 sw $3,0x1bc($2)` and
+     `165ec sw $3,0x1c8($2)` with $3 = 1. optic_ll_mpd_path_cfg_set is a RMW and
+     PRESERVES P0_PRG_EN/PRG_DATA where the oracle clears them. The helper is
+     kept -- optic_ll_mpd_exit still calls it and that path was not decoded.
+
+7.   THE MISSING INIT STEP: six optic_ll_mpd_dac_set calls (channels 0/2/3, each
+     pulsed (1,1) then (0,0)). Our own code explains why the pulse exists -- "DAC
+     is not triggered if value is already in register, so drive delta (avoid
+     bootup problem, when analog is floating but digital was reset)" -- so
+     omitting it means the three DACs may never latch at cold boot. A per-function
+     register diff could never have found this; it took dumping the parent and
+     listing the omitted siblings.
+
+Evidence: port_scoping/a4_specs/W23_OPTIC_LL_MPD_INIT_RECONCILE.md, and the
+pre-existing OPTIC_MPD_INIT_FIELD_MAP_2026-08-11.md §8 which had already decoded
+this function and was never acted on.
+
+⛔ SAFETY: nothing here touches the optic_ll_mpd_cfratio_* family (the ~4.5-minute
+busy-wait), and the DAC closure is dac_set -> cf_code -> debug_print, three deep,
+with no poll loop. No absolute write is converted to an RMW anywhere.
+
+diff -urN a/src/drv_optic_ll_mpd.c b/src/drv_optic_ll_mpd.c
+--- a/src/drv_optic_ll_mpd.c	2026-08-20 09:49:50.392838483 +0100
++++ b/src/drv_optic_ll_mpd.c	2026-08-20 09:49:50.395403571 +0100
+@@ -124,64 +124,58 @@
+ 	pma_w32 ( 0, gpon_bfd_slice_pdi_dual_loop_mod_status );
+ 	pma_w32 ( 0, gpon_bfd_slice_pdi_dual_loop_bias_status );
+ 
+-	/* configure dual loop */
+-	reg = ((monitor->cid_match_all_p0 == true) ?
+-	       PMA_P0_DUAL_LOOP_P0_MATCH_ALL : 0 ) |
+-	      PMA_P0_DUAL_LOOP_P0_TRACEREG_EN |
+-	      ((monitor->cid_size_p0 <<
+-	               PMA_P0_DUAL_LOOP_P0_MIN_BITS_OFFSET) &
+-		       PMA_P0_DUAL_LOOP_P0_MIN_BITS_MASK) |
+-		((DEFAULT_DUAL_LOOP_MIN_AZ <<
+-			PMA_P0_DUAL_LOOP_P0_MIN_AZ_OFFSET) &
+-			PMA_P0_DUAL_LOOP_P0_MIN_AZ_MASK) |
+-		((DEFAULT_DUAL_LOOP_MIN_DET_BITS <<
+-			PMA_P0_DUAL_LOOP_P0_MIN_DET_BITS_OFFSET) &
+-			PMA_P0_DUAL_LOOP_P0_MIN_DET_BITS_MASK) |
+-		((DEFAULT_DUAL_LOOP_CAPTURE_WIDTH <<
+-			PMA_P0_DUAL_LOOP_P0_CAPTURE_WIDTH_OFFSET) &
+-			PMA_P0_DUAL_LOOP_P0_CAPTURE_WIDTH_MASK) |
+-		((DEFAULT_DUAL_LOOP_CAPTURE_DELAY <<
+-			PMA_P0_DUAL_LOOP_P0_CAPTURE_DELAY_OFFSET) &
+-			PMA_P0_DUAL_LOOP_P0_CAPTURE_DELAY_MASK) |
+-		((DEFAULT_DUAL_LOOP_AZ_DELAY <<
+-			PMA_P0_DUAL_LOOP_P0_AZ_DELAY_OFFSET) &
+-			PMA_P0_DUAL_LOOP_P0_AZ_DELAY_MASK);
++	/* #FAITHFUL 999zzzj — 7.5.1 HARD-CODES TWO WHOLE DUAL-LOOP PRESETS and
++	   selects between them on `old_cal_dualloop_reg`. It does not compose the
++	   word from fields, and it writes the SAME word to both p0 and p1.
++	   optic_ll_mpd_init @0x1656c:
++	     16588  bne  $4, $3(=1), 0x166c8      ; a0 = old_cal_dualloop_reg
++	     166b8  lui 0x1e / addiu 0x31da       ; == 1  -> 0x001E31DA
++	     166c8  lui 0x02 / addiu 0x70de       ; != 1  -> 0x000270DE
++	     166bc/166d0  sw $3, 0x1b8($2)        ; p0_dual_loop
++	     16598        sw $3, 0x1c0($2)        ; p1_dual_loop, the SAME $3
++
++	   THREE defects fixed at once, and the third is the largest:
++	   (a) TRACEREG_EN (bit 28, 0x10000000) is CLEAR in both presets and we set
++	       it unconditionally on both registers.
++	   (b) The `!= 1` arm was NOT IMPLEMENTED AT ALL — we always built the
++	       0x1E31DA shape. Both presets decompose against our own field masks
++	       with zero residue, and they differ in FIVE fields:
++	         MIN_AZ 15 vs 1 · MIN_DET_BITS 1 vs 3 · CAPTURE_WIDTH 7 vs 3 ·
++	         AZ_DELAY 1 vs 3 · (plus bit 28 from (a))
++	       ⚠ The arm we never implemented is the OPTIC_DISABLE (0) case, i.e.
++	       the likely live default — `drv_optic_mpd.c:100` takes the field
++	       straight off the `mpd_cfg_set` wire (+0x48) and we seed no default,
++	       and a stock `optic mpdcg` read recorded at
++	       include/drv_optic_mpd_interface.h:68-73 shows
++	       old_cal_dualloop_reg = 0. So the MPD dual-loop auto-zero/capture
++	       timing the bias servo depends on was wrong on every boot.
++	   (c) STORE ORDER: the oracle writes p0_dual_loop, then p1_dual_loop, THEN
++	       data_delay. We wrote data_delay in between.
++
++	   ⚠ Written as two literals ON PURPOSE. 7.5.1 removed cid_size_p0/p1 and
++	   cid_match_all_p0/p1 from the wire and hard-coded these words; a field
++	   composition here would re-create configurability stock does not have.
++	   Our own include/drv_optic_mpd_interface.h:125-134 already documented
++	   both presets and that TRACEREG_EN is clear — the code just ignored it. */
++#define OPTIC_MPD_DUAL_LOOP_PRESET_OLDCAL  0x001E31DAu
++#define OPTIC_MPD_DUAL_LOOP_PRESET_DEFAULT 0x000270DEu
++	reg = (monitor->old_cal_dualloop_reg == OPTIC_ENABLE) ?
++	       OPTIC_MPD_DUAL_LOOP_PRESET_OLDCAL :
++	       OPTIC_MPD_DUAL_LOOP_PRESET_DEFAULT;
+ 
+ 	pma_w32 ( reg, gpon_bfd_slice_pdi_p0_dual_loop );
+-
+-	/* program default value in BFD */
+-	if(is_falcon_chip_a2x())
+-		pma_w32 ( OPTIC_BFD_DATA_DELAY_DATA_DELAY |
+-				(OPTIC_BFD_DATA_DELAY_BURST_CUT_A21 <<
+-						OPTIC_BFD_DATA_DELAY_BURST_CUT_OFFSET_A21)
+-				, gpon_bfd_slice_pdi_data_delay );
+-	else
+-		pma_w32 ( OPTIC_BFD_DATA_DELAY_DATA_DELAY, gpon_bfd_slice_pdi_data_delay );
+-
+-	/* configure dual loop, no alarm for P1 */
+-	reg = ((monitor->cid_match_all_p1 == true) ?
+-	       PMA_P1_DUAL_LOOP_P1_MATCH_ALL : 0 ) |
+-	      PMA_P1_DUAL_LOOP_P1_TRACEREG_EN |
+-	      ((monitor->cid_size_p1 <<
+-	               PMA_P1_DUAL_LOOP_P1_MIN_BITS_OFFSET) &
+-		       PMA_P1_DUAL_LOOP_P1_MIN_BITS_MASK) |
+-		((DEFAULT_DUAL_LOOP_MIN_AZ <<
+-			PMA_P1_DUAL_LOOP_P1_MIN_AZ_OFFSET) &
+-			PMA_P1_DUAL_LOOP_P1_MIN_AZ_MASK) |
+-		((DEFAULT_DUAL_LOOP_MIN_DET_BITS <<
+-			PMA_P1_DUAL_LOOP_P1_MIN_DET_BITS_OFFSET) &
+-			PMA_P1_DUAL_LOOP_P1_MIN_DET_BITS_MASK) |
+-		((DEFAULT_DUAL_LOOP_CAPTURE_WIDTH <<
+-			PMA_P1_DUAL_LOOP_P1_CAPTURE_WIDTH_OFFSET) &
+-			PMA_P1_DUAL_LOOP_P1_CAPTURE_WIDTH_MASK) |
+-		((DEFAULT_DUAL_LOOP_CAPTURE_DELAY <<
+-			PMA_P1_DUAL_LOOP_P1_CAPTURE_DELAY_OFFSET) &
+-			PMA_P1_DUAL_LOOP_P1_CAPTURE_DELAY_MASK) |
+-		((DEFAULT_DUAL_LOOP_AZ_DELAY <<
+-			PMA_P1_DUAL_LOOP_P1_AZ_DELAY_OFFSET) &
+-			PMA_P1_DUAL_LOOP_P1_AZ_DELAY_MASK);
+ 	pma_w32 ( reg, gpon_bfd_slice_pdi_p1_dual_loop );
+ 
++	/* program default value in BFD.
++	   #FAITHFUL 999zzzj: 0x165a0 `addiu $3,$zero,0x18` / `sw $3,0x1e0($2)` is
++	   UNCONDITIONAL — the oracle has no chip-variant predicate on this path.
++	   Our A21 arm already computed 0 | (6 << 2) == 0x18, so only the dead
++	   `else` (which wrote 0) and the is_falcon_chip_a2x() test are removed. */
++	pma_w32 ( OPTIC_BFD_DATA_DELAY_DATA_DELAY |
++		  (OPTIC_BFD_DATA_DELAY_BURST_CUT_A21 <<
++		   OPTIC_BFD_DATA_DELAY_BURST_CUT_OFFSET_A21),
++		  gpon_bfd_slice_pdi_data_delay );
++
+         /* configure the regulation speed parameters */
+ 	reg = /* PMA_LOOP_REGULATION_BIAS_MOD_COMP | */
+ 	      ((256 << PMA_LOOP_REGULATION_BIAS_C_SAT_OFFSET) &
+@@ -214,13 +208,11 @@
+ 
+ 	pma_w32 ( reg, gpon_bfd_slice_pdi_loop_regulation_modulation );
+ 
+-	reg = ((monitor->cid_mask_p1 <<
+-		PMA_COMPAREPATTERN_P1_CP_OFFSET) &
+-		PMA_COMPAREPATTERN_P1_CP_MASK) |
+-	      ((monitor->cid_mask_p0 <<
+-		PMA_COMPAREPATTERN_P0_CP_OFFSET) &
+-		PMA_COMPAREPATTERN_P0_CP_MASK);
+-	pma_w32 ( reg, gpon_bfd_slice_pdi_comparepattern );
++	/* #FAITHFUL 999zzzj: the ours-only `comparepattern` (PMA+0x1c4) write is
++	   REMOVED. The oracle's optic_ll_mpd_init performs ELEVEN writes and not
++	   one of them touches 0x1c4; a whole-module attributed sweep finds
++	   optic_ll_mpd_exit as its only writer (with PMA+0x184 as the positive
++	   control for that sweep). cid_mask_p0/p1 are no longer read here. */
+ 
+ 	/* force to power up 1mA bias & modulation current DAC */
+ 	reg = ((0x0
+@@ -261,27 +253,57 @@
+ 	   @0xc6d8, one layer UP, and putting it here created a real
+ 	   OURS-EXTRA-CALLEE row the gate caught. Wiring it correctly is #193. */
+ 
+-	/* This sum is completely independent of the individual thresholds above.
+-	   For the sum an "approximation" is needed:
+-	   The configured sum current needs to be divided euqally in Bias and
+-	   Modulation part (e.g. sum=100mA, so mod=50mA and bias=50mA),
+-	   for each part the respective DAC codeword needs to be calculated with the
+-	   fuse formula, and the sum has to be configured by multipling the bias
+-	   codeword with 72 and the modulation codeword with 122:
+-	   sum_thr=limit_mod(10:0)*122mA+limit_bias(10:0)*72mA	*/
+-	reg = (monitor->oc_ibias_imod_thr / 2) * (122 + 72);
+-	pma_w32 ( reg, gpon_bfd_slice_pdi_threshold_sumctrl );
+-
+-	/* flip datapath P0 */
+-	ret = optic_ll_mpd_path_cfg_set ( OPTIC_P0, true, false );
+-	if (ret != OPTIC_STATUS_OK)
+-		return ret;
+-
+-	/* flip datapath P1 */
+-	ret = optic_ll_mpd_path_cfg_set ( OPTIC_P1, true, false );
+-	if (ret != OPTIC_STATUS_OK)
+-		return ret;
+-
++	/* #FAITHFUL 999zzzj — THE LAST ours-only threshold write AT THIS LAYER IS
++	   NOW GONE, which is what patch 991's own note above asked for. The oracle
++	   never writes PMA+0x184 in optic_ll_mpd_init; optic_mpd_init ->
++	   optic_ll_mpd_thresholds_set (drv_optic_mpd.c:311) is the correct and only
++	   writer, and it already uses the oracle's 72*B + 88*M. The line removed
++	   here carried the 4.5.0 coefficient 122 instead of 88, so it programmed a
++	   wrong laser over-current sum threshold — transient, because
++	   thresholds_set runs afterwards and overwrites it, but a real bus event
++	   with a wrong value in the window between them. */
++
++	/* flip datapath P0/P1.
++	   #FAITHFUL 999zzzj: the oracle writes the ABSOLUTE value 1 with no read —
++	   0x165e4 `sw $3,0x1bc($2)` and 0x165ec `sw $3,0x1c8($2)` with $3 = 1 set
++	   at 0x165c0. optic_ll_mpd_path_cfg_set is a read-modify-write, so it
++	   PRESERVES whatever P0_PRG_EN/PRG_DATA the register already holds where
++	   the oracle clears them. This is the sanctioned direction (we RMW, stock
++	   writes absolute); nothing here turns an absolute write into an RMW.
++	   ⚠ optic_ll_mpd_path_cfg_set is KEPT — optic_ll_mpd_exit still calls it,
++	   and the oracle's exit-path datapath handling was NOT decoded. */
++	pma_w32 ( PMA_P0_DATAPATH_P0_FLIP, gpon_bfd_slice_pdi_p0_datapath );
++	pma_w32 ( PMA_P1_DATAPATH_P1_FLIP, gpon_bfd_slice_pdi_p1_datapath );
++	/* #FAITHFUL 999zzzj — THE MISSING INIT STEP. The oracle ends
++	   optic_ll_mpd_init with six optic_ll_mpd_dac_set calls, pulsing each of
++	   the three DACs (1,1) then (0,0):
++	     165f0 (0,1,1)  16600 (0,0,0)  checked @16608
++	     16634 (2,1,1)  16644 (2,0,0)  checked @1664c
++	     16678 (3,1,1)  16688 (3,0,0)  checked @16690
++	   Oracle channels 0/2/3 are our OPTIC_DAC_TIA_OFFSET / _P0_LEVEL /
++	   _P1_LEVEL — base-1 vs base-0 on the two LEVEL DACs, the equivalence
++	   already recorded at the head of optic_ll_mpd_dac_set in this file.
++	   ⭐ WHY THE PULSE MATTERS, in our own words further down this file: "DAC
++	   is not triggered if value is already in register, so drive delta (avoid
++	   bootup problem, when analog is floating but digital was reset)." Omitting
++	   it means the three DACs may never latch at cold boot.
++	   ⚠ FAITHFULNESS DETAILS, all three deliberate: only the SECOND call of
++	   each pair is checked; the failure is LOGGED and NOT propagated; and
++	   optic_ll_mpd_init returns 0 on every path (single `jr $ra` @0x16708
++	   preceded by `move $2,$zero`), so optic_mpd_init's `bnez $2` @0xc724 is
++	   dead by construction and must stay that way. Do not add propagation.
++	   ⚠ Our deferred mixed-sign reject (patch 999d, currently disarmed) tests
++	   the PRODUCT with `bltz`; (1,1) gives 1 and (0,0) gives 0, so neither
++	   pair trips it even once it is armed. No interaction. */
++	optic_ll_mpd_dac_set ( OPTIC_DAC_TIA_OFFSET, 1, 1 );
++	if (optic_ll_mpd_dac_set ( OPTIC_DAC_TIA_OFFSET, 0, 0 ) != OPTIC_STATUS_OK)
++		OPTIC_DEBUG_ERR("optic_ll_mpd_init: dac_set tia offset failed");
++	optic_ll_mpd_dac_set ( OPTIC_DAC_P0_LEVEL, 1, 1 );
++	if (optic_ll_mpd_dac_set ( OPTIC_DAC_P0_LEVEL, 0, 0 ) != OPTIC_STATUS_OK)
++		OPTIC_DEBUG_ERR("optic_ll_mpd_init: dac_set p0 level failed");
++	optic_ll_mpd_dac_set ( OPTIC_DAC_P1_LEVEL, 1, 1 );
++	if (optic_ll_mpd_dac_set ( OPTIC_DAC_P1_LEVEL, 0, 0 ) != OPTIC_STATUS_OK)
++		OPTIC_DEBUG_ERR("optic_ll_mpd_init: dac_set p1 level failed");
+ 
+ #if ((OPTIC_DEBUG == ACTIVE) && (OPTIC_DEBUG_PRINTOUT_DUMP_MPD == ACTIVE))
+ 	optic_ll_mpd_dump ();

@@ -1,0 +1,91 @@
+# #152 BUNDLE A -- 🔴 fsm_o5_change_pwr_lvl_handle HAD ITS TWO ARMS INVERTED.
+#
+# ORACLE O5 Change-Power-Level @0x69268, read instruction by instruction:
+#   ctrl == 2 (PLOAM_CPL_INCREASE)  print "increasing power level" then
+#       lbu $4,0x6fd @0x69294 ; beqz $4 @0x69298 ; addiu $2,$4,-0x1 @0x6929c   DECREMENT, floor 0
+#   ctrl == 1 (PLOAM_CPL_DECREASE)  print "decreasing power level" then
+#       lbu $4,0x6fd @0x692c8 ; sltiu $3,$4,0x2 @0x692cc ; addiu $2,$4,1 @0x692d4  INCREMENT, ceil 2
+# Ours did the opposite in each arm.
+#
+# ⭐ IT IS NOT A VENDOR BUG — IT IS WHAT THE FIELD MEANS. ploam_ctx->powerlevel is an ATTENUATION
+# index in [0,2], so "increase transmit power" = "reduce attenuation" = decrement. Independently
+# corroborated in mod_optic: optic_bosa_powerlevel_set @0xfc74 rejects any value >= 3
+# (`sltiu $2,$5,0x3`) and stores it at optic_ctrl+0x558 before recalibrating the MPD TIA gain. The
+# [0,2] clamp is load-bearing and the index really is an attenuation setting.
+#
+# ⚠ WHY IT SURVIVED: we took the enum NAME at face value. Each side was internally coherent — the
+# right string, the right clamp attached to its own arithmetic — so the inversion is INVISIBLE IN
+# THE LOG. Nothing fiber-less can exercise it either: no OLT, no message 16. It would have shown up
+# only as the OLT's power-control loop walking monotonically the wrong way on real fiber.
+#
+# ⭐ OUR OWN fsm_o4 COPY WAS ALREADY CORRECT. The two copies disagreed with each other; this makes
+# O5 match O4 and both match the oracle. fsm_o4 is deliberately NOT touched.
+#
+# 🔴🔴 PROCESS NOTE, because it nearly cost a second inversion. My first spot-check of fsm_o4's
+# EMITTED code read its two guarded blocks in ADDRESS order and concluded O4 was inverted too — I
+# was about to "fix" it. **Address order is not source order.** GCC had reordered the arms, and the
+# `sltiu`/`+1` pair that appears first in the listing belongs to the ctrl==1 arm, not ctrl==2. What
+# stopped me was the scripted exact-match anchor failing on fsm_o4 (count=0, because O4's source
+# does not contain the buggy pattern). ⇒ When a function has two similar guarded blocks, trace
+# WHICH BRANCH REACHES EACH; never read them top to bottom. And prefer an edit script that asserts
+# its anchor over a hand edit — here the assertion was the only thing that caught it.
+#
+# ⚠ The clamped-out case still calls optic_powerlevel_set with the UNCHANGED value: both oracle
+# guards branch to the shared tail @0x692f8, which IS the call. Only the unrecognised-ctrl arm skips
+# it (`j 0x69304` @0x692f0), which our `return 0` already reproduces. Verified, not assumed.
+#
+--- a/src/drv_onu_ploam.c
++++ b/src/drv_onu_ploam.c
+@@ -1260,14 +1260,48 @@
+ STATIC INLINE int fsm_o5_change_pwr_lvl_handle(struct ploam_context *ploam_ctx,
+ 					       union ploam_dn_msg *msg)
+ {
++	/* #FAITHFUL-PORT (#152 BUNDLE A, patch 997) 🔴 THE TWO ARMS WERE INVERTED.
++	   ORACLE O5 @0x69268:
++	     ctrl == 2 (PLOAM_CPL_INCREASE): print "increasing" then
++	         lbu $4,0x6fd @0x69294 ; beqz $4 @0x69298 ; addiu $2,$4,-0x1 @0x6929c
++	         -> DECREMENT, floor 0
++	     ctrl == 1 (PLOAM_CPL_DECREASE): print "decreasing" then
++	         lbu $4,0x6fd @0x692c8 ; sltiu $3,$4,0x2 @0x692cc ; addiu $2,$4,1 @0x692d4
++	         -> INCREMENT, ceiling 2
++	   ⭐ NOT A VENDOR BUG — IT IS THE FIELD'S MEANING. `powerlevel` is an
++	   ATTENUATION index in [0,2], so "increase transmit power" means "reduce
++	   attenuation" = decrement. Corroborated in mod_optic: optic_bosa_powerlevel_set
++	   @0xfc74 rejects any value >= 3 (`sltiu $2,$5,0x3`) and stores it at
++	   optic_ctrl+0x558 before recalibrating the MPD TIA gain, so the [0,2] clamp is
++	   load-bearing and the index really is an attenuation setting.
++	   ⚠ WE TOOK THE ENUM NAME AT FACE VALUE. Each side was internally coherent —
++	   matching string, matching clamp — so the inversion is INVISIBLE IN THE LOG and
++	   shows up only as the OLT's power-control loop walking the wrong way, on fiber,
++	   with no bench symptom whatsoever.
++	   ⭐ OUR OWN fsm_o4 COPY WAS ALREADY CORRECT (see fsm_o4_change_pwr_lvl_handle,
++	   which decrements on INCREASE). The two copies disagreed; this makes O5 match
++	   O4 and both match the oracle.
++	   🔴 PROCESS NOTE, because it nearly cost a second inversion: my first check of
++	   fsm_o4's EMITTED code read its two guarded blocks in ADDRESS order and
++	   concluded it was inverted too. Address order is NOT source order — GCC had
++	   reordered the arms, and the `sltiu`/`+1` pair that appears first belongs to
++	   the ctrl==1 arm. Only the exact-match anchor failing on fsm_o4 stopped me from
++	   "fixing" a correct function. When two similar guarded blocks exist, trace WHICH
++	   BRANCH REACHES EACH; do not read them top to bottom.
++	   ⚠ KEEP EACH GUARD WITH ITS OWN ARITHMETIC: the floor test belongs to the
++	   decrement, the ceiling test to the increment.
++	   ⚠ The clamped-out case still calls optic_powerlevel_set with the UNCHANGED
++	   value (the oracle's guards branch to the shared tail @0x692f8, which IS the
++	   call). Only the unrecognised-ctrl arm skips it (`j 0x69304` @0x692f0), which
++	   the `return 0` below already reproduces. */
+ 	if (msg->chg_pow_lvl.ctrl == PLOAM_CPL_INCREASE) {
+ 		ONU_DEBUG_MSG("FSM O5 increasing power level");
+-		if (ploam_ctx->powerlevel < 2)
+-			ploam_ctx->powerlevel++;
++		if (ploam_ctx->powerlevel > 0)
++			ploam_ctx->powerlevel--;	/* less attenuation */
+ 	} else if (msg->chg_pow_lvl.ctrl == PLOAM_CPL_DECREASE) {
+ 		ONU_DEBUG_MSG("FSM O5 decreasing power level");
+-		if (ploam_ctx->powerlevel > 0)
+-			ploam_ctx->powerlevel--;
++		if (ploam_ctx->powerlevel < 2)
++			ploam_ctx->powerlevel++;	/* more attenuation */
+ 	} else {
+ 		ONU_DEBUG_WRN("FSM O5 no action (CPL ctrl=0x%04x)",
+ 			      msg->chg_pow_lvl.ctrl);

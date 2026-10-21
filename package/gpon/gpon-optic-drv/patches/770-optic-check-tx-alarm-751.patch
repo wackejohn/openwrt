@@ -1,0 +1,324 @@
+#108 — optic_check_tx_alarm + optic_bosa_ith_se_get: the TX (laser) current alarm, ABSENT until now
+
+⭐⭐ WHAT THIS ACTUALLY CLOSES. optic_check_tx_alarm was not merely uncalled — the function did
+not exist anywhere in our tree (`grep -rn check_tx_alarm src/` matched exactly one COMMENT, and
+the built mod_optic.ko had no such symbol). Its only caller in the oracle is optic_mm_calculate,
+on the periodic measure path, and what it supervises is TX current: the laser's over- and
+under-current alarms. So our port has been driving the laser with that supervision missing.
+This is the third of the three alarm checkers — 660 landed the temperature one, 690 the RX one.
+
+optic_check_tx_alarm @0x1383c (332 B). Callees: optic_alarm x4,
+optic_ll_fcsi_predriver_switch_get, optic_mpd_bias_get, optic_mpd_mod_get, optic_bosa_ith_se_get.
+Sole caller optic_mm_calculate @0xa468, immediately after optic_check_rx_alarm @0xa460, return
+value DISCARDED.
+
+    X = bias + (mod >> 1) - ith        UNSIGNED 32-bit throughout
+        @0x138a0  srl  $17, $17, 0x1
+        @0x138a8  addu $17, $4,  $17
+        @0x138ac  subu $17, $17, $3
+    X > ctrl+0x754  ->  alarm code 8, latch bit 24     @0x138b0 sltu $2, $2,  $17
+    X < ctrl+0x758  ->  alarm code 9, latch bit 23     @0x13918 sltu $17,$17, $3
+⚠ THE OPERAND ORDER FLIPS between the two tests and it is not cosmetic. Read off the encodings,
+not off the prose.
+
+Behaviours transcribed as-is, each of which a "tidier" port would have broken:
+  * TWO early returns skip ALL evaluation (predriver read fails; predriver_switch == 0). Neither
+    raises nor clears — an unpowered predriver leaves the latches untouched.
+  * ONLY the first getter's return is checked; bias/mod/ith failures are ignored. Deliberate in
+    the oracle (bosa_tx_status_get is what validates them). Kept, with explicit (void) casts so
+    it reads as intentional.
+  * EDGE-LATCHED both ways against ctrl+0x8f4; announce only on a CHANGE.
+  * The two blocks are independent if/else pairs, NOT an if/else-if chain — the oracle's join at
+    0x13914 is reached from both arms of the first block, so an inverted config fires both.
+
+optic_bosa_ith_se_get @0x103b4 (184 B) — also absent, ported here as its only prerequisite.
+  * ⭐⭐ WRITING THE OBVIOUS ASSERTIONS FOUND A SEPARATE, REAL DIVERGENCE. I first asserted our
+    row matched the oracle's byte layout (size 32, ith at +4, se at +6) and THE BUILD FAILED.
+    Measured cause: the oracle's row is 32 bytes (stride `sll $3,$2,0x5`, `lhu 0x4`, `lhu 0x6`,
+    and optic_dcdc_apd_update reading vapd at +0x18 with the same stride), while OURS IS 40 with
+    ith at +12 — corroborated independently by the r131 panic, whose faulting instruction
+    `lhu $19, 0x14($2)` put ibiasimod at row+0x14.
+    The row is led by `factor[OPTIC_CFACTOR_MAX]`, and 4.5.0 has FIVE conversion factors where
+    the oracle's 4-byte lead-in fits exactly TWO. That is patch 710's story again from the other
+    side: 710 established 7.5.1 drops RSSI1550/RF1550 from the table-type space; the
+    conversion-factor array says the same. Shrinking OPTIC_CFACTOR_MAX would make the row 32 and
+    match the oracle exactly.
+    ⛔ NOT changed here. OPTIC_CFACTOR_MAX is wire-visible (the cal_* table verbs index factor[]),
+    so it is a calibration-ABI change with its own blast radius — and this project has a standing
+    memo about widening a shared constant without grepping its uses first. Filed separately.
+  * The assertion kept is the layout-INDEPENDENT one: ith and se are adjacent uint16 in that
+    order, which is exactly what the oracle's +4/+6 pair encodes. It still fails the build if
+    struct optic_laserref is ever reordered, without asserting an absolute offset that our own
+    allocation is free to choose. ⭐ Assert the PROPERTY, not the emission.
+  * Both out-pointers are independently optional (four separate NULL guards). check_tx_alarm
+    passes se = NULL via `move $6, $zero` in the jal's DELAY SLOT @0x13890.
+  * 🔴 THE 0xFFFF SENTINEL IS DELIBERATE. Out of range the oracle writes -1 to both outputs and
+    NOTHING downstream tests for it; the subu then underflows and, because the compare is `sltu`,
+    the result reads as enormously ABOVE the high threshold => alarm 8. Do not widen to int, do
+    not clamp, do not add a range check. This is the oracle's actual behaviour.
+
+BENCH_DEVIATION, one line, stated: the oracle does not NULL-check the table pointer; ours does,
+because table_temperature_corr is NULL until calibration loads and this path must not oops the
+kernel. It takes the out-of-range arm, so behaviour is identical for any state the oracle could
+itself reach. Same guard bosa_tx_status_get already carries, same reason.
+
+MEASURED CONTEXT so a bench reading is not mistaken for a defect: stock on this spare reports
+bias_current=2263, modulation_current=7137 against thresholds 10267/458 => X ~ 5831, between the
+two, no alarm — which is why stock is quiet fiber-less. A clone whose bias reads 0 gives X = 0
+and will legitimately raise alarm 9. That is this code working, not failing.
+
+RESIDUE, recorded rather than silently skipped: bosa_alarm_status_get does not yet EXPORT
+tx_threshold_high/low — our struct optic_bosa_alarm has no field for them. The latches are
+maintained and the alarms are announced through the FIFO; only the status-struct read-back is
+missing. Filed under #108.
+
+GATE: build_verify.sh 2cn.
+--- a/src/drv_optic_common.h
++++ b/src/drv_optic_common.h
+@@ -947,6 +947,15 @@
+ 	   rx_threshold_high / rx_threshold_low. Maintained ONLY by optic_check_rx_alarm. */
+ 	bool rx_threshold_high;
+ 	bool rx_threshold_low;
++
++	/* patch 770 — oracle ctrl+0x8f4 bits 24/23 -> alarm codes 8 and 9. Maintained ONLY
++	   by optic_check_tx_alarm. Bit<->code binding is from optic_alarm_state_reset's
++	   12-entry (bit,code) table AND from optic_check_tx_alarm's own ext/ins pairs
++	   (`ext $3,$2,0x18,0x1` + `optic_alarm(...,8,..)` @0x138c0-0x138dc;
++	   `ext $2,$2,0x17,0x1` + `optic_alarm(...,9,..)` @0x13920-0x13940) — two
++	   independent witnesses, which is the standard this project holds bit maps to. */
++	bool tx_threshold_high;
++	bool tx_threshold_low;
+ };
+ 
+ struct optic_temperatures {
+--- a/src/drv_optic_bosa.h
++++ b/src/drv_optic_bosa.h
+@@ -28,6 +28,11 @@
+ 
+ 
+ enum optic_errorcode optic_bosa_init ( struct optic_control *p_ctrl );
++/** read the temperature-corrected laser threshold current / slope efficiency
++    (7.5.1 optic_bosa_ith_se_get). Both out-pointers are optional. */
++void optic_bosa_ith_se_get ( struct optic_control *p_ctrl,
++			     uint16_t *ith,
++			     uint16_t *se );
+ enum optic_errorcode optic_powerlevel_set ( const uint8_t powerlevel );
+ enum optic_errorcode optic_powerlevel_get ( uint8_t *powerlevel );
+ enum optic_errorcode optic_bosa_powerlevel_set ( struct optic_control *p_ctrl,
+--- a/src/drv_optic_bosa.c
++++ b/src/drv_optic_bosa.c
+@@ -402,6 +402,83 @@
+ 
+ 
+ 
++/* #FAITHFUL-PORT 7.5.1 optic_bosa_ith_se_get @0x103b4 (184 B). Callee: optic_shift_temp_back.
++   Reads the temperature-corrected laser threshold current (ith) and slope efficiency (se) out of
++   the per-degree correction table. Its only caller is optic_check_tx_alarm.
++
++   ⭐⭐ THE TABLE GEOMETRY DIFFERS FROM THE ORACLE'S AND THAT IS A REAL FINDING, MEASURED HERE.
++   The oracle's row is 32 bytes with ith at +4: `sll $3,$2,0x5` (stride 0x20), `lhu 0x4($3)`,
++   `lhu 0x6($19)`; and optic_dcdc_apd_update reads vapd at row+0x18 with the same stride, which
++   corroborates it independently. OURS IS 40 BYTES WITH ith AT +12 — corroborated just as
++   independently by the r131 panic, whose faulting instruction was `lhu $19, 0x14($2)` reading
++   ibiasimod.ibias[pl] at row+0x14 (see the comment in optic_bosa_init below).
++   THE CAUSE, and it is the same shape as patch 710: `factor[OPTIC_CFACTOR_MAX]` leads the row,
++   and 4.5.0 has FIVE conversion factors (PTH, MPDRESP, RSSI1490, RSSI1550, RF1550) where the
++   oracle's 4-byte lead-in leaves room for exactly TWO. 710 already established that 7.5.1 drops
++   RSSI1550/RF1550 from the table-type space; this is the conversion-factor array telling the
++   same story. Shrinking OPTIC_CFACTOR_MAX would make the row 32 bytes and match exactly.
++   ⛔ NOT DONE HERE, deliberately: OPTIC_CFACTOR_MAX is a wire-visible dimension (the cal_*
++   table verbs write factor[] by index), so changing it is a calibration-ABI change with its own
++   blast radius, and this file's own history has a memo about widening a shared constant without
++   grepping its uses first. Filed as a separate measured item, not smuggled into an alarm patch.
++   ⭐ THIS FUNCTION IS CORRECT EITHER WAY: it indexes rows with [] and reads .laserref.ith /
++   .laserref.se BY NAME, so it follows whatever layout the compiler chose. The only assertion
++   kept below is the one that is layout-INDEPENDENT and still catches a real defect — that ith
++   and se stay adjacent uint16 in that order, which is what the oracle's +4/+6 pair encodes.
++   🔴 The three absolute-offset asserts I first wrote (size==32, ith==4, se==6) FAILED THE BUILD,
++   and that is the whole reason this is known rather than assumed. An assertion that fires is
++   doing its job; the fix is to assert the PROPERTY, not the emission.
++
++   BOTH OUT-POINTERS ARE INDEPENDENTLY OPTIONAL (`beqz $18` / `beqz $17` guard each write
++   separately, four times over the two paths). optic_check_tx_alarm passes se = NULL, with
++   `move $6, $zero` sitting in the jal's DELAY SLOT @0x13890.
++
++   🔴 THE 0xFFFF SENTINEL IS DELIBERATE AND MUST NOT BE "FIXED". Out of range, the oracle writes
++   -1 to both outputs and NOTHING downstream tests for it: optic_check_tx_alarm's
++   `bias + (mod >> 1) - ith` then underflows, and because the comparison is `sltu` the result
++   reads as enormously ABOVE the high threshold, so alarm 8 is raised. That is the oracle's
++   actual behaviour. Do not widen to int, do not clamp, do not add a range check.
++
++   ⚠ BENCH_DEVIATION, one line: the oracle does NOT NULL-check the table pointer. Ours does,
++   because table_temperature_corr is NULL until the calibration tables load and an ioctl-reachable
++   path must not oops the kernel — the same guard bosa_tx_status_get already carries and for the
++   same reason. It takes the out-of-range arm, so the observable behaviour is identical to the
++   oracle's for any state the oracle could reach. */
++typedef char optic770_laserref_se_follows_ith[
++	((offsetof(struct optic_laserref, se) -
++	  offsetof(struct optic_laserref, ith) == 2) &&
++	 (sizeof(((struct optic_laserref *)0)->ith) == 2) &&
++	 (sizeof(((struct optic_laserref *)0)->se) == 2)) ? 1 : -1];
++
++void optic_bosa_ith_se_get ( struct optic_control *p_ctrl,
++			     uint16_t *ith,
++			     uint16_t *se )
++{
++	struct optic_table_temperature_corr *table = p_ctrl->table_temperature_corr;
++	struct optic_config_range *range = &(p_ctrl->config.range);
++	uint16_t temp = optic_shift_temp_back ( p_ctrl->calibrate.temperature_ext );
++	uint16_t index;
++
++	/* oracle @0x103e8-0x103fc: `sltu $4,$2,$3` then `sltu $4,$4,$2` -- two UNSIGNED
++	   comparisons against range+0x0 / range+0x2, which are tabletemp_extcorr_min/max. */
++	if ((table == NULL) ||
++	    (temp < range->tabletemp_extcorr_min) ||
++	    (range->tabletemp_extcorr_max < temp)) {
++		if (ith != NULL)
++			*ith = 0xFFFF;
++		if (se != NULL)
++			*se = 0xFFFF;
++		return;
++	}
++
++	index = (uint16_t) (temp - range->tabletemp_extcorr_min);
++
++	if (ith != NULL)
++		*ith = table[index].laserref.ith;
++	if (se != NULL)
++		*se = table[index].laserref.se;
++}
++
+ /**
+ 	Read the BOSA's transmitter status
+ */
+--- a/src/drv_optic_calc.h
++++ b/src/drv_optic_calc.h
+@@ -105,6 +105,7 @@
+ 					     uint8_t bd_cm_load );
+ #endif
+ void optic_check_rx_alarm ( struct optic_control *p_ctrl );
++void optic_check_tx_alarm ( struct optic_control *p_ctrl );
+ 
+ enum optic_errorcode optic_check_temperature_alarm ( struct optic_control
+ 						     *p_ctrl );
+--- a/src/drv_optic_calc.c
++++ b/src/drv_optic_calc.c
+@@ -12,6 +12,10 @@
+ #include "drv_optic_calc.h"
+ #include "drv_optic_reg_base.h"
+ #include "drv_optic_dcdc_apd.h"
++/* patch 770: optic_check_tx_alarm's callees */
++#include "drv_optic_bosa.h"
++#include "drv_optic_mpd.h"
++#include "drv_optic_ll_fcsi.h"
+ 
+ 
+ /* 640uA a 4 slices = 2.56 mA << OPTIC_FLOAT2INTSHIFT_CURRENT
+@@ -1432,6 +1436,95 @@
+ 		}
+ 	}
+ }
++
++/* #FAITHFUL-PORT 7.5.1 optic_check_tx_alarm @0x1383c (332 B). Callees: optic_alarm x4,
++   optic_ll_fcsi_predriver_switch_get, optic_mpd_bias_get, optic_mpd_mod_get,
++   optic_bosa_ith_se_get. Sole caller: optic_mm_calculate @0xa468, immediately after
++   optic_check_rx_alarm @0xa460, return value DISCARDED (hence void, like its sibling).
++
++   ⭐⭐ WHY THIS MATTERS BEYOND PARITY: this is the TX (laser) current alarm. Until now our port
++   had no equivalent at all -- the function was absent from the tree, not merely uncalled -- so
++   the module drove the laser with the over/under-current supervision simply missing. Its two
++   thresholds arrive on the wire with patch 760.
++
++   X = bias + (mod >> 1) - ith, computed and compared as UNSIGNED 32-bit throughout
++   (@0x138a0-0x138b0: `srl $17,$17,1` / `addu` / `subu` / `sltu`).
++
++   TWO EARLY RETURNS skip ALL evaluation (@0x13858, @0x13864): the predriver read failing, and
++   predriver_switch == 0. Neither raises nor clears anything -- an unpowered predriver leaves the
++   latches exactly as they were.
++
++   🔴 ONLY THE FIRST GETTER'S RETURN IS CHECKED. bias/mod/ith failures are ignored by the oracle,
++   deliberately: bosa_tx_status_get is the function that validates them. Transcribed as-is with
++   explicit (void) casts so the omission reads as intentional rather than forgotten.
++
++   EDGE-LATCHED, both directions, against ctrl+0x8f4 bit 24 (code 8) and bit 23 (code 9): the
++   alarm is announced only on a CHANGE. The two blocks are independent if/else pairs, not an
++   if/else-if chain -- with an inverted config both can fire in one pass, and the oracle's join
++   at 0x13914 is reached from both arms of the first block.
++   ⚠ THE OPERAND ORDER FLIPS between them and it is not cosmetic: `sltu $2, $2, $17` tests
++   thresh_high < X, while `sltu $17, $17, $3` tests X < thresh_low. Read off the encodings.
++
++   ⚠ optic_mpd_bias_get/_mod_get take an extra `init` argument in our tree that 7.5.1 does not
++   have (the oracle passes 2 args: $4 = ctrl, $5 = &out). false is the value bosa_tx_status_get
++   already passes at the equivalent call, so it is the established mapping here, not a new guess.
++
++   ⚠ THE LOCAL IS tx_current, NOT current, AND THAT IS NOT STYLE. `current` is a KERNEL MACRO
++   (asm-generic/current.h: `#define current get_current()` -> `current_thread_info()->task`), so a
++   local of that name does not shadow it -- it is textually substituted and the file stops
++   compiling. The first error GCC printed was inside current.h ("expected ')' before '->'"), which
++   points at the kernel header rather than at this function: the same shape as the noinline/noclone
++   trap already on record, where the diagnostic surfaces far from the defect.
++
++   MEASURED CONTEXT, so a bench reading is not misread as a defect: stock on this same spare
++   reports bias_current=2263, modulation_current=7137 and thresholds 10267/458, i.e. X ~ 5831 --
++   between the two, no alarm, which is why stock is quiet. A clone whose bias reads 0 gives X = 0
++   and will legitimately raise alarm 9. That is this code working. */
++void optic_check_tx_alarm ( struct optic_control *p_ctrl )
++{
++	struct optic_interrupts *irq = &(p_ctrl->state.interrupts);
++	struct optic_config_bosa *bosa = &(p_ctrl->config.bosa);
++	enum optic_activation predriver;
++	uint16_t bias = 0, mod = 0, ith = 0;
++	uint32_t tx_current;
++
++	if (optic_ll_fcsi_predriver_switch_get ( &predriver ) != OPTIC_STATUS_OK)
++		return;
++	if (predriver == OPTIC_DISABLE)
++		return;
++
++	(void) optic_mpd_bias_get ( p_ctrl, false, &bias );
++	(void) optic_mpd_mod_get ( p_ctrl, false, &mod );
++	optic_bosa_ith_se_get ( p_ctrl, &ith, NULL );
++
++	tx_current = (uint32_t)bias + (uint32_t)(mod >> 1) - (uint32_t)ith;
++
++	/* [1] code 8 / bit 24 -- current ABOVE the high threshold */
++	if (bosa->current_threshold_high < tx_current) {
++		if (irq->tx_threshold_high == false) {
++			irq->tx_threshold_high = true;
++			optic_alarm ( p_ctrl, 8, 1 );
++		}
++	} else {
++		if (irq->tx_threshold_high == true) {
++			irq->tx_threshold_high = false;
++			optic_alarm ( p_ctrl, 8, 0 );
++		}
++	}
++
++	/* [2] code 9 / bit 23 -- current BELOW the low threshold */
++	if (tx_current < bosa->current_threshold_low) {
++		if (irq->tx_threshold_low == false) {
++			irq->tx_threshold_low = true;
++			optic_alarm ( p_ctrl, 9, 1 );
++		}
++	} else {
++		if (irq->tx_threshold_low == true) {
++			irq->tx_threshold_low = false;
++			optic_alarm ( p_ctrl, 9, 0 );
++		}
++	}
++}
+ 
+ enum optic_errorcode optic_check_temperature_alarm ( struct optic_control
+ 						     *p_ctrl )
+--- a/src/drv_optic_common.c
++++ b/src/drv_optic_common.c
+@@ -1493,6 +1493,9 @@
+ 			}
+ #endif
+ 			optic_check_rx_alarm ( p_ctrl );
++			/* patch 770 -- oracle @0xa468, adjacent and in this order,
++			   both returns discarded. */
++			optic_check_tx_alarm ( p_ctrl );
+ 
+ 			/** update LOS, RX Overload thresholds */
+ 			ret = optic_mm_thresh_calc ( p_ctrl );

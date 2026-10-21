@@ -1,0 +1,164 @@
+LAN port table: land lan_port_ingress_loop_en and mac_swap_en (task #305)
+
+Two userland-settable LAN features were ACCEPTED AND SILENTLY IGNORED: the CLI parsed
+both off the 8-token `lanlcs' argument string into LOCALS and did `(void)' on them, so
+`lan_loop_cfg_set' returned success and performed no operation, while
+`lan_loop_cfg_get' reported fields nothing maintained.
+
+⚠ THE TASK'S PREMISE WAS PART STALE. It said "Neither name appears in drv_onu_lan.c, in
+the lan_loop_cfg ABI struct, or anywhere else outside the CLI". The ABI struct DOES carry
+both, at +0x18 and +0x1c -- read from our own DWARF -- and those are exactly the offsets
+the oracle reads them from (`lwl/lwr $21,0x18($16)' @0x43a5c/@0x43a68). So no ABI change
+was needed; the CLI simply was not delivering them.
+
+THE ORACLE does each as an inline read-modify-write of the LAN port table, in the unnamed
+body llvm-objdump labels `mdio_data_write+0x3f8' (⚠ that symbol is NOT the owner --
+nearest-preceding-symbol only):
+
+    43a74  addiu $23,$zero,0x43     entry.id = 0x43 = GPE_TABLE_PE_MIN_ID + 3 (LAN_PORT)
+    43a78  addiu $22,$zero,0x3f     entry.instance = 0x3F = ALL_PE
+    43a84  addiu $6,$zero,0x5       cmd 5 = ONU_GPE_COP_GET
+    43a90  jal   gpe_table_entry_intresp
+    43a94    sw  $17,0x20($sp)      DELAY SLOT: entry.index = the port
+    43aa0  lw    $2,0x34($sp)       data word 3 (entry+0x1c)
+    43aa4  sltu  $21,$zero,$21      BOOLEANISE the argument
+    43aac  ins   $2,$21,0x1d,0x1    bit 29 := !!lan_port_ingress_loop_en
+    43ab0  move  $6,$zero           cmd 0 = ONU_GPE_COP_SET
+    43ab8  jal   gpe_table_entry_intcmd
+    43abc    sw  $2,0x34($sp)       DELAY SLOT: the modified word
+
+and the MAC-swap copy @0x43b14-0x43b58 is identical except
+    43b48  ins   $2,$21,0x1e,0x1    bit 30 := !!mac_swap_en
+
+⚠ `!!' IS CORRECT HERE and it had to be checked: CLAUDE.md warns that a bit assignment is
+often `bit == field' and NOT `bit == !!field'. The oracle booleanises explicitly with
+`sltu $21,$zero,$21' at BOTH sites, so `!!' is what it does.
+
+Each failure is announced at LEVEL 2 -- it PRINTS on stock, since onu_debug_lvl is 2:
+$LC15 'LAN(%d) port ingress loop set failed!' @0x43af0 and $LC16
+'LAN(%d) port MAC swapping set failed!' @0x43b9c. The task warned "do NOT add the two
+prints without the two operations"; both land together here.
+
+⚠ RAW WORD OP ON PURPOSE, as in 999zzzzho: gpe_lan_port_table is bitfields and the struct
+IS the wire format (#304), so naming bits 29/30 would stake this on my own bit accounting
+instead of on the oracle's own `ins' operands. The entry.instance = ALL_PE also
+independently corroborates 999zzzzhl's finding that 0x3F is the PE-path instance value.
+
+diff -urN a/src/drv_onu_cli.c b/src/drv_onu_cli.c
+--- a/src/drv_onu_cli.c	2026-09-07 14:52:52.022496630 +0100
++++ b/src/drv_onu_cli.c	2026-09-07 14:52:52.028361844 +0100
+@@ -8916,22 +8916,21 @@
+ #define usage ""
+ #endif
+ 
+-	/* task #35: 7.5.1 lan_loop_cfg_set / lanlcs appends
+-	 * lan_port_ingress_loop_en + mac_swap_en (6 -> 8 tokens); index->pport.
+-	 * The 4.5.0 struct has neither trailing field, so parse them (avoid a
+-	 * silent misparse of the 8-token arg string) and discard. */
++	/* #FAITHFUL-999zzzzhq 7.5.1's lan_loop_cfg_set / lanlcs takes 8 tokens, appending
++	 * lan_port_ingress_loop_en + mac_swap_en. This block used to parse them into LOCALS and
++	 * DISCARD them, on the ground that "the 4.5.0 struct has neither trailing field" -- which
++	 * is no longer true: struct lan_loop_cfg carries them at +0x18 and +0x1c, the oracle's own
++	 * offsets. They are now delivered, and lan_loop_cfg_set acts on them (bits 29 and 30 of
++	 * the LAN port table's data word 3). */
+ 	{
+-		uint32_t lan_port_ingress_loop_en = 0, mac_swap_en = 0;
+ 
+ 		if ((ret = onu_cli_check_help(p_cmd, usage, bufsize_max, p_out)) >= 0) {
+ 			return ret;
+ 		}
+-		ret = onu_cli_sscanf(p_cmd, "%u %u %u %u %u %u %u %u", &param.index, &param.mac_egress_loop_en, &param.mii_ingress_loop_en, &param.sgmii_ingress_loop_en, &param.phy_ingress_loop_en, &param.phy_egress_loop_en, &lan_port_ingress_loop_en, &mac_swap_en);
++		ret = onu_cli_sscanf(p_cmd, "%u %u %u %u %u %u %u %u", &param.index, &param.mac_egress_loop_en, &param.mii_ingress_loop_en, &param.sgmii_ingress_loop_en, &param.phy_ingress_loop_en, &param.phy_egress_loop_en, &param.lan_port_ingress_loop_en, &param.mac_swap_en);
+ 		if (ret != 8) {
+ 			return onu_cli_check_help("-h", usage, bufsize_max, p_out);
+ 		}
+-		(void)lan_port_ingress_loop_en;
+-		(void)mac_swap_en;
+ 	}
+ 	fct_ret = lan_loop_cfg_set(p_dev, &param);
+ 	return sprintf(p_out, "errorcode=%d " ONU_CRLF, (int)fct_ret);
+diff -urN a/src/drv_onu_lan.c b/src/drv_onu_lan.c
+--- a/src/drv_onu_lan.c	2026-09-07 14:52:52.022343553 +0100
++++ b/src/drv_onu_lan.c	2026-09-07 14:52:52.025977104 +0100
+@@ -20,6 +20,7 @@
+ #include "drv_onu_lan_interface.h"
+ #include "drv_onu_gpe_api.h"
+ #include "drv_onu_gpe_tables_api.h"
++#include "drv_onu_ll_cop.h"	/* #FAITHFUL-999zzzzhq ONU_GPE_COP_GET / _SET */
+ #include "drv_onu_event_interface.h"
+ #include "drv_onu_ll_eim.h"
+ #include "drv_onu_ll_sys.h"
+@@ -2830,6 +2831,73 @@
+ 	if (sgmii)
+ 		eim_sgmii_loop_enable(!!param->sgmii_ingress_loop_en);	/* #FAITHFUL D-wave3: oracle booleanizes */
+ 
++	/* #FAITHFUL-999zzzzhq LAN-PORT-TABLE LOOP + MAC-SWAP, PREVIOUSLY DISCARDED. The CLI
++	   parsed lan_port_ingress_loop_en and mac_swap_en off the wire into LOCALS and threw
++	   them away, so two userland-settable LAN features returned success and did nothing.
++	   The ABI struct already carried both fields at +0x18 and +0x1c -- exactly where the
++	   oracle reads them (`lwl/lwr $21,0x18($16)' @0x43a5c/@0x43a68).
++	   THE ORACLE does each as an inline read-modify-write on the LAN port table, in the
++	   unnamed body llvm-objdump labels `mdio_data_write+0x3f8' (that symbol is NOT the
++	   owner -- nearest preceding only):
++	     43a74  addiu $23,$zero,0x43     entry.id = 0x43 = PE_MIN_ID + 3 (LAN_PORT)
++	     43a78  addiu $22,$zero,0x3f     entry.instance = 0x3F = ALL_PE
++	     43a84  addiu $6,$zero,0x5       cmd 5 = ONU_GPE_COP_GET
++	     43a90  jal   gpe_table_entry_intresp
++	     43a94    sw  $17,0x20($sp)      DELAY SLOT: entry.index = the port
++	     43aa0  lw    $2,0x34($sp)       data word 3 (entry+0x1c)
++	     43aa4  sltu  $21,$zero,$21      BOOLEANISE the argument
++	     43aac  ins   $2,$21,0x1d,0x1    bit 29 := !!lan_port_ingress_loop_en
++	     43ab8  jal   gpe_table_entry_intcmd     (cmd 0 = SET)
++	   and the MAC-swap copy @0x43b14-0x43b58 is byte-identical except
++	     43b48  ins   $2,$21,0x1e,0x1    bit 30 := !!mac_swap_en
++	   Each failure is announced at LEVEL 2, i.e. it PRINTS on stock (onu_debug_lvl = 2):
++	   $LC15 'LAN(%d) port ingress loop set failed!' @0x43af0 and $LC16
++	   'LAN(%d) port MAC swapping set failed!' @0x43b9c.
++	   ⚠ RAW WORD OP ON PURPOSE, as in 999zzzzho: gpe_lan_port_table is bitfields and the
++	   struct IS the wire format (#304), so naming bits 29/30 would stake this on my own bit
++	   accounting rather than on the oracle's own `ins' operands.
++	   ⚠ RESIDUAL, STATED: the oracle holds onu_spin_lock_get ACROSS read-modify-write
++	   (@0x43a70 / @0x43ad4), making the RMW atomic. Ours cannot: our
++	   gpe_table_entry_intresp/intcmd take mailbox_lock INTERNALLY, so an external acquire
++	   would double-acquire. This follows the convention every other RMW in our tree already
++	   uses (e.g. drv_onu_gpe.c's bridge-table read-then-write), and the exposure is a
++	   concurrent writer to the SAME lan port entry between our two calls. */
++	{
++		struct gpe_table_entry lpe;
++		enum onu_errorcode lret;
++		unsigned b;
++
++		for (b = 0; b < 2; b++) {
++			const uint32_t bit  = (b == 0) ? 29u : 30u;
++			const uint32_t val  = (b == 0) ? param->lan_port_ingress_loop_en
++						       : param->mac_swap_en;
++
++			memset(&lpe, 0, sizeof(lpe));
++			lpe.id       = ONU_GPE_LAN_PORT_TABLE_ID;
++			lpe.instance = ONU_GPE_ALL_PE_MASK;
++			lpe.index    = param->index;
++
++			lret = gpe_table_entry_intresp(ctrl, &lpe, ONU_GPE_COP_GET);
++			if (lret != ONU_STATUS_OK)
++				return lret;		/* oracle bnez $2 -> its own error exit */
++
++			lpe.data.message.data[3] &= ~(1u << bit);
++			if (val)
++				lpe.data.message.data[3] |= (1u << bit);
++
++			lret = gpe_table_entry_intcmd(ctrl, &lpe, ONU_GPE_COP_SET);
++			if (lret != ONU_STATUS_OK) {
++				if (b == 0)
++					ONU_DEBUG_ERR("LAN(%d) port ingress loop set failed!",
++						      param->index);
++				else
++					ONU_DEBUG_ERR("LAN(%d) port MAC swapping set failed!",
++						      param->index);
++				return LAN_STATUS_ERR;
++			}
++		}
++	}
++
+ 	memcpy(	&ctrl->lan_loop_cfg[param->index], param,
+ 		sizeof(struct lan_loop_cfg));
+ 

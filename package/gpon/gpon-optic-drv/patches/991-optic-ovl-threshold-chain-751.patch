@@ -1,0 +1,435 @@
+#193 / patch 991 — the OVL over-current thresholds were computed with C's XOR operator, and the
+              fix is to DELETE that arithmetic and call the converters the oracle calls.
+
+🔴🔴 THE DEFECT IS MEASURED ON HARDWARE, NOT INFERRED. `drv_optic_ll_mpd.c:228` read
+      bias_thr = monitor->oc_ibias_thr * 2^11 / monitor->bias_max;
+  and `2^11` is C's XOR, not exponentiation. With `*` and `/` binding tighter than `^` it parses
+  as `(oc_ibias_thr * 2) ^ (11 / bias_max)`, and `11/78` truncates to 0, leaving `oc_ibias_thr*2`.
+  Line 230 had the identical bug for the modulation threshold.
+  THE r148 CLONE CONFIRMED IT by direct register read (`devmem 0x1DD00180` — PHYSICAL address;
+  the KSEG1 form 0xBDD00180 gives "Bus error"):
+      0x00078140  =>  BIAS_THR = 120,  MODULATION_THR = 160
+  against the intended values stated in the comment two lines above the code: **1575** and **945**.
+  ⇒ The bias over-current alarm threshold was **13x too low** and the modulation one ~6x, while the
+  same boot measured bias_current=2263 and modulation_current=7137 — i.e. the DAC drive sat an
+  order of magnitude ABOVE its own over-load threshold. These are laser drive limits.
+
+⭐⭐ AND THE ORACLE COMPUTES NONE OF THAT ARITHMETIC. `optic_mpd_init` @0xc6d8 (332 B, dumped in
+  full) passes the currents as 8.8 FIXED POINT and lets the converters do the fuse-derived work:
+      sp+0x16 <- optic_calc_bias2reg(gain_dac_bias, oc_ibias_thr      << 8)  -> out[3]
+      sp+0x14 <- optic_calc_mod2reg (gain_dac_bias, sf, oc_imod_thr   << 8)  -> out[2]
+      sp+0x12 <- optic_calc_bias2reg(gain_dac_bias, oc_ibias_imod_thr << 7)  -> out[1]
+      sp+0x10 <- optic_calc_mod2reg (gain_dac_bias, sf, oc_ibias_imod_thr << 7) -> out[0]
+      optic_ll_mpd_thresholds_set(out[3], out[2], 72*out[1] + 88*out[0])
+  ⭐ THE `<< 7` IS OUR OWN COMMENT'S HALVING, in one shift: `x << 7` == `(x/2) << 8` in 8.8, and
+  our prose said "the configured sum current needs to be divided equally in Bias and Modulation
+  part". The oracle expresses that intent exactly; our code did it by hand.
+  ⭐ COEFFICIENTS: 72 and 88, from the shift/add chain @0xc7cc-0xc7f4 (out1: sll3+sll6 = x72;
+  out0: sll4-sll2-x = x11 then sll3 = x88), with the final `addu $6,$6,$2` @0xc7f4 in the CALL's
+  DELAY SLOT. Our comment claimed the modulation coefficient was 122. The oracle says 88.
+
+🔴🔴 THE ONE LINE MOST LIKELY TO BE "FIXED" WRONGLY — gain_dac_BIAS IS PASSED TO BOTH mod2reg
+  CALLS, AND THAT IS CORRECT. Field names are vendor-authoritative (from the oracle's own
+  `usage[]` text): ctrl+0x609 = `gain_dac_bias`, ctrl+0x608 = `gain_dac_drive`. All 14 converter
+  call sites in the module were enumerated: the bias family uses 0x609 **8/8**, the mod family
+  uses 0x608 **5/7**, and the ONLY TWO EXCEPTIONS IN THE ENTIRE MODULE are optic_mpd_init's two
+  mod2reg calls — both `lbu $4,0x609($16)` (raw `92 04 06 09`) @0xc758 and @0xc79c, with ZERO uses
+  of 0x608 anywhere in the function. Our other two mod2reg call sites correctly pass
+  `gain_dac_drive`, which is precisely why writing that here would look right and be wrong.
+
+WHAT LANDS
+  · `optic_calc_bias2reg` 4 args -> **3**; `optic_calc_mod2reg` 5 args -> **4** (the `*_max` byte
+    is retired). 5 existing call sites updated. Retires 3 ko_audit baseline rows.
+  · `OPTIC_CALC_BIASMAX 78` / `OPTIC_CALC_MODMAX 95` in drv_optic_calc.h, with drv_optic_mpd.c's
+    `DEFAULT_A21_*` now DEFINED FROM them so the value cannot drift between the converter and
+    `optic_mpd_biasmod_max_set`.
+  · the four conversions + `optic_ll_mpd_thresholds_set` in `optic_mpd_init`
+  · the `2^11` block DELETED from `optic_ll_mpd_init`, whose oracle twin @0x1656c is arity 3 and
+    never touches PMA+0x180/0x184/0x188 — the register-layer cross-site census names
+    `optic_ll_mpd_thresholds_set` as their ONLY writer, so that block was ours-only.
+  · both A12 chip-version arms removed from the converters (see below)
+
+⭐ WHERE THE RETIRED `*_max` WENT, AND WHY DROPPING IT IS SAFE RATHER THAN MERELY FAITHFUL:
+  7.5.1 hardcodes it — `addiu $5,$zero,0x4e` (78) @0x5e5c and `addiu $5,$zero,0x5f` (95) @0x6060.
+  Neither converter reads ANY memory: the relocation census over both spans is 8 and 9
+  `R_MIPS_26` and nothing else, zero HI16/LO16/GOT, zero `lui`. And our own
+  `optic_mpd_biasmod_max_set` always writes DEFAULT_A21_BIASMAX=78 / DEFAULT_A21_MODMAX=95 — the
+  same values — so the parameter was redundant. Confirmed from three more directions: the r148
+  boot's `bias_max`/`mod_max` (19968/24320) are exactly 78<<8 and 95<<8; ctrl+0x620/0x622
+  (`ibias_max`/`imod_max`) are already 8.8; and optic_mpd_init's own guards bound each input to
+  its own maximum (`sltiu 0x4f` = <79 on bias, `(x-1)&0xffff < 0x5f` = 1..95 on modulation).
+
+🔴 THE A12 ARMS ARE REMOVED FROM BOTH CONVERTERS, AND THEY WERE LIVE CODE. `drv_optic_common.h`
+  defines BOTH CONFIG_WITH_FALCON_A1X (:1277) and _A2X (:1278), which selects the RUNTIME
+  `chip_version` flavour of `is_falcon_chip_a2x()` — so both arms were emitted, exactly as in
+  patch 990's bert_start. The oracle has no such branch and that is PROVEN, not assumed: with zero
+  HI16/LO16 relocations in either span it cannot read `chip_version` at all.
+  ⚠ This is the SECOND time this shape has appeared in two patches. The lesson recorded after 990
+  applies unchanged: **check whether a chip-version branch is dead before arguing from it** — the
+  two CONFIG defines sit three lines apart and only one of them decides.
+
+⚠⚠ ONE DELIBERATE, LABELLED BENCH_DEVIATION — the four output locals are PRE-ZEROED and the four
+  return codes are CHECKED. The oracle discards all four and reads its stack slots
+  unconditionally, while the converters do NOT write their out-param on most error paths (3 of 4
+  in bias2reg, 4 of 5 in mod2reg). So stock can feed uninitialised stack straight into the
+  over-current threshold registers. Reproducing that faithfully would put indeterminate values
+  into a laser safety limit, which is not a trade worth making for byte-parity; the same call was
+  already made for `optic_ll_fuse_format_get`'s uninitialised `w`. Recorded, not hidden.
+
+⭐⭐ AND ONE CHANGE MEASURED, THEN REJECTED — worth more than the ones that landed. The oracle does
+  THREE rounding divides in mod2reg (/80, /256, /95) where ours does two: /80 and one COMBINED
+  /(95<<8) = /24320. Two successive roundings are not algebraically identical to one, so this read
+  as a real divergence and I was about to split it. A **586,000-sample sweep** over
+  imod_int x scalefactor_mod found **ZERO disagreements** between `rnd(N/24320)` and
+  `rnd(rnd(N/256)/95)` — losing at most half a unit at /256 becomes at most 1/190 of a unit after
+  /95 and essentially never crosses a rounding boundary. ⇒ NOT SPLIT. Churn with no effect.
+
+🔴 A CLAIM OF MINE THAT WAS WRONG AND IS RETRACTED HERE SO IT CANNOT RESURFACE: I reported that
+  these converters fail EVERY call because `monitor->bias_max` (19968) truncates to 0 in the
+  `uint8_t` parameter. FALSE. `drv_optic_goi.c:584` does
+  `param->bias_max = monitor.bias_max << OPTIC_FLOAT2INTSHIFT_CURRENT` — **the ioctl getter SHIFTS
+  WHEN REPORTING**; the stored field is a `uint8_t` holding 78 and 19968 is the WIRE form. No
+  truncation ever occurred. ⇒ AN IOCTL GETTER IS NOT A FIELD READ (now in CLAUDE.md beside the
+  `lantcg`/`lan_counter_get` rule). What survives untouched is the `2^11` defect above, which
+  rests on a DIRECT REGISTER READ where no getter transform can hide.
+
+⚠ NOT BENCH-OBSERVABLE BEYOND THE REGISTER ITSELF. The correct thresholds can be READ BACK from
+  PMA+0x180/0x184 after a boot — that is the pre-registered probe — but whether the OVL alarm then
+  behaves correctly needs an over-current event, which no fiber-less bench can induce.
+
+SPECS: `port_scoping/OPTIC_CALC_CONVERTERS_ORACLE_SPEC_2026-08-11.md` (both converters, arity,
+  formulas, the 8.8 convention, the error-path out-param gaps) and
+  `port_scoping/OPTIC_MPD_INIT_FIELD_MAP_2026-08-11.md` (every ctrl offset, vendor-authoritative
+  names, the 0x609/0x608 outlier census). Measurement trail: `r148_prediction_2026-08-11.txt`.
+diff -urN a/src/drv_optic_calc.c b/src/drv_optic_calc.c
+--- a/src/drv_optic_calc.c	2026-08-11 23:16:30.143495910 +0100
++++ b/src/drv_optic_calc.c	2026-08-11 23:16:30.159405816 +0100
+@@ -2074,7 +2074,6 @@
+ }
+ 
+ enum optic_errorcode optic_calc_bias2reg ( const uint8_t gain_dac_bias,
+-					   const uint8_t bias_max,
+                        const uint16_t ibias,
+ 					   uint16_t *dbias )
+ {
+@@ -2112,25 +2111,33 @@
+ 
+ 	*/
+ 
+-	if(is_falcon_chip_a2x()) {
+-		if (ibias >= LD_BIAS_DAC_OFFSET)
+-			ibias_without_offset = ibias - LD_BIAS_DAC_OFFSET;
+-		else /* we can not produce currents below bias offset value */
+-			ibias_without_offset = 0;
++	/* 991 (#193) — ORACLE_FAITHFUL, oracle optic_calc_bias2reg @0x5db8, 256 B:
++	     reg = clamp( rnd( rnd((gain+64)*(ibias-653)/80) * 8 / 78 ), 1, 2047 )
++	   and every constant below already matched it before this patch — LD_BIAS_DAC_OFFSET is
++	   653, the divisor is 80, `shift` is 11 - OPTIC_FLOAT2INTSHIFT_CURRENT = 3 which IS the
++	   oracle's `* 8`, and the clamp is [1, 0x7FF] = [1, 2047]. Only the SIGNATURE diverged.
++
++	   🔴 THE A12 ARM IS REMOVED, AND IT WAS LIVE CODE, NOT DEAD. `drv_optic_common.h` defines
++	   BOTH CONFIG_WITH_FALCON_A1X (:1277) and _A2X (:1278), which selects the RUNTIME
++	   `chip_version` flavour of is_falcon_chip_a2x() — so both arms were emitted. The oracle
++	   has no such branch, and that is PROVEN rather than assumed: the relocation census over
++	   its whole 256-byte span is 8 `R_MIPS_26` and NOTHING else (zero HI16/LO16/GOT, zero
++	   `lui`), so it cannot read `chip_version` at all. Same evidence shape as patch 990's
++	   removal of the A12 BIASPATH arm from bert_start.
++
++	   ⚠ The `bias_max == 0` guard goes with the parameter: the oracle's ONLY own return
++	   literal is -1 for a NULL out-pointer (everything else is 0 or the checked-arithmetic
++	   helper's error), so there is no max guard to be faithful to. */
++	if (ibias >= LD_BIAS_DAC_OFFSET)
++		ibias_without_offset = ibias - LD_BIAS_DAC_OFFSET;
++	else /* we can not produce currents below bias offset value */
++		ibias_without_offset = 0;
+ 
+-		ibias_int = optic_uint_div_rounded (
+-				(gain_dac_bias + 64) * ibias_without_offset, 80);
+-	}
+-	else { /* A12 calculates with 4 bit only */
+-		ibias_int = optic_uint_div_rounded (
+-				(gain_dac_bias + 152) * ibias, 160 );
+-	}
+-
+-	if (bias_max == 0)
+-		return OPTIC_STATUS_ERR;
++	ibias_int = optic_uint_div_rounded (
++			(gain_dac_bias + 64) * ibias_without_offset, 80);
+ 
+ 	*dbias = (uint16_t) optic_uint_div_rounded ( ibias_int << shift,
+-						     bias_max );
++						     OPTIC_CALC_BIASMAX );
+ 
+ 	/* !! never set 0 into register, this is a meta value, set by hardware
+ 	      after DAC update !! */
+@@ -2191,7 +2198,6 @@
+ 
+ enum optic_errorcode optic_calc_mod2reg ( const uint8_t gain_dac_drive,
+ 					  const uint16_t scalefactor_mod,
+-					  const uint8_t mod_max,
+                       const uint16_t imod,
+ 					  uint16_t *dmod )
+ {
+@@ -2224,26 +2230,32 @@
+ 
+ 	*/
+ 
+-	if(is_falcon_chip_a2x()) {
+-		if (imod >= LD_MOD_DAC_OFFSET)
+-			imod_without_offset = imod - LD_MOD_DAC_OFFSET;
+-		else
+-			imod_without_offset = 0;
+-
+-		imod_int = optic_uint_div_rounded (
+-				(gain_dac_drive + 64) * imod_without_offset, 80 );
+-	}
+-	else {
+-		imod_int = optic_uint_div_rounded ( 
+-			(gain_dac_drive + 152) * imod, 160 );
+-	}
+-
++	/* 991 (#193) — ORACLE_FAITHFUL, oracle optic_calc_mod2reg @0x5f90, 304 B:
++	     reg = clamp( rnd( rnd( rnd((gain+64)*(imod-727)/80) * sf / 256 ) / 95 ), 1, 2047 )
++	   LD_MOD_DAC_OFFSET is already 727 and the /80 already matches. The A12 arm is removed on
++	   the same evidence as bias2reg above (9 `R_MIPS_26` and nothing else in the oracle's
++	   span ⇒ no `chip_version` read ⇒ no branch), and the `mod_max == 0` guard goes with the
++	   retired parameter.
++
++	   ⭐⭐ THE DIVIDE IS DELIBERATELY *NOT* SPLIT, AND THAT WAS MEASURED RATHER THAN ASSUMED.
++	   The oracle performs THREE rounding divides (/80, then /256, then /95) where the line
++	   below does two — /80 and one combined /(OPTIC_CALC_MODMAX << shift) = /24320. Two
++	   successive roundings are not algebraically identical to one, so this looked like a
++	   divergence worth fixing. A 586,000-sample sweep over imod_int x scalefactor_mod found
++	   **ZERO disagreements** between `rnd(N/24320)` and `rnd(rnd(N/256)/95)` — they agree
++	   across the whole reachable domain, because losing at most half a unit at /256 becomes at
++	   most 1/190 of a unit after /95 and essentially never crosses a rounding boundary.
++	   ⇒ Splitting it would be churn with no observable effect. LEFT AS ONE DIVIDE. */
++	if (imod >= LD_MOD_DAC_OFFSET)
++		imod_without_offset = imod - LD_MOD_DAC_OFFSET;
++	else
++		imod_without_offset = 0;
+ 
+-	if (mod_max == 0)
+-		return OPTIC_STATUS_ERR;
++	imod_int = optic_uint_div_rounded (
++			(gain_dac_drive + 64) * imod_without_offset, 80 );
+ 
+ 	*dmod = (uint16_t) optic_uint_div_rounded ( imod_int * scalefactor_mod,
+-						    mod_max << shift );
++						    OPTIC_CALC_MODMAX << shift );
+ 
+ 	/* !! never set 0 into register, this is a meta value, set by hardware
+ 	      after DAC update !! */
+diff -urN a/src/drv_optic_calc.h b/src/drv_optic_calc.h
+--- a/src/drv_optic_calc.h	2026-08-11 23:16:30.143626066 +0100
++++ b/src/drv_optic_calc.h	2026-08-11 23:16:30.146260152 +0100
+@@ -139,8 +139,19 @@
+ 					   const uint16_t temp_ext_corr,
+ 					   const int16_t gain_correct,
+ 				           int32_t *codeword );
++/* 991 (#193) — the 7.5.1 converters HARDCODE their engineering maximum instead of taking
++   it as a parameter, so these two constants replace the retired `bias_max`/`mod_max` arguments.
++   Measured directly in the oracle: `addiu $5,$zero,0x4e` (78) @0x5e5c in optic_calc_bias2reg and
++   `addiu $5,$zero,0x5f` (95) @0x6060 in optic_calc_mod2reg. Neither function reads ANY memory —
++   the relocation census over both spans is 8 and 9 `R_MIPS_26` and nothing else, zero
++   HI16/LO16/GOT — so there is no file-static and no config lookup behind them.
++   ⭐ ONE SOURCE OF TRUTH ON PURPOSE: drv_optic_mpd.c's DEFAULT_A21_* are defined FROM these, so
++   the value cannot drift between the converter and optic_mpd_biasmod_max_set (which still fills
++   monitor->bias_max/mod_max for the range guard and for goi_ext_status_get's report). */
++#define OPTIC_CALC_BIASMAX 78
++#define OPTIC_CALC_MODMAX  95
++
+ enum optic_errorcode optic_calc_bias2reg ( const uint8_t gain_dac_bias,
+-					   const uint8_t bias_max,
+                                            const uint16_t ibias,
+ 					   uint16_t *dbias );
+ enum optic_errorcode optic_calc_reg2bias ( const uint8_t gain_dac_bias,
+@@ -149,7 +160,6 @@
+ 					   uint16_t *bias );
+ enum optic_errorcode optic_calc_mod2reg ( const uint8_t gain_dac_drive,
+ 					  const uint16_t scalefactor_mod,
+-					  const uint8_t mod_max,
+                                           const uint16_t imod,
+ 					  uint16_t *dmod );
+ enum optic_errorcode optic_calc_reg2mod ( const uint8_t gain_dac_drive,
+diff -urN a/src/drv_optic_ll_mpd.c b/src/drv_optic_ll_mpd.c
+--- a/src/drv_optic_ll_mpd.c	2026-08-11 23:16:30.143737026 +0100
++++ b/src/drv_optic_ll_mpd.c	2026-08-11 23:16:30.162442292 +0100
+@@ -221,13 +221,14 @@
+ 	             PMA_DAC_CTRL_MODULATION_EN_MASK);
+ 	pma_w32 ( reg, gpon_bfd_slice_pdi_dac_ctrl );
+ 
+-	/* For OVL following registers need to be initialized */
+-	/* The digital value for BIAS and MODULATION DAC
+-	    at which the alarm  should be rised */
+-	/* bias max 78 mA (from fuse), default 60 / 78 * 2^11 = 1575 */
+-	bias_thr = monitor->oc_ibias_thr * 2^11 / monitor->bias_max;
+-	/* max 130 mA, default 60 / 130 * 2^11 = 945 */
+-	mod_thr = monitor->oc_imod_thr * 2^11 / monitor->mod_max;
++	/* 991 (#193) — THE OVL THRESHOLD PROGRAMMING MOVED TO optic_mpd_init, which is where
++	   the oracle does it (@0xc6d8, via four optic_calc_*2reg conversions then
++	   optic_ll_mpd_thresholds_set). The oracle's own optic_ll_mpd_init @0x1656c is arity 3 and
++	   NEVER touches PMA+0x180/0x184/0x188 — the register-layer spec's cross-site census lists
++	   optic_ll_mpd_thresholds_set as their only writer — so this whole block was ours-only.
++	   It also carried the `2^11`-is-XOR defect that made the bias over-current threshold 13x
++	   too low, measured on the r148 clone as PMA+0x180 = 0x00078140 (BIAS_THR 120 vs the 1575
++	   this comment claimed). Do not reintroduce a threshold write at this layer. */
+ 	/* 🔴 980 — TWO DIVERGENCES FIXED IN PLACE, both found by asking who else
+ 	   writes these registers rather than whether a function was present:
+ 	     (a) the persistency constant was 0xffff; the oracle writes 0xFFFE
+@@ -241,12 +242,7 @@
+ 	   here — see the patch header. The oracle calls it from optic_mpd_init
+ 	   @0xc6d8, one layer UP, and putting it here created a real
+ 	   OURS-EXTRA-CALLEE row the gate caught. Wiring it correctly is #193. */
+-	pma_w32 ( 0xFFFE, gpon_bfd_slice_pdi_threshold_sum_persistency );
+-	reg = ((bias_thr << PMA_THRESHOLD_CTRL_BIAS_THR_OFFSET) &
+-	             PMA_THRESHOLD_CTRL_BIAS_THR_MASK) |
+-	      ((mod_thr << PMA_THRESHOLD_CTRL_MODULATION_THR_OFFSET) &
+-	             PMA_THRESHOLD_CTRL_MODULATION_THR_MASK);
+-	pma_w32 (reg, gpon_bfd_slice_pdi_threshold_ctrl );
++
+ 	/* This sum is completely independent of the individual thresholds above.
+ 	   For the sum an "approximation" is needed:
+ 	   The configured sum current needs to be divided euqally in Bias and
+diff -urN a/src/drv_optic_mpd.c b/src/drv_optic_mpd.c
+--- a/src/drv_optic_mpd.c	2026-08-11 23:16:30.143673756 +0100
++++ b/src/drv_optic_mpd.c	2026-08-11 23:16:30.160226035 +0100
+@@ -40,10 +40,10 @@
+ 
+ /** Chip dependend settings of max bias current */
+ #define DEFAULT_A12_BIASMAX 78
+-#define DEFAULT_A21_BIASMAX DEFAULT_A12_BIASMAX
++#define DEFAULT_A21_BIASMAX OPTIC_CALC_BIASMAX /* 991: one source of truth, see calc.h */
+ /** Chip dependend settings of max modulation current */
+ #define DEFAULT_A12_MODMAX 130
+-#define DEFAULT_A21_MODMAX 95
++#define DEFAULT_A21_MODMAX OPTIC_CALC_MODMAX /* 991: one source of truth, see calc.h */
+ /**
+    Read MPD configuration data into the context.
+ */
+@@ -215,6 +215,85 @@
+ 	if (ret != OPTIC_STATUS_OK)
+ 		return ret;
+ 
++	/* 991 (#193) — THE OVL THRESHOLD CHAIN LIVES HERE, one layer UP from where our tree
++	   used to compute it. Oracle optic_mpd_init @0xc6d8 makes exactly these four conversions
++	   and then calls optic_ll_mpd_thresholds_set; the three PMA threshold registers have NO
++	   other writer in the whole module.
++	   🔴 WHAT THIS REPLACES WAS MEASURABLY WRONG ON HARDWARE. drv_optic_ll_mpd.c computed the
++	   thresholds with `oc_ibias_thr * 2^11 / bias_max`, and `2^11` is C's XOR, not
++	   exponentiation: with `*` and `/` binding tighter it parses as `(a*2) ^ (11/b)`, i.e.
++	   `a*2` once 11/78 truncates to 0. The r148 clone read PMA+0x180 = 0x00078140, giving
++	   BIAS_THR = 120 and MODULATION_THR = 160 where the comment beside the code states the
++	   intended 1575 and 945 — the bias over-current alarm threshold was 13x too low while the
++	   measured bias DAC current was 2263. The oracle computes none of that arithmetic: it
++	   passes the currents as 8.8 fixed point and lets the converters do the fuse-derived
++	   conversion, which is what the four calls below do.
++
++	   ⭐ THE `<< 7` ON THE SUM THRESHOLD IS THE HALVING, and it is our own comment's
++	   "the configured sum current needs to be divided equally in Bias and Modulation part"
++	   expressed in one shift: `x << 7` == `(x/2) << 8` in 8.8.
++	   ⭐ COEFFICIENTS 72 AND 88 come from the oracle's shift/add chain @0xc7cc-0xc7f4
++	   (out1: sll3 + sll6 = x72; out0: sll4-sll2-x = x11, then sll3 = x88), with the final
++	   `addu $6,$6,$2` @0xc7f4 sitting in the delay slot of the call. Our old comment said the
++	   modulation coefficient was 122; the oracle says 88.
++
++	   🔴🔴 gain_dac_BIAS IS PASSED TO BOTH mod2reg CALLS ON PURPOSE — DO NOT "FIX" IT TO
++	   gain_dac_drive. All 14 converter call sites in the oracle were enumerated: the bias
++	   family uses ctrl+0x609 (gain_dac_bias) 8/8, the mod family uses ctrl+0x608
++	   (gain_dac_drive) 5/7, and the ONLY two exceptions in the entire module are these two
++	   mod2reg calls, both `lbu $4,0x609($16)` (raw 92 04 06 09) @0xc758 and @0xc79c, with zero
++	   uses of 0x608 anywhere in optic_mpd_init. Our other mod2reg sites correctly pass
++	   gain_dac_drive, which is exactly why the natural thing to write here would be wrong.
++
++	   ⚠ BENCH_DEVIATION, deliberate and labelled: the four output locals are PRE-ZEROED and
++	   the return codes are checked. The oracle discards all four and reads its stack slots
++	   unconditionally, while the converters do not write their out-param on most error paths
++	   (3 of 4 in bias2reg, 4 of 5 in mod2reg) — so stock can feed uninitialised stack into the
++	   threshold registers. Reproducing that faithfully would put indeterminate values into a
++	   laser over-current alarm. Same call already made for optic_ll_fuse_format_get's `w`. */
++	{
++		struct optic_fuses *p_fus = &(p_ctrl->config.fuses);
++		enum optic_powerlevel pl = p_ctrl->calibrate.powerlevel;
++		uint16_t d_ibias = 0, d_imod = 0, d_sum_bias = 0, d_sum_mod = 0;
++		uint16_t sf;
++
++		if (pl >= OPTIC_POWERLEVEL_MAX)
++			return OPTIC_STATUS_ERR;
++		sf = p_mon->scalefactor_mod[pl];
++
++		ret = optic_calc_bias2reg ( p_fus->gain_dac_bias,
++					    p_mon->oc_ibias_thr <<
++					    OPTIC_FLOAT2INTSHIFT_CURRENT,
++					    &d_ibias );
++		if (ret != OPTIC_STATUS_OK)
++			return ret;
++
++		ret = optic_calc_mod2reg ( p_fus->gain_dac_bias, sf,
++					   p_mon->oc_imod_thr <<
++					   OPTIC_FLOAT2INTSHIFT_CURRENT,
++					   &d_imod );
++		if (ret != OPTIC_STATUS_OK)
++			return ret;
++
++		ret = optic_calc_bias2reg ( p_fus->gain_dac_bias,
++					    p_mon->oc_ibias_imod_thr <<
++					    (OPTIC_FLOAT2INTSHIFT_CURRENT - 1),
++					    &d_sum_bias );
++		if (ret != OPTIC_STATUS_OK)
++			return ret;
++
++		ret = optic_calc_mod2reg ( p_fus->gain_dac_bias, sf,
++					   p_mon->oc_ibias_imod_thr <<
++					   (OPTIC_FLOAT2INTSHIFT_CURRENT - 1),
++					   &d_sum_mod );
++		if (ret != OPTIC_STATUS_OK)
++			return ret;
++
++		optic_ll_mpd_thresholds_set ( d_ibias, d_imod,
++					      (72 * d_sum_bias) +
++					      (88 * d_sum_mod) );
++	}
++
+ 	ret = optic_mpd_saturation_set ( p_ctrl,
+ 					 p_ctrl->config.range.ibias_max,
+ 					 p_ctrl->config.range.imod_max );
+@@ -1904,7 +1983,6 @@
+ 	uint16_t dbias_sat, dmod_sat;
+ 
+ 	ret = optic_calc_bias2reg ( fuses->gain_dac_bias,
+-				    monitor->bias_max,
+ 				    bias_sat, &dbias_sat );
+ 	if (ret != OPTIC_STATUS_OK)
+ 	 	return ret;
+@@ -1914,7 +1992,6 @@
+ 
+ 	ret = optic_calc_mod2reg ( fuses->gain_dac_drive,
+ 				   monitor->scalefactor_mod[powerlevel],
+-				   monitor->mod_max,
+ 				   mod_sat, &dmod_sat );
+ 	if (ret != OPTIC_STATUS_OK)
+ 	 	return ret;
+@@ -1941,7 +2018,6 @@
+ 	uint16_t dbias;
+ 
+ 	ret = optic_calc_bias2reg ( p_ctrl->config.fuses.gain_dac_bias,
+-				    p_ctrl->config.monitor.bias_max,
+ 				    ibias, &dbias );
+ 	if (ret != OPTIC_STATUS_OK)
+ 	 	return ret;
+@@ -1961,7 +2037,6 @@
+ 	uint16_t dbias;
+ 
+ 	ret = optic_calc_bias2reg ( p_ctrl->config.fuses.gain_dac_bias,
+-				    p_ctrl->config.monitor.bias_max,
+ 				    ibias, &dbias );
+ 	if (ret != OPTIC_STATUS_OK)
+ 	 	return ret;
+@@ -2065,7 +2140,6 @@
+ 
+ 	ret = optic_calc_mod2reg ( fuses->gain_dac_drive,
+ 				   monitor->scalefactor_mod[powerlevel],
+-				   monitor->mod_max,
+ 				   imod, &dmod );
+ 	if (ret != OPTIC_STATUS_OK)
+ 	 	return ret;

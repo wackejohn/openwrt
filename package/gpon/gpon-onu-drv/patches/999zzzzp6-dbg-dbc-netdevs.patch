@@ -1,0 +1,187 @@
+Subject: [999zzzzp6] `dbg` and `dbc` become real netdevs — the port count is 8, measured three ways (#372)
+
+ORACLE: 7.5.1 creates EIGHT net devices, not six, and this patch is the correction of a written ABSENCE CLAIM.
+  1. `mod_onu_netdev.ko` `.rodata+0x174` is an EIGHT-entry pointer array (8 R_MIPS_32 relocations at 0x174..0x190)
+     into `.rodata.str1.4`: "host" "lct0" "lct1" "lct2" "lct3" "exc" "dbg" "dbc" (+0x29c/+0x2a4/+0x2ac/+0x2b4/
+     +0x2bc/+0x2c4/+0x2c8/+0x2cc). `onu_netdev_probe` @0x370 bounds `pdev->id` with `sltiu $2,$17,0x8` @0x38c,
+     indexes that array with `sll $2,$17,0x2` @0x3a0, strcpy's the name into `dev->name` @0x3d0-0x3e0 and calls
+     `register_netdev` @0x4a8 — one netdev per id, ids 0..7, all eight named.
+  2. `mod_onu`'s `lan_netdev_os_init` @0x4d9a0 supplies the ids: loop `i = 0..7` (`slti $2,$20,0x8` @0x4dc74 /
+     @0x4dca8, `$20 = i+1`), `platform_device_alloc($LC113, i)` @0x4db58 with `move $5,$16`. The ONLY skips are the
+     four LAN rows against `net_lan_max_port_get()` (@0x4dad8, @0x4daf4, @0x4db14, @0x4db30); `bne $16,$2(=4)`
+     @0x4db28 falls straight through to the allocation for i in {0,5,6,7} — host, exc, dbg and dbc are
+     UNCONDITIONAL.
+  3. `onu_net_status_ani` @0x68034 / `_uni` @0x680d0 walk the descriptor table from `.rodata+0x1E2A8` to
+     `.rodata+0x1E3A8` step 0x20 — exactly 8 rows — dispatching through `onu_control+0xFD7C + slot*8`, the same
+     8-slot array `net_cb_list_register` @0x679c8 bounds with `slti $2,$4,0x8`.
+OURS: `ONU_NET_MAX_NETDEV_PORT` was 6 and its comment carried «⛔ DO NOT RAISE THIS TO 8 … slot 6 is the port-70
+TAP/CLONE target and slot 7 is the class-2 sink — NEITHER IS A NETDEV … nothing in [the oracle] says there are 8
+netdevs». 🔴 REFUTED by all three measurements above. `drv_onu_netdev.h`'s «its only five name strings» is refuted
+by measurement 1 (there are eight).
+⭐ WHY r123 STILL BROKE, AND WHY THE LESSON SURVIVES: raising the constant ALONE is still wrong — the probe creates a
+device per index and its name `switch` had no arm for 6 or 7, so `default: err = -1` fired, `[onu_netdev] init
+failed`, lct0 never appeared and cleanup `unregister_netdev`'d an unregistered device. The defect was the MISSING
+ARMS. This patch adds the constant AND both arms in one change, which is the only safe order.
+CHANGE: `ONU_NET_MAX_NETDEV_PORT` 6 → 8; `ONU_NETDEV_NAME_DBG`/`_DBC`; probe arms for TAP (dbg, ARPHRD_VOID — the
+oracle's `sltiu (id-5),2` guard @0x3e4 covers ids 5 AND 6) and FE (dbc, ordinary ARPHRD_ETHER, which the guard
+excludes). No other consumer of the constant exists (`rgrep` over the whole package: the array at
+`netdev/drv_onu_netdev.c:48` and the two loops at :844/:862, all of which want 8).
+GATE (proposed): re-aim 2fg/2fk/2cb — the "netdev count guard 0x18" clause must now expect the EIGHT-way bound, and
+the two-binary form is `sltiu $2,<reg>,0x8` present in BOTH probes with the oracle side as the positive control.
+Add a source clause: `ONU_NET_MAX_NETDEV_PORT` == `ONU_NET_MAX_CB_SLOT` == 8, and the name switch has exactly 8
+reachable arms. ⚠ Do NOT gate on the number of `dev->type = ARPHRD_VOID` STORES — the oracle emits one `sh` reached
+by both ids and GCC may merge or duplicate ours. Assert that both devices carry ARPHRD_VOID.
+BLAST RADIUS: `onu_netdev_devs[]` grows 6 → 8 pointers (32 B of .bss); the probe and cleanup loops run two more
+iterations; two new interfaces appear in `/proc/net/dev`. No MMIO, no ioctl struct, no ABI → `reg_effect` and
+`wire_layout` unchanged. `byte_account`/`ko_audit` move on `onu_netdev_probe` only.
+⚠ BENCH SAFETY, checked rather than assumed: `dbc` comes up with a zero MAC and DOWN, and `dbc.sh` will not configure
+it (olt_type defaults to 0). If it is brought up anyway, IPv6 DAD transmits reach `net_pdu_write`'s FE arm, whose
+`net_is_port_up(7)` is `onu_gpon_link_status_get()` — 0 on a fibre-less bench — so nothing is written to the SSB.
+`dbg` is ARPHRD_VOID like `exc`, and the exc-path alignment oops of 2026-09-03 is already fixed (aligned header copy).
+⛔ DEPENDS ON 999zzzzp5, which supplies the `net_pdu_write` arms for ports 6 and 7 — landing p6 without p5 gives the
+two new devices a `default: ret = -1` transmit path. p5 alone is safe; p6 alone is not.
+
+diff -urN a/netdev/drv_onu_netdev.c b/netdev/drv_onu_netdev.c
+--- a/netdev/drv_onu_netdev.c	2026-09-09 17:16:51.486406949 +0100
++++ b/netdev/drv_onu_netdev.c	2026-09-09 17:16:51.486812021 +0100
+@@ -892,17 +892,39 @@
+ 			break;
+ 		case ONU_NET_NETDEV_EXC_PORT:
+ 			strcpy(dev->name, ONU_NETDEV_NAME_EXC);
+-			/* #FAITHFUL-PORT(999zzzzj2): mod_onu_netdev.ko .text+0x3f8 `sh $2,0x108($16)`
+-			   with $2 = -1 (`addiu $2,$zero,-1` @0x3f4), guarded by `sltiu (id-5),2` @0x3e4-
+-			   0x3ec -- i.e. dev->type = ARPHRD_VOID (0xFFFF) for oracle pdev->id IN {5,6}
+-			   ("exc", "dbg"). We have no "dbg" netdev (#171, DO-NOT-PORT: cbidx 7 is
+-			   never registered, see ko_audit.py and NET_STATUS_NOTIFY_ORACLE_SPEC), so only
+-			   the "exc" half of that guard applies here. a4_specs/
+-			   W162_MOD_ONU_NETDEV_FULL_CENSUS.md fact 11 names this ARPHRD_VOID as a
+-			   single-site INFERENCE (no second site to cross-check the displacement's
+-			   name against) -- the OFFSET and the VALUE -1 are DATA either way. */
+ 			dev->type = ARPHRD_VOID;
+ 			break;
++		case ONU_NET_NETDEV_TAP_PORT:
++			strcpy(dev->name, ONU_NETDEV_NAME_DBG);
++			/* #FAITHFUL-PORT(999zzzzj2), COMPLETED BY 999zzzzp6 (#372): mod_onu_netdev.ko
++			   .text+0x3f8 `sh $2,0x108($16)` with $2 = -1 (`addiu $2,$zero,-1` @0x3f4),
++			   guarded by `sltiu (id-5),2` @0x3e4-0x3ec -- i.e. dev->type = ARPHRD_VOID
++			   (0xFFFF) for oracle pdev->id IN {5,6}, "exc" AND "dbg". 999zzzzj2 could only
++			   apply the "exc" half because we created no "dbg" netdev; we do now, so the
++			   guard is whole and the two arms share one store, which is also what the
++			   oracle emits (one `sh`, reached by both ids).
++			   🔴 The reason j2 gave -- «#171, DO-NOT-PORT: cbidx 7 is never registered» --
++			   was about the RX CALLBACK SLOT, and it does not carry to the NETDEV: slot 7
++			   `dbc` is in fact reached by onu_gpe_egress_cpu_port_handle's class-2 arm
++			   (`$3 = 7` @0x68450), and `lan_netdev_os_init` @0x4d9a0 creates the platform
++			   devices for ids 5, 6 AND 7 unconditionally (`bne $16,$2(=4)` @0x4db28 falls
++			   through to the allocation for i in {0,5,6,7}).
++			   a4_specs/W162 fact 11 names this ARPHRD_VOID as a single-site INFERENCE (no
++			   second site to cross-check the displacement's name against) -- the OFFSET and
++			   the VALUE -1 are DATA either way. */
++			dev->type = ARPHRD_VOID;
++			break;
++		case ONU_NET_NETDEV_FE_PORT:
++			/* #FAITHFUL-999zzzzp6 (#372): `dbc`, the GPON debug channel. The oracle's
++			   `sltiu (id-5),2` guard @0x3e4-0x3ec EXCLUDES id 7, so this one keeps
++			   alloc_etherdev's ARPHRD_ETHER -- it is an ordinary Ethernet device, which is
++			   what userland needs: our own files/etc/init.d/dbc.sh (START=66, byte-identical
++			   to the spare's unpacked/device_gpon_stack/etc/init.d/dbc.sh) does
++			   `ifconfig dbc 192.168.2.2 / netmask / hw ether / up` and adds a static ARP
++			   entry for the OLT. That script is gated on falcon_olt_type_get() in {1,2}
++			   (files/lib/falcon.sh:174), so it stays inert with the default olt_type 0. */
++			strcpy(dev->name, ONU_NETDEV_NAME_DBC);
++			break;
+ 		default:
+ 			err = -1;
+ 			goto err;
+diff -urN a/netdev/drv_onu_netdev.h b/netdev/drv_onu_netdev.h
+--- a/netdev/drv_onu_netdev.h	2026-09-09 17:16:51.486353558 +0100
++++ b/netdev/drv_onu_netdev.h	2026-09-09 17:16:51.486623606 +0100
+@@ -33,13 +33,22 @@
+ 
+ #define ONU_TX_TIMEOUT           HZ*400
+ 
+-/* #FAITHFUL-111: the 7.5.1 oracle mod_onu_netdev.ko names this device "host" (proven by
+-   its only five name strings: host/lct0/lct1/lct2/lct3), and the live stock unit shows
+-   `host` in /proc/net/dev. Our files/etc/config/{network,firewall} already refer to
+-   `host`, so "wan" left those references dangling. Do NOT revert to "wan". */
++/* #FAITHFUL-111, CORRECTED BY 999zzzzp6 (#372): the 7.5.1 oracle mod_onu_netdev.ko names this
++   device "host", the live stock unit shows `host` in /proc/net/dev, and our
++   files/etc/config/{network,firewall} already refer to `host`, so "wan" left those references
++   dangling. Do NOT revert to "wan".
++   🔴 The parenthesis used to read «proven by its only five name strings: host/lct0/lct1/lct2/
++   lct3». THERE ARE EIGHT, not five: `.rodata+0x174` in that module is an EIGHT-entry pointer
++   array (eight R_MIPS_32 relocations against `.rodata.str1.4` at file offsets 0x174..0x190)
++   resolving to host, lct0, lct1, lct2, lct3, exc, dbg, dbc at str1.4 +0x29c, +0x2a4, +0x2ac,
++   +0x2b4, +0x2bc, +0x2c4, +0x2c8, +0x2cc. The five-string reading measured the strings the
++   probe's WAN/LAN arms used, not the array, and the conclusion "host" is unaffected. */
+ #define ONU_NETDEV_NAME_WAN	"host"
+ #define ONU_NETDEV_NAME_LAN	"lct"
+ #define ONU_NETDEV_NAME_EXC	"exc"
++/* #FAITHFUL-999zzzzp6: `.rodata.str1.4` +0x2c8 and +0x2cc, entries 6 and 7 of the name array. */
++#define ONU_NETDEV_NAME_DBG	"dbg"
++#define ONU_NETDEV_NAME_DBC	"dbc"
+ 
+ struct onu_netdev_if_priv {
+ 	struct net_device *dev;
+diff -urN a/src/drv_onu_lan_api_intern.h b/src/drv_onu_lan_api_intern.h
+--- a/src/drv_onu_lan_api_intern.h	2026-09-09 17:16:51.486241227 +0100
++++ b/src/drv_onu_lan_api_intern.h	2026-09-09 17:16:51.486540921 +0100
+@@ -40,22 +40,43 @@
+ /** WAN/LAN Exception Port Number*/
+ #define ONU_NET_NETDEV_EXC_PORT		5
+ /** Maximum netdev ports — the number of NET DEVICES the netdev module creates.
+-    ⛔ DO NOT RAISE THIS TO 8. It is NOT the callback-table size; see below. */
+-#define ONU_NET_MAX_NETDEV_PORT		6
++    #FAITHFUL-999zzzzp6 (#372): EIGHT, and that is now MEASURED rather than assumed. */
++#define ONU_NET_MAX_NETDEV_PORT		8
+ 
+-/** #FAITHFUL-PORT (#180, patch 999zz) — the CALLBACK-SLOT count, which is NOT the netdev count.
+-    ORACLE `net_cb_list_register` @0x679c8 bounds the index with `slti $2,$4,0x8` and returns -1
+-    above it, so the callback table has EIGHT slots. Only 0..5 are net DEVICES; slot 6 is the
+-    port-70 TAP/CLONE target and slot 7 is the class-2 (pdu[2]==0xFE) sink — neither is a netdev.
+-
+-    🔴 THIS SEPARATION EXISTS BECAUSE CONFLATING THEM BROKE r123. The first cut simply raised
+-    ONU_NET_MAX_NETDEV_PORT 6 -> 8. That constant ALSO drives `onu_netdev_probe`, which loops
+-    `for (i = 0; i < ONU_NET_MAX_NETDEV_PORT; i++)` CREATING A NETDEV PER INDEX — so it tried to
+-    create two devices that have no name or config, `[onu_netdev] init failed`, probe returned
+-    -1, lct0 never appeared, and the cleanup path then `unregister_netdev`'d a device that was
+-    never registered (WARNING at net/core/dev.c:11499). The bench came up with NO management
+-    interface. ⇒ **Before widening a constant, enumerate its consumers.** The oracle's 8 bounds
+-    REGISTRATION; nothing in it says there are 8 netdevs. */
++/** #FAITHFUL-999zzzzp6 (#372) — 🔴 THIS BLOCK USED TO SAY «⛔ DO NOT RAISE THIS TO 8 … slot 6 is
++    the port-70 TAP/CLONE target and slot 7 is the class-2 (pdu[2]==0xFE) sink — NEITHER IS A
++    NETDEV … nothing in [the oracle] says there are 8 netdevs.» THAT ABSENCE CLAIM IS REFUTED, by
++    three independent measurements, and the count IS 8:
++      1. `mod_onu_netdev.ko` `.rodata+0x174` is an array of EIGHT `.rodata.str1.4` pointers
++         (eight R_MIPS_32 relocations at file offsets 0x174..0x190) resolving to
++         "host" "lct0" "lct1" "lct2" "lct3" "exc" "dbg" "dbc" (str1.4 +0x29c/+0x2a4/+0x2ac/
++         +0x2b4/+0x2bc/+0x2c4/+0x2c8/+0x2cc). Its probe @0x370 bounds `pdev->id` with
++         `sltiu $2,$17,0x8` @0x38c, indexes that array with `sll $2,$17,0x2` @0x3a0, strcpy's the
++         name into `dev->name` (@0x3d0-0x3e0) and calls `register_netdev` @0x4a8. So it creates
++         ONE netdev per platform-device id, for ids 0..7, ALL EIGHT NAMED.
++      2. `mod_onu`'s `lan_netdev_os_init` @0x4d9a0 is what supplies those ids. Its loop runs
++         `i = 0..7` (`slti $2,$20,0x8` @0x4dc74/0x4dca8 with `$20 = i + 1`) and calls
++         `platform_device_alloc($LC113, i)` @0x4db58 with `move $5,$16` — id = i. The only skips
++         are the FOUR LAN rows, gated on `net_lan_max_port_get()`: i==1 needs max>=1 (`beqz $4`
++         @0x4dad8), i==2 needs max>=2 (`sltiu $2,$5,0x2` @0x4daf4), i==3 max>=3, i==4 max>=4.
++         `bne $16,$2(=4)` @0x4db28 falls straight through to the allocation for i in {0,5,6,7} —
++         **`host`, `exc`, `dbg` and `dbc` are created UNCONDITIONALLY.**
++      3. `onu_net_status_ani` @0x68034 and `_uni` @0x680d0 walk the descriptor table from
++         `.rodata+0x1E2A8` to `.rodata+0x1E3A8` in steps of 0x20 — exactly 8 rows — and dispatch
++         through `onu_control+0xFD7C + slot*8`, the same 8-slot array `net_cb_list_register`
++         @0x679c8 bounds with `slti $2,$4,0x8`. One array, one count.
++    ⭐ WHAT THE OLD NOTE GOT RIGHT AND WHY THE r123 FAILURE STILL HAPPENED: raising this constant
++    ALONE is still wrong. `onu_netdev_probe` creates a device per index and its name `switch` had
++    no arm for 6 or 7, so the `default: err = -1` fired, `[onu_netdev] init failed`, lct0 never
++    appeared and cleanup `unregister_netdev`'d a device that was never registered. The defect was
++    the MISSING ARMS, not the count; 999zzzzp6 adds both arms in the same patch. The lesson
++    survives verbatim — ⇒ **before widening a constant, enumerate its consumers** — only its
++    example changes.
++    ⚠ Slot 6 `dbg` and slot 7 `dbc` keep their existing names here because the RX side does use
++    them the way the old note described: `onu_gpe_egress_cpu_port_handle` reaches slot 7 only
++    through the class-2 test (`$2 = 0xfe` @0x683f0, `lbu $3,0x2($21)` / `bne` @0x683f4-0x683f8,
++    then `$3 = 7` @0x68450 in the `j 0x68524` delay slot), and reaches slot 6 from nowhere at
++    all — `dbg` is TX-only in 7.5.1 too. */
+ #define ONU_NET_NETDEV_TAP_PORT		6
+ #define ONU_NET_NETDEV_FE_PORT		7
+ #define ONU_NET_MAX_CB_SLOT		8

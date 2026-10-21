@@ -1,0 +1,101 @@
+Pad runt TX frames to 64 bytes, and emit the guarded software TX timestamp.
+
+Our netdev handed every frame to net_pdu_write at its true length.  The oracle's
+TX static pads anything shorter than 64: skb_copy_expand(skb, 2, 64 - len,
+GFP_ATOMIC), memset the pad to zero, carry skb->sk across, consume the old skb,
+then skb_put(pad) so the length is exactly 64.  Ethernet's minimum frame is 64
+(60 + FCS) and ARP is 42 bytes, so this affects ordinary traffic; stock does not
+rely on the GPE to pad.
+
+It also calls skb_tstamp_tx(skb, NULL), guarded on
+skb_shinfo(skb)->tx_flags having SKBTX_SW_TSTAMP set and SKBTX_IN_PROGRESS clear.
+Software TX timestamping was previously unavailable on every netdev port.
+
+Full decode with offsets, plus a refuted hypothesis worth not re-deriving (this is
+NOT a segment over-read guard -- ssb_data_write clamps its final copy), is in
+port_scoping/NETDEV_TX_SKB_SPEC_2026-08-31.md.
+diff -urN a/netdev/drv_onu_netdev.c b/netdev/drv_onu_netdev.c
+--- a/netdev/drv_onu_netdev.c	2026-09-01 00:39:26.888017976 +0100
++++ b/netdev/drv_onu_netdev.c	2026-09-01 00:39:26.893395614 +0100
+@@ -24,6 +24,12 @@
+ 
+ #include <linux/netdevice.h>
+ #include <linux/etherdevice.h>
++
++/* #FAITHFUL-PORT(999zzzza8): the oracle's TX static compares skb->len against the
++   literal 0x40 (`sltiu $3, $2, 0x40` @0x1ac) and pads up to it. 64 = ETH_ZLEN (60)
++   + ETH_FCS_LEN (4). Named rather than open-coded so the runt test and the pad
++   arithmetic cannot drift apart. */
++#define ONU_NETDEV_MIN_TX_FRAME 64
+ #include <linux/skbuff.h>
+ 
+ #include "drv_onu_netdev.h"
+@@ -423,6 +429,68 @@
+ 	struct onu_netdev_if_priv *priv = netdev_priv(dev);
+ 	int ret;
+ 
++	/* #FAITHFUL-PORT(999zzzza8): RUNT PAD TO 64 BYTES, AND THE GUARDED TX TIMESTAMP.
++	   ORACLE mod_onu_netdev TX static @0x1a4-0x24c. We handed frames to
++	   net_pdu_write at their TRUE length; stock pads anything under 64 first.
++	   Ethernet's minimum is 64 (60 + FCS) and ARP is 42, so this affects real
++	   traffic. Stock does NOT rely on the GPE to pad.
++
++	     1a4  lw    $2, 0x4c($4)      ; len = skb->len
++	     1ac  sltiu $3, $2, 0x40      ; len < 64 ?
++	     1b0  beqz  $3, 0x220         ;   no  -> transmit as-is
++	     1bc  subu  $19, $19, $2      ; pad = 64 - len
++	     1c8  jal   skb_copy_expand   ; ($5=2 headroom, $6=pad, $7=0x20 GFP_ATOMIC)
++	     1d0  bnez  $2, 0x1e8         ; alloc ok?
++	     1d8    dev+0x9c ++           ;   no  -> tx_dropped++, then the SHARED
++	     1e0    j 0x2a0               ;          epilogue frees the ORIGINAL skb
++	     1f8  jal   memset            ; memset(new->data + len, 0, pad)
++	     210  sw    $2, 0x10($18)     ; new->sk = old->sk   (delay slot)
++	     20c  jal   consume_skb       ; free the old skb
++	     218  jal   skb_put           ; skb_put(new, pad) -> len is exactly 64
++	     220  lw    $2, 0xa0($16)     ; skb->end == skb_shinfo
++	     224  lbu   $2, 0x1($2)       ; shinfo->tx_flags (nr_frags is byte 0)
++	     228  andi  $3, $2, 0x2       ; SKBTX_SW_TSTAMP set ...
++	     230  andi  $2, $2, 0x4       ; ... and SKBTX_IN_PROGRESS clear
++	     23c  jal   skb_tstamp_tx     ; ($5 = NULL hwtstamps)
++
++	   ⛔ ORDER IS THE ORACLE'S: pad, then the timestamp guard, then net_pdu_write.
++	   ⛔ THE ALLOC-FAILURE PATH FREES THE ORIGINAL AND RETURNS OK — the oracle jumps
++	      to the shared `dev_kfree_skb_any($16)` epilogue with $16 still the original
++	      skb ($16 only becomes the new one at 0x208, after a successful alloc) and
++	      returns 0. It does NOT requeue.
++	   ⚠ `skb->len` is offset 0x4c, settled by the `sltiu $2,0x40` length compare and
++	      by `data + len` feeding the memset — consistent with the already-recorded
++	      skb+0xa8 = ->data and skb+0x9c = ->tail for this 3.10 layout.
++	   ⛔ A REFUTED READING, recorded so it is not re-derived: this is NOT a
++	      segment-granular over-read guard. ONU_GPE_BUFFER_SEGMENT_SIZE is 64 and
++	      SBB_SEG_GET rounds up, which makes that story attractive — but
++	      ssb_data_write (drv_onu_ll_ssb.c) clamps the final copy with
++	      `to_copy = (len > SEGMENT_SIZE) ? SEGMENT_SIZE : len`, so nothing reads past
++	      the frame. The 64 is a FRAME-LENGTH minimum, not a buffer pad.
++	   ⚠ Left alone deliberately: the oracle brackets only its STATS update in di/ei,
++	      while we hold tx_lock across net_pdu_write too. That is strictly stronger and
++	      restructuring it is a separate change. */
++	if (skb->len < ONU_NETDEV_MIN_TX_FRAME) {
++		const unsigned int pad = ONU_NETDEV_MIN_TX_FRAME - skb->len;
++		struct sk_buff *nskb;
++
++		nskb = skb_copy_expand(skb, 2, pad, GFP_ATOMIC);
++		if (nskb == NULL) {
++			dev->stats.tx_dropped++;
++			dev_kfree_skb_any(skb);
++			return NETDEV_TX_OK;
++		}
++		memset(nskb->data + nskb->len, 0, pad);
++		nskb->sk = skb->sk;
++		consume_skb(skb);
++		skb = nskb;
++		skb_put(skb, pad);
++	}
++
++	if ((skb_shinfo(skb)->tx_flags & SKBTX_SW_TSTAMP) &&
++	    !(skb_shinfo(skb)->tx_flags & SKBTX_IN_PROGRESS))
++		skb_tstamp_tx(skb, NULL);
++
+ 	spin_lock_irq(&tx_lock);
+ 
+ 	SW_DBG("xmit on %s\n", dev->name);

@@ -1,0 +1,163 @@
+Faithful 7.5.1: measurement mode 5 = NONE exists, is dispatched, and is what stock sits in
+after init and after reset — we start the MM walk where stock waits
+
+⭐ THE DEFECT: our `optic_mm_init` writes no mode at all, leaving 0 = OPTIC_MEASUREMODE_INIT,
+which is a FULLY FUNCTIONAL arm. Stock writes 5, whose arm does nothing and returns OK.
+So from init until the CALIBRATE transition we run a measurement walk that stock does not.
+
+⭐ MODE 5 IS IN-BAND AND DISPATCHED, not an out-of-band sentinel — proven THREE ways so the
+enum question could be settled before touching any store:
+  · `sltiu $2,$2,0x6`  — the bound is 6, not 5;
+  · a **SIX-entry** `R_MIPS_32` table at `.rodata+0x6d0` that provably ENDS at `+0x6e4`,
+    because `+0x6e8` is the ASCII string `optic_mm_temp_ext_get`;
+  · two independent stores of the literal 5.
+  Table entry 5 -> `.text+0x9c98` = **return OPTIC_STATUS_OK, do nothing.**
+
+⭐ THE STORE, and its offset established INDEPENDENTLY of the store itself (the trap in a
+single-displacement identification): `addiu $2,$zero,0x5` @0x94c8 / `sw $2,0x174($4)` @0x94e8 —
+4 bytes, unconditional, the FIRST store of the body, ahead of every call, not a delay slot.
+`ctrl+0x174` is bracketed structurally: `optic_mm_init` itself proves `gain_selector_*` at
+`ctrl+0x16c..0x16f` and `measure_history` at `ctrl+0x178`, and `mode` is the only 4-byte member
+between them — plus a reader in a different function and the sub-struct base at `ctrl+0x128`.
+
+TWO WRITERS, and we matched NEITHER: `optic_mm_init`, and `optic_state_set`'s state-6 =
+OPTIC_STATE_RESET arm @0x18cc/0x18d0 — the only `a1 == 6` site among all 21 `state_set` calls,
+and unconditional.
+
+⛔⛔ SEQUENCING — THIS IS ONE PATCH OR NONE, AND THE ORDER IS INVERTED FROM THE USUAL RULE.
+Our `default: return OPTIC_STATUS_ERR` arms are unreachable TODAY **because** nothing writes 5.
+Landing the enum + the stores WITHOUT the two `case` arms would make them reachable and turn
+every MM tick between reset/init and the CALIBRATE transition into a **-1**, inside
+`optic_thread_measure` — a novel return code in the exact place `ret_set`'s guidance says
+crash-loops omcid. **A regression strictly worse than the bug.** So: enum -> both `case` arms ->
+the three stores. METHOD 20 says sequence DATA-FIRST; here the HANDLERS must precede the data.
+
+⚠ THE THIRD STORE IS NOT REDUNDANT. `optic_state_set(_, OPTIC_STATE_RESET)` is reached only from
+the `else` branch in `optic_ctrl_reset`, so on the `first_start == true` path (which takes
+OPTIC_STATE_INIT, whose arm writes no mode) we would still end at 0. The oracle has no such hole
+because its `state_set(RESET)` is unconditional. Changing the direct assignment gives the
+oracle's net END STATE on both paths without restructuring `optic_ctrl_reset`.
+
+⛔ AND ONE PLACE THAT MUST **NOT** GET AN ARM: `optic_mm_ctrl_rssi1490`. The oracle's state-10
+path returns **-1** for mode 5, which our existing `default` already does.
+⚠ THAT WAS A NEAR-MISS WORTH RECORDING. `drv_optic_mm.c` has THREE `switch (meas->mode)` sites,
+and the FIRST `default: return OPTIC_STATUS_ERR;` a grep finds belongs to
+`optic_mm_ctrl_rssi1490` — the one switch that must be left alone. They were told apart by
+computing each switch's ENCLOSING FUNCTION from brace structure, not by proximity:
+    switch@858  -> optic_mm_control_run      (gets an arm)
+    switch@1015 -> optic_mm_ctrl_rssi1490    (LEAVE ALONE)
+    switch@1066 -> optic_mm_control          (gets an arm)
+The two edited arms are anchored on unique surrounding text (the RSSI arm's
+`intermediate_rssi1490 = 1` tail, and the 3-tab indentation of the CALIBRATE switch), never on
+`default:` alone.
+
+⭐ THIS STORE IS ALSO THE INTERLOCK FOR THE OTHER HALF OF W24 §1.6 — our ours-only init-time
+`optic_mm_control` call is a guaranteed NO-OP under mode 5. Two filed defects, one mechanism.
+
+TWO CORRECTIONS TO W24 §1.4(a), which had filed this exact question as NEEDS-MORE (found by the
+prior-spec grep, so this patch is its ANSWER rather than a fresh decode):
+  · the live type name is `enum measure_mode`, not `enum optic_measuremode` — a grep for W24's
+    spelling returns nothing and reads as "we don't have it";
+  · its stated reason is wrong while its advice was right. It inferred "the oracle stores 5 =>
+    its numbering is NOT ours". The numbering **IS** ours: arms 0/1/2/3/4 map one-for-one onto
+    INIT/PARALLEL/CALIBRATE/OCAL/RSSI, corroborated by five independent field offsets. Only a
+    6th value is appended, so there is no ABI ripple and no offset moves.
+
+⚠ ASSERT THE BEHAVIOUR, NOT THE IDENTIFIER. The enumerator alone is inert, and a grep for
+`OPTIC_MEASUREMODE_NONE` would match this patch header's own prose. The assertable properties
+are "`optic_mm_init` emits a 4-byte store of 5 to `measurement.mode` before its first `jal`" and
+"neither MM switch reaches its `default` arm for input 5".
+diff -urN a/src/drv_optic_common.c b/src/drv_optic_common.c
+--- a/src/drv_optic_common.c	2026-08-21 10:39:57.777310609 +0100
++++ b/src/drv_optic_common.c	2026-08-21 10:39:57.811132930 +0100
+@@ -2399,6 +2399,11 @@
+ 		    (p_ctrl->state.current_state != OPTIC_STATE_RUN))
+ 			return OPTIC_STATUS_NO_STATECHANGE;
+ 		break;
++	case OPTIC_STATE_RESET:
++		/* #FAITHFUL (W45): 7.5.1 optic_state_set's state-6 arm @0x18cc/0x18d0. It is the
++		   only a1 == 6 site among all 21 state_set calls and it is unconditional. */
++		p_ctrl->calibrate.measurement.mode = OPTIC_MEASUREMODE_NONE;
++		break;
+ 	case OPTIC_STATE_CALIBRATE:
+ 		/* initialize the measurement */
+ 		p_ctrl->calibrate.measurement.mode = OPTIC_MEASUREMODE_INIT;
+@@ -2745,7 +2750,13 @@
+ 		dualloop ( p_ctrl, true );
+ 	}
+ 
+-	p_ctrl->calibrate.measurement.mode = OPTIC_MEASUREMODE_INIT;
++	/* #FAITHFUL (W45): NONE, not INIT. The state_set(RESET) arm above is not sufficient on its
++	   own -- our optic_state_set(_, OPTIC_STATE_RESET) is reached only from the `else' branch
++	   further down, so on the `first_start == true' path (which takes OPTIC_STATE_INIT, whose
++	   arm writes no mode) we would still leave optic_ctrl_reset at 0. The oracle has no such
++	   hole because its state_set(RESET) is unconditional. Changing this line gives the oracle's
++	   net END STATE on BOTH paths without restructuring optic_ctrl_reset. */
++	p_ctrl->calibrate.measurement.mode = OPTIC_MEASUREMODE_NONE;
+ 	p_ctrl->config.run_mode = OPTIC_RUNMODE;
+ 	p_ctrl->config.debug_mode = false;
+ 
+diff -urN a/src/drv_optic_common.h b/src/drv_optic_common.h
+--- a/src/drv_optic_common.h	2026-08-21 10:39:57.777105506 +0100
++++ b/src/drv_optic_common.h	2026-08-21 10:39:57.777404592 +0100
+@@ -373,6 +373,17 @@
+ 	OPTIC_MEASUREMODE_CALIBRATE,
+ 	OPTIC_MEASUREMODE_OCAL,
+ 	OPTIC_MEASUREMODE_RSSI,
++	/* 7.5.1 mode 5 = NO measurement mode selected. DATA: the oracle's mode space is exactly
++	   0..5, proven three ways -- `sltiu $2,$2,0x6'; a SIX-entry R_MIPS_32 table at
++	   .rodata+0x6d0 that provably ends at +0x6e4 (because +0x6e8 is the ASCII
++	   "optic_mm_temp_ext_get"); and two independent stores of 5. Table entry 5 -> .text+0x9c98
++	   = "return OPTIC_STATUS_OK, do nothing". So 5 is IN-BAND and DISPATCHED, not out-of-band.
++	   ⚠ The NAME is ours -- the oracle carries no string for it. The VALUE and the BEHAVIOUR
++	   are measured.
++	   ⛔ MUST STAY LAST: our 0..4 are ABI-IDENTICAL to the oracle's arms 0..4, corroborated by
++	   five independent field offsets. This appends a 6th value; it does NOT renumber. (That
++	   corrects W24 §1.4(a), which inferred our numbering "is NOT ours" -- it is.) */
++	OPTIC_MEASUREMODE_NONE,
+ };
+ 
+ enum optic_loop_mode {
+diff -urN a/src/drv_optic_mm.c b/src/drv_optic_mm.c
+--- a/src/drv_optic_mm.c	2026-08-21 10:39:57.777241139 +0100
++++ b/src/drv_optic_mm.c	2026-08-21 10:39:57.798789797 +0100
+@@ -728,6 +728,15 @@
+ 	uint8_t *chan = cal->measurement.channel;
+ 	uint8_t i;
+ 
++	/* #FAITHFUL (W45): the oracle's optic_mm_init opens with `addiu $2,$zero,0x5' @0x94c8 /
++	   `sw $2,0x174($4)' @0x94e8 -- a 4-byte UNCONDITIONAL store, the FIRST store of the body,
++	   ahead of every call. We wrote nothing here and were left at 0 = OPTIC_MEASUREMODE_INIT,
++	   a fully functional arm, so WE START THE MM WALK WHERE STOCK WAITS.
++	   ⭐ This store is also the interlock for the other half of W24 §1.6: our ours-only
++	   init-time optic_mm_control call is a guaranteed NO-OP under mode 5, which is why the two
++	   defects are one. */
++	cal->measurement.mode = OPTIC_MEASUREMODE_NONE;
++
+ 	/* #FAITHFUL 999zzzl: the oracle stops the measurement timer here, before it
+ 	   touches any measurement state (optic_mm_init step 1).
+ 	   ⚠ THE RACE A3 R5 FILED IS REFUTED, and this is a fidelity fix, not a fix for
+@@ -999,6 +1008,11 @@
+ 		meas->intermediate_rssi1490 = 1;
+ 		break;
+ 
++	case OPTIC_MEASUREMODE_NONE:
++		/* 7.5.1 mode 5 is a NO-OP that returns OK (state 8 @0x9890 -> 0x9c98).
++		   It is deliberately NOT folded into `default', which returns -1. */
++		break;
++
+ 	default:
+ 		return OPTIC_STATUS_ERR;
+ 	}
+@@ -1116,6 +1130,11 @@
+ 						p_ctrl->config.monitor.rogue_intraburst);
+ #endif
+ 				break;
++			case OPTIC_MEASUREMODE_NONE:
++				/* 7.5.1: mode 5 no-ops to OK here too (state 9 table
++				   entry 5 -> 0x9c98). NOT the default arm. */
++				break;
++
+ 			default:
+ 				return OPTIC_STATUS_ERR;
+ 		}

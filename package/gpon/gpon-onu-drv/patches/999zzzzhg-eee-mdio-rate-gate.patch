@@ -1,0 +1,99 @@
+Restore 7.5.1's EEE gate: we refused Energy Efficient Ethernet outright, stock allows it
+
+A BEHAVIOUR GAP, not a message gap, and it was justified in our own source by a decode that
+got the oracle wrong.
+
+OURS: `if (param->eee == true) return LAN_STATUS_NO_SUPPORT;` — a blanket, silent refusal.
+7.5.1: refuses ONLY when the MDIO clock rate is wrong, and says so. Decoded instruction by
+instruction from lan_port_capability_cfg_set @0x44428:
+
+    44658  lwl/lwr $2,0x20($16)      param->eee   (index + 7 flags = +0x20; our struct
+                                     agrees field-for-field, which is an independent check
+                                     on the offset)
+    44660  beqz $2, 0x446a0          eee == 0 -> skip the arm entirely
+    44668  jal eim_mdio_clock_rate_get
+    44670  addiu $3,$zero,0x1        = MDIO_MODE_SPEED_M976 in our own enum
+    44674  bne $2,$3, 0x44688        rate != 1 -> print and reject; rate == 1 FALLS THROUGH
+    4468c  jal onu_debug_print       level 2, $LC31 "can't enable EEE, wrong MDIO data rate"
+    44694  j 0x447c4                 the epilogue
+
+THE RETURN CODE ALREADY MATCHED AND THAT IS WHY THIS HID: the epilogue @0x447c4 is
+`move $2,$18`, and $18 was loaded with -0x1776 = -6006 = LAN_STATUS_NO_SUPPORT back at
+@0x44654. Ours returned exactly that. Only the CONDITION was wrong — and a return-code
+comparison, which is the axis with a gated tool behind it (ret_set), sees no difference at
+all between "always refuse" and "refuse at the wrong clock rate".
+
+⇒ At rate 1 the oracle proceeds to the advertise path, which WE ALREADY IMPLEMENT:
+lan_phy_capability_cfg_apply sets the MMD_EEE_AN_ADV_* bits from param->eee. Our blanket
+refusal made our own code unreachable.
+
+🔴 THE PRIOR NOTE IN THIS FUNCTION WAS WRONG ABOUT THE ORACLE, and it is rewritten in place
+rather than left standing beside the fix. It read: "it prints and jumps into the epilogue
+WITHOUT setting -6015, i.e. it WARNS rather than rejecting". The observation is correct —
+the arm never sets -6015 — and the conclusion does not follow, because the epilogue returns
+$18 and $18 was already -6006. That mistaken conclusion is precisely what justified leaving
+the gap in place: a deviation note explaining what the ORACLE does is a claim about the
+oracle, and deserves the same evidence as any other.
+
+⚠ EXPECTED EFFECT ON THIS HARDWARE: if the MDIO clock rate is not M976, behaviour is
+unchanged except that the refusal now names its reason. The permissive path only opens at
+rate 1, which is what stock does.
+
+diff -urN a/src/drv_onu_lan.c b/src/drv_onu_lan.c
+--- a/src/drv_onu_lan.c	2026-09-06 22:41:16.710372996 +0100
++++ b/src/drv_onu_lan.c	2026-09-06 22:41:16.732130384 +0100
+@@ -3689,11 +3689,14 @@
+ 	   LAN_MODE_SPEED_10 = 1, _100 = 2, _1000 = 4; LAN_PHY_MODE_DUPLEX_FULL = 1,
+ 	   _HALF = 2. The two speed values with no capability bit, 200 (3) and
+ 	   2500 (5), are precisely the ones the oracle's chain skips.
+-	   ⚠ The EEE arm ($LC31 @0x44688) is NOT ported here: it prints and jumps
+-	   into the epilogue WITHOUT setting -6015, i.e. it warns rather than
+-	   rejecting, and its condition is about the MDIO data rate rather than a
+-	   blanket refusal. Our `eee == true -> LAN_STATUS_NO_SUPPORT` above is a
+-	   different behaviour and is left alone rather than half-changed. */
++	   ✅ The EEE arm ($LC31 @0x44688) IS ported now, by 999zzzzhg below — see the
++	   decode there. ⚠ THIS PARAGRAPH USED TO SAY IT "warns rather than rejecting"
++	   AND THAT WAS WRONG: it is true that the arm never sets -6015, but the
++	   epilogue @0x447c4 is `move $2,$18` and $18 was already -0x1776 (-6006), so
++	   it DOES reject. Right observation, wrong conclusion, and it justified
++	   leaving a real behavioural gap in place. The half that WAS right is the
++	   part that mattered: its condition is about the MDIO data rate, not a
++	   blanket refusal, and ours was a blanket refusal. */
+ 	if (ctrl->lan_port_cfg[param->index].uni_port_en != 0) {
+ 		const struct lan_port_cfg *pcfg =
+ 			&ctrl->lan_port_cfg[param->index];
+@@ -3733,8 +3736,33 @@
+ 		}
+ 	}
+ 
+-	if (param->eee == true)
++	/* 🔴 #FAITHFUL-999zzzzhg: WE REFUSED EEE OUTRIGHT; 7.5.1 ALLOWS IT AT THE RIGHT MDIO
++	   CLOCK RATE AND ONLY REFUSES AT THE WRONG ONE. Ours was also SILENT about it.
++	   Oracle lan_port_capability_cfg_set @0x44428, decoded instruction by instruction:
++	     44658  lwl/lwr $2,0x20($16)      param->eee  (index + 7 flags = +0x20, and our
++	                                      struct agrees field-for-field)
++	     44660  beqz $2, 0x446a0          eee == 0 -> skip the whole arm
++	     44668  jal eim_mdio_clock_rate_get
++	     44670  addiu $3,$zero,0x1
++	     44674  bne $2,$3, 0x44688        rate != 1 -> print and reject
++	     4468c  jal onu_debug_print       level 2, $LC31
++	     44694  j 0x447c4                 the epilogue
++	   and the epilogue @0x447c4 is `move $2,$18` with $18 = -0x1776 loaded back at
++	   @0x44654, so the REJECT CODE IS -6006 = LAN_STATUS_NO_SUPPORT — the same code we
++	   already returned. Only the CONDITION and the MESSAGE were wrong.
++	   ⇒ At rate 1 the oracle FALLS THROUGH and EEE proceeds to the advertise path, which
++	   we already implement (lan_phy_capability_cfg_apply sets the MMD_EEE_AN_ADV_* bits
++	   from param->eee). Our blanket refusal made that code unreachable.
++	   🔴 AND THE PRIOR NOTE IN THIS FUNCTION WAS WRONG ABOUT THE ORACLE — corrected below
++	   where it stands. It read: "it prints and jumps into the epilogue WITHOUT setting
++	   -6015, i.e. it WARNS rather than rejecting". The first half is right and the
++	   conclusion does not follow: the epilogue returns $18, which was ALREADY -6006, so
++	   the arm rejects. A deviation note that explains what the oracle does is a claim
++	   about the oracle and needs the same evidence as any other. */
++	if (param->eee && eim_mdio_clock_rate_get() != MDIO_MODE_SPEED_M976) {
++		ONU_DEBUG_ERR("can't enable EEE, wrong MDIO data rate");
+ 		return LAN_STATUS_NO_SUPPORT;
++	}
+ 
+ 	phy_addr = phy_addr_get(ctrl, param->index);
+ 	if (phy_addr == ONU_LAN_MDIO_ADDR_NULL)

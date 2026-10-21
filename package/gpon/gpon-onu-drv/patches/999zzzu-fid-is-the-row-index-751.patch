@@ -1,0 +1,302 @@
+Faithful 7.5.1: the FID *IS* the FID-assignment table ROW INDEX, and the COP free-list
+VALID bit must be tested before deriving one
+
+⭐ THE HEADLINE, proven TWICE and from the oracle only: `gpe_vlan_fid_add' publishes
+`entry.index' (0x359c0 -> 0x359c4) and `gpe_vlan_fid_get' publishes it too (0x3bbf8),
+while the oracle NEVER WRITES A `fwd_id.fid' FIELD ANYWHERE -- its 84-byte entry is
+memset and only `data[0][11:0] = vid' is written (`ins $3,$2,0x0,0xc' @0x359b0).
+We were publishing `data.fwd_id.fid' (bits [7:0] of data[1], offset 0x14) where stock
+publishes `entry.index' (offset 0x08).
+
+⛔ THE ENABLING DEFECT WAS NOT IN `gpe_vlan_fid_add' -- which is why this was filed as
+  "the body is still 4.5.0" and stayed unfixed. The oracle's THREE index write-backs are
+  all absent from our tree, and our `gpe_fid_add' took a `const struct gpe_table_entry *in',
+  so `entry.index' DID NOT EXIST AS A VALUE at that level. That is precisely why the
+  4.5.0 scan was never removable: there was nothing correct to publish. DATA-FIRST
+  (METHOD 20) -- the plumbing lands in the same patch, ahead of the body that consumes it.
+    general_add @0x35378-0x35384  write-back 1 (UNCONDITIONAL: its `swr' is in the delay
+                                  slot of `bnez $2,0x3547c', so it lands even on the
+                                  sentinel path -- this is what makes ALREADY-EXISTS
+                                  report the right FID)
+    general_add @0x354b8-0x354c4  write-back 2 (after a successful add, BEFORE the hash
+                                  link: 0x354b0 -> 0x354b8 -> 0x354c0 bnez hash_found)
+    gpe_fid_add @0x356b4-0x356bc  publish upward, UNCONDITIONAL (between the `jal' at
+                                  0x356ac and the epilogue at 0x356c0, nothing branches
+                                  over it)
+    gpe_fid_get @0x3bb2c/0x3bb30  publish the index beside the 8 data bytes
+
+⭐ THE ALLOCATOR: stock does NOT scan. `gpe_vlan_fid_add' (148 B, 3 args) -> `gpe_fid_add'
+  (164 B, 2 args, a2=2/a3=1 = FID hash / FID assignment table ids) -> anon@0x35208
+  (1060 B), which IS our `general_add'. The row comes from the COP LLIST free pointer,
+  read via `cop_read' from word 2 (AUX) of the table's own descriptor:
+  `((aux & 0xFFFF) - base) / (entry_width/32)'. Two SEARCH commands + one free-list read
+  per add. Loop-absence was settled by CLOSURE with the back-edge instrument validated on
+  a known-answer case first (3 back edges in general_add, all joins into exit blocks).
+  ⚠ OUR side was a 256-row TABLE_READ loop -- one COP command per row -- PLUS a 64-slot
+    bitmap search. (The task said "64-row scan"; that was wrong in both directions.)
+
+🔴 THE SUBSTITUTED-CONSTANT DEFECT, AND IT IS WORSE THAN A WRONG NUMBER BECAUSE THE GUARD
+  ITSELF WAS MISSING. The oracle tests the free-list word's bit 31 (VALID) BEFORE the
+  arithmetic -- `lw $2,0x20($sp)' / `bgez $2,0x35574' with the AUX mask still running in
+  the delay slot -- and returns `addiu $2,$zero,-0xfa3' = -4003. With the list empty the
+  pointer bits are meaningless, so we derived a garbage row index and then `cop_add' into
+  a row WE DO NOT OWN, returning success. Exhaustion codes: stock -4003, ours -1.
+  ⚠ `entry_width == 0' is left DIVIDING UNGUARDED, deliberately: the oracle's `divu' at
+    0x353d8 has no zero test either, and cop_tbl_cfg[1].entry_width is a compile-time 64.
+    Adding a guard would be a stated non-faithfulness for an unreachable case.
+
+⚠ OBSERVABLE TO USERLAND. `0xc0040529' / `0xc004052a' are `_IOWR' with size_out 4 and are
+  PRESENT in stock clients, plus the CLI. The old and new values coincide BY ACCIDENT in
+  the fresh monotonic-boot case, but diverge on delete/re-add, past 64 FIDs, and on the
+  `& 0xC0' policy. `gpe_vlan_fid_get' had the same wrong source -- a defect no task had.
+
+✅ MEASURED CLEAN, DO NOT "FIX" THESE:
+  · `gpe_vlan_index_aligned' is IRRELEVANT here -- different file, it reads
+    cop_tbl_cfg[18] (the VLAN table), and the oracle's gpe_vlan_fid_add span has NO
+    cop_tbl_cfg relocation and NO `divu'.
+  · `is_falcon_chip_a1x() || hash_found' is NOT a defect. Patch 999zu defines
+    CONFIG_WITH_FALCON_A2X (drv_onu_api.h:1072), so the predicate is literally
+    `return false' and folds away -- proven by a relocation census of OUR general_add
+    (0x32900..0x32c63): ZERO `gpe_chip_version' references, and its 8 relocations map
+    1:1 onto the oracle's six calls. ⭐ A gate counting the SOURCE TOKEN would have cried
+    defect here; assert the emitted property, not the text (METHOD 9).
+  · error codes are otherwise fine: 7 of 9 add rows and 4 of 4 get rows were already
+    FAITHFUL (the -5 + ERR, the already-exists 0, the -1, the -3011 all match).
+
+🔴 TWO CORRECTIONS TO W42, THE SPEC THIS IMPLEMENTS (its offsets all held):
+  · it puts `drv_onu_error.h' in `src/'; it is `src/include/drv_onu_error.h:144'.
+  · it says GPE_STATUS_COP_OUT_OF_MEMORY has "zero uses in the driver". REFUTED -- it has
+    two real uses in drv_onu_gpe.c (:2101, :2667). It had zero uses in THIS file, which is
+    why it still works as this patch's guard needle.
+
+⚠ BLAST RADIUS, checked before writing: `general_add' has exactly TWO callers -- this
+  `gpe_fid_add' and `gpe_long_fwd_add' (:3271) -- and NEITHER reads `in->index' after the
+  call, so the write-backs disturb nothing. `gpe_long_fwd_add' returns general_add's value
+  directly. The write-backs are unconditional in the oracle, so applying to both is faithful.
+
+⚠ `ctrl' and `entry_out'/`fid_cnt'/`fid_table[64]'/`fid_free' are removed from
+  gpe_vlan_fid_add because the deleted scan was their only consumer (`ctrl' was used at
+  exactly one site, the TABLE_READ inside the loop).
+
+PRE-REGISTERED (W42): both ko_audit rows for gpe_vlan_fid_add retire, and gpe_fid_add GROWS.
+diff -urN a/src/drv_onu_gpe_tables_api.h b/src/drv_onu_gpe_tables_api.h
+--- a/src/drv_onu_gpe_tables_api.h	2026-08-21 08:59:35.161143079 +0100
++++ b/src/drv_onu_gpe_tables_api.h	2026-08-21 08:59:35.176151346 +0100
+@@ -210,7 +210,7 @@
+ 					  struct gpe_ext_vlan_custom *out);
+ 
+ enum onu_errorcode gpe_fid_add(	struct onu_device *p_dev,
+-			        const struct gpe_table_entry *in);
++			        struct gpe_table_entry *in);
+ enum onu_errorcode gpe_fid_delete(struct onu_device *p_dev,
+ 				  const struct gpe_table_entry *in);
+ enum onu_errorcode gpe_fid_get(struct onu_device *p_dev,
+diff -urN a/src/drv_onu_gpe_tables.c b/src/drv_onu_gpe_tables.c
+--- a/src/drv_onu_gpe_tables.c	2026-08-21 08:59:35.160989313 +0100
++++ b/src/drv_onu_gpe_tables.c	2026-08-21 08:59:35.178354950 +0100
+@@ -431,6 +431,17 @@
+ 		/* get AUX field from corresponding table and calculate
+ 		   new index */
+ 		if (cop_ret == COP_STATUS_SUCCESS) {
++			/* #FAITHFUL (W42 §7.2, oracle general_add @0x353c4-0x353d0):
++			   an EMPTY COP LLIST has bit 31 (VALID) clear, and stock tests it
++			   BEFORE the arithmetic -- `lw $2,0x20($sp)' / `bgez $2,0x35574'
++			   with the AUX mask in the delay slot, returning -0xfa3 = -4003.
++			   Without this guard the pointer bits are meaningless, we derive a
++			   garbage row index, and then cop_add into a row we DO NOT OWN and
++			   report success. Both the code and the side effect diverged. */
++			if (!(entry.data.message.data[0] &
++			      (1u << ONU_GPE_COP_VALID_POS)))
++				return GPE_STATUS_COP_OUT_OF_MEMORY;
++
+ 			tbl_pointer = entry.data.message.data[0] &
+ 							   COP_TABLE12_AUX_MASK;
+ 			base_pointer = cop_tbl_cfg[table_id].base;
+@@ -454,6 +465,13 @@
+ 
+ 	ret = TABLE_GET(ctrl, &entry);
+ 
++	/* #FAITHFUL (W42 §8.1a, oracle general_add @0x35378-0x35384): the row index is
++	   the ONLY thing the oracle writes back into its `in'. This one is placed BEFORE
++	   the bail on purpose -- the oracle's write-back executes ahead of its own
++	   -4128 test at 0x3547c, so it lands even on the sentinel path. That is also
++	   what makes the ALREADY-EXISTS case report the right FID. */
++	in->index = entry.index;
++
+ 	if (ret && ret != GPE_STATUS_COP_ENTRY_NOT_FOUND)
+ 		return ret;
+ 
+@@ -480,6 +498,11 @@
+ 		if (ret || entry.result != COP_STATUS_SUCCESS)
+ 			return ret;
+ 
++		/* #FAITHFUL (W42 §8.1a, oracle @0x354b8-0x354c4): write-back 2, after a
++		   successful add and BEFORE the hash-link step -- the oracle's order is
++		   0x354b0 -> 0x354b8 (write-back) -> 0x354c0 (bnez hash_found). */
++		in->index = entry.index;
++
+ 		if (!hash_found) {
+ 			/* HASH was not found, also HASH needs to be created */
+ 
+@@ -1783,16 +1806,28 @@
+    	See hardware coprocessor microcode documentation.
+ */
+ enum onu_errorcode gpe_fid_add(	struct onu_device *p_dev,
+-				const struct gpe_table_entry *in)
++				struct gpe_table_entry *in)
+ {
+ 	struct gpe_table_entry entry;
++	enum onu_errorcode ret;
+ 
+ 	memcpy(&(entry.data.message.data[0]), &(in->data.message.data[0]),
+ 	       sizeof(entry.data.message));
+ 
+-	return general_add(p_dev, &entry,
+-			   ONU_GPE_FID_HASH_TABLE_ID,
+-			   ONU_GPE_FID_ASSIGNMENT_TABLE_ID);
++	ret = general_add(p_dev, &entry,
++			  ONU_GPE_FID_HASH_TABLE_ID,
++			  ONU_GPE_FID_ASSIGNMENT_TABLE_ID);
++	/* #FAITHFUL (W42 §8.1b, oracle gpe_fid_add @0x356b4-0x356bc): UNCONDITIONAL --
++	   those instructions sit between the `jal' at 0x356ac and the epilogue at
++	   0x356c0 and nothing branches over them, so the index is published on EVERY
++	   return path. ⚠ The `const' had to go for this: `entry.index' does not exist
++	   as a value at this level otherwise, which is exactly WHY the 4.5.0 scan in
++	   gpe_vlan_fid_add was never removable.
++	   ⚠ ABI-safe: FIO_GPE_FID_ADD (0x8054050b) is _IOW with size_out 0, so nothing
++	   is copied back to userland, and the handler tables cast through
++	   (onu_function1_t), so the const drop is invisible to the wiring. */
++	in->index = entry.index;
++	return ret;
+ }
+ 
+ /** The gpe_fid_delete function is used to delete an entry of the FID table.
+@@ -1863,6 +1898,11 @@
+ 		memcpy(&(out->data.message.data[0]),
+ 		       &(entry.data.message.data[0]),
+ 		       sizeof(entry.data.fwd_id));
++		/* #FAITHFUL (W42 §8.2, oracle gpe_fid_get @0x3bb2c/0x3bb30): the oracle
++		   publishes the ROW INDEX beside the 8 data bytes. The memcpy half was
++		   already faithful (both sides move 8 bytes); only this was missing, and
++		   without it gpe_vlan_fid_get has nothing correct to report. */
++		out->index = entry.index;
+ 
+ 		return ONU_STATUS_OK;
+ 	} 
+@@ -4220,11 +4260,7 @@
+ 				    struct gpe_vlan_fid_out *out)
+ {
+ 	enum onu_errorcode ret = ONU_STATUS_OK;
+-	struct onu_control *ctrl = p_dev->ctrl;
+-	struct gpe_table_entry entry_add, entry_out;
+-	uint16_t fid_cnt;
+-	uint8_t fid_table[64] = {0};
+-	int fid_free = -1;
++	struct gpe_table_entry entry_add;
+ 
+ 	/* Outer VLAN should be always present.
+ 	   #FAITHFUL 999zzzo: the oracle PRINTS this ERR before returning -5 (see the
+@@ -4255,74 +4291,26 @@
+ 	   either -- the oracle inserts 12 bits and nothing else. */
+ 	entry_add.data.fwd_id.vid_outer = in->vlan_1 & 0xFFF;
+ 
+-	ret = gpe_fid_get(p_dev, &entry_add, &entry_out);
+-	if (ret == ONU_STATUS_OK) {
+-		out->fid = entry_out.data.fwd_id.fid;
+-		/* #FAITHFUL 999zzzo: stock returns ONU_STATUS_OK when the FID already
+-		   exists, not the POSITIVE 3011 we were handing omcid. Read off the
+-		   delay slot of the oracle's own already-present path inside the
+-		   general_add helper (0x35208, reached by gpe_fid_add @0x3562c):
+-		       35480  bne   $2,$3(-0x1020),...   ; ret != -4128 -> return ret
+-		       35488  lw    $3,0x60($sp)         ; entry.result
+-		       35490  bne   $3,$2(=8),...        ; != COP_STATUS_SUCCESS -> allocate
+-		       35498  j     0x35600
+-		       3549c  move  $2,$zero             ; DELAY SLOT: FOUND -> return 0
+-		   Corroborated inside this very file: our own general_add
+-		   (`entry.result == COP_STATUS_SUCCESS` -> `return ONU_STATUS_OK`) is the
+-		   same helper, already ported faithfully — so the two paths disagreed
+-		   with each other as well as with stock.
+-		   ⬜ THE LARGER DEFECT IS NOT FIXED HERE: this whole function is still the
+-		   4.5.0 body (gpe_fid_get, then a 64-row scan for a free FID), where stock
+-		   is a thin wrapper handing the allocation to gpe_fid_add/general_add and
+-		   letting the COP free list choose. `out->fid` also differs in SOURCE:
+-		   stock stores entry.index, we store data.fwd_id.fid. Filed, NEEDS-MORE. */
+-		return ONU_STATUS_OK;
+-	}
+-
+-	/* scan whole table for valid entries */
+-	for (fid_cnt=0; fid_cnt<ONU_GPE_FID_ASSIGNMENT_TABLE_SIZE; fid_cnt++) {
+-		entry_out.id = ONU_GPE_FID_ASSIGNMENT_TABLE_ID;
+-		entry_out.index = fid_cnt;
+-		ret = TABLE_READ(ctrl, &entry_out);
+-		if (ret)
+-			return ret;
+-
+-		/* skip not valid entry*/
+-		if (!entry_out.data.fwd_id.valid)
+-			continue;
+-		/* Forwarding ID (FID), values 0 to 63 are valid.
+-		   Attention: 8 bit are used for MDU applications,
+-		   for SFU applications the two MSB must be set to 0. */
+-		/** \todo crosscheck if we need to handle MDU data
+-		*/
+-		if (entry_out.data.fwd_id.fid & 0xC0)
+-			continue;
+-
+-		fid_table[entry_out.data.fwd_id.fid] = 1;
+-	}
+-
+-	for (fid_cnt = 0; fid_cnt < ARRAY_SIZE(fid_table); fid_cnt++) {
+-		/* check if unused and not default*/
+-		if (fid_table[fid_cnt] == 0 &&
+-		    fid_cnt != ONU_GPE_CONSTANT_VAL_DEFAULT_FID) {
+-			fid_free = fid_cnt;
+-			break;
+-		}
+-	}
+-
+-	if (fid_free == -1)
+-		/* no unused entry found*/
+-		return ONU_STATUS_ERR;
+-
+-	/* add an entry */
+-	entry_add.data.fwd_id.fid = (uint8_t)fid_free;
++	/* #FAITHFUL (W42, oracle gpe_vlan_fid_add @0x35950): stock DELEGATES and lets the
++	   COP free list allocate. It never calls gpe_fid_get from here -- gpe_fid_get has
++	   exactly ONE caller in the oracle, gpe_vlan_fid_get -- because general_add's own
++	   step already returns 0 for "already exists", and write-back 1 has by then put the
++	   right row index in entry_add.index.
++	   ⭐ THE HEADLINE: in 7.5.1 THE FID *IS* THE FID-ASSIGNMENT TABLE ROW INDEX. Proven
++	   twice -- this function publishes `entry.index' (0x359c0->0x359c4) and
++	   gpe_vlan_fid_get publishes it too (0x3bbf8) -- while the oracle NEVER writes a
++	   `fwd_id.fid' field at all: the 84-byte entry is memset and only
++	   data[0][11:0] = vid is written (`ins $3,$2,0x0,0xc' @0x359b0).
++	   This deletes, all at once: the 256-row TABLE_READ loop (one COP command per row),
++	   the 64-slot bitmap search, the 64-FID ceiling, the -1/GPE_STATUS_EXISTS
++	   divergence, the & 0xC0 policy, the DEFAULT_FID skip, and the data.fwd_id.fid
++	   write. Exhaustion is now stock's -4003 from general_add's new VALID guard,
++	   where ours returned -1. */
+ 	ret = gpe_fid_add(p_dev, &entry_add);
+-	if (ret)
+-		return ret;
+-
+-	out->fid = (uint8_t)fid_free;
++	if (ret == ONU_STATUS_OK)
++		out->fid = entry_add.index;
+ 
+-	return ONU_STATUS_OK;
++	return ret;
+ }
+ 
+ enum onu_errorcode gpe_vlan_fid_get(struct onu_device *p_dev,
+@@ -4351,7 +4339,9 @@
+ 	if (ret != ONU_STATUS_OK)
+ 		return ret;
+ 
+-	out->fid = entry_out.data.fwd_id.fid;
++	/* #FAITHFUL (W42 §8.2, oracle gpe_vlan_fid_get @0x3bbf8): the FID is the row
++	   index, not a data field. Same defect as the add path had. */
++	out->fid = entry_out.index;
+ 
+ 	return ret;
+ }

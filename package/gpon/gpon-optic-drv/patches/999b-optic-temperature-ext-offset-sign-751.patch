@@ -1,0 +1,164 @@
+# 999b-optic-temperature-ext-offset-sign-751
+#
+# ⛔ BOOTS ALONE. One expression, on the laser bias/modulation servo path.
+#
+# ⭐⭐ THIS IS THE HEAD OF THE #200 CHAIN. Everything downstream of it was already understood; this
+# is the arithmetic that starts it. Found from the DISASSEMBLY plus our own source — the bench data
+# is the predicted signature, not the evidence.
+#
+# ══════════════════════════════════════════════════════════════════════════════════════════════
+# THE DEFECT: THE OFFSET IS SUBTRACTED, AND WE WERE ADDING IT.
+#   OURS   `u_corr = voltage - voltage_offset_pn;`  then  `(temp - u_corr)`
+#          ⇒ expands to `temp - voltage + voltage_offset_pn`      <-- offset ADDED BACK
+#   ORACLE `optic_calc_temperature_ext` @0x6378:
+#            63c8  subu $19, $2, $19     ; X - a2      (a2 = measured voltage)
+#            63cc  subu $4, $19, $18     ; ... - a0    (a0 = the OFFSET)
+#          ⇒ `X - a2 - a0`. Two `subu` back to back, no negation between them.
+#
+# ⚠ THE ARGUMENT MAPPING IS PROVEN AT BOTH CALL SITES, because that is the entire claim — a sign
+# "inversion" is indistinguishable from an argument permutation unless the roles are pinned:
+#   ORACLE caller `optic_mm_temp_ext_get` @0x9f34-0x9f40:
+#       a0 = ctrl+0x170 · a1 = ctrl+0x658 · a2 = a freshly measured local (sp+0x26) · a3 = ctrl+0x68e
+#   OUR caller `drv_optic_mm.c:1445`:
+#       arg1 = meas->voltage_offset_pn · arg2 = config->measurement.tscal_ref
+#       arg3 = the raw `u_corr` from `optic_calc_voltage(…, OPTIC_VREF_0MV, …)`
+#   Same roles on both sides ⇒ a0↔offset and a2↔voltage, so the sign really is inverted.
+#
+# ⭐⭐ EVERY OTHER CONSTANT ALREADY MATCHED, WHICH IS WHAT MAKES THE SIGN THE WHOLE DEFECT:
+# `14` = OPTIC_FLOAT2INTSHIFT_VOLTAGE_FINE · `2048` = 1<<TSCALREF(11) · `1024` = 1<<(14−4) · the
+# `/1000` · and the oracle's tail `sra $4,$2,0x1f` / `xor $2,$4,$2` / `subu $4,$2,$4` is the
+# branchless `abs()` we already implement. The oracle even builds its ×1000 out of shifts
+# (`(Y<<7 − Y<<2 + Y)<<3` = 125Y·8) where we call a helper — a codegen difference, not a semantic one.
+#
+# ⭐ THE ERROR IS `2 × offset` IN THE BRACKET, i.e.
+#     `Δt = 2·offset·tscal_ref·1000 / 2^21 ≈ offset·tscal_ref·9.54e-4`
+# — a CONSTANT ADDITIVE error that leaves the temperature-dependent term untouched. That is exactly
+# the signature four boots produced: the reported value TRACKED temperature while sitting
+# ~+95…100 K high (324 K → in range · 331 → 428/431 · 332 → 424 · 349 → 449). A gain error would
+# have scaled; a garbage read would not have tracked. ⇒ The measurement CONFIRMS the arithmetic; it
+# did not find it, and it could not have — the same +100 K is consistent with several mechanisms and
+# only the instruction stream distinguishes them.
+#
+# ══════════════════════════════════════════════════════════════════════════════════════════════
+# WHY IT MATTERS FAR BEYOND A LOG LINE — THE FULL CHAIN, ALL OF IT ALREADY READ OFF OUR SOURCE:
+#   1. `temp_ext_corr = optic_shift_temp_back(calibrate.temperature_ext)`   (mpd.c:1222)
+#   2. `optic_calc_codeword` finds it outside `[223..423]`, logs "refusing OOB table read",
+#      and returns `OPTIC_STATUS_POOR`                                     (calc.c:2030)
+#   3. `optic_mpd_codeword_calc` PROPAGATES it                             (mpd.c:1247)
+#   4. 🔴 `dualloop` is a **void** function, so at common.c:1831 it just `return`s — the error has
+#      nowhere to go — and never reaches `for (i=OPTIC_BIAS; i<=OPTIC_MOD; i++)` three statements
+#      later.
+# ⇒ **The bias/modulation servo never runs its regulation loop.** That is why `bias_current` is
+# byte-identical (2263) across a 25 K spread, and why inverting the oracle's `reg2bias` puts our DAC
+# at code **159** against stock's **146**: the DAC is programmed once during init and then never
+# re-adjusted.
+#
+# ⭐ IT ALSO REMOVES A WRAPAROUND FOR FREE: `u_corr` was `uint16_t`, so
+# `voltage - voltage_offset_pn` wrapped to ~65500 whenever the offset exceeded the measured voltage.
+# The oracle keeps the whole chain in 32-bit `subu` and lets the final `abs()` handle a negative,
+# which is now what we do — so the local is DELETED rather than re-signed (nothing is left for it to
+# hold, and leaving it would be an unused-variable warning).
+#
+# ⚠ THE NAMING IS WHAT HID THIS FOR THE WHOLE LIFE OF THE PORT, and the diff deliberately does not
+# refactor it: our CALLER computes a local `u_corr` (the measured voltage) and passes it into a
+# PARAMETER named `voltage`; this function then built a SECOND local also called `u_corr`
+# = `voltage − offset`. Two different `u_corr` one frame apart, so `(temp − u_corr)` reads as
+# "subtract the corrected voltage" and is actually "subtract the voltage, add the offset".
+#
+# ⬜ DELIBERATELY NOT FIXED HERE: the `1200` is HARDCODED where the oracle reads its reference from
+# `ctrl+0x68e` and passes it as a FIFTH argument (oracle arity-5, ours arity-4). Separate defect,
+# separate boot — a sign fix has to be attributable on its own. Tracked in #200.
+#
+# ══════════════════════════════════════════════════════════════════════════════════════════════
+# GATE 2dt asserts the PROPERTY, and there is exactly one worth asserting:
+#   C1 the bracket subtracts BOTH terms — `(temp - voltage - voltage_offset_pn)` present in source,
+#      AND the old `voltage - voltage_offset_pn` assignment form ABSENT. Both directions, because a
+#      one-sided check passes on a half-applied patch.
+#   C2 the `uint16_t u_corr` local is gone (it is what made the wraparound possible).
+# ⛔ NO BINARY CLAUSE, AND THE REASON IS MEASURED ELSEWHERE IN THIS SERIES: GCC folds/reassociates
+# integer add-subtract chains freely, so `temp - voltage - offset` and any algebraically equal form
+# may emit identically or in either order. Asserting an emission here is precisely the mistake that
+# made three clauses in patches 997-999 fail on correct code (`optic_float_init` inlined, the `& 31`
+# erased, `bert_stop` inlined). The SOURCE is where this property is decidable.
+# ⚠ CONSEQUENCE, STATED NOT DISCOVERED: this patch contributes **0** to any ratchet count. That is
+# the documented "a gate that cannot run reports zero exactly like a gate that passes" hazard, and it
+# is accepted here only because the boot itself is the discriminator — see the prediction file.
+diff -urN a/src/drv_optic_calc.c b/src/drv_optic_calc.c
+--- a/src/drv_optic_calc.c	2026-08-12 15:51:22.142825932 +0100
++++ b/src/drv_optic_calc.c	2026-08-12 15:51:22.144119555 +0100
+@@ -2598,7 +2598,6 @@
+ 						  const uint16_t voltage,
+ 						  uint16_t *t_nom )
+ {
+-	uint16_t u_corr;
+ 	int32_t temp;
+ 	uint8_t shift = OPTIC_FLOAT2INTSHIFT_VOLTAGE_FINE -
+ 		        OPTIC_FLOAT2INTSHIFT_TEMPERATURE;
+@@ -2615,12 +2614,64 @@
+ 	shift = (OPTIC_FLOAT2INTSHIFT_VOLTAGE_FINE + OPTIC_FLOAT2INTSHIFT_TSCALREF) - OPTIC_FLOAT2INTSHIFT_TEMPERATURE
+ 	temperature(nominal) = V * tscal_ref [K/mV] * 1000 >> shift */
+ 
+-	u_corr = voltage - voltage_offset_pn;
+-
++	/* 🔴🔴 THE OFFSET IS SUBTRACTED, NOT ADDED. #200, patch 999b.
++	   This read `u_corr = voltage - voltage_offset_pn;` and then `(temp - u_corr)`, which
++	   expands to `temp - voltage + voltage_offset_pn` — the offset ADDED BACK. The oracle
++	   subtracts BOTH terms:
++	       ORACLE optic_calc_temperature_ext @0x6378
++	         63ac  sll   $4, $7, 0xe          ; X = a3 << 14        (a3 = Vref, ctrl+0x68e)
++	         63b0  addiu $5, $zero, 0x3e8     ; /1000
++	         63b4  jal   optic_div_round_i32
++	         63c8  subu  $19, $2, $19         ; X - a2              (a2 = measured voltage)
++	         63cc  subu  $4, $19, $18         ; (X - a2) - a0       (a0 = the OFFSET)   <<<<
++	         63d0  mul   $4, $4, $17          ; * a1                (a1 = tscal_ref)
++	         63d4  addiu $5, $zero, 0x800     ; /2048 = 1<<TSCALREF
++	   ⇒ `X - a2 - a0`, i.e. MINUS the offset. Two `subu` in a row, no negation between them.
++	   ⚠ ARGUMENT MAPPING PROVEN AT BOTH CALL SITES, not assumed — this is the whole claim:
++	     the oracle's sole caller `optic_mm_temp_ext_get` @0x9f34-0x9f40 loads
++	     `a0 = ctrl+0x170` · `a1 = ctrl+0x658` · `a2 = a freshly measured local (sp+0x26)` ·
++	     `a3 = ctrl+0x68e`; OUR caller (drv_optic_mm.c:1445) passes `meas->voltage_offset_pn`
++	     as arg 1 and the raw `u_corr` from `optic_calc_voltage(…, OPTIC_VREF_0MV, …)` as
++	     arg 3. Same roles on both sides, so the sign inversion is real and not an arg
++	     permutation.
++	   ⭐⭐ EVERY OTHER CONSTANT ALREADY MATCHED, which is what makes the sign the whole defect:
++	     14 = OPTIC_FLOAT2INTSHIFT_VOLTAGE_FINE · 2048 = 1<<TSCALREF(11) ·
++	     1024 = 1<<(14-4) · the /1000 · and the oracle's tail
++	     `sra $4,$2,0x1f` / `xor $2,$4,$2` / `subu $4,$2,$4` is the branchless abs() our
++	     `abs()` already implements.
++	   ⭐ THE ERROR IS 2 * offset IN THE BRACKET, so
++	     `dt = 2*offset*tscal_ref*1000 / 2^21 ~= offset*tscal_ref*9.54e-4`. That is a CONSTANT
++	     additive error which leaves the temperature-dependent term intact — exactly the
++	     signature measured across four boots: the reported value TRACKED temperature while
++	     sitting ~+95..100 K high (324 K -> in range; 331 -> 428/431; 332 -> 424; 349 -> 449).
++	     A gain error would have scaled instead, and a garbage read would not have tracked.
++	   ⇒ WHY IT MATTERS BEYOND THE LOG LINE: `optic_calc_codeword` refuses the extcorr table
++	     read when temp_ext_corr leaves [223..423] and returns OPTIC_STATUS_POOR;
++	     `optic_mpd_codeword_calc` propagates it; and `dualloop` — a **void** function — then
++	     `return`s at drv_optic_common.c:1831 WITHOUT reaching
++	     `for (i=OPTIC_BIAS; i<=OPTIC_MOD; i++)`. So the bias/modulation servo never runs its
++	     regulation loop, which is why bias_current is byte-identical (2263) across a 25 K
++	     spread. This one expression is at the head of that chain.
++	   ⚠ THE NAMING IS WHAT HID IT, and it is left deliberately un-refactored so the diff stays
++	     one expression: our CALLER computes a local `u_corr` (the measured voltage) and passes
++	     it into a PARAMETER named `voltage`; this function then built a SECOND local also
++	     called `u_corr` = `voltage - offset`. Two different `u_corr` one frame apart. The
++	     oracle has no such variable — it subtracts both terms inline, which is now what we do.
++	   ⭐ AND IT REMOVES A SECOND HAZARD FOR FREE: `u_corr` was declared `uint16_t`, so
++	     `voltage - voltage_offset_pn` WRAPPED whenever the offset exceeded the measured
++	     voltage — turning a small negative into ~65500 and the temperature into nonsense.
++	     The oracle keeps everything in the 32-bit `subu` chain and lets the final abs() deal
++	     with a negative, which is what we now do. (This is why the local is deleted rather
++	     than just re-signed: there is nothing left for it to hold.)
++	   ⬜ NOT FIXED HERE, on purpose: the `1200` below is HARDCODED where the oracle reads its
++	     reference from `ctrl+0x68e` and passes it as a FIFTH argument (the oracle is arity-5,
++	     we are arity-4). That is a separate defect and an arity change; it needs the field
++	     identified on our side and must not ride along with a sign fix that has to be
++	     attributable on its own boot. Tracked in #200. */
+ 	temp = (1200 << OPTIC_FLOAT2INTSHIFT_VOLTAGE_FINE);
+ 	temp = optic_int_div_rounded ( temp, 1000 );
+ 
+-	temp = (temp - u_corr) * tscal_ref;
++	temp = (temp - voltage - voltage_offset_pn) * tscal_ref;
+ 
+ 	temp = optic_int_div_rounded ( temp,
+ 				       1 << OPTIC_FLOAT2INTSHIFT_TSCALREF );

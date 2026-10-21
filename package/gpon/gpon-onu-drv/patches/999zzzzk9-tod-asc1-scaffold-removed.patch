@@ -1,0 +1,410 @@
+Remove the duplicate ASC1 unit: the oracle's tod_init calls no ASC init at all
+
+TASK #351(c) (W257 §4 residual 3, decoded and closed here by W261).
+
+WHAT THE ORACLE DOES (port_scoping/oracle_751/ko/mod_onu.ko, re-measured for this patch)
+  tod_init @0x672b0, 60 B, LOCAL FUNC. Its complete callee set is
+  {onu_register_write, tod_interrupt_enable_set} — ./re_callees.py --ko
+  port_scoping/oracle_751/ko/mod_onu.ko tod_init. There is NO ASC initialisation on that
+  path, in any form. 7.5.1 owns exactly one ASC unit, onu_asc_init @0x67560, and its only
+  two callers are inside gpe_tod_pin_cfg_set — i.e. the ASC is brought up when a ToD pin
+  MODE is selected, never unconditionally from tod_init.
+
+WHAT OURS DID (snapshot port_scoping/snapshots/src_r489)
+  drv_onu_ll_tod.c:46 `if (onu_asc1_init()) ONU_DEBUG_ERR("can't initialize ASC1");` — an
+  edge with no oracle counterpart, resolving through drv_onu_ll_tod_asc.h to one of two
+  bodies: the real 4.5.0 onu_asc1_init in drv_onu_ll_tod_asc.c (ONU_TOD_ASC1 defined) or a
+  `static inline ... { return 0; }` stub (undefined, which is our build —
+  drv_onu_config.h:96). The stub arm is why our built tod_init's callee set never showed
+  the edge: GCC folded the branch away.
+
+WHY THIS IS FAITHFUL, AND WHY IT IS NOT MERE TIDYING
+  Deleting an edge the oracle does not have is rule 2 applied literally, and the inert arm
+  costs nothing to delete. The value is in the OTHER arm: drv_onu_ll_tod_asc.c's
+  onu_asc1_init does its own ltq_gpio_request(112/113) pin claim and its own
+  ioremap(0x1E100B00, 0x100) into its own file-static `asc` pointer, while the faithful
+  unit (drv_onu_gpe.c, 999zzzv5 + 999zzzzi7) drives `asc_cur_base`. Defining ONU_TOD_ASC1
+  would therefore have produced two mappings of one window, two pin claims and two putc
+  implementations over one UART. A dead `#if` arm is not neutral; it is a defect waiting
+  for a config change, and it is invisible to every symbol-keyed instrument because the TU
+  contributes 0 bytes today. So the whole guarded body goes, not just the call.
+
+  ⚠ The literal "can't initialize ASC1" is NOT lost from the module: the oracle has it
+  (mod_onu.ko file offset 621198, beside "can't initialize ASC0") and our faithful copy is
+  already at drv_onu_gpe.c:6071 ($LC84 @0x25d24). Deleting this duplicate C occurrence
+  removes no .rodata bytes — the compiler pools the literal.
+
+GATE CLAUSE PROPOSED (property, two-binary)
+  In our UNSTRIPPED mod_onu.ko, tod_init's callee multiset must EQUAL the oracle's
+  {onu_register_write:1, tod_interrupt_enable_set:1} modulo inlining, and must contain
+  NEITHER `onu_asc1_init` NOR any second `ioremap` of 0x1E100B00. Concretely, two clauses
+  that can actually fail:
+    (a) `grep -c ONU_ASC1_BASE` over gpon_onu_drv-4.5.0/src == 0  (today: 3);
+    (b) `grep -c onu_asc1_init` over gpon_onu_drv-4.5.0/src == 0  (today: 6, of which 2 are
+        declarations and 1 a live call).
+  ⚠ A symbol-keyed clause on the built .ko is VACUOUS here and must not be written: the TU
+  is compiled out, so `readelf` reads 0 both before and after. That is the "an assertion
+  that cannot fail is not evidence" shape — the clause has to be on the SOURCE.
+
+BLAST RADIUS
+  ko_audit / byte_account / coverage_ledger: NO MOVEMENT — the deleted code contributes 0
+    bytes to mod_onu.ko today (ONU_TOD_ASC1 `#undef`). Verified by construction, not
+    predicted: everything removed lives inside `#if defined(ONU_TOD_ASC1)`.
+  string_diff: no row moves (see the literal note above).
+  tod_init's own emission: ours currently emits {onu_register_write ×2, onu_register_read};
+    the folded-away branch is not in it, so the built tod_init should be BYTE-IDENTICAL
+    before and after. If it is not, the "inert" premise was wrong and that is a finding.
+  Files touched: drv_onu_ll_tod.c (2 hunks), drv_onu_ll_tod_asc.c (1), drv_onu_ll_tod_asc.h (1).
+  Independent of 999zzzzk8 (different files) and of W259's drv_onu_gpe.c lock work.
+
+RISKS
+  · If anyone ever defines ONU_TOD_ASC1 expecting an ASC1 console, they now get nothing
+    instead of a second broken one. That is the intended direction; DEVIATIONS B1 owns the
+    ASC0-console question and is untouched here.
+  · drv_onu_gpe.c:98 still includes the (now declaration-free) header. Left alone
+    deliberately — removing an include is a different file and W259 is editing that file.
+
+DRAFTED AGAINST SNAPSHOT src_r489. The orchestrator must re-run --validate and the dry-run
+against the live build_dir before landing.
+
+diff -urN a/src/drv_onu_ll_tod_asc.c b/src/drv_onu_ll_tod_asc.c
+--- a/src/drv_onu_ll_tod_asc.c	2026-09-08 21:06:28.715104379 +0100
++++ b/src/drv_onu_ll_tod_asc.c	2026-09-08 21:06:28.715762098 +0100
+@@ -12,262 +12,23 @@
+ #  include "drv_onu_config.h"
+ #endif
+ 
+-#if defined(ONU_TOD_ASC1) && defined(LINUX) && defined(__KERNEL__)
+-#include <linux/io.h>
+-#include <linux/ioport.h>
+-#include <asm/mach-lantiq/falcon/lantiq_soc.h>
+-
+-#include "drv_onu_api.h"
+-#include "drv_onu_register.h"
+-#include "drv_onu_ll_sys.h"
+-
+-#define ONU_ASC1_BASE			0x1E100B00
+-#define ONU_ASC1_SIZE			0x00000100
+-
+-#define ONU_PADCTRL1_BASE		0x1E800400
+-#define ONU_PADCTRL1_SIZE		0x00000100
+-
+-/* ASC input select (0 or 1) */
+-#define CONSOLE_TTY		0
+-
+-#define ASC_TXFIFO_FL		1
+-#define ASC_RXFIFO_FL		1
+-
+-/* CLC register's bits and bitfields */
+-#define ASCCLC_DISS		0x00000002
+-#define ASCCLC_RMCMASK		0x0000FF00
+-#define ASCCLC_RMCOFFSET	8
+-
+-/* CON register's bits and bitfields */
+-#define ASCCON_M_8ASYNC		0x0
+-#define ASCCON_FDE		0x00000200
+-#define ASCCON_R		0x00008000
+-#define ASCCON_FEN		0x00020000
+-#define ASCCON_ROEN		0x00080000
+-#define ASCCON_TOEN		0x00100000
+-
+-/* STATE register's bits and bitfields */
+-#define ASCSTATE_TOE		0x00100000
+-
+-/* WHBSTATE register's bits and bitfields */
+-#define ASCWHBSTATE_SETREN	0x00000002
+-#define ASCWHBSTATE_CLRTOE	0x00000040
+-
+-/* FDV register mask, offset and bitfields*/
+-#define ASCFDV_VALUE_MASK	0x000001FF
+-
+-/* TXFCON register's bits and bitfields */
+-#define ASCTXFCON_TXFEN         0x0001
+-#define ASCTXFCON_TXFITLMASK    0x3F00
+-#define ASCTXFCON_TXFITLOFF     8
+-
+-/* RXFCON register's bits and bitfields */
+-#define ASCRXFCON_RXFEN         0x0001
+-#define ASCRXFCON_RXFITLMASK    0x3F00
+-#define ASCRXFCON_RXFITLOFF     8
+-
+-/* FSTAT register's bits and bitfields */
+-#define ASCFSTAT_TXFREEMASK     0x3F000000
+-#define ASCFSTAT_TXFREEOFF      24
+-
+-#define asc_readl(reg) reg_r32(&asc->reg)
+-#define asc_writel(reg, value) reg_w32((value), &asc->reg)
+-
+-#define SET_BIT(reg, mask)			asc_writel(reg, asc_readl(reg) | (mask))
+-#define CLEAR_BIT(reg, mask)			asc_writel(reg, asc_readl(reg) & (~mask))
+-#define SET_BITFIELD(reg, mask, off, val)	asc_writel(reg, (asc_readl(reg) & (~mask)) | (val << off) )
+-
+-struct onu_reg_asc {
+-	unsigned long  asc_clc;                            /*0x0000*/
+-	unsigned long  asc_pisel;                          /*0x0004*/
+-	unsigned long  asc_id;                             /*0x0008*/
+-	unsigned long  asc_rsvd1[1];   /* for mapping */   /*0x000C*/
+-	unsigned long  asc_con;                            /*0x0010*/
+-	unsigned long  asc_state;                          /*0x0014*/
+-	unsigned long  asc_whbstate;                       /*0x0018*/
+-	unsigned long  asc_rsvd2[1];   /* for mapping */   /*0x001C*/
+-	unsigned long  asc_tbuf;                           /*0x0020*/
+-	unsigned long  asc_rbuf;                           /*0x0024*/
+-	unsigned long  asc_rsvd3[2];   /* for mapping */   /*0x0028*/
+-	unsigned long  asc_abcon;                          /*0x0030*/
+-	unsigned long  asc_abstat;     /* not used */      /*0x0034*/
+-	unsigned long  asc_whbabcon;                       /*0x0038*/
+-	unsigned long  asc_whbabstat;  /* not used */      /*0x003C*/
+-	unsigned long  asc_rxfcon;                         /*0x0040*/
+-	unsigned long  asc_txfcon;                         /*0x0044*/
+-	unsigned long  asc_fstat;                          /*0x0048*/
+-	unsigned long  asc_rsvd4[1];   /* for mapping */   /*0x004C*/
+-	unsigned long  asc_bg;                             /*0x0050*/
+-	unsigned long  asc_bg_timer;                       /*0x0054*/
+-	unsigned long  asc_fdv;                            /*0x0058*/
+-	unsigned long  asc_pmw;                            /*0x005C*/
+-	unsigned long  asc_modcon;                         /*0x0060*/
+-	unsigned long  asc_modstat;                        /*0x0064*/
+-	unsigned long  asc_rsvd5[2];   /* for mapping */   /*0x0068*/
+-	unsigned long  asc_sfcc;                           /*0x0070*/
+-	unsigned long  asc_rsvd6[3];   /* for mapping */   /*0x0074*/
+-	unsigned long  asc_eomcon;                         /*0x0080*/
+-	unsigned long  asc_rsvd7[26];   /* for mapping */  /*0x0084*/
+-	unsigned long  asc_dmacon;                         /*0x00EC*/
+-	unsigned long  asc_rsvd8[1];   /* for mapping */   /*0x00F0*/
+-	unsigned long  asc_irnen;                          /*0x00F4*/
+-	unsigned long  asc_irnicr;                         /*0x00F8*/
+-	unsigned long  asc_irncr;                          /*0x00FC*/
+-};
+-
+-static struct onu_reg_asc *asc;
+-
+-/*
+- *             FDV            fASC
+- * BaudRate = ----- * --------------------
+- *             512    16 * (ReloadValue+1)
+- */
+-
+-/*
+- *                  FDV          fASC
+- * ReloadValue = ( ----- * --------------- ) - 1
+- *                  512     16 * BaudRate
+- */
+-static void serial_divs(u32 baudrate, u32 fasc, u32 *pfdv, u32 *preload)
+-{
+-	u32 clock = fasc / 16;
+-
+-	u32 fdv; /* best fdv */
+-	u32 reload = 0; /* best reload */
+-	u32 diff; /* smallest diff */
+-	u32 idiff; /* current diff */
+-	u32 ireload; /* current reload */
+-	u32 i; /* current fdv */
+-	u32 result; /* current resulting baudrate */
+-
+-	if (clock > 0x7FFFFF)
+-		clock /= 512;
+-	else
+-		baudrate *= 512;
+-
+-	fdv = 512; /* start with 1:1 fraction */
+-	diff = baudrate; /* highest possible */
+-
+-	/* i is the test fdv value -- start with the largest possible */
+-	for (i = 512; i > 0; i--) {
+-		ireload = (clock * i) / baudrate;
+-		if (ireload < 1)
+-			break; /* already invalid */
+-		result = (clock * i) / ireload;
+-
+-		idiff = (result > baudrate) ? (result - baudrate) :
+-			(baudrate - result);
+-		if (idiff == 0) {
+-			fdv = i;
+-			reload = ireload;
+-			break; /* can't do better */
+-		} else if (idiff < diff) {
+-			fdv = i; /* best so far */
+-			reload = ireload;
+-			diff = idiff; /* update lowest diff*/
+-		}
+-	}
+-
+-	*pfdv = (fdv == 512) ? 0 : fdv;
+-	*preload = reload - 1;
+-}
+-
+-static void serial_setbrg(void)
+-{
+-	static const u32 baudrate = 9600;
+-	static const u32 ebu_speed = 100000000;
+-	u32 ReloadValue, fdv;
+-
+-	serial_divs(baudrate, ebu_speed, &fdv, &ReloadValue);
+-
+-	/* Disable Baud Rate Generator; BG should only be written when R=0 */
+-	CLEAR_BIT(asc_con, ASCCON_R);
+-
+-	/* Enable Fractional Divider */
+-	SET_BIT(asc_con, ASCCON_FDE);	/* FDE = 1 */
+-
+-	/* Set fractional divider value */
+-	asc_writel(asc_fdv, fdv & ASCFDV_VALUE_MASK);
+-
+-	/* Set reload value in BG */
+-	asc_writel(asc_bg, ReloadValue);
+-
+-	/* Enable Baud Rate Generator */
+-	SET_BIT(asc_con, ASCCON_R);	/* R = 1 */
+-}
+-
+-#define MUXC_SIF_RX_PIN		(100 + 12)
+-#define MUXC_SIF_TX_PIN		(100 + 13)
+-
+-int onu_asc1_init(void)
+-{
+-	sys1_hw_activate_or_reboot(1 << 11);
+-
+-	if (ltq_gpio_request(MUXC_SIF_RX_PIN, 1, 1, 0, "asc1-rx"))
+-		return -1;
+-
+-	if (ltq_gpio_request(MUXC_SIF_TX_PIN, 1, 1, 1, "asc1-tx"))
+-		return -1;
+-
+-	asc = ioremap(ONU_ASC1_BASE, ONU_ASC1_SIZE);
+-	if (!asc) {
+-		release_mem_region(ONU_PADCTRL1_BASE, ONU_PADCTRL1_SIZE);
+-
+-		return -1;
+-	}
+-
+-	/* and we have to set CLC register*/
+-	CLEAR_BIT(asc_clc, ASCCLC_DISS);
+-	SET_BITFIELD(asc_clc, ASCCLC_RMCMASK, ASCCLC_RMCOFFSET, 0x0001);
+-
+-	/* initialy we are in async mode */
+-	asc_writel(asc_con, ASCCON_M_8ASYNC);
+-
+-	/* select input port */
+-	asc_writel(asc_pisel, CONSOLE_TTY & 0x1);
+-
+-	/* TXFIFO's filling level */
+-	SET_BITFIELD(asc_txfcon, ASCTXFCON_TXFITLMASK,
+-		     ASCTXFCON_TXFITLOFF, ASC_TXFIFO_FL);
+-	/* enable TXFIFO */
+-	SET_BIT(asc_txfcon, ASCTXFCON_TXFEN);
+-
+-	/* RXFIFO's filling level */
+-	SET_BITFIELD(asc_txfcon, ASCRXFCON_RXFITLMASK,
+-		     ASCRXFCON_RXFITLOFF, ASC_RXFIFO_FL);
+-	/* enable RXFIFO */
+-	SET_BIT(asc_rxfcon, ASCRXFCON_RXFEN);
+-
+-	/* set baud rate */
+-	serial_setbrg();
+-
+-	/* Set FIFO to single byte forward mode */
+-	asc_writel(asc_eomcon, 0x00010300);
+-
+-	/* enable error signals &  Receiver enable  */
+-	SET_BIT(asc_whbstate,
+-		ASCWHBSTATE_SETREN | ASCCON_FEN | ASCCON_TOEN | ASCCON_ROEN);
+-
+-	return 0;
+-}
+-
+-/* #FAITHFUL-999zzzzi7: the 4.5.0 `onu_asc1_putc` / `onu_asc1_puts` pair THAT USED TO CLOSE THIS
+-   FILE IS DELETED, and the deletion is what makes the port single-implementation.
+-
+-   It was never compiled (this whole TU is gated on ONU_TOD_ASC1, `#undef` in
+-   drv_onu_config.h:96, so the file contributes 0 bytes), but it was a landmine: it drove its
+-   own `static struct onu_reg_asc *asc` — filled by the 4.5.0 `onu_asc1_init` above, which
+-   ioremaps 0x1E100B00 a SECOND time and does its own pin claim — whereas the faithful port
+-   drives `asc_cur_base`, the oracle's .bss+0x2CEF0 slot that `onu_asc_init` fills. Defining
+-   ONU_TOD_ASC1 would have produced two mappings of one window and two putc implementations.
+-
+-   The faithful pair now lives in drv_onu_gpe.c: `asc_putc` (oracle anon@0x674a0, 192 B) and
+-   `onu_asc1_puts` (oracle @0x678a0, 60 B). ⭐ The deleted body was ALREADY behaviourally
+-   right — CR injection, the same `(fstat & 0x3F000000) == 0` spin, `__raw_writeb` to
+-   tbuf+3 on big-endian, the same TOE test and the same CLRTOE write-hardware-bit — which
+-   is corroboration that W102's decode of the unnamed 192-byte body is correct, from a source
+-   the oracle RE never read. What it could not supply was the BASE.
+-   ⚠ `onu_asc1_init` and the serial_divs/serial_setbrg helpers are left in place: they are
+-   still referenced by tod_init() through the header's inline stub, and removing them is a
+-   different row (see W257 §4). */
+-#endif
++/* #FAITHFUL-999zzzzk9 (W261, task #351(c)).  THIS FILE IS NOW EMPTY OF CODE, AND THAT IS
++   THE PORT.  It used to hold, inside `#if defined(ONU_TOD_ASC1) && defined(LINUX) &&
++   defined(__KERNEL__)', a SECOND ASC1 unit: its own `struct onu_reg_asc' map, its own
++   `static struct onu_reg_asc *asc', `serial_divs()', `serial_setbrg()' and `onu_asc1_init()'
++   -- which did its own `ltq_gpio_request(112/113)' pin claim and its own
++   `ioremap(0x1E100B00, 0x100)'.  Its putc/puts pair went in 999zzzzi7; this removes the rest.
++
++   WHY IT GOES, from the oracle and not from tidiness:
++     * the oracle's `tod_init' @0x672b0 (60 B) calls NO ASC init at all -- callee set
++       {onu_register_write, tod_interrupt_enable_set} -- so the `tod_init -> onu_asc1_init'
++       edge this file existed to serve is 4.5.0 scaffold with no 7.5.1 counterpart;
++     * 7.5.1 has exactly ONE ASC unit, `onu_asc_init' (@0x67560, ported at drv_onu_gpe.c:5131
++       by 999zzzv5), whose two callers are both in `gpe_tod_pin_cfg_set', and it drives the
++       `asc_cur_base' slot that the ported putc/puts write through.
++   ⭐ THE LESSON THIS BODY IS THE EVIDENCE FOR, kept because the code is not:  it was never
++   compiled (ONU_TOD_ASC1 is `#undef' in drv_onu_config.h:96, so the TU contributed 0 bytes)
++   and it was therefore invisible to every symbol-keyed instrument -- yet defining that one
++   macro would have mapped the 0x1E100B00 window a SECOND time, claimed the pins a second
++   time, and given the driver two putc implementations over one UART.  A dead `#if' arm is
++   not neutral; it is a defect waiting for a config change. */
+diff -urN a/src/drv_onu_ll_tod_asc.h b/src/drv_onu_ll_tod_asc.h
+--- a/src/drv_onu_ll_tod_asc.h	2026-09-08 21:06:28.715165372 +0100
++++ b/src/drv_onu_ll_tod_asc.h	2026-09-08 21:06:28.715803404 +0100
+@@ -8,16 +8,12 @@
+ 
+ ******************************************************************************/
+ 
+-#if defined(ONU_TOD_ASC1) && defined(LINUX) && defined(__KERNEL__)
+-/** Initialize ASC1
+-
+-   \note SLIC functionality should be disabled beforehand!
+-*/
+-int onu_asc1_init(void);
+-
+-#else
+-static inline int onu_asc1_init(void) { return 0; }
+-#endif
++/* #FAITHFUL-999zzzzk9 (W261, task #351(c)): `onu_asc1_init' IS NO LONGER DECLARED HERE, in
++   either arm.  The `#if' arm named the duplicate ASC1 unit that drv_onu_ll_tod_asc.c no
++   longer contains; the `#else' arm was a `static inline ... { return 0; }' stub whose only
++   caller was tod_init(), an edge the oracle's tod_init @0x672b0 does not have.  Both are
++   gone, so this header now declares nothing at all -- kept as a file only so that the
++   one `#include "drv_onu_ll_tod_asc.h"' that remains (drv_onu_gpe.c:98) stays valid. */
+ 
+ /* #FAITHFUL-999zzzzi7: `onu_asc1_puts` IS NO LONGER DECLARED HERE, in either arm.
+    The oracle's copy (@0x678a0, 60 B, LOCAL FUNC) and the raw-MMIO putc it drives
+diff -urN a/src/drv_onu_ll_tod.c b/src/drv_onu_ll_tod.c
+--- a/src/drv_onu_ll_tod.c	2026-09-08 21:06:28.714979788 +0100
++++ b/src/drv_onu_ll_tod.c	2026-09-08 21:06:28.715631285 +0100
+@@ -11,7 +11,6 @@
+ #include "drv_onu_register.h"
+ #include "drv_onu_resource_gpe.h"
+ #include "drv_onu_ll_tod.h"
+-#include "drv_onu_ll_tod_asc.h"
+ 
+ /* #FAITHFUL-PORT (patch 999l, #153): the three GTC helpers tod_reload_update calls.
+    Declared here rather than by including drv_onu_ll_gtc.h, which is how this tree already
+@@ -43,8 +42,15 @@
+ 	tod_interrupt_enable_set(TOD_IRNEN_PPS | TOD_IRNEN_PPSDEL,
+ 				 TOD_IRNEN_PPSDEL);
+ 
+-	if (onu_asc1_init())
+-		ONU_DEBUG_ERR("can't initialize ASC1");
++	/* #FAITHFUL-999zzzzk9 (W261, task #351(c)).  THE `onu_asc1_init()' CALL THAT USED TO
++	   CLOSE THIS FUNCTION IS DELETED: it is a 4.5.0 edge the oracle does not have.
++	   ORACLE tod_init @0x672b0, 60 B, callee set {onu_register_write, tod_interrupt_
++	   enable_set} (./re_callees.py --ko port_scoping/oracle_751/ko/mod_onu.ko tod_init) --
++	   NO ASC init of any kind.  7.5.1 initialises the ASC from gpe_tod_pin_cfg_set, the
++	   only two callers of its onu_asc_init, i.e. when a ToD pin mode is SELECTED, not
++	   unconditionally at tod_init.  Ours was inert anyway (the header stub returned 0 and
++	   GCC folded the branch away, which is why our tod_init's callee set never showed it),
++	   so this removes a landmine rather than a behaviour: see drv_onu_ll_tod_asc.c. */
+ }
+ 
+ void tod_frm_enable(const bool enable)

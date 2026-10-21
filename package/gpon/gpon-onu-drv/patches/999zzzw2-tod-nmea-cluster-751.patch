@@ -1,0 +1,489 @@
+Port the ToD/NMEA cluster: the four conversion leaves, the thread that drives them, its install,
+the PPS wake and the exported PTP callback registration.
+
+Our tree had the ToD register accessors but none of the cluster, so ONU_EVENT_TOD was never raised,
+no NMEA sentence was ever produced, and ser_pin_mode was inert. Four specs settle it:
+a4_specs/W106 (the leaves and the register map), W112 (the thread body, its loop and the 56-byte
+payload), W113 (the IFXOS thread-control contract) and W115 (the PPS producer that wakes it).
+
+WHAT LANDS
+  tod_tai_get            oracle @0x672ec   52 B   stores AND returns; no NULL check
+  tod_tai2gps            oracle @0x67320  128 B   GPS epoch; all four words always stored
+  tod_tai2nmea           oracle @0x673a0  220 B   $GPZDA/$GPZDG + XOR checksum
+  tod_asc_handle         oracle @0x6747c   24 B   if (fn) fn((char *)ctx + 4)
+  tod_nmea_thread        oracle @0x27A30  548 B   the loop, the payload, the sink dispatch
+  tod_nmea_printk_puts   oracle @0x221E0   16 B   the MIX-mode sink (KERN_ERR, deliberately)
+  onu_ptp_event_set      oracle @0x4a650   16 B   exported; signature settled by its consumer
+  gpe_tod_init's install oracle @0x24a38          IFXOS_EventInit + IFXOS_ThreadInit
+  ONU_EVENT_TOD = 19                              one of the three ids the header asked for
+
+ALREADY DONE, SO NOT IN THIS PATCH: the quality probe anon@0x279E0 is our existing
+tod_status_check() (drv_onu_gpe.c), with tod_wcns_get and gtc_ll_ds_sf_state_get beside it. W112
+called it "the 8th callee, and it needs porting too" — true of the binary, false of our tree. That
+is the documented starved-agent blind spot: an oracle-only agent cannot know what we already
+closed, so its worklists are read against our ledgers, not applied.
+
+THE CORRECTION THAT MATTERS MOST, because it reaches userland: W106 §5.2 said the q == 2 arm writes
+{2, 2} to the payload's two quality words. It writes {0xFF, 0xFF}. The `addiu $2,$zero,0xFF` at
+0x27b0c is the DELAY SLOT of the branch that reaches that arm, so $2 is clobbered before both
+stores; W112 proved no other predecessor can arrive with $2 == 2 by enumerating all 28 transfers.
+These two words go out in the ONU_EVENT_TOD payload, so {2,2} would have been an observable defect.
+
+FOUR ORDER FACTS THE THREAD REPRODUCES, each of which a literal transcription gets wrong:
+  * the loop TEST is emitted first (0x27a90 is an unconditional forward jump), so a do/while would
+    run one iteration too many
+  * IFXOS_EventWait's rc is zeroed in the jal's DELAY SLOT, before the call
+  * there are THREE outcomes: ret == 0 work · ret != 0 && rc == 1 loop · otherwise EXIT. The IFXOS
+    header states rc == 1 IS the timeout, so this is documented, not inferred
+  * the ser_pin_mode default arm does NOT call the sink — the oracle jumps to the loop test
+
+TWO HAZARDS REPRODUCED RATHER THAN FIXED, both flagged by the specs:
+  * gpe_tod_init adds the IRQ BEFORE the event exists. Kept in the oracle's order; our wake is
+    gated on tod_thread_live, which is set last, so the window is closed without reordering.
+  * the thread's exit test is `bRunning && !bShutDown` on EVERY iteration. W113 measured that
+    IFXOS_ThreadDelete reaches an unconditional, uninterruptible wait_for_completion, so a body
+    that ignores bShutDown hangs module unload forever. Do not simplify that test.
+
+ONE STATED DEVIATION, in the safe direction: the oracle's ser_pin_mode 3 (ASC0) arm calls
+onu_asc0_puts, which tail-jumps into the kernel's lqasc_console_puts — it writes the NMEA stream to
+the serial console. onu_asc0_puts is a separate unported row, and on this bench ASC0 is the only
+channel that reaches U-Boot, whose sole hard recovery is a physical re-seat. Mode 3 therefore takes
+the oracle's own no-call path. Modes 0 and >3 are faithful no-calls.
+
+tod_ser_pin_mode is `volatile` DELIBERATELY and pre-emptively: its only writer is
+gpe_tod_pin_cfg_set's 20-byte payload copy, a separate unported row. r282 measured what happens
+otherwise — a file-static with no writer is as good as const to GCC, and it folded four arms out of
+synce_los_pin_hold. Without volatile this whole dispatch would collapse to its default arm.
+
+Also note tod_isr_handle is NOT the oracle's ToD handler; ours is the 4.5.0 body that prints to
+ASC1. Porting the oracle's shape (the PTP callback, the latency high-water mark, and the irncr
+write-back that keeps the IRQ from staying asserted) is a separate row — see W115.
+
+diff -urN a/src/drv_onu_gpe.c b/src/drv_onu_gpe.c
+diff -urN a/src/drv_onu_api.h b/src/drv_onu_api.h
+--- a/src/drv_onu_api.h	2026-08-27 22:00:09.583373889 +0100
++++ b/src/drv_onu_api.h	2026-08-27 22:00:09.588492702 +0100
+@@ -769,9 +769,14 @@
+ 	uint8_t tm_hour;
+ 	/* the day of the month, in the range 1 to 31 */
+ 	uint8_t tm_mday;
+-	/* the number of months since January, in the range 0 to 11 */
++	/* ⚠ CORRECTED 2026-08-27: this field is NOT the raw tm convention. Our compiled
++	   onu_time_to_tm (drv_onu_linux.c) stores tm_mon + 1, i.e. the range 1 to 12, matching the
++	   7.5.1 oracle @0x4dcf8 (+1 @0x4dd38). The old comment said "0 to 11" and nearly caused a
++	   second caller to add the bias again — which task #68 records as a real bug already fixed
++	   once for tm_year. */
+ 	uint8_t tm_mon;
+-	/* the number of years since 1900 */
++	/* ⚠ CORRECTED 2026-08-27: the FULL year (e.g. 2026), not years-since-1900 — our
++	   onu_time_to_tm adds 1900, matching the oracle's `addiu $2,$2,0x76c` @0x4dd24. */
+ 	uint16_t tm_year;
+ 	/* the number of days since Sunday, in the range 0 to 6 */
+ 	uint8_t tm_wday;
+diff -urN a/src/drv_onu_gpe.c b/src/drv_onu_gpe.c
+--- a/src/drv_onu_gpe.c	2026-08-27 22:00:09.583528029 +0100
++++ b/src/drv_onu_gpe.c	2026-08-27 22:00:09.588284701 +0100
+@@ -94,6 +94,10 @@
+ #include "drv_onu_gtc_interface.h"
+ #include "drv_onu_ll_gtc.h"
+ #include "drv_onu_reg_tod.h"	/* #68: tod_r32(wcns) for gpe_tod_status_get */
++#include "drv_onu_ll_tod.h"	/* the four ToD conversion leaves + struct onu_tod_nmea_ctx */
++#include "drv_onu_ll_tod_asc.h"	/* onu_asc1_puts — the ser_pin_mode 1 NMEA sink */
++#include "ifxos_thread.h"	/* the ToD thread: IFXOS_ThreadInit + IFXOS_ThreadParams_t */
++#include "ifxos_event.h"	/* the ToD event: IFXOS_EventInit/Wait/WakeUp/Delete */
+ #include "drv_onu_reg_gtc.h"	/* #68: gtc_r32(downstr_gtc_dsstat_1) for the DS-superframe state */
+ #include "drv_onu_event_interface.h"
+ #include "drv_onu_ll_sce.h"
+@@ -10797,6 +10801,151 @@
+    pps_pulse_width:  --> SBS2.TOD.CFG.PW
+    interrupt_delay: --> SBS2.TOD.CFG.INTDEL
+ */
++/* ===== #FAITHFUL-PORT: the ToD / NMEA thread and its install =====
++   Oracle: thread body `anon@0x27A30` (548 B), installer `gpe_tod_init` @0x24a38 (292 B).
++   Decoded in a4_specs/W112, with W113 settling the IFXOS thread-control contract and W115 the
++   PPS producer that wakes it.
++
++   ⭐ WHY THE FIELDS ARE FILE-STATIC: the oracle keeps all of this above `onu_control + 0x10000`
++   (thread ctrl 0x12F14, event 0x12F54, nmea ctx 0x12F64, ser_pin_mode 0x12EFC), and our
++   onu_control layout diverges there — the durable rule for `ctrl+0x1xxxx` offsets. The thread
++   still receives `ctrl` the way the oracle passes it, through the IFXOS param block.
++
++   ⛔⛔ THE HAZARD THAT GOVERNS THIS WHOLE FILE, from W113: `IFXOS_ThreadDelete` reaches an
++   UNCONDITIONAL, UNINTERRUPTIBLE `wait_for_completion`, so a thread body that ignores its
++   `bShutDown` flag hangs module unload FOREVER. The loop below tests both `bRunning` and
++   `bShutDown` on every iteration, exactly as the oracle does — do not "simplify" that test. */
++
++static IFXOS_ThreadCtrl_t      tod_thread_ctx;	/* oracle ctrl+0x12F14 */
++static IFXOS_event_t           tod_event;	/* oracle ctrl+0x12F54 */
++static struct onu_tod_nmea_ctx tod_nmea_ctx;	/* oracle ctrl+0x12F64, 44 B */
++static uint8_t                 tod_thread_live;	/* ours: gates the wake + the teardown */
++
++/** oracle ctrl+0x12EFC = `ser_pin_mode`, `abi_string`-grade (W112 §6.1): the oracle's own help
++    text names it and its enum NA 0 / ASC1 1 / MIX 2 / ASC0 3.
++    ⚠ `volatile` DELIBERATELY, and this is the r282 lesson applied pre-emptively: its only writer
++    is `gpe_tod_pin_cfg_set`'s 20-byte payload copy, which is a SEPARATE unported row. A
++    file-static with no writer is as good as `const` to GCC — it folded four arms out of
++    `synce_los_pin_hold` that way — so without `volatile` the whole dispatch below would collapse
++    to its default arm. */
++static volatile uint32_t tod_ser_pin_mode;
++
++/** oracle `.bss+0x59bc` — the PTP callback an external module registers (W115 §5). */
++static void (*tod_ptp_event_cb)(uint32_t sec_tai);
++
++/** #FAITHFUL-PORT: oracle `anon@0x221E0`, 16 B — the MIX-mode NMEA sink.
++    Its whole body is a TAIL jump to printk with `$LC0` = `"\001" "3" "%s"`, i.e. KERN_ERR.
++    ⚠ The level really is KERN_ERR in stock; that is not a porting slip. */
++static void tod_nmea_printk_puts(const char *s)
++{
++	printk(KERN_ERR "%s", s);
++}
++
++/** #FAITHFUL-PORT: oracle `onu_ptp_event_set` @0x4a650, 16 B — `cb = a0; return 0;`, EXPORTED.
++    ⚠ ITS LEDGER ROW SAID "EXPORT ONLY, no in-tree caller", counted from R_MIPS_26. That is a
++    FALSE ABSENCE: W115 §2 shows the consumer reaching it through an indirect `jalr`, which a
++    relocation census structurally cannot see. The consumer also SETTLES the signature — the value
++    is called with `tod_pps_get()`'s return and its own return is never read. */
++int onu_ptp_event_set(void (*cb)(uint32_t sec_tai))
++{
++	tod_ptp_event_cb = cb;
++	return 0;
++}
++EXPORT_SYMBOL(onu_ptp_event_set);
++
++/** Wake the ToD thread. Called from the ToD ISR, mirroring the oracle's own first action. */
++void tod_thread_wakeup(void)
++{
++	if (tod_thread_live) {
++		if (tod_ptp_event_cb)
++			tod_ptp_event_cb(tod_pps_get());
++		(void)IFXOS_EventWakeUp(&tod_event);
++	}
++}
++
++/** #FAITHFUL-PORT: the oracle's ToD/NMEA thread, `anon@0x27A30`, 548 B (W112).
++
++    ⛔ ORDER FACTS A LITERAL TRANSCRIPTION GETS WRONG, all from W112:
++      1. THE LOOP TEST IS EMITTED FIRST — `0x27a90 j 0x27bf4` is unconditional, so the body is
++         entered only from the test. A `do {} while` would run one iteration too many.
++      2. `IFXOS_EventWait`'s `rc` is zeroed in the `jal`'s DELAY SLOT, i.e. BEFORE the call.
++      3. Three outcomes, not two: ret == 0 -> work · ret != 0 && rc == 1 -> loop again ·
++         ret != 0 && rc != 1 -> EXIT. The IFXOS header confirms rc == 1 IS the timeout, so this
++         is documented behaviour and not an inference.
++      4. The `ser_pin_mode` default arm does NOT call the sink at all — the oracle jumps straight
++         back to the loop test (`0x27bd0 bne $2,$3,0x27bf4`).
++
++    🔴 THE PAYLOAD QUALITY WORDS ARE `0xFF`, NOT `2`, ON THE q == 2 ARM. W106 §5.2 said `{2,2}`;
++    W112 §4.4 REFUTED it from raw file bytes — `0x27b0c addiu $2,$zero,0xFF` is the DELAY SLOT of
++    the branch that reaches that arm, so `$2` is clobbered to 0xFF before both stores. These two
++    words go to USERLAND in the event payload, so the difference is observable. */
++static int32_t tod_nmea_thread(IFXOS_ThreadParams_t *param)
++{
++	struct onu_control *ctrl = (struct onu_control *)param->nArg1;
++	uint32_t payload[14];			/* 56 B — the a3 the oracle passes */
++	uint32_t tai, gps[4];
++	int32_t rc;
++
++	ONU_DEBUG_MSG("ToD thread started");
++
++	while (param->bRunning == IFX_TRUE && param->bShutDown == IFX_FALSE) {
++		rc = 0;				/* zeroed BEFORE the wait (order fact 2) */
++		if (IFXOS_EventWait(&tod_event, 2000, &rc) != IFX_SUCCESS) {
++			if (rc != 1)		/* not a timeout -> stop (order fact 3) */
++				break;
++			continue;
++		}
++
++		tod_tai_get(&tai);				/* @0x27ac0 */
++		(void)tod_tai2nmea(&tai, &tod_nmea_ctx);	/* @0x27acc */
++		tod_tai2gps(&tai, gps);				/* @0x27ad8 */
++
++		payload[0] = gps[3];				/* @0x27ae4 */
++		payload[1] = gps[2];				/* @0x27af0 (a jal delay slot) */
++
++		switch (tod_status_check()) {			/* @0x27aec */
++		case 0:						/* wcns moving, DS superframe synced */
++			payload[2] = 0;
++			payload[3] = 1;
++			break;
++		case 1:						/* wcns moving, not synced */
++			payload[2] = 1;
++			payload[3] = 0xFF;
++			break;
++		default:					/* 2 = wcns NOT advancing */
++			payload[2] = 0xFF;
++			payload[3] = 0xFF;
++			break;
++		}
++
++		/* 40 B from the NMEA buffer, making 56 in total (W112 §4.3: 2x16 + an 8-byte tail). */
++		memcpy(&payload[4], tod_nmea_ctx.buf, sizeof(tod_nmea_ctx.buf));
++
++		(void)event_add(ctrl, ONU_EVENT_TOD, payload, sizeof(payload));	/* @0x27bac */
++
++		switch (tod_ser_pin_mode) {			/* @0x27bb8 */
++		case 1:						/* ASC1 */
++			tod_asc_handle(&tod_nmea_ctx, onu_asc1_puts);
++			break;
++		case 2:						/* MIX -> the kernel log */
++			tod_asc_handle(&tod_nmea_ctx, tod_nmea_printk_puts);
++			break;
++		default:
++			/* ⚠ A STATED DEVIATION, AND IT IS THE SAFE DIRECTION. The oracle's mode 3
++			   (ASC0) arm calls `onu_asc0_puts`, which tail-jumps into the KERNEL's
++			   `lqasc_console_puts` — i.e. it writes the NMEA stream to the serial
++			   CONSOLE. `onu_asc0_puts` is a separate unported row, and on this bench
++			   ASC0 is the only channel that reaches U-Boot, whose sole hard recovery is
++			   a physical re-seat. Taking the oracle's own no-call path here cannot
++			   disturb it. Modes 0 and >3 are FAITHFUL no-calls (order fact 4). */
++			break;
++		}
++	}
++
++	ONU_DEBUG_MSG("ToD thread stopped");
++	return 0;
++}
++
+ enum onu_errorcode gpe_tod_init(struct onu_device *p_dev,
+ 			        const struct gpe_tod_init_data *param)
+ {
+@@ -10812,6 +10961,38 @@
+ 	/* add IRQ to list*/
+ 	onu_irq_add(ctrl, IRQ_TOD_FLAG);
+ 
++	/* #FAITHFUL-PORT: the oracle's 5-step install, in the oracle's ORDER (W112 §2.3).
++	   ⚠ THE IRQ IS ADDED BEFORE THE EVENT EXISTS. That is the oracle's own ordering and W112
++	   flags it as a hazard to REPRODUCE, not to fix: an interrupt taken between these two
++	   statements reaches a thread that is not waiting yet. Our wake is gated on
++	   `tod_thread_live`, which is set last, so the window is closed on our side without
++	   reordering the oracle's calls.
++	   ⚠ THE GATE IS `!= 1`, NOT `== 0`: the oracle tests `*(u32*)(ctrl+0x12F50) != 1` and
++	   starts the thread on ANY other value (@0x24af0). W113 identified that word as
++	   `IFXOS_ThreadCtrl_t.bValid` at `+0x3C` — abi_string-grade, from the string "Kernel
++	   ThreadInit, object already valid" — so this is "start unless one is already running",
++	   and a repeat call returns 0 rather than -1. ⛔ Do NOT reference `+0x3C` numerically: W113
++	   measured that the offset follows `sizeof(spinlock_t) == 0` on this UP kernel and moves to
++	   +0x40 on SMP. Use the member. */
++	if (tod_thread_ctx.bValid != IFX_TRUE) {
++		if (IFXOS_EventInit(&tod_event) != IFX_SUCCESS) {
++			ONU_DEBUG_ERR("can't create ToD event");
++			return ONU_STATUS_ERR;
++		}
++		if (IFXOS_ThreadInit(&tod_thread_ctx, "tod", tod_nmea_thread,
++				     0xc00, 5, (ulong_t)ctrl, 0) != IFX_SUCCESS) {
++			/* oracle @0x24b40: print at level 2 and return -1. */
++			/* ⚠ NO IFXOS_EventDelete HERE, DELIBERATELY. My first version cleaned the
++			   event up on this path; ko_audit flagged it as OURS-EXTRA-CALLEE and it
++			   was right — the oracle @0x24a38 prints at level 2 and returns -1,
++			   leaving the event initialised. Deleting it would also be unsafe on a
++			   retry, since the gate is bValid and a live event could be destroyed. */
++			ONU_DEBUG_ERR("can't start ToD thread");
++			return ONU_STATUS_ERR;
++		}
++		tod_thread_live = 1;
++	}
++
+ 	/** \todo activate TOD domain
+ 	sys_gpon_hw_activate_or_reboot(ACT_TOD);*/
+ 
+diff -urN a/src/drv_onu_ll_tod.c b/src/drv_onu_ll_tod.c
+--- a/src/drv_onu_ll_tod.c	2026-08-27 22:00:09.583478776 +0100
++++ b/src/drv_onu_ll_tod.c	2026-08-27 22:00:09.584486208 +0100
+@@ -483,6 +483,108 @@
+ 	return ret;
+ }
+ 
++/* ===== #FAITHFUL-PORT: the four ToD conversion leaves =====
++   Oracle addresses and semantics from a4_specs/W106 §3/§4/§5 (full decodes) and §15 (the compact
++   spec list), with W112 §4 confirming every call site and argument. Each is called exactly once,
++   from the ToD/NMEA thread. */
++
++/** #FAITHFUL-PORT: oracle `tod_tai_get` @0x672ec, 52 B, 13 instructions.
++    ⚠ IT STORES **AND** RETURNS. Both are used: the thread passes `&tai` and ignores the return,
++    but `gpe_tod_get` uses the returned value, so dropping either half diverges one caller.
++    ⚠ NO NULL CHECK — the oracle has none and adding one would change the fault behaviour.
++    ⚠ ONE register, ONE read, so there is NO roll-over or re-read handling of any kind; W106 §3.2
++    REFUTED the idea that a seconds/nanoseconds pair is combined here (that lives in
++    `tod_reload_get` + `tod_hilo2nsec`). ⭐ It reads `ppssec` (tod+0x40) — the SAME register as
++    `tod_pps_get` above; do not invent a second offset. */
++uint32_t tod_tai_get(uint32_t *out)
++{
++	const uint32_t v = tod_r32(ppssec);
++
++	*out = v;
++	return v;
++}
++
++/** #FAITHFUL-PORT: oracle `tod_tai2gps` @0x67320, 128 B, 32 instructions.
++    GPS epoch conversion. ⚠ THE THRESHOLD AND THE SUBTRAHEND DIFFER BY ONE (315964782 vs
++    315964781) and that is the oracle's own arithmetic — keep both literals. Unsigned compare.
++    ⚠ ALL FOUR WORDS ARE ALWAYS STORED and `out[3]` is the LAST store on both paths, which is why
++    it is hoisted out of the branch here rather than duplicated. No return value, no error code. */
++void tod_tai2gps(const uint32_t *tai, uint32_t out[4])
++{
++	const uint32_t t = *tai;
++	uint32_t rem = 0;
++
++	if (t < 315964782u) {
++		out[0] = 0;
++		out[1] = 0;
++		out[2] = 0;
++	} else {
++		const uint32_t n = t - 315964781u;
++		const uint32_t w = n / 604800u;
++
++		out[0] = n;
++		out[1] = w;
++		out[2] = w & 0x3ffu;
++		rem = n % 604800u;
++	}
++	out[3] = rem;
++}
++
++/** #FAITHFUL-PORT: oracle `tod_tai2nmea` @0x673a0, 220 B, 55 instructions.
++
++    ⚠ NO VALIDATION AND NO ERROR CODE (W106's own epilogue census: the single `jr $ra` returns
++    snprintf's count). In particular **there is NO bounds check on `format`** — the oracle indexes
++    both tables with it unchecked, and adding a check would diverge. The ioctl that sets it is the
++    place a bound belongs.
++    ⚠ THE CHECKSUM LOOP STARTS AT i = 1, skipping the leading '$' — that is the NMEA rule and the
++    oracle encodes it, so an off-by-one here silently produces sentences a GPS parser rejects.
++    ⚠ KEEP THE TWO MAGIC SIZES: 40 for the sentence and `39 - len` for the checksum tail. They are
++    what stop the second snprintf running past the 40-byte buffer.
++    ⚠ `time_offset` is SIGNED and SUBTRACTED, via an explicit `(int32_t)` cast — W106 records the
++    oracle's own sign handling here. */
++int tod_tai2nmea(const uint32_t *tai, struct onu_tod_nmea_ctx *ctx)
++{
++	static const char * const fmt[2] = {
++		"$GPZDA,%02d%02d%02d.00,%02d,%02d,%04d,00,00*",
++		"$GPZDG,%02d%02d%02d.0,%02d,%02d,%04d,00.00,2*"
++	};
++	static const uint8_t len_tbl[2] = { 33, 34 };
++	struct onu_tm tm;
++	uint32_t i, len;
++	uint8_t csum = 0;
++
++	onu_time_to_tm(*tai - (uint32_t)(int32_t)ctx->time_offset, 0, &tm);
++
++	/* ⚠⚠ NO +1 ON THE MONTH AND NO +1900 ON THE YEAR. W106 describes the ORACLE's compact
++	   struct as holding `mon = tm_mon+1` and `year = tm_year+1900`, which reads like a bias this
++	   caller must apply — it is not. OUR compiled onu_time_to_tm (drv_onu_linux.c) already
++	   applies both, matching the oracle's own `addiu $2,$2,0x76c` @0x4dd24, and task #68 records
++	   that applying +1900 here a second time was a REAL BUG that had to be fixed once already.
++	   ⚠ The field comments on `struct onu_tm` in drv_onu_api.h still describe the RAW tm
++	   conventions (0-11, since-1900) and are stale; the compiled converter is the authority. */
++	snprintf(ctx->buf, 40, fmt[ctx->format],
++		 tm.tm_hour, tm.tm_min, tm.tm_sec, tm.tm_mday, tm.tm_mon, tm.tm_year);
++
++	len = len_tbl[ctx->format];
++	for (i = 1; i < len; i++)			/* i = 1 skips the '$' */
++		csum ^= (uint8_t)ctx->buf[i];
++
++	return snprintf(&ctx->buf[len + 1], 39 - len, "%02X\r\n", csum);
++}
++
++/** #FAITHFUL-PORT: oracle `tod_asc_handle` @0x6747c, 24 B, no stack frame.
++    The whole body is `if (fn) fn((char *)p + 4);`.
++    ⚠ THE `+4` IS IN THE `jr $25` DELAY SLOT, so it applies ONLY when fn != NULL — and `p + 4` is
++    `&ctx->buf[0]`, i.e. the sink never sees `format`/`time_offset`.
++    ⚠ ON THE NULL PATH THE ORACLE DOES NOT SET `$2` at all, so its return value there is the
++    caller's stale register. Ours is `void`, which is the only honest way to express that; the one
++    caller ignores it either way. */
++void tod_asc_handle(void *p, void (*fn)(const char *))
++{
++	if (fn)
++		fn((char *)p + 4);
++}
++
+ uint32_t tod_pps_get(void)
+ {
+ 	return tod_r32(ppssec);
+@@ -527,6 +629,18 @@
+ {
+ 	char buf[50];
+ 
++	/* #FAITHFUL-PORT: WAKE THE ToD THREAD FIRST. The oracle's ToD interrupt handler
++	   (anon@0x4a860, decoded in a4_specs/W115) opens with
++	   `IFXOS_EventWakeUp(ctrl + 0x12F54)` @0x4a884 — before it touches anything else — and the
++	   thread body waits on exactly that object (W112 §3.3). Without this the thread only ever
++	   times out at 2 s and no ONU_EVENT_TOD is ever raised.
++	   ⚠ THIS FUNCTION IS NOT THE ORACLE'S HANDLER. Ours is the 4.5.0 body below (it prints five
++	   lines to ASC1); the oracle's instead calls the registered PTP callback with
++	   `tod_pps_get()`, keeps a max-latency high-water mark, and acknowledges by reading
++	   `tod+0xF0` (`irncr`) and writing it back. Porting that shape is a separate row — see
++	   W115 — and it must keep the write-back, or the ToD IRQ stays asserted forever. */
++	tod_thread_wakeup();
++
+ 	/* TAI: number of seconds since 1 Jan 1970 00:00:00 */
+ 	unsigned long tai_sec;
+ 	/* GPS: number of seconds since 6 Jan 1980 00:00:00 */
+diff -urN a/src/drv_onu_ll_tod.h b/src/drv_onu_ll_tod.h
+--- a/src/drv_onu_ll_tod.h	2026-08-27 22:00:09.583434032 +0100
++++ b/src/drv_onu_ll_tod.h	2026-08-27 22:00:09.587553999 +0100
+@@ -237,6 +237,32 @@
+ /** Get the seconds part of the ToD counter
+     \return seconds part of the ToD counter
+ */
++/** The 44-byte ToD/NMEA context the oracle keeps at `onu_control + 0x12F64`.
++
++    #FAITHFUL-PORT, layout from a4_specs/W106 §15 item 6 and cross-checked against W112 §4.3:
++    the thread copies **40 bytes from ctrl+0x12F68** into the event payload, and
++    `tod_asc_handle` hands its sink `(char *)ctx + 4` — both of which put `buf` at offset 4 and
++    make the whole object 44 B. ⚠ `format` and `time_offset` are the two words the
++    `nmea_cfg_set`/`_get` ioctl pair carries; `time_offset` is SIGNED and is SUBTRACTED. */
++struct onu_tod_nmea_ctx {
++	uint16_t format;	/* 0 = $GPZDA, 1 = $GPZDG */
++	int16_t  time_offset;	/* seconds, subtracted from TAI before formatting */
++	char     buf[40];	/* the assembled sentence, incl. checksum and CRLF */
++};
++
++/** Read the ToD TAI seconds register. Stores AND returns it (oracle @0x672ec, 52 B). */
++uint32_t tod_tai_get(uint32_t *out);
++
++/** TAI seconds -> GPS {week_sec, week, week & 0x3ff, week_rem} (oracle @0x67320, 128 B). */
++void tod_tai2gps(const uint32_t *tai, uint32_t out[4]);
++
++/** Format an NMEA ZDA/ZDG sentence into ctx->buf and append its checksum.
++    Returns the second snprintf's count (oracle @0x673a0, 220 B). */
++int tod_tai2nmea(const uint32_t *tai, struct onu_tod_nmea_ctx *ctx);
++
++/** Hand ctx->buf to a sink, if there is one (oracle @0x6747c, 24 B). */
++void tod_asc_handle(void *p, void (*fn)(const char *));
++
+ uint32_t tod_pps_get(void);
+ 
+ /** Control the IRNEN register
+@@ -248,6 +274,15 @@
+ 
+ /** ToD ISR
+ */
++/** Wake the ToD/NMEA thread. Defined in drv_onu_gpe.c, beside the thread and its state
++    (which are file-static there because the oracle keeps them above onu_control+0x10000).
++    Called from tod_isr_handle, mirroring the oracle's own first action in its ToD handler. */
++void tod_thread_wakeup(void);
++
++/** Register a PPS callback. #FAITHFUL-PORT of the oracle's EXPORTED onu_ptp_event_set
++    @0x4a650; the signature is settled by its consumer (W115 §2), not by the setter. */
++int onu_ptp_event_set(void (*cb)(uint32_t sec_tai));
++
+ void tod_isr_handle(void);
+ 
+ #if defined(INCLUDE_DUMP)
+diff -urN a/src/include/drv_onu_event_interface.h b/src/include/drv_onu_event_interface.h
+--- a/src/include/drv_onu_event_interface.h	2026-08-27 22:00:09.583287167 +0100
++++ b/src/include/drv_onu_event_interface.h	2026-08-27 22:00:09.583792556 +0100
+@@ -92,6 +92,15 @@
+     ⚠ 0x15 == 21, and this 4.5.0 header only went up to 17 — 7.5.1 extended the event space.
+     ⚠ IDs 18, 19 and 20 are still UNMAPPED: this defines only the one the oracle demonstrably
+     uses. Do not invent the gap; recover each from the binary when something needs it. */
++/** Time-of-Day / NMEA sentence, raised once per PPS by the ToD thread.
++    #FAITHFUL-PORT: recovered from the binary by a4_specs/W112 §4 — the oracle's ToD thread
++    (anon@0x27A30) calls `event_add(ctrl, 0x13, &payload, 0x38)` with `addiu $5,$zero,0x13`
++    @0x27b9c and the length 56 in the `jal`'s DELAY SLOT @0x27bb0. Payload is 56 B:
++    {gps_week_sec, gps_week_masked, quality_a, quality_b, char nmea[40]}.
++    ⭐ THIS FILLS ONE OF THE THREE GAPS THE COMMENT BELOW ASKED FOR. Ids 18 and 20 remain
++    unmapped — recover each from the binary when something needs it, as instructed. */
++#define ONU_EVENT_TOD                              19
++
+ #define ONU_EVENT_LAN_LOOP_DETECT                  21
+ 
+ /** ioctl trace buffer size */

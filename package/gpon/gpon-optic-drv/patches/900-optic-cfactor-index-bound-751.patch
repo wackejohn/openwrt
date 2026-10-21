@@ -1,0 +1,122 @@
+#187b: the cfactor accessors index the temperature row with an UNRANGE-CHECKED ioctl value.
+       The oracle's store is an unbounded kernel WRITE and its load is an out-of-bounds READ
+       published to userland. We bound both, deliberately, and keep everything else faithful.
+
+FOUND WHILE MEASURING #183's remaining item (OPTIC_CFACTOR_MAX 5 -> 2) RATHER THAN CODING IT.
+The measurement said the constant change is a four-function restructure, not a constant change —
+and on the way it exposed this, which is independent of the array width and worth landing first.
+
+WHAT THE ORACLE DOES, AND WHAT IT FAILS TO DO
+---------------------------------------------
+optic_cfactor_table_set @0x1380 validates FOUR things and then indexes with a fifth it never
+looks at:
+    1384  beqz  $4, 0x13e4           NULL ctrl                       -> -1
+    1390  sltu  $3, $6, $2           temperature < extcorr_min       -> -0xfa1
+    13a0  sltu  $3, $3, $6           temperature > extcorr_max       -> -0xfa1
+    13a8  addiu $3, $7, -0xcc        corr_factor - 204
+    13ac  sltiu $3, $3, 0x4f35         ... outside 204..20480         -> -0xfa1
+    13b4  sll   $3, $5, 0x1          <-- 2 * type. NO CHECK ON $5, ANYWHERE.
+    13c8  addu  $3, $2, $3           row + 2*type
+    13cc  bnez  $5, 0x13ec           type != 0                       -> -0xfa1
+    13d0  sh    $7, 0x0($3)          DELAY SLOT => STORES ANYWAY
+optic_cfactor_table_get @0x13f4 is the mirror, and worse in kind:
+    1424  sll   $4, $5, 0x1          2 * type, unchecked
+    143c  lhu   $4, 0x0($4)          READ row + 2*type
+    1444  sh    $4, 0x0($7)          DELAY SLOT => published to the caller UNCONDITIONALLY
+    1448  bnez  $5, 0x1470           only now rejected                -> -0xfa1
+
+`type` is `struct optic_corr_set.type`, a 32-bit enum straight off the ioctl. So:
+  * SET with type = 0x10000000 writes at row + 0x20000000 — an arbitrary-offset kernel write.
+  * GET with any out-of-range type copies two bytes from row + 2*type into a userland-visible
+    output field and *then* returns -4001, i.e. it leaks kernel memory through an error path.
+Reachable via `optic calcts` / `optic calctg` and via the FIO_OPTIC_CAL_CORR_TABLE_{SET,GET}
+ioctls; no privilege beyond opening the optic device is required.
+
+⚠ MEASURED, NOT ASSUMED — the absence of a bound was checked in BOTH trees:
+  * oracle: the full 116-byte body of optic_cfactor_table_set was dumped and every branch
+    quoted above; there is no compare against $5 in it.
+  * ours:  the four guards in drv_optic_common.c are p_ctrl NULL, the two temperature bounds and
+    the corr_factor range — grep of the function body for `type` before the store finds only the
+    parameter declaration. So OUR tree has the same hole today, at OPTIC_CFACTOR_MAX = 5:
+    types 0..4 land in-bounds and every type >= 5 is out of bounds.
+
+WHAT THIS PATCH DOES
+--------------------
+One bound per accessor, written against OPTIC_CFACTOR_MAX itself:
+    if ((unsigned int) type >= (unsigned int) OPTIC_CFACTOR_MAX)
+            return OPTIC_STATUS_POOR;
+The cast to unsigned is deliberate: it folds the negative case into the same compare, so a
+signed enum carrying -1 cannot slip past a bare `type >= MAX`.
+
+⭐ WHAT IS PRESERVED, because it is real and hardware-confirmed: the UNCONDITIONAL store/publish
+for an IN-RANGE but REJECTED type. r144 measured it on our port (write 4096 through the rejected
+type 1 -> -4001, read back 4096; then 8192 -> 8192) and on STOCK itself (6000, then 7000). Only
+the out-of-range case diverges, and there the oracle's behaviour is memory corruption.
+
+⭐ WHY IT LANDS BEFORE THE OPTIC_CFACTOR_MAX SHRINK, not after: the bound is expressed in terms
+of OPTIC_CFACTOR_MAX, so narrowing the array from 5 to 2 narrows the accepted window in the same
+edit. Doing the shrink first would briefly turn types 2..4 into out-of-bounds writes.
+
+DELIBERATE NON-FAITHFULNESS — same class as two existing, evidenced decisions
+----------------------------------------------------------------------------
+  * #110 drain loop: the oracle's ring-full arm SPINS; we bound the iteration count.
+  * #171: a verbatim port would have OOB-read net_cb_list and jalr'd garbage; we omitted it.
+⛔ Do NOT "fix" this back to match the oracle. A gate (2da) pins the bound so a future faithful-
+ness sweep cannot silently remove it.
+--- a/src/drv_optic_common.c
++++ b/src/drv_optic_common.c
+@@ -947,6 +947,32 @@
+ 	   `sh $7,0x0($3)` sits in the DELAY SLOT of `bnez $5,0x13ec`, so a rejected type still
+ 	   writes factor[type] before the -4001 return. Moving this inside the accepted branch
+ 	   would be tidier C and NOT faithful. */
++	/* 🔴🔴 #187b, patch 900 -- BOUNDED ON PURPOSE. THE ORACLE'S STORE HERE IS AN
++	   UNBOUNDED KERNEL WRITE REACHABLE FROM AN IOCTL, and we do not reproduce that.
++	   optic_cfactor_table_set @0x1380 range-checks EXACTLY four things -- NULL ctrl (@0x1384),
++	   temperature < extcorr_min (@0x1390), temperature > extcorr_max (@0x13a0) and corr_factor
++	   outside 204..20480 (@0x13a8/0x13ac) -- and then does:
++	       13b4  sll  $3, $5, 0x1      ; $3 = 2 * type      <-- $5 IS NEVER RANGE-CHECKED
++	       13c0  sll  $2, $2, 0x5      ; row = 32 * (temperature - extcorr_min)
++	       13c8  addu $3, $2, $3       ; $3 = row + 2*type
++	       13cc  bnez $5, 0x13ec       ; type != 0 -> return -0xfa1 (-4001)
++	       13d0  sh   $7, 0x0($3)      ; DELAY SLOT => the store happens ANYWAY
++	   `type` arrives from the ioctl payload (struct optic_corr_set.type, a 32-bit enum), so a
++	   caller passing type = 0x10000000 makes the oracle write at row + 0x20000000. That is an
++	   arbitrary-offset kernel write, not a table update.
++	   ⚠ THE UNCONDITIONAL-STORE SEMANTICS ARE KEPT, because they are real and observable: a
++	   REJECTED but IN-RANGE type still writes factor[type] before returning -4001. That was
++	   confirmed on hardware on r144 (write 4096 via type 1 -> -4001, read back 4096; then 8192)
++	   AND on stock itself (6000, then 7000). Only the OUT-OF-RANGE case diverges.
++	   ⭐ This is a DELIBERATE non-faithfulness of the same class as the #110 ring-full arm (the
++	   oracle spins, we bound) and #171 (the oracle OOB-reads, we omit). Do NOT "fix" it back.
++	   ⭐ It also makes the pending OPTIC_CFACTOR_MAX 5->2 shrink safe BY CONSTRUCTION: the bound
++	   is written against OPTIC_CFACTOR_MAX itself, so narrowing the array narrows the accepted
++	   window in the same edit rather than opening a new hole.
++	   Evidence + the full row map: port_scoping/TEMP_CORR_ROW_ORACLE_SPEC_2026-08-10.md */
++	if ((unsigned int) type >= (unsigned int) OPTIC_CFACTOR_MAX)
++		return OPTIC_STATUS_POOR;
++
+ 	tcorr[temp].factor[type].corr_factor = corr_factor;
+ 
+ 	/* 🔴🔴 #183/#188, patch 860 — THE ACCEPT LOGIC WAS EXACTLY INVERTED, AND IT CAUSED AN
+@@ -1003,6 +1029,21 @@
+ 	    	return OPTIC_STATUS_POOR;
+ 
+ 	temp = temperature - range->tabletemp_extcorr_min;
++	/* 🔴🔴 #187b, patch 900 -- BOUNDED ON PURPOSE, and on this side the oracle's defect is
++	   an INFORMATION LEAK rather than a write. optic_cfactor_table_get @0x13f4 loads
++	   `row + 2*type` and PUBLISHES it to the caller BEFORE any type check:
++	       1424  sll  $4, $5, 0x1      ; 2 * type, again UNCHECKED
++	       1438  addu $4, $2, $4
++	       143c  lhu  $4, 0x0($4)      ; read row + 2*type
++	       1440  beqz $3, 0x1468       ; quality out-ptr NULL -> return 0
++	       1444  sh   $4, 0x0($7)      ; DELAY SLOT => *corr_factor written UNCONDITIONALLY
++	       1448  bnez $5, 0x1470       ; only NOW is type rejected -> -4001
++	   So an out-of-range type returns -4001 while having already copied two bytes of whatever
++	   lies at row + 2*type into a userland-visible output field. Bounded here for the same
++	   reason as the setter, and the in-range unconditional publish is preserved. */
++	if ((unsigned int) type >= (unsigned int) OPTIC_CFACTOR_MAX)
++		return OPTIC_STATUS_POOR;
++
+ 	*corr_factor = tcorr[temp].factor[type].corr_factor;
+ 
+ 	/* #183/#188, patch 860 — the getter's gate, and note WHERE it sits. Oracle @0x1440-0x145c:

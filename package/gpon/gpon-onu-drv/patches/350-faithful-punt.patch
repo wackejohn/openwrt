@@ -1,0 +1,584 @@
+Faithful 7.5.1 punt-delivery port (FRONT B) + COP row-geometry fix - task #17/#26.
+Oracle-derived (unstripped 7.5.1 mod_onu.ko); verified by objdump-diff of the compiled r11 .ko.
+Makes LAN/LCT ingress frames punt to lct0 (RX):
+ B1 net_rx_enable arms EPFC2(0x400) for LAN/LCT egress-idx2 (was EPFC1/0x200) + aggregate refcount.
+ B2 gpe_exception_queue_cfg 20B + redirection bits9/10 + PE-instance mask 0xFF->0x3F.
+ B3 gpe_exception_profile RMW under dedicated exception_lock (setup fn); struct UNCHANGED (2-word).
+ B5 egress reader classifies cpu-egress idx2 (EPN70), strips 8B exc-header -> net_port_get(lan_port_idx)
+    -> lct0 (was: port-2 punts dumped raw to exc netdev, never reaching lct0).
+ B6 gpe_lan_exception_cfg_set commits via gpe_table_entry_intcmd(COP_SET) + drops RXDBG.
+ COP geometry: ONU_GPE_LAN_PORT_TABLE_ENTRY_SIZE 128->256. intcmd memcpy's entry_width*4 bytes from
+    &entry->data, so 128 wrote only 4 of 8 lan_port words (dropping omcid's ext-vlan/queue/mac in w4-7);
+    oracle pe_tbl_cfg[3].entry_width=256. (Our entry header is 3 words / data@+12, copy from data+0 -
+    field offsets already match the oracle HW columns, so exception/lan_port structs are UNCHANGED.)
+---
+--- a/src/drv_onu_lan.c
++++ b/src/drv_onu_lan.c
+@@ -3232,8 +3232,10 @@
+ 	case ONU_NET_NETDEV_LAN1_PORT:
+ 	case ONU_NET_NETDEV_LAN2_PORT:
+ 	case ONU_NET_NETDEV_LAN3_PORT:
+-		return 1;
+ 	case ONU_NET_NETDEV_EXC_PORT:
++		/* 350-faithful (B1): 7.5.1 maps LAN0-3 + EXC/LCT to cpu-egress
++		 * idx 2 (EPFC2, 0x100<<2=0x400). The 4.5.0 tree mapped LAN to 1
++		 * (EPFC1, 0x200) -> armed the wrong TMU bit -> punt IRQ never fired. */
+ 		return 2;
+ 	default:
+ 		return -1;
+@@ -3281,24 +3283,37 @@
+ 	}
+ }
+ 
++/* 350-faithful (B1): aggregate per-cpu-egress-idx RX-enable refcount, private
++ * to net_rx_enable (oracle keeps it at onu_control+(idx+0x3f6e)*4+4). Arm the
++ * EPFC IRQ while ANY netdev on the idx is enabled; disarm on last-down. idx∈{0,2}. */
++static uint32_t net_rx_enable_mask[3];
++
+ int net_rx_enable(const uint8_t netdev_port, const bool enable)
+ {
+-	int egress_cpu_port;
++	int idx;
+ 
+-	if (!onu_is_initialized())
++	/* oracle: idx = descriptor[netdev_port]; if <0 return -1 before guards */
++	idx = net_egress_cpu_port_get(netdev_port);
++	if (idx < 0)
+ 		return -1;
+ 
+-	if (!sys_gpe_hw_is_activated(SYS_GPE_ACT_TMU_SET))
++	/* update the aggregate mask FIRST/unconditionally (bit = 1<<netdev_port) */
++	if (enable)
++		net_rx_enable_mask[idx] |= (1u << netdev_port);
++	else
++		net_rx_enable_mask[idx] &= ~(1u << netdev_port);
++
++	if (!onu_is_initialized())
+ 		return -1;
+ 
+-	egress_cpu_port = net_egress_cpu_port_get(netdev_port);
+-	if (egress_cpu_port < 0)
++	if (!sys_gpe_hw_is_activated(SYS_GPE_ACT_TMU_SET))
+ 		return -1;
+ 
+-	if (enable)
+-		tmu_interrupt_enable_set(0, TMU_IRNEN_EPFC0 << egress_cpu_port);
++	/* arm if any port on this idx still enabled, else disarm. bit = EPFC0<<idx */
++	if (net_rx_enable_mask[idx])
++		tmu_interrupt_enable_set(0, TMU_IRNEN_EPFC0 << idx);
+ 	else
+-		tmu_interrupt_enable_set(TMU_IRNEN_EPFC0 << egress_cpu_port, 0);
++		tmu_interrupt_enable_set(TMU_IRNEN_EPFC0 << idx, 0);
+ 
+ 	return 0;
+ }
+--- a/src/drv_onu_gpe.c
++++ b/src/drv_onu_gpe.c
+@@ -58,6 +58,12 @@
+ 
+ extern onu_lock_t meter_lock;
+ extern onu_lock_t enqueue_lock;
++/* Dedicated lock serializing the exception-profile read-modify-write. It is
++   DISTINCT from mailbox_lock (taken inside the table read AND write paths);
++   reusing mailbox_lock here would self-deadlock. Mirrors the 7.5.1 oracle,
++   which takes global_onu_locks[+240] around the RMW while the read path takes
++   global_onu_locks[+144] and the write path takes the mailbox lock. */
++extern onu_lock_t exception_lock;
+ 
+ int gem_port_remove(const uint16_t gem_port_id)
+ {
+@@ -244,11 +250,15 @@
+ 	struct gpe_exception_queue_cfg cfg;
+ 	uint8_t i;
+ 
++	/* Oracle gpe_redirection_table_init: all 32 rows default to
++	   queue 0xFF, snooping off, no policer bypass, keep meta-data header. */
+ 	cfg.exception_queue = 0xFF;
++	cfg.snooping_enable = false;
++	cfg.no_exception_policer = 0;
++	cfg.remove_meta_data_header = 0;
+ 
+ 	for (i = 0; i < ONU_GPE_REDIRECTION_TABLE_SIZE; i++) {
+ 		cfg.exception_index = i;
+-		cfg.snooping_enable = false;
+ 
+ 		err = gpe_exception_queue_cfg_set(p_dev, &cfg);
+ 		if (err != ONU_STATUS_OK)
+@@ -4306,6 +4316,67 @@
+ }
+ 
+ /**
++   Classify a frame punted on cpu-egress port 2 (EPN 70 / VUNI2) and, for
++   data-plane exceptions, strip the exception header in place so the frame is
++   handed up on the correct LAN netdev.
++
++   7.5.1-faithful (mod_onu.ko onu_gpe_egress_cpu_port_handle, port-2 arm):
++     - exception header = union u_onu_exception_pkt_hdr (8 bytes)
++     - SPECTAG (ex_idx == 21, the LCT / special-tag 0xfffa management
++       exception) is delivered RAW (header intact) to the exception netdev,
++       matching the oracle delivery index 5 (ONU_NET_NETDEV_EXC_PORT)
++     - every other exception index is a LAN data-plane punt: strip the 8-byte
++       exception header and deliver on the LAN netdev selected by lan_port_idx
++
++   \param ctrl     device control
++   \param net_buf  received buffer (data/len advanced in place when stripped)
++
++   \return netdev port to deliver on, or -1 to drop
++*/
++STATIC int onu_gpe_lan_exception_handle(struct onu_control *ctrl,
++					struct net_buf *net_buf)
++{
++	union u_onu_exception_pkt_hdr *hdr =
++		(union u_onu_exception_pkt_hdr *)net_buf->data;
++	uint32_t hdr_len = sizeof(*hdr);
++	uint8_t ex_idx, lan_port_idx;
++	int netdev_port;
++
++	(void)ctrl;
++
++	if (net_buf->len < hdr_len)
++		return -1;
++
++	/* exception header byte[3] == ctrl: bits(4:0) = exception index */
++	ex_idx = hdr->byte.ctrl & 0x1f;
++
++	/* SPECTAG: LCT / management (special-tag 0xfffa) exception. Delivered
++	 * raw to the exception netdev. The 7.5.1 driver additionally performs
++	 * LCT MAC-learning + event notification here; that is not required for
++	 * RX delivery and is not reproduced (see driver-port notes). */
++	if (ex_idx == ONU_GPE_EXCEPTION_OFFSET_SPECTAG)
++		return ONU_NET_NETDEV_EXC_PORT;
++
++	/* exception header byte[1] == ingress_info: bits(7:6) = LAN port index */
++	lan_port_idx = (hdr->byte.ingress_info >> 6) & 0x3;
++	netdev_port = net_port_get(lan_port_idx);
++	if (netdev_port < 0)
++		return -1;
++
++	/* Strip the full 8-byte exception header (raw.m[4] + raw.e[4]). The
++	 * 7.5.1 driver advances a payload offset rather than memmoving; for our
++	 * net_buf the equivalent is to advance data and shrink len. (A further
++	 * 4-byte inner-VLAN strip - 12 total - happens only when a per-UNI VLAN
++	 * config matches; that config table is not reproduced here.) */
++	if (net_buf->len <= hdr_len)
++		return -1;
++	net_buf->data += hdr_len;
++	net_buf->len  -= hdr_len;
++
++	return netdev_port;
++}
++
++/**
+    Handle TMU interrupt for the CPU egress ports
+ 
+    \param ctrl device control
+@@ -4319,61 +4390,63 @@
+ 				   const uint32_t irnicr)
+ {
+ 	int port;
+-	uint32_t mask, exc_hdr_len;
+-	int netdev_port;
+-	onu_net_rx_cb_t cb = NULL;
+-	void *netdev_handle;
++	uint32_t mask = TMU_IRNCR_EPFC0;
+ 	onu_net_buf_alloc_t net_buf_get = ctrl->net_dev.onu_net_buf_alloc;
+-	struct net_buf net_buf;
+-	struct onu_pdu_info info;
+-	union u_onu_exception_pkt_hdr *exc_hdr;
+ 
+-	mask = TMU_IRNCR_EPFC0;
++	/*
++	 * 7.5.1-faithful cpu-egress reader (oracle onu_gpe_egress_cpu_port_handle).
++	 *
++	 * cpu-egress port -> EPN (via net_pdu_info_get()/vuni_epn[], which the
++	 * oracle inlines as an identical {68,69,70,71} rodata table):
++	 *     port 0 -> EPN 68 (VUNI0)  WAN, delivered untouched
++	 *     port 1 -> EPN 69 (VUNI1)  no active datapath (drained + freed)
++	 *     port 2 -> EPN 70 (VUNI2)  LAN / LCT / exception punt  <-- lct0 RX
++	 *     port 3 -> EPN 71 (VUNI3)  no active datapath (drained + freed)
++	 *
++	 * The TMU EPFC IRQ armed by net_rx_enable() is EPFC0<<idx with idx==2
++	 * for every LAN and the EXC/LCT netdev (net_egress_cpu_port_get()), so
++	 * punted RX frames arrive here on port index 2 - hence the LAN/exception
++	 * classification lives on port 2, not port 1 as in the 4.5.0 tree.
++	 */
++	for (port = 0; port < ONU_GPE_MAX_EGRESS_CPU_PORT; port++, mask <<= 1) {
++		struct onu_pdu_info info;
++		struct net_buf net_buf;
++		int netdev_port;
++		onu_net_rx_cb_t cb;
++		void *netdev_handle;
+ 
+-	for (port = 0; port < ONU_GPE_MAX_EGRESS_CPU_PORT; port++) {
+-		if ((irnicr & mask) == 0) {
+-			mask <<= 1;
++		if ((irnicr & mask) == 0)
+ 			continue;
+-		}
+ 
+-		mask <<= 1;
+-		/* get pdu info*/
++		/* maps port -> EPN and checks onu_is_initialized() */
+ 		if (net_pdu_info_get((uint8_t)port, &info) < 0)
+ 			continue;
+ 
+-		if (net_buf_get) {
+-			if (net_buf_get(info.len, &net_buf) != 0) {
+-				/* just read & discard the data */
+-				net_pdu_read(&info, NULL);
+-				continue;
+-			} else {
+-				net_pdu_read(&info, net_buf.data);
+-			}
+-		} else {
+-			/* just read & discard the data */
++		/* no buffer allocator registered -> drain the FIFO and drop */
++		if (net_buf_get == NULL) {
+ 			net_pdu_read(&info, NULL);
+ 			continue;
+ 		}
+ 
++		/* allocator returns 0 on success; on failure drain and drop */
++		if (net_buf_get(info.len, &net_buf) != 0) {
++			net_pdu_read(&info, NULL);
++			continue;
++		}
++
++		if (net_pdu_read(&info, net_buf.data) < 0)
++			continue;
++
+ 		if (port == 0) {
++			/* WAN: no exception header, delivered as received */
+ 			netdev_port = ONU_NET_NETDEV_WAN_PORT;
+-		} else if (port == 1) {
+-			exc_hdr = (union u_onu_exception_pkt_hdr *)net_buf.data;
+-
+-			netdev_port = net_port_get(exc_hdr->ext.lan_port_idx);
++		} else if (port == 2) {
++			/* LAN / LCT / exception punt path */
++			netdev_port = onu_gpe_lan_exception_handle(ctrl, &net_buf);
+ 			if (netdev_port < 0)
+ 				continue;
+-
+-			exc_hdr_len = exc_hdr->ext.ext_bytes ?
+-				sizeof(*exc_hdr) :
+-				sizeof(*exc_hdr) - sizeof(exc_hdr->raw.e);
+-
+-			/* remove exception header*/
+-			memmove(net_buf.data, net_buf.data + exc_hdr_len,
+-				net_buf.len - exc_hdr_len);
+-		} else if (port == 2) {
+-			netdev_port = ONU_NET_NETDEV_EXC_PORT;
+ 		} else {
++			/* ports 1 and 3 carry no datapath in the 7.5.1 model */
+ 			continue;
+ 		}
+ 
+@@ -5178,6 +5251,8 @@
+ 	    param->exception_profile >= ONU_GPE_EXCEPTION_TABLE_SIZE)
+ 		return GPE_STATUS_VALUE_RANGE_ERR;
+ 
++	/* Read the LAN port row: table id 67, row index = lan_port_index,
++	   instance mask = ONU_GPE_ALL_PE_MASK (0x3F, all six PEs). */
+ 	entry.id = ONU_GPE_LAN_PORT_TABLE_ID;
+ 	entry.index = param->lan_port_index;
+ 	entry.instance = ONU_GPE_ALL_PE_MASK;
+@@ -5186,19 +5261,19 @@
+ 	if (ret)
+ 		return ret;
+ 
++	/* Modify only the exception fields; leave the rest of the row intact. */
+ 	entry.data.lan_port.exception_profile = param->exception_profile;
+-	printk(KERN_ERR "RXDBG lanexc port=%u profile=%u\n", (unsigned)param->lan_port_index, (unsigned)param->exception_profile);
+ 	entry.data.lan_port.uni_except_meter_id = param->uni_except_meter_id;
+ 	entry.data.lan_port.uni_except_meter_enable =
+ 						param->uni_except_meter_enable;
+-	/* igmp_except_meter removed in 7.5.1 lanport row */
++	/* igmp_except_meter_id / igmp_except_meter_enable are unused in the
++	   7.5.1 lan_port row (input struct is only the first 16 bytes). */
+ 
+-	entry.id = ONU_GPE_LAN_PORT_TABLE_ID;
+-	entry.index = param->lan_port_index;
+-	entry.instance = ONU_GPE_ALL_PE_MASK;
+-	ret = gpe_table_entry_set(p_dev, &entry);
+-	if (ret)
+-		return ret;
++	/* Commit: oracle writes back the same entry buffer directly via
++	   gpe_table_entry_intcmd(ctrl, &entry, ONU_GPE_COP_SET) rather than
++	   through gpe_table_entry_set(). entry.id/index/instance are unchanged
++	   by the read, so they are not re-assigned here. */
++	ret = gpe_table_entry_intcmd(ctrl, &entry, ONU_GPE_COP_SET);
+ 
+ 	return ret;
+ }
+@@ -5337,12 +5412,14 @@
+ 
+ 	memset(&entry, 0x00, sizeof(entry));
+ 
+-	entry.id = ONU_GPE_REDIRECTION_TABLE_ID;
+-	entry.instance = 0xFF;
+-	entry.index = param->exception_index;
+-
+-	entry.data.redirection.redirection_queue_index = param->exception_queue;
+-	entry.data.redirection.snooping_enable = param->snooping_enable ? 1 : 0;
++	entry.id = ONU_GPE_REDIRECTION_TABLE_ID;   /* table id 73 (64+9) */
++	entry.instance = ONU_GPE_ALL_PE_MASK;      /* 0x3F: PE instance MASK, write all six PEs (oracle li 63) */
++	entry.index = param->exception_index;      /* ROW index 0..31 */
++
++	entry.data.redirection.redirection_queue_index = param->exception_queue;                  /* bits 0-7 */
++	entry.data.redirection.snooping_enable = param->snooping_enable ? 1 : 0;                   /* bit 8 */
++	entry.data.redirection.remove_meta_data_header = param->remove_meta_data_header ? 1 : 0;   /* bit 9 */
++	entry.data.redirection.no_exception_policer = param->no_exception_policer ? 1 : 0;         /* bit 10 */
+ 
+ 	if (entry.index >= ONU_GPE_REDIRECTION_TABLE_SIZE)
+ 		return GPE_STATUS_VALUE_RANGE_ERR;
+@@ -5373,6 +5450,10 @@
+ 	out->exception_queue = entry.data.redirection.redirection_queue_index;
+ 	out->snooping_enable = entry.data.redirection.snooping_enable ?
+ 								true : false;
++	out->remove_meta_data_header =
++		entry.data.redirection.remove_meta_data_header ? true : false; /* bit 9 */
++	out->no_exception_policer =
++		entry.data.redirection.no_exception_policer ? true : false;    /* bit 10 */
+ 
+ 	return ret;
+ }
+@@ -5605,27 +5686,96 @@
+ 	return gpe_device_capability_get(param);
+ }
+ 
++/**
++   Faithful port of the 7.5.1 gpe_exception_profile_setup() RMW worker.
++
++   Reads the current ONU_GPE_EXCEPTION_TABLE row for \a profile, applies a
++   masked read-modify-write to the ingress and egress masks, then commits the
++   row back with a COP SET. For every word:
++
++       new = (SET | current) & ~CLR
++
++   Oracle register evidence (0x3cb8c):
++     - profile validated < ONU_GPE_EXCEPTION_TABLE_SIZE (sltiu s0,8) else -EIO(-5).
++     - read: entry.id = 78 (li 78 -> sp[16]/+0),
++              entry.instance = 0x3F (li 63 -> sp[20]/+4)  == PE INSTANCE MASK,
++              entry.index = profile (-> sp[24]/+8)         == ROW INDEX.
++     - ingress SET/CLR (args 3/4) applied to entry.data word @+8 (sp[36]).
++     - egress  SET/CLR (args 5/6) applied to entry.data word @+4 (sp[32]).
++     - word @+0 (sp[28], reserved) is read but never written.
++     - commit: gpe_table_entry_intcmd(p_dev, &entry, 0 == ONU_GPE_COP_SET).
++     - whole RMW is wrapped in onu_spin_lock_get/release on a DEDICATED lock
++       (global_onu_locks[+240]), not the mailbox lock used by read/write.
++*/
+ enum onu_errorcode
+-gpe_exception_profile_cfg_set(struct onu_device *p_dev,
+-			      const struct gpe_exception_profile_cfg *param)
++gpe_exception_profile_setup(struct onu_device *p_dev,
++			    uint32_t profile,
++			    uint32_t ing_set, uint32_t ing_clr,
++			    uint32_t egr_set, uint32_t egr_clr)
+ {
++	struct gpe_table tbl;
+ 	struct gpe_table_entry entry;
++	enum onu_errorcode ret;
++	unsigned long flags = 0;
+ 
+-	memset(&entry, 0x00, sizeof(entry));
++	if (profile >= ONU_GPE_EXCEPTION_TABLE_SIZE)
++		return GPE_STATUS_VALUE_RANGE_ERR;
+ 
+-	entry.id = ONU_GPE_EXCEPTION_TABLE_ID;
+-	entry.instance = 0xFF;
+-	entry.index = param->exception_profile;
++	onu_spin_lock_get(&exception_lock, &flags);
+ 
+-	if (entry.index >= ONU_GPE_EXCEPTION_TABLE_SIZE)
+-		return GPE_STATUS_VALUE_RANGE_ERR;
++	/* Read the current row. Uses instance = ALL_PE (0x3F), matching the
++	   oracle (li 63). The read path takes mailbox_lock internally. */
++	tbl.id       = ONU_GPE_EXCEPTION_TABLE_ID;   /* 78 */
++	tbl.instance = ONU_GPE_ALL_PE_MASK;          /* 0x3F */
++	tbl.index    = profile;
+ 
+-	entry.data.exception.ingress_exception_flag_mask =
+-						param->ingress_exception_mask;
+-	entry.data.exception.egress_exception_flag_mask =
+-						param->egress_exception_mask;
++	ret = gpe_table_entry_get(p_dev, &tbl, &entry);
++	if (ret == ONU_STATUS_OK) {
++		/* Masked RMW: new = (SET | current) & ~CLR, per word. */
++		entry.data.exception.ingress_exception_flag_mask =
++			(ing_set |
++			 entry.data.exception.ingress_exception_flag_mask) &
++			~ing_clr;
++		entry.data.exception.egress_exception_flag_mask =
++			(egr_set |
++			 entry.data.exception.egress_exception_flag_mask) &
++			~egr_clr;
++
++		/* Re-assert the addressing fields: our gpe_table_entry_intcmd
++		   expects the LOGICAL table id (it applies GPE_IS_PE_TABLE /
++		   GPE_TABLE_ID), so we must pass 78 here even though a raw read
++		   helper may have rewritten entry.id. Commit all six PEs. */
++		entry.id       = ONU_GPE_EXCEPTION_TABLE_ID;
++		entry.instance = ONU_GPE_ALL_PE_MASK;
++		entry.index    = profile;
+ 
+-	return gpe_table_entry_set(p_dev, &entry);
++		ret = gpe_table_entry_intcmd(p_dev->ctrl, &entry,
++					     ONU_GPE_COP_SET);
++	}
++
++	onu_spin_lock_release(&exception_lock, flags);
++
++	return ret;
++}
++
++enum onu_errorcode
++gpe_exception_profile_cfg_set(struct onu_device *p_dev,
++			      const struct gpe_exception_profile_cfg *param)
++{
++	if (param->exception_profile >= ONU_GPE_EXCEPTION_TABLE_SIZE)
++		return GPE_STATUS_VALUE_RANGE_ERR;
++
++	/* Oracle gpe_exception_profile_cfg_set: set = value, clr = ~value, so
++	   new = (value | current) & value = value. cfg->ingress_exception_mask
++	   -> ingress field (data+8), cfg->egress_exception_mask -> egress field
++	   (data+4). Note the arg pairing crossover: ingress is args 3/4,
++	   egress is args 5/6. */
++	return gpe_exception_profile_setup(p_dev,
++			param->exception_profile,
++			param->ingress_exception_mask,
++			~param->ingress_exception_mask,
++			param->egress_exception_mask,
++			~param->egress_exception_mask);
+ }
+ 
+ enum onu_errorcode
+--- a/src/drv_onu_linux.c
++++ b/src/drv_onu_linux.c
+@@ -204,6 +204,7 @@
+ STATIC unsigned char major_number = 0;
+ 
+ onu_lock_t mailbox_lock;
++onu_lock_t exception_lock;
+ onu_lock_t cop_lock;
+ onu_lock_t ictrlc_lock;
+ onu_lock_t octrlc_lock;
+@@ -1913,6 +1914,9 @@
+ 	if (onu_spin_lock_init( &mailbox_lock, "mailbox") != 0)
+ 		ONU_DEBUG_ERR("can't init mailb_lock spinlock");
+ 
++	if (onu_spin_lock_init( &exception_lock, "exception") != 0)
++		ONU_DEBUG_ERR("can't init exception spinlock");
++
+ 	if (onu_spin_lock_init( &cop_lock, "cop") != 0)
+ 		ONU_DEBUG_ERR("can't init cop spinlock");
+ 
+--- a/src/include/drv_onu_gpe_interface.h
++++ b/src/include/drv_onu_gpe_interface.h
+@@ -2146,17 +2146,22 @@
+ */
+ struct gpe_exception_queue_cfg {
+ 	/** Exception index (0 to 31) */
+-	uint32_t exception_index;
++	uint32_t exception_index;         /* byte offset 0 */
+ 	/** A target queue number is configured for each of the exceptions. If an
+ 	exception is disabled or the exception action shall be "drop", the target
+ 	queue setting is ignored and shall be set to ONU_GPE_NULL_QUEUE.*/
+-	uint32_t exception_queue;
++	uint32_t exception_queue;         /* byte offset 4  -> redirection_queue_index (bits 0-7) */
+ 	/** Snooping Enable. If true, the frame is handled as configured for the
+ 	    detected exception and in addition is copied and handled according to
+ 	    the configured data flow. If false, the frame is only handled as
+ 	    exception frame. */
+-	uint32_t snooping_enable;
+-} __PACKED__;
++	uint32_t snooping_enable;         /* byte offset 8  -> redirection bit 8 */
++	/** No exception policer. If set, the exception frame bypasses the
++	    exception policer/meter. */
++	uint32_t no_exception_policer;    /* byte offset 12 -> redirection bit 10 */
++	/** Remove meta-data header before the frame is redirected. */
++	uint32_t remove_meta_data_header; /* byte offset 16 -> redirection bit 9 */
++} __PACKED__;   /* total size 20 bytes; matches FIO_GPE_EXCEPTION_QUEUE_CFG_SET copy size 20 (abi751 nr 67) */
+ 
+ /** Exception queue configuration data.
+     Used by \ref FIO_GPE_EXCEPTION_QUEUE_CFG_GET.
+--- a/src/include/drv_onu_gpe_tables.h
++++ b/src/include/drv_onu_gpe_tables.h
+@@ -3581,7 +3581,7 @@
+ 	*/
+ 	uint32_t egress_exception_flag_mask:32;
+ #endif
+-} __PACKED__;
++} __PACKED__;   /* total size = 12 bytes (3 x uint32_t) */
+ 
+ /** ONU_GPE_REDIRECTION_TABLE structure definition.
+    Traffic redirection by exception.
+@@ -3592,9 +3592,13 @@
+ struct gpe_redirection_table {
+ #if __BYTE_ORDER == __BIG_ENDIAN
+ 	/** Unused data field, set to 0. */
+-	uint32_t unused2:16;
++	uint32_t unused2:16;               /* bits 31..16 */
+ 	/** Unused data field, set to 0. */
+-	uint32_t unused1:7;
++	uint32_t unused1:5;                /* bits 15..11 */
++	/** No exception policer (bypass exception meter). */
++	uint32_t no_exception_policer:1;   /* bit 10 */
++	/** Remove meta-data header on redirect. */
++	uint32_t remove_meta_data_header:1;/* bit 9 */
+ 	/** Snooping Enable. If set, the frame is handled as configured for the
+ 	    detected exception and in addition is copied and handled according to
+ 	    the configured data flow. If not set, the frame is only handled as
+@@ -3602,16 +3606,16 @@
+ 	    - 0: Disabled.
+ 	    - 1: Enabled.
+ 	*/
+-	uint32_t snooping_enable:1;
++	uint32_t snooping_enable:1;        /* bit 8 */
+ 	/** Egress queue ID (QID) for exception redirection. Value == 255 causes
+ 	    packet discard (discard queue).
+ 	*/
+-	uint32_t redirection_queue_index:8;
++	uint32_t redirection_queue_index:8;/* bits 7..0 */
+ #else
+ 	/** Egress queue ID (QID) for exception redirection. Value == 255 causes
+ 	    packet discard (discard queue).
+ 	*/
+-	uint32_t redirection_queue_index:8;
++	uint32_t redirection_queue_index:8;/* bits 0..7 */
+ 	/** Snooping Enable. If set, the frame is handled as configured for the
+ 	    detected exception and in addition is copied and handled according to
+ 	    the configured data flow. If not set, the frame is only handled as
+@@ -3619,13 +3623,17 @@
+ 	    - 0: Disabled.
+ 	    - 1: Enabled.
+ 	*/
+-	uint32_t snooping_enable:1;
++	uint32_t snooping_enable:1;        /* bit 8 */
++	/** Remove meta-data header on redirect. */
++	uint32_t remove_meta_data_header:1;/* bit 9 */
++	/** No exception policer (bypass exception meter). */
++	uint32_t no_exception_policer:1;   /* bit 10 */
+ 	/** Unused data field, set to 0. */
+-	uint32_t unused1:7;
++	uint32_t unused1:5;                /* bits 11..15 */
+ 	/** Unused data field, set to 0. */
+-	uint32_t unused2:16;
++	uint32_t unused2:16;               /* bits 16..31 */
+ #endif
+-} __PACKED__;
++} __PACKED__;   /* total size 4 bytes (one 32-bit redirection row word) */
+ 
+ /** ONU_GPE_MAC_FILTER_TABLE structure definition.
+    MAC table for SA/DA filtering.
+--- a/src/include/drv_onu_resource_gpe_tables.h
++++ b/src/include/drv_onu_resource_gpe_tables.h
+@@ -231,7 +231,7 @@
+ /** Table size */
+ #define ONU_GPE_LAN_PORT_TABLE_SIZE 8
+ /** Table entry size */
+-#define ONU_GPE_LAN_PORT_TABLE_ENTRY_SIZE 128
++#define ONU_GPE_LAN_PORT_TABLE_ENTRY_SIZE 256
+ 
+ /** Table identifier */
+ #define ONU_GPE_PCP_DECODING_TABLE_ID (GPE_TABLE_PE_MIN_ID + 5)

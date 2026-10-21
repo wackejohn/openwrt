@@ -1,0 +1,123 @@
+Faithful 7.5.1: dcdc_apd_cfg_set (shift+divide checked) and optic_mm_temp_int_get (two checked
+multiplies) — two CONVERT-CHECK rows, both constant-verified against the binary first
+
+⭐ EVERY CONSTANT CHECKED BEFORE A LINE WAS WRITTEN, which is the step that makes a CONVERT row safe:
+    dcdc_apd_cfg_set   oracle 0x125ac  `addiu $5,$zero,0x9`   == OPTIC_FLOAT2INTSHIFT_EXTATT (9)
+    mm_temp_int_get    oracle 0x9de8   `addiu $5,$zero,0x5e`  == 100 - FILTER_FACTOR_TEMP_INT (94)
+                       oracle 0x9e04   `addiu $5,$zero,0x6`   == OPTIC_MM_FILTER_FACTOR_TEMP_INT
+                       oracle 0x9e20   `addiu $5,$zero,0x64`  == 100
+All four agree with our macros, so the formulas were already right and only the call shapes differ.
+Had one disagreed, converting would have locked a wrong constant in behind fresh error checks —
+the failure mode 999zzzz9 was written to prevent.
+
+⭐ ALSO CHECKED: `OPTIC_AVERAGE_NOM_TEMP_INT == ACTIVE`, so the `mm_temp_int_get` block this patch
+edits is actually COMPILED IN. A conversion inside a dead `#if` is a count, not work — and this tree
+already has a whole family (`dump_*`) that is compiled out on both sides.
+
+🔴 ONE REACHABLE ARM, AND IT IS THE REASON dcdc_apd_cfg_set IS WORTH DOING: the divisor is
+`config.dcdc_apd.r_diff[0]`, a config value. An unprogrammed or zeroed calibration made
+`optic_uint_div_rounded` return 0 with the error swallowed in a function-local, so we wrote a silent
+0 into `ext_att` and reported OPTIC_STATUS_OK. The oracle returns **-4701**. Third userland-visible
+one in this cluster after 999zzzza4's -4707 and 999zzzza5's -4701.
+
+⚠ AND ONE ROW THAT BUYS NO NEW REJECT, said plainly so it is not re-filed later as a missing
+validation: both of `mm_temp_int_get`'s `-4705` arms are unreachable by width (a u16 temperature
+times 94 cannot overflow u32) and its `/100` cannot divide by zero. That row buys faithfulness of the
+CALL SEQUENCE, nothing more. It still goes in, because the sequence is what `checked_arith_sweep`
+compares and because a future width change would then be caught rather than silently truncating.
+
+⚠ THE `+` BETWEEN THE TWO PRODUCTS STAYS INLINE. The oracle's sequence is exactly three calls
+(mult, mult, div); a checked add would be ours-only code. Same discipline as the `* 1000` in
+999zzzza5 and the `* 1147819` in 999zzzza7.
+
+⚠ dcdc_apd_cfg_set had no `ret` local; one is added. Sixth in this cluster — a property of the
+family, since a function that never reported an error never needed the variable.
+
+diff -urN a/src/drv_optic_dcdc_apd.c b/src/drv_optic_dcdc_apd.c
+--- a/src/drv_optic_dcdc_apd.c	2026-08-22 12:30:57.444600795 +0100
++++ b/src/drv_optic_dcdc_apd.c	2026-08-22 12:30:57.465526784 +0100
+@@ -35,6 +35,7 @@
+                                         const struct optic_dcdc_apd_config
+                                         *param )
+ {
++	enum optic_errorcode ret = OPTIC_STATUS_OK;
+ 	uint8_t i;
+ 	uint32_t temp;
+ 	struct optic_control *p_ctrl = p_dev->p_ctrl;
+@@ -58,12 +59,25 @@
+           r_diff[0] = Rdiv_low
+           ext_att = (r_diff[1] + r_diff[0]) / r_diff[0] */
+ 
+- 	temp = (p_ctrl->config.dcdc_apd.r_diff[0] +
+-	        p_ctrl->config.dcdc_apd.r_diff[1])
+-		<< OPTIC_FLOAT2INTSHIFT_EXTATT;
+-
+-	temp = optic_uint_div_rounded ( temp,
+-					p_ctrl->config.dcdc_apd.r_diff[0] );
++ 	/* #FAITHFUL: the oracle calls optic_shift_u32 then optic_div_round_u32, checking each --
++	   we wrote the shift as `<< K` and swallowed the divide's error in a wrapper.
++	   Amount confirmed from the binary, not from the field name: `addiu $5,$zero,0x9` at
++	   oracle 0x125ac == OPTIC_FLOAT2INTSHIFT_EXTATT (9), with `jal optic_shift_u32` at
++	   0x125d4 and the SUM computed in that jal's DELAY SLOT (0x125d8 `addu $4,$4,$3`), so the
++	   sum is the shift's first argument exactly as below. Error handling is the oracle's own:
++	   `lw $17,0x10($sp)` / `bnez $17` at 0x125dc-0x125e0 = an early return.
++	   ⭐ THE DIVIDE'S -4701 ARM IS GENUINELY REACHABLE: the divisor is `r_diff[0]`, a config
++	   value, so an unprogrammed 0 used to yield a silent 0 ext_att with OPTIC_STATUS_OK. */
++	temp = optic_shift_u32 ( p_ctrl->config.dcdc_apd.r_diff[0] +
++				 p_ctrl->config.dcdc_apd.r_diff[1],
++				 OPTIC_FLOAT2INTSHIFT_EXTATT, &ret );
++	if (ret != OPTIC_STATUS_OK)
++		return ret;
++
++	temp = optic_div_round_u32 ( temp,
++				     p_ctrl->config.dcdc_apd.r_diff[0], &ret );
++	if (ret != OPTIC_STATUS_OK)
++		return ret;
+ 
+ 	p_ctrl->config.dcdc_apd.ext_att = (uint16_t) temp;
+ 
+diff -urN a/src/drv_optic_mm.c b/src/drv_optic_mm.c
+--- a/src/drv_optic_mm.c	2026-08-22 12:30:57.444719017 +0100
++++ b/src/drv_optic_mm.c	2026-08-22 12:30:57.466395765 +0100
+@@ -1625,9 +1625,38 @@
+ #if (OPTIC_AVERAGE_NOM_TEMP_INT == ACTIVE)
+ 	/* measured nominal external temperature + old average value */
+ 	if (t_nom_average != 0) {
+-		temp = t_nom_average * (100 - OPTIC_MM_FILTER_FACTOR_TEMP_INT)
+-		       + (t_nom * OPTIC_MM_FILTER_FACTOR_TEMP_INT);
+-		t_nom = optic_uint_div_rounded ( temp, 100 );
++		/* #FAITHFUL: BOTH multiplies go through optic_mult_u32 in the oracle and the divide
++		   is checked -- ours did all three raw/wrapped. Every constant confirmed from the
++		   binary rather than from the macro:
++		     9de8  addiu $5,$zero,0x5e   = 94  == 100 - OPTIC_MM_FILTER_FACTOR_TEMP_INT(6)
++		     9dec  jal   optic_mult_u32
++		     9e04  addiu $5,$zero,0x6    = 6   == OPTIC_MM_FILTER_FACTOR_TEMP_INT
++		     9e08  jal   optic_mult_u32
++		     9e20  addiu $5,$zero,0x64   = 100
++		     9e24  jal   optic_div_round_u32
++		   ⚠ The `+` between the two products stays INLINE: the oracle's sequence is exactly
++		   three calls, so adding a checked add would be ours-only code.
++		   ⚠ Both -4705 arms are unreachable by width here (a u16 temperature times 94 cannot
++		   overflow u32) and the /100 cannot divide by zero, so this row buys FAITHFULNESS of
++		   the call sequence rather than a new reject -- stated plainly so nobody re-files it
++		   later as a missing validation. */
++		uint32_t a = optic_mult_u32 ( t_nom_average,
++					      100 - OPTIC_MM_FILTER_FACTOR_TEMP_INT,
++					      &ret );
++		if (ret != OPTIC_STATUS_OK)
++			return ret;
++
++		uint32_t b = optic_mult_u32 ( t_nom,
++					      OPTIC_MM_FILTER_FACTOR_TEMP_INT,
++					      &ret );
++		if (ret != OPTIC_STATUS_OK)
++			return ret;
++
++		temp = a + b;
++
++		t_nom = optic_div_round_u32 ( temp, 100, &ret );
++		if (ret != OPTIC_STATUS_OK)
++			return ret;
+ 	}
+ 
+ 	t_nom_average = t_nom;

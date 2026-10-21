@@ -1,0 +1,441 @@
+TASKS #403 — the long-forwarding family addresses the oracle's tables (spec a4_specs/W327_LONG_FWD_TABLE_IDS.md, Opus decode
+2026-09-16).
+
+  7.5.1 has NO long-forwarding table: `strings mod_onu.ko | grep -c ONU_GPE_LONG_FWD` = 0 with the four SHORT_FWD/IPV6_REDUCTION
+  names present as positive controls, no gpe_table_longfwd* FUNC, no "gpe_longfw*" proc name. Its gpe_long_fwd_add (@0x37ee8),
+  _delete (@0x38b80) and _forward (@0x37338) resolve the IPv6 group through hash 26 -> table 27 (IPV6_REDUCTION, word-reversed
+  128-bit key, probe mode 0xb) and program hash 9 -> table 10 (SHORT_FWD) through the anonymous MC-engine workers our
+  drv_onu_gpe.c already ports. Ours addressed tables 33/34 through 4.5.0 LONG_FWD_* aliases -- 33 = US_GEM_PORT (a COP_VARRAY),
+  34 = the live DS multicast source-filter LIST table 999zzzzs9 ported -- so gpe_long_fwd_forward issued the IF_IPV6_FORWARD
+  microcode command with a raw 48-byte payload INTO the source-filter table and gpe_long_fwd_delete ran a hash-style delete
+  against it. The oracle's _forward has no COP exec at all (callee set {onu_debug_print, memset, _onu_lock_get,
+  onu_lock_release, anon@0x359e4, anon@0x36c24}); its _delete takes no lock and rejects a bit-21 mismatch with -0xbc4 after
+  reading the row; W324 §7's "id 11" reading was the probe's a2 MODE argument, not a table id -- W327 refuted it.
+
+  Changes: the three handlers move into drv_onu_gpe.c (beside ipv6_reduction_lookup / commit_long_fwd_row / sub36c24_full /
+  sub359e4_probe / sub359e4_delete / ipv6_reduction_unuse_row) with the oracle's control flow, every step address-anchored;
+  _forward gains the bridge_index bound + ERR line it never had; _delete gains its ERR line and packs fid as SIX bits
+  (`ins $3,$2,0x10,0x6` @0x38d04); the LONG_FWD_* alias blocks, general_add's long-fwd switch arm, the three /proc views
+  (both proc tables) and their declarations are removed.
+  ⚠ W327 §4.4's adjacent finding (sub359e4_probe issues a READ where the oracle's anon@0x359e4 issues a second SEARCH and
+  publishes THAT index -- every MC-engine caller) is TASKS #408, not touched here.
+
+Generator: port_scoping/patch_scripts/gen_999zzzzu1_long_fwd_ids.py (patch_gen.py; anchors from build_dir with 999zzzzu0
+applied; dry-run --fuzz=0 clean, 10 hunks in 6 files).
+
+diff -urN a/src/drv_onu_base.c b/src/drv_onu_base.c
+--- a/src/drv_onu_base.c	2026-09-16 11:25:00.959423845 +0100
++++ b/src/drv_onu_base.c	2026-09-16 11:25:00.962542304 +0100
+@@ -848,9 +848,6 @@
+ 	{"gpe_shortfwdmacmc",	gpe_table_shortfwdmacmc, NULL, NULL},
+ 	{"gpe_shortfwdipv4",	gpe_table_shortfwdipv4, NULL, NULL},
+ 	{"gpe_shortfwdipv4mc",	gpe_table_shortfwdipv4mc, NULL, NULL},
+-	{"gpe_longfwdhash",	gpe_table_longfwdhash, NULL, NULL},
+-	{"gpe_longfwipv6",	gpe_table_longfwdipv6, NULL, NULL},
+-	{"gpe_longfwipv6mc",	gpe_table_longfwdipv6mc, NULL, NULL},
+ 	{"gpe_dsmcipv4",	gpe_table_dsmcipv4, NULL, NULL},
+ 	{"gpe_learnlim",	gpe_table_learnlim, NULL, NULL},
+ 	{"gpe_exp",		gpe_table_exp, NULL, NULL},
+diff -urN a/src/drv_onu_gpe.c b/src/drv_onu_gpe.c
+--- a/src/drv_onu_gpe.c	2026-09-16 11:25:00.958880542 +0100
++++ b/src/drv_onu_gpe.c	2026-09-16 11:25:00.964028153 +0100
+@@ -3957,6 +3957,118 @@
+ 			     msf_enable, source_filter_pointer, igmp);
+ }
+ 
++/* ===== #FAITHFUL-999zzzzu1 (W327, TASKS #403): the three FIO_GPE_LONG_FWD_* handlers, in the oracle's shape =====
++   Wire (48 B, `struct gpe_table_entry` as the ABI declares it): +0x04 bridge_index (our `instance`),
++   +0x08 port bitmask (`index`), +0x0c fid (`nil`), +0x10 include/enable bits (data[0]), +0x14 msf_enable
++   (data[1]), +0x18 source-filter pointer (data[2]), +0x1c igmp flag (data[3]), +0x20..+0x2f the 128-bit
++   IPv6 group (data[4..7]). 7.5.1 has NO long-forwarding table (W327 §3.1: zero ONU_GPE_LONG_FWD strings,
++   no longfwd view, no proc name): the group is resolved in the IPv6-REDUCTION pair (hash 26 -> table 27,
++   word-reversed key, probe mode 0xb) and the row lives in the SHORT-FORWARDING pair (hash 9 -> table 10).
++   Ours addressed 33/34 through 4.5.0 aliases -- 34 being the live DS multicast source-filter LIST table.
++   The oracle's own bound string at all three -5 arms is $LC285 ("in->bridge_index >= ONU_GPE_MAX_BRIDGES"). */
++
++/* ORACLE gpe_long_fwd_add @0x37ee8 (172 B): bound + ERR + -5 BEFORE the lock (@0x37f0c-0x37f44); lock
++   gpe_fwd_lock (@0x37f58); worker anon@0x37dc8(p_dev, param, NULL) @0x37f68 -- the resolve-or-allocate of
++   the (26,27) row then the (9,10) row write with overwrite = 0 / OR-merge = 1, which commit_long_fwd_row
++   already ports -- whose rc is DISCARDED; release; return 0 (`move $2,$zero` @0x37f78). Return set {-5, 0}. */
++enum onu_errorcode gpe_long_fwd_add(struct onu_device *p_dev,
++				    const struct gpe_table_entry *in)
++{
++	struct onu_control *ctrl = (struct onu_control *)p_dev->ctrl;
++
++	if (in->instance >= ONU_GPE_MAX_BRIDGES) {		/* @0x37f0c, wire+0x04 */
++		ONU_DEBUG_ERR("in->bridge_index >= ONU_GPE_MAX_BRIDGES");
++		return ONU751_VALUE_RANGE_ERR;
++	}
++
++	_onu_lock_get(&ctrl->gpe_fwd_lock, "&ctrl->gpe_fwd_lock");	/* @0x37f58 */
++	(void)commit_long_fwd_row(p_dev, (const uint8_t *)&in->data.message.data[4],
++				  in->instance, in->nil, true /* OR-merge: arg5 = 0, arg6 = 1 */,
++				  in->data.message.data[0], in->index,
++				  in->data.message.data[1] != 0, in->data.message.data[2],
++				  in->data.message.data[3] != 0);
++	onu_lock_release(&ctrl->gpe_fwd_lock);			/* @0x37f70 */
++	return ONU_STATUS_OK;					/* @0x37f78 */
++}
++
++/* ORACLE gpe_long_fwd_delete @0x38b80 (572 B), NO lock anywhere in the span: bound + ERR + -5 (@0x38ba8-
++   0x38be0); (26,27) probe on the word-reversed group (@0x38cbc), rc != 0 returned as is; entry B for
++   table 10 -- data[0] = the resolved reduction index, data[1] = 6 << 28 | bridge << 24 | (fid & 0x3f) << 16
++   (`ins $3,$2,0x10,0x6` @0x38d04: SIX fid bits here, a byte in the add/forward workers) -- probed through
++   (9,10) @0x38d28 and READ @0x38d40; `data[2] bit 21` compared RAW against wire+0x1c -> -0xbc4 @0x38d9c;
++   entry A re-read @0x38d68; the reduction reference released (anon@0x37540 @0x38d7c); the forwarding row
++   deleted (anon@0x35ea8 @0x38d8c). Return set: -5 · probe rc · read rc · -0xbc4 · release rc · delete rc. */
++enum onu_errorcode gpe_long_fwd_delete(	struct onu_device *p_dev,
++					const struct gpe_table_entry *in)
++{
++	struct gpe_table_entry row, fwd;
++	uint8_t key8[8];
++	enum onu_errorcode ret;
++
++	if (in->instance >= ONU_GPE_MAX_BRIDGES) {		/* @0x38ba8; the 3-bit key wraps without it */
++		ONU_DEBUG_ERR("in->bridge_index >= ONU_GPE_MAX_BRIDGES");
++		return ONU751_VALUE_RANGE_ERR;
++	}
++
++	ret = ipv6_reduction_lookup(p_dev, (const uint8_t *)&in->data.message.data[4], &row);
++	if (ret != ONU_STATUS_OK)				/* @0x38cc4, includes -0x1020 */
++		return ret;
++
++	/* the (9,10) key: data[0] = reduction row index, data[1] = 6<<28 | bridge<<24 | (fid & 0x3f)<<16 */
++	key8[0] = (uint8_t)(row.index >> 24); key8[1] = (uint8_t)(row.index >> 16);
++	key8[2] = (uint8_t)(row.index >> 8);  key8[3] = (uint8_t)row.index;
++	key8[4] = (uint8_t)(0x60u | (in->instance & 0x7u));
++	key8[5] = (uint8_t)(in->nil & 0x3fu);			/* @0x38d04: six bits */
++	key8[6] = 0; key8[7] = 0;
++	ret = sub359e4_probe(p_dev, MC_SHORT_FWD_HASH_ID, MC_SHORT_FWD_LIST_ID, key8, 64, &fwd);
++	if (ret != ONU_STATUS_OK)				/* probe @0x38d28 + read @0x38d40 */
++		return ret;
++
++	if (((fwd.data.message.data[2] >> 21) & 1u) != in->data.message.data[3])
++		return GPE_STATUS_CONFIG_MISMATCH;		/* @0x38d5c -> @0x38d9c: bit vs the RAW wire u32 */
++
++	ret = gpe_table_entry_intresp(p_dev->ctrl, &row, ONU_GPE_COP_READ);	/* @0x38d68 */
++	if (ret != ONU_STATUS_OK)
++		return ret;
++	ret = ipv6_reduction_unuse_row(p_dev, (const uint8_t *)&in->data.message.data[4]);	/* @0x38d7c */
++	if (ret != ONU_STATUS_OK)
++		return ret;
++	return sub359e4_delete(p_dev, &fwd);			/* @0x38d8c */
++}
++
++/* ORACLE gpe_long_fwd_forward @0x37338 (520 B): bound + ERR + -5 before any lock (@0x37360-0x37398 -- ours
++   had NO bound here); (26,27) probe on the word-reversed group (@0x37474), rc != 0 returned WITHOUT the
++   lock (@0x3747c, includes -0x1020); gpe_fwd_lock only now (@0x3749c); the 13-argument row writer
++   anon@0x36c24 (@0x37510: mode 6, overwrite 0, OR-merge 1, key = the resolved reduction index) whose rc is
++   DISCARDED; release; return the probe rc, i.e. 0. Return set {-5, probe rc, 0}. Ours issued the
++   IF_IPV6_FORWARD microcode command into table 34 -- the oracle's callee set has no cop exec at all. */
++enum onu_errorcode gpe_long_fwd_forward(struct onu_device *p_dev,
++					struct gpe_table_entry *in)
++{
++	struct onu_control *ctrl = (struct onu_control *)p_dev->ctrl;
++	struct gpe_table_entry row;
++	enum onu_errorcode ret;
++
++	if (in->instance >= ONU_GPE_MAX_BRIDGES) {		/* @0x37360 */
++		ONU_DEBUG_ERR("in->bridge_index >= ONU_GPE_MAX_BRIDGES");
++		return ONU751_VALUE_RANGE_ERR;
++	}
++
++	ret = ipv6_reduction_lookup(p_dev, (const uint8_t *)&in->data.message.data[4], &row);
++	if (ret != ONU_STATUS_OK)				/* @0x3747c, before the lock */
++		return ret;
++
++	_onu_lock_get(&ctrl->gpe_fwd_lock, "&ctrl->gpe_fwd_lock");	/* @0x3749c */
++	(void)sub36c24_full(p_dev, 6, false, NULL, row.index,
++			    in->instance, in->nil,
++			    false, true,		/* arg5 = 0 (no overwrite), arg6 = 1 (OR-merge) */
++			    in->data.message.data[0], in->index,
++			    in->data.message.data[1] != 0, in->data.message.data[2],
++			    in->data.message.data[3] != 0);
++	onu_lock_release(&ctrl->gpe_fwd_lock);			/* @0x37518 */
++	return ret;						/* the probe's 0, @0x37524 */
++}
++
+ /* ===========================================================================
+  * §9. mc_port_lookup_insert_age_commit — oracle anon@0x38594
+  * [0x38594,0x387b0). Used by gpe_long_fwd_ipv6_mc_port_delete.
+diff -urN a/src/drv_onu_gpe_tables_api.h b/src/drv_onu_gpe_tables_api.h
+--- a/src/drv_onu_gpe_tables_api.h	2026-09-16 11:25:00.959376426 +0100
++++ b/src/drv_onu_gpe_tables_api.h	2026-09-16 11:25:00.962488933 +0100
+@@ -392,9 +392,6 @@
+ void gpe_table_shortfwdmacmc(struct seq_file *s);
+ void gpe_table_shortfwdipv4(struct seq_file *s);
+ void gpe_table_shortfwdipv4mc(struct seq_file *s);
+-void gpe_table_longfwdhash(struct seq_file *s);
+-void gpe_table_longfwdipv6(struct seq_file *s);
+-void gpe_table_longfwdipv6mc(struct seq_file *s);
+ void gpe_table_dsmcipv4(struct seq_file *s);
+ void gpe_table_learnlim(struct seq_file *s);
+ void gpe_table_exp(struct seq_file *s);
+diff -urN a/src/drv_onu_gpe_tables.c b/src/drv_onu_gpe_tables.c
+--- a/src/drv_onu_gpe_tables.c	2026-09-16 11:25:00.958649828 +0100
++++ b/src/drv_onu_gpe_tables.c	2026-09-16 11:25:00.962384286 +0100
+@@ -436,7 +436,7 @@
+ 		entry.instance = GPE_TABLE_COP(table_id);
+ 
+ 		switch(hash_id) {
+-		case ONU_GPE_LONG_FWD_HASH_TABLE_ID:
++		/* #FAITHFUL-999zzzzu1: the LONG_FWD_HASH arm is gone with its only caller (gpe_long_fwd_add, W327 §4.3c). */
+ 		case ONU_GPE_FID_HASH_TABLE_ID:
+ 			/* #FAITHFUL-PORT (oracle general_add @0x35398 sll $3,$3,2 + @0x353a4
+ 			 * ori $3,$3,2 => entry.index = (table_id & 7) * 4 + 2): the free-list-head
+@@ -1050,10 +1050,6 @@
+ 	ONU_GPE_SHORT_FWD_HASH_TABLE_ID
+ 	ONU_GPE_LEARNING_LIMITATION_TABLE_ID
+ 
+-	ONU_GPE_LONG_FWD_TABLE_IPV6_ID
+-	ONU_GPE_LONG_FWD_TABLE_IPV6_MC_ID
+-	ONU_GPE_LONG_FWD_TABLE_HASH_ID
+-
+ 	ONU_GPE_FID_ASSIGNMENT_TABLE_ID
+ 	ONU_GPE_FID_HASH_TABLE_ID
+ 
+@@ -4217,150 +4213,11 @@
+ 	return ONU_STATUS_OK;
+ }
+ 
+-/** The gpe_long_fwd_add function is used to add
+-	an entry to the long forwarding table.
+-
+-	Use this function to add an entry to any of these tables:
+-	ONU_GPE_LONG_FWD_TABLE_IPV6_ID
+-	ONU_GPE_LONG_FWD_TABLE_IPV6_MC_ID
+-*/
+-/** Hardware Programming Details:
+-	The long forwarding tables are not microcode supported.
+-	See hardware coprocessor microcode documentation.
+-*/
+-/** ⭐⭐ #FAITHFUL-PORT (W123): THE `bridge_index` BOUND, AND IN `_delete` IT PREVENTS SILENT DATA
+-    CORRUPTION rather than merely returning the right code.
+-
+-    Oracle `gpe_long_fwd_add` @0x37ef4 and `gpe_long_fwd_delete` @0x38b80 both reject
+-    `wire+0x04 >= 8` with literal -5 (`sltiu $2,$2,0x8` @0x37f0c / `lwl $2,0x4($5)` @0x38b98).
+-    ⭐ `abi_string`-grade and CROSS-SITE VERIFIED: both print the C assertion text
+-    `"in->bridge_index >= ONU_GPE_MAX_BRIDGES"`, so wire offset 4 IS `bridge_index` and
+-    `ONU_GPE_MAX_BRIDGES == 8` — two independent sites, which took that mapping from inferred to
+-    verified.
+-
+-    🔴🔴 WHY `_delete` IS THE URGENT ONE: the table key truncates `bridge_index` to THREE BITS
+-    (`ins $5,$3,0x18,0x3`). So without the bound a request for bridge_index 8 does not fail — it
+-    wraps to 0 and DELETES BRIDGE 0's FORWARDING ENTRY. That is silent cross-bridge data
+-    destruction from an unprivileged ioctl, and it is the reason this bound is a correctness fix
+-    and not a cosmetic error-code fix.
+-
+-    ⚠ WE READ THE FIELD OUR STRUCT CALLS `instance`, AND THAT IS DELIBERATE. `FIO_GPE_LONG_FWD_ADD`
+-    and `_DELETE` both declare `size_in = 48`, and the oracle's own `dump_gpe_long_fwd_add` prints
+-    8 x u32 then 8 x u16 = exactly 48 bytes — so the payload is a 48-byte structure whose SECOND
+-    u32 is `bridge_index`. Our declared parameter type is `struct gpe_table_entry` (84 bytes,
+-    `{id, instance, index, nil, data, hashdata}`), which mis-names that word `instance`. The BYTES
+-    are what the ABI fixes, and `instance` is the word at +0x04, so this is the right field.
+-    ⛔ Do NOT "fix" the type here — that is a separate ABI question and changing the signature
+-    would touch the dispatcher, the CLI wrapper and the dump printer at once.
+-
+-    ⚠ NOT INCLUDED, and stated so it is not mistaken for done: `_delete` has a SECOND oracle
+-    rejection, `-3012` (CONFIG_MISMATCH, `addiu $2,$zero,-0xbc4` @0x38d9c), which is a READ-BACK
+-    consistency check — reject when `bit21(entry.data[2]) != *(uint32_t *)(param_in + 0x1c)`. It
+-    needs the entry fetched before the delete, which our `general_delete` path does not currently
+-    do. ⚠ And when it lands, the comparison is `bit == field`, NOT `bit == !!field`: the oracle
+-    compares the single bit against the RAW wire u32, so normalising the field changes behaviour. */
+-enum onu_errorcode gpe_long_fwd_add(struct onu_device *p_dev,
+-				    const struct gpe_table_entry *in)
+-{
+-	struct gpe_table_entry entry;
+-
+-	/* wire+0x04 = bridge_index; see the block comment above. Oracle @0x37f0c. */
+-	if (in->instance >= ONU_GPE_MAX_BRIDGES) {
+-		/* #FAITHFUL-999zzzzt0 (W325 §1): the oracle prints this arm at level 2 -- onu_debug_print(2,
+-		   "%s [%d] : %s", "gpe_long_fwd_add", 4923, ...) @0x37f2c-0x37f38 -- before the -5
+-		   in the j's delay slot @0x37f44. We returned the -5 silently. */
+-		ONU_DEBUG_ERR("in->bridge_index >= ONU_GPE_MAX_BRIDGES");
+-		return ONU751_VALUE_RANGE_ERR;
+-	}
+-
+-	memcpy( &(entry.data.message.data[0]), &(in->data.message.data[0]),
+-		sizeof(entry.data.message));
+-
+-	/* #FAITHFUL D-wave8g (W148 §7.1 A3): ORACLE gpe_long_fwd_add @0x37ee8 (172 B) puts the
+-	   `bridge_index < 8` bound and its -5 BEFORE the acquire @0x37f58, release @0x37f70.
+-	   Ours already ordered the bound first, so the acquire goes here. ⚠ W148: "A port that
+-	   fixes only A1/A2 and then makes gpe_long_fwd_add faithful reintroduces the same defect
+-	   through A3" -- which is why this one is in the SAME patch as the two splits.
+-	   Its only in-driver caller is cli_gpe_long_fwd_add, a CLI entry at handler level, so a
+-	   direct wrap cannot nest. */
+-	_onu_lock_get(&((struct onu_control *)p_dev->ctrl)->gpe_fwd_lock, "&ctrl->gpe_fwd_lock");
+-	/* #FAITHFUL-999zzzzt0 (W325 §1, re-deriving W123 §2 Q5): THE ORACLE DISCARDS THE WORKER'S RETURN CODE.
+-	   gpe_long_fwd_add @0x37ee8: `jal anon@0x37dc8' @0x37f68, `jal onu_lock_release' @0x37f70,
+-	   then `move $2,$zero' @0x37f78 -- the return set of the whole function is {-5, 0}. The
+-	   worker CAN fail (its `bnez $2,0x37ed4' @0x37e3c is an early return, and the sibling
+-	   caller anon@0x37f94 propagates that rc), so this is a deliberate swallow, not a no-op.
+-	   We handed general_add's -4003 / -4128 / TABLE_GET codes to userland where stock says 0.
+-	   ⚠ TASKS #403: the table ids passed here (33/34) are still the 4.5.0 aliases; the oracle's
+-	   long-fwd family addresses 9/10/11/26/27 (W324 §7). Separate decode, separate patch. */
+-	(void)general_add(p_dev, &entry,
+-			  ONU_GPE_LONG_FWD_HASH_TABLE_ID,
+-			  ONU_GPE_LONG_FWD_TABLE_IPV6_ID);
+-	onu_lock_release(&((struct onu_control *)p_dev->ctrl)->gpe_fwd_lock);
+-	return ONU_STATUS_OK;				/* `move $2,$zero' @0x37f78 */
+-}
+-
+-/** The gpe_long_fwd_add function is used to delete
+-	an entry from the long forwarding table.
+-
+-	Use this function to delete an entry from any of these tables:
+-	ONU_GPE_LONG_FWD_TABLE_IPV6_ID
+-	ONU_GPE_LONG_FWD_TABLE_IPV6_MC_ID
+-*/
+-/** Hardware Programming Details:
+-	The long forwarding tables are not microcode supported.
+-	See hardware coprocessor microcode documentation.
+-*/
+-enum onu_errorcode gpe_long_fwd_delete(	struct onu_device *p_dev,
+-					const struct gpe_table_entry *in)
+-{
+-	struct gpe_table_entry entry;
+-
+-	/* wire+0x04 = bridge_index; oracle @0x38b98. ⭐ THIS ONE PREVENTS DATA CORRUPTION: the
+-	   table key truncates the index to 3 bits (`ins $5,$3,0x18,0x3`), so an unbounded 8 wraps
+-	   to 0 and deletes BRIDGE 0's entry. See the block comment on gpe_long_fwd_add. */
+-	if (in->instance >= ONU_GPE_MAX_BRIDGES)
+-		return ONU751_VALUE_RANGE_ERR;
+-
+-	memcpy(&(entry.data.message.data[0]), &(in->data.message.data[0]),
+-	       sizeof(entry.data.message));
+-
+-	/* #FAITHFUL D-wave8e: wire byte 0x1c is data.message.data[3] on our __PACKED__
+-	   struct gpe_table_entry (id 0, instance 4, index 8, nil 12, data 16..). The oracle
+-	   reads it with lwl/lwr because the wire payload is not 4-byte aligned there. */
+-	return general_delete(p_dev, &entry,
+-			      ONU_GPE_LONG_FWD_HASH_TABLE_ID,
+-			      ONU_GPE_LONG_FWD_TABLE_IPV6_ID,
+-			      &in->data.message.data[3]);
+-}
+-
+-/** The gpe_long_fwd_forward function is used to forward
+-	an entry to the long forwarding table.
+-
+-	Use this function to forward an entry to any of these tables:
+-	ONU_GPE_LONG_FWD_TABLE_IPV6_ID
+-	ONU_GPE_LONG_FWD_TABLE_IPV6_MC_ID
+-*/
+-/** Hardware Programming Details:
+-	The short forwarding tables are microcode supported.
+-*/
+-enum onu_errorcode gpe_long_fwd_forward(struct onu_device *p_dev,
+-					struct gpe_table_entry *in)
+-{
+-	struct gpe_table_entry entry;
+-	enum onu_errorcode ret;
+-
+-	entry.id = ONU_GPE_LONG_FWD_TABLE_IPV6_ID;
+-	entry.index = 0;
+-	memcpy( &(entry.data.message.data[0]), &(in->data.message.data[0]),
+-		sizeof(entry.data.message));
+-
+-	/* #FAITHFUL D-wave8g: measured ZERO in-driver callers (`re_callees --callers` on our
+-	   built module), so this is a pure ioctl handler and a direct wrap cannot nest. */
+-	_onu_lock_get(&((struct onu_control *)p_dev->ctrl)->gpe_fwd_lock, "&ctrl->gpe_fwd_lock");
+-	ret = gpe_table_entry_do(p_dev, &entry, IF_IPV6_FORWARD);
+-	onu_lock_release(&((struct onu_control *)p_dev->ctrl)->gpe_fwd_lock);
+-	return ret;
+-}
++/* #FAITHFUL-999zzzzu1 (W327, TASKS #403): gpe_long_fwd_add / _delete / _forward now live in drv_onu_gpe.c next to the
++   MC-engine helpers they use (ipv6_reduction_lookup, commit_long_fwd_row, sub36c24_full, sub359e4_*).
++   7.5.1 has no long-forwarding table: those three verbs resolve the IPv6 group in the IPv6-reduction
++   pair (hash 26 -> table 27) and program the short-forwarding pair (hash 9 -> table 10). The W123
++   bridge_index bound and its -5 are carried over unchanged (both prints are the oracle's $LC285). */
+ 
+ /** The gpe_tagging_filter_do function is used to perform a
+ 	microcode sequence on the table tagging_filter_tbl and vlan_tbl
+@@ -7391,20 +7248,8 @@
+ 			      gpe_custom_shortfwdipv4mc_table_entry);
+ }
+ 
+-void gpe_table_longfwdhash(struct seq_file *s)
+-{
+-	gpe_cop_table_display(s, ONU_GPE_LONG_FWD_HASH_TABLE_ID, NULL);
+-}
+-
+-void gpe_table_longfwdipv6(struct seq_file *s)
+-{
+-	gpe_cop_table_display(s, ONU_GPE_LONG_FWD_TABLE_IPV6_ID, NULL);
+-}
+-
+-void gpe_table_longfwdipv6mc(struct seq_file *s)
+-{
+-	gpe_cop_table_display(s, ONU_GPE_LONG_FWD_TABLE_IPV6_MC_ID, NULL);
+-}
++/* #FAITHFUL-999zzzzu1 (W327 §3.1): 7.5.1 has no gpe_table_longfwd* views and no "gpe_longfw*" proc names -- ours
++   dumped tables 33 and 34 under long-fwd names; gpe_usgem and gpe_dsmcipv4 already show those two. */
+ 
+ /* #FAITHFUL-999zzzzt6 (W325 W4-§12): ORACLE gpe_table_dsmcipv4 @0x3d2c4 (12 B) passes 0x22 = COP 4 (MSF)
+    table 2 = global id 34, the merged 7.5.1 DS multicast IP source-filter table (W324) --
+diff -urN a/src/drv_onu_linux.c b/src/drv_onu_linux.c
+--- a/src/drv_onu_linux.c	2026-09-16 11:25:00.959480662 +0100
++++ b/src/drv_onu_linux.c	2026-09-16 11:25:00.962699049 +0100
+@@ -1325,9 +1325,6 @@
+ 	{"gpe_shortfwdmacmc",	gpe_table_shortfwdmacmc, NULL, NULL},
+ 	{"gpe_shortfwdipv4",	gpe_table_shortfwdipv4, NULL, NULL},
+ 	{"gpe_shortfwdipv4mc",	gpe_table_shortfwdipv4mc, NULL, NULL},
+-	{"gpe_longfwdhash",	gpe_table_longfwdhash, NULL, NULL},
+-	{"gpe_longfwipv6",	gpe_table_longfwdipv6, NULL, NULL},
+-	{"gpe_longfwipv6mc",	gpe_table_longfwdipv6mc, NULL, NULL},
+ 	{"gpe_dsmcipv4",	gpe_table_dsmcipv4, NULL, NULL},
+ 	{"gpe_learnlim",	gpe_table_learnlim, NULL, NULL},
+ 	{"gpe_exp",		gpe_table_exp, NULL, NULL},
+diff -urN a/src/include/drv_onu_resource_gpe_tables.h b/src/include/drv_onu_resource_gpe_tables.h
+--- a/src/include/drv_onu_resource_gpe_tables.h	2026-09-16 11:25:00.959317895 +0100
++++ b/src/include/drv_onu_resource_gpe_tables.h	2026-09-16 11:25:00.962854251 +0100
+@@ -185,32 +185,10 @@
+ /** Table entry size */
+ #define ONU_GPE_SHORT_FWD_TABLE_IPV4_MC_ENTRY_SIZE 128
+ 
+-/** Table identifier */
+-#define ONU_GPE_LONG_FWD_HASH_TABLE_ID ((ONU_GPE_COP_MSF << GPE_TABLE_COP_OFFSET) | 1)
+-/** HW coprocessor identifier */
+-#define ONU_GPE_LONG_FWD_HASH_TABLE_COP_ID ONU_GPE_COP_MSF
+-/** Table size */
+-#define ONU_GPE_LONG_FWD_HASH_TABLE_SIZE 1024
+-/** Table entry size */
+-#define ONU_GPE_LONG_FWD_HASH_TABLE_ENTRY_SIZE 32
+-
+-/** Table identifier */
+-#define ONU_GPE_LONG_FWD_TABLE_IPV6_ID ((ONU_GPE_COP_MSF << GPE_TABLE_COP_OFFSET) | 2)
+-/** HW coprocessor identifier */
+-#define ONU_GPE_LONG_FWD_TABLE_IPV6_COP_ID ONU_GPE_COP_MSF
+-/** Table size */
+-#define ONU_GPE_LONG_FWD_TABLE_IPV6_SIZE 128
+-/** Table entry size */
+-#define ONU_GPE_LONG_FWD_TABLE_IPV6_ENTRY_SIZE 256
+-
+-/** Table identifier */
+-#define ONU_GPE_LONG_FWD_TABLE_IPV6_MC_ID ((ONU_GPE_COP_MSF << GPE_TABLE_COP_OFFSET) | 2)
+-/** HW coprocessor identifier */
+-#define ONU_GPE_LONG_FWD_TABLE_IPV6_MC_COP_ID ONU_GPE_COP_MSF
+-/** Table size */
+-#define ONU_GPE_LONG_FWD_TABLE_IPV6_MC_SIZE 0
+-/** Table entry size */
+-#define ONU_GPE_LONG_FWD_TABLE_IPV6_MC_ENTRY_SIZE 256
++/* #FAITHFUL-999zzzzu1 (W327 §3.1, TASKS #403): the 4.5.0 LONG_FWD_HASH / LONG_FWD_TABLE_IPV6 / _IPV6_MC blocks are gone.
++   They aliased ids 33 (US_GEM_PORT, a COP_VARRAY) and 34 (the live DS_MC_IP_SOURCE_FILTER LIST table);
++   7.5.1 has no long-forwarding table at all -- its long-fwd verbs use the IPv6-reduction pair (26/27)
++   and the short-forwarding pair (9/10) declared elsewhere in this file. */
+ 
+ /** #FAITHFUL-999zzzzs9 (W324 section 6): the ONE downstream multicast source-filter table of 7.5.1.
+     cop_tbl_cfg row 34 = MSF table 2, type LIST, 512 rows of 128 bits, key 64 bits, named
+@@ -373,9 +351,9 @@
+ #define ONU_GPE_L4_FILTER_TABLE_ID        ((ONU_GPE_COP_EXT << GPE_TABLE_COP_OFFSET) | 4)
+ 
+ /** IPv6 reduction hash / table — oracle gpe_table_ipv6reducthash 0x1a, ipv6reduct 0x1b.
+-    These are the 7.5.1 replacement for 4.5.0's LONG_FWD_*_IPV6 set: our long-fwd macros live
+-    on COP_MSF while 7.5.1 puts the reduction tables on COP_TBL, so they are NOT renames of one
+-    another and both may legitimately be declared. */
++    #FAITHFUL-999zzzzu1 (W327 §2.6/§2.7): this pair IS what 7.5.1's gpe_long_fwd_add/_delete/_forward resolve the
++    IPv6 group in (word-reversed 128-bit key, probe mode 0xb) before programming SHORT_FWD 9/10; the
++    4.5.0 LONG_FWD_* macros that used to sit above were aliases of 33/34 and are deleted. */
+ #define ONU_GPE_IPV6_REDUCT_HASH_TABLE_ID ((ONU_GPE_COP_TBL << GPE_TABLE_COP_OFFSET) | 2)
+ #define ONU_GPE_IPV6_REDUCT_TABLE_ID      ((ONU_GPE_COP_TBL << GPE_TABLE_COP_OFFSET) | 3)
+ 

@@ -1,0 +1,304 @@
+#106 ROOT CAUSE / the optic FSM is wedged by a table type 7.5.1 does not have
+
+THE MEASUREMENT THAT FOUND IT (r129 clone, fiber-less, two CLI reads, no hardware experiment):
+    optic goisg  -> goi_ready=0  mode=2  rx_enable=1  tx_enable=0
+    optic goiesg -> state_history="2 2 2 1 0 0 0 0 0 0"   <-- current state 2 = OPTIC_STATE_CONFIG
+                    config_read="1 1 1 1 1 1 1 1"          <-- all 8 configs in, gate 1 satisfied
+                    table_read="0 0 1 1 1"                 <-- slots 0 and 1 NEVER SET
+Our OPTIC_STATE_TABLE_INIT gate is
+    for (i=INTERN_MIN; i<=INTERN_MAX; i++)
+        if (i != IBIASIMOD && !table_read[i - INTERN_MIN]) return NO_STATECHANGE;
+With 4.5.0's numbering INTERN_MIN=IBIASIMOD=1 and INTERN_MAX=TEMPTRANS=9, so it demands
+slots 1..8 = PTH, LASERREF, VAPD, MPDRESP, RSSI1490, RSSI1550, RF1550, TEMPTRANS.
+Slot 1 is PTH. **7.5.1 HAS NO PTH TABLE AND NO IOCTL THAT COULD SET IT.** Neither for
+MPDRESP, RSSI1550 nor RF1550. The gate was UNSATISFIABLE BY CONSTRUCTION, and it refused on
+its first iteration, every boot, since the port began.
+
+⇒ #106 was never "the laser is unarmed". goi_init_ctrl is never re-entered, so its tail --
+   optic_state_set(CALIBRATE); optic_timer_start(MEASURE); optic_irq_set(mode, ENABLE) --
+   has never run. That single tail is why `pma_tx`/`pma_rx` are absent from /proc/interrupts,
+   AND why the measure thread's body has never executed: the measure timer is what calls
+   IFXOS_EventWakeUp(&event_measure), and nothing else does. Everything optic is downstream:
+   no temperature, no power, no RSSI, therefore no alarm of any kind can fire. Patches 660,
+   670, 690 and 700 are all correct and were all unreachable behind this.
+
+THE SECOND, QUIETER HALF OF THE SAME BUG. 4.5.0 numbers from 1, 7.5.1 from 2, and the stock
+userland puts the type ON THE WIRE (`optic.real` contains "ERROR: goi_table_set ioctl access
+%d"). So the shift mis-filed stock's calibration data:
+    wire 3 LASERREF -> ours 3 LASERREF    accidental match
+    wire 4 VAPD     -> ours 4 VAPD        accidental match
+    wire 5 CORR     -> ours 5 MPDRESP     *** RX1490 correction into the MPD table ***
+    wire 6 TCORREXT -> ours 6 RSSI1490    *** temperature translation into RSSI1490 ***
+This predicts the observed bit pattern EXACTLY, with no free parameter: stock sends 3,4,5,6;
+ours records them at slots 2,3,4,5; slots 0 (type 1) and 1 (type 2) stay false because stock
+never sends 1, and the type 2 it DOES send is driver-owned. `table_read="0 0 1 1 1"`. Every
+observed bit is accounted for.
+
+WHAT THIS PATCH DOES
+  1. Renumbers enum optic_tabletype to the 7.5.1 wire values: 0/1 rejected, 2 IBIASIMOD,
+     3 LASERREF, 4 VAPD, 5 CORR(=our RSSI1490), 6 TCORREXT(=our TEMPTRANS).
+  2. Moves PTH / MPDRESP / RSSI1550 / RF1550 / POWER to 7..11 -- ABOVE INTERN_MAX -- so every
+     existing range check rejects them and userland can no longer reach them, exactly as the
+     oracle does. Their ~86 switch arms stay bit-identical and become unreachable.
+  3. TEMP_CORR_MAX: RF1550 -> RSSI1490, so quality[] is 4 wide and table_read[] is 5 wide.
+     The 5 is independently confirmed by the oracle's goi_ext_status_get usage[]
+     ("uint8_t table_read[5]") and by the stock binary's own "table_read=(%u %u %u %u %u)".
+  4. optic_temptrans_size_get drops the four moved types. It sizes the ioctl layer's
+     copy_{from,to}_user, so it must not hand back a size for a type goi_table_set will then
+     refuse; the oracle bounds it with `sltiu $2,$4,0x7` @0x6b0.
+  5. Fixes FOUR OUT-OF-BOUNDS READS this renumber would otherwise have created.
+  6. Adds four compile-time assertions pinning the geometry and the wire values.
+
+🔴 THE OOB READS ARE THE PART WORTH READING TWICE. /proc/driver/optic/table printed
+quality[X - TEMP_CORR_MIN] for PTH, MPDRESP, RSSI1550 and RF1550. After the renumber those
+index 5, 6, 7 and 8 on a 4-element array. Found BEFORE writing any code, by enumerating every
+use of the moved constants in ARITHMETIC position rather than as a case label:
+    grep -nE "OPTIC_TABLETYPE_(PTH|MPDRESP|RSSI1550|RF1550|POWER)[[:space:]]*-"
+Four hits, all four real, all four in one function. A `case` label and an index look identical
+to a name grep and are completely different risks -- this is #171's lesson (a verbatim port
+would have OOB-read a 6-element array) arriving from the opposite direction: not porting new
+code, but renumbering old code underneath it. The values still print; only the per-type
+quality byte is gone, because with no ioctl to set those tables there is no quality to report.
+
+WHAT THIS PATCH DELIBERATELY DOES NOT DO, with the reason stated
+  * The oracle's TABLE_INIT gate SKIPS VAPD when APD is disabled ("if (t==4 && !*(u32*)
+    (ctrl+0x644)) continue", spec §2). We do not add that arm, because ctrl+0x644 is the APD
+    enable flag written by dcdc_apd_cfg_set from its FIRST u32, and our
+    struct optic_config_dcdc_apd has no such field at all -- it starts at ext_att. Adding it
+    changes the dcdc_apd_cfg_set payload, which is a separate wire-ABI change with its own
+    optic_wire_check row. Omitting the arm only ever makes our gate STRICTER, and stock does
+    send the VAPD table on this unit (goi_table_vapd_bd.csv; slot 3 reads 1), so the gate is
+    satisfiable as written. Filed, not half-done.
+  * The ~86 now-unreachable switch arms are not deleted. This patch has to be bisectable
+    against a boot: the fix is the renumber, and an 86-site deletion in the same commit would
+    make a failing boot uninformative. Filed as follow-up.
+
+ACCEPTANCE, PRE-REGISTERED BEFORE THE BUILD (the criterion that survived two failures on
+690/700 is what made this diagnosis possible; it is not being weakened now):
+    PRIMARY   optic goiesg -> table_read="1 1 1 1 1" is NOT required; what is required is
+              state_history[0] >= 4, i.e. the FSM has left OPTIC_STATE_CONFIG(2).
+    SECONDARY optic goisg  -> goi_ready=1
+    TERTIARY  optic bosarsg -> at least one measurement channel NON-ZERO (stock fiber-less
+              reports meas_voltage_1550_rf=8114, meas_voltage_1490_rssi=10, loss_of_signal=1;
+              the clone reports every channel 0 today).
+    WATCH     ./laser_gate.sh -- pma_tx/pma_rx MAY now appear. That is the GOAL STATE, not a
+              fault: it means goi_init_ctrl reached its tail. Bench is fiber-less and the
+              optical port is capped; §LASER makes authoring and arming ungated, fiber not.
+A failure of PRIMARY means the gate is still refusing and the next read is which slot.
+
+Refs: port_scoping/OPTIC_STATE_MACHINE_ORACLE_SPEC.md §2 (gate @0x1734, index math proven 3x)
+      and §7 (the numbering, bounds byte-verified three ways, plus the complete FIO_* census
+      showing the only table ioctls are LASERREF/IBIASIMOD/VAPD/CORR/TCORREXT).
+--- a/src/include/drv_optic_interface.h
++++ b/src/include/drv_optic_interface.h
+@@ -132,9 +132,16 @@
+ #define OPTIC_UPDATE_LASERAGE_TIME              3600
+ 
+ 
+-/* Table type definitions. */
++/* Table type definitions.
++   #FAITHFUL-710: 7.5.1 has FIVE internal table types (wire values 2..6), not nine.
++   TEMP_CORR is 2..5 and TEMP_NOM is 6..6, so:
++       quality[TEMP_CORR_MAX+1-TEMP_CORR_MIN] -> 4  (was 8)
++       table_read[INTERN_MAX+1-INTERN_MIN]    -> 5  (was 9)
++   The 5-wide table_read is corroborated outside the .ko: the STOCK userland `optic`
++   binary's own format string is `table_read=(%u %u %u %u %u)`, and the oracle's
++   goi_ext_status_get usage[] declares `uint8_t table_read[5]`. */
+ #define OPTIC_TABLETYPE_TEMP_CORR_MIN   OPTIC_TABLETYPE_IBIASIMOD
+-#define OPTIC_TABLETYPE_TEMP_CORR_MAX   OPTIC_TABLETYPE_RF1550
++#define OPTIC_TABLETYPE_TEMP_CORR_MAX   OPTIC_TABLETYPE_RSSI1490
+ #define OPTIC_TABLETYPE_TEMP_NOM_MIN    OPTIC_TABLETYPE_TEMPTRANS
+ #define OPTIC_TABLETYPE_TEMP_NOM_MAX    OPTIC_TABLETYPE_TEMPTRANS
+ #define OPTIC_TABLETYPE_INTERN_MIN      OPTIC_TABLETYPE_TEMP_CORR_MIN
+@@ -167,30 +174,72 @@
+ };
+ 
+ /* Table types in driver stored / only transferred (higher block) */
+-/** Table type definition. */
++/** Table type definition.
++
++    #FAITHFUL-710: these are the 7.5.1 WIRE VALUES. The stock userland `optic` binary
++    issues goi_table_set with the type in the payload (`ERROR: goi_table_set ioctl access
++    %d`), so this numbering is ABI, not an internal detail.
++
++    7.5.1 implements exactly five types, 2..6; 0 and 1 are rejected with -0xfa1 and their
++    names are not recoverable from the binary. Proven three ways in
++    port_scoping/OPTIC_STATE_MACHINE_ORACLE_SPEC.md §7: goi_table_set @0x78e4
++    `sltiu $2,$2,0x7`, goi_table_get @0x7a80 and optic_temptrans_size_get @0x6b0 the same,
++    six independent 7-entry jump tables with slots 0/1 pointing at `default:`, and most
++    compactly sub_39f8 @0x3a24 `andi $2,$2,0x15` applied to `1 << (type-2)` = {2,4,6}.
++
++    🔴 THE BUG THIS FIXES. 4.5.0 numbered from 1 with four extra types, so the SHIFT
++    silently mis-filed half of stock's calibration data:
++        wire 3 LASERREF  -> ours 3 LASERREF   accidental match
++        wire 4 VAPD      -> ours 4 VAPD       accidental match
++        wire 5 CORR      -> ours 5 MPDRESP    *** RX1490 correction into the MPD table ***
++        wire 6 TCORREXT  -> ours 6 RSSI1490   *** temperature translation into RSSI1490 ***
++    and worse, our OPTIC_STATE_TABLE_INIT gate demanded table_read[] for PTH / MPDRESP /
++    RSSI1550 / RF1550, which 7.5.1 HAS NO IOCTL FOR. The gate was unsatisfiable by
++    construction, so the FSM could never leave OPTIC_STATE_CONFIG. See the patch header.
++
++    The three ours-only correction tables keep their names because our row layout and the
++    OPTIC_CFACTOR_* slots they feed are unchanged — only their wire numbers move out of
++    2..6, which makes them unreachable from userland exactly as in the oracle. The two
++    renamed-in-7.5.1 survivors are annotated rather than renamed, so that the ~86 existing
++    switch arms stay bit-identical and this patch's diff is auditable. */
+ enum optic_tabletype {
+-	/** Unknown table type. */
+-	OPTIC_TABLETYPE_UNKNOWN,
+-	/** Bias/modulation current table. */
+-	OPTIC_TABLETYPE_IBIASIMOD,
+-	/** Laser threshold correction table. */
+-	OPTIC_TABLETYPE_PTH,
+-	/** Laser reference correction table. */
+-	OPTIC_TABLETYPE_LASERREF,
+-	/** APD voltage correction table. */
+-	OPTIC_TABLETYPE_VAPD,
+-	/** Monitor photo diode responsivity correction table. */
+-	OPTIC_TABLETYPE_MPDRESP,
+-	/** 1490 nm optical receive power correction table. */
+-	OPTIC_TABLETYPE_RSSI1490,
++	/** Rejected by 7.5.1 (-0xfa1); name not recoverable from the oracle. */
++	OPTIC_TABLETYPE_INVALID0 = 0,
++	/** Rejected by 7.5.1 (-0xfa1). 4.5.0 called this "unknown". */
++	OPTIC_TABLETYPE_UNKNOWN = 1,
++	/** Bias/modulation current table. 7.5.1 type 2, cal_ibiasimod_table_{set,get}.
++	    Set by the DRIVER, never by userland -- the TABLE_INIT gate skips it. */
++	OPTIC_TABLETYPE_IBIASIMOD = 2,
++	/** Laser reference correction table (ith/se/age). 7.5.1 type 3,
++	    cal_laserref_table_{set,get}, goi_table_laser_ref.csv. */
++	OPTIC_TABLETYPE_LASERREF = 3,
++	/** APD voltage correction table. 7.5.1 type 4, cal_vapd_table_{set,get},
++	    goi_table_vapd_bd.csv. */
++	OPTIC_TABLETYPE_VAPD = 4,
++	/** 1490 nm optical receive power correction table. 7.5.1 type 5, named CORR there
++	    (cal_corr_table_{set,get}); its config file is goi_table_rssi1490_corr.csv, which
++	    is what identifies the two as the same table. Feeds OPTIC_CFACTOR_RSSI1490. */
++	OPTIC_TABLETYPE_RSSI1490 = 5,
++	/** Temperature correction table. 7.5.1 type 6, named TCORREXT there
++	    (cal_tcorrext_table_{set,get}), goi_table_text_corr.csv. 4-byte rows in
++	    table_temperature_nom, which is exactly what our TEMPTRANS path already writes. */
++	OPTIC_TABLETYPE_TEMPTRANS = 6,
++	/* --- no 7.5.1 counterpart: deliberately ABOVE OPTIC_TABLETYPE_INTERN_MAX, so every
++	   range check in the driver rejects them and userland can no longer reach them.
++	   Verified against a complete FIO_* census of the oracle (spec §7): the only table
++	   ioctls are LASERREF / IBIASIMOD / VAPD / CORR / TCORREXT plus GOI_TABLE_{SET,GET}.
++	   Their OPTIC_CFACTOR_* slots keep their seeded defaults, which is already what
++	   happens today -- stock has never sent any of these tables. */
++	/** Laser threshold correction table. 7.5.1 folds this into LASERREF's `ith`. */
++	OPTIC_TABLETYPE_PTH = 7,
++	/** Monitor photo diode responsivity correction table. 7.5.1: MPD cal is scalars. */
++	OPTIC_TABLETYPE_MPDRESP = 8,
+ 	/** 1550 nm optical receive power correction table. */
+-	OPTIC_TABLETYPE_RSSI1550,
++	OPTIC_TABLETYPE_RSSI1550 = 9,
+ 	/** 1550 nm electrical receive power correction table. */
+-	OPTIC_TABLETYPE_RF1550,
+-	/** Temperature correction table. */
+-	OPTIC_TABLETYPE_TEMPTRANS,
++	OPTIC_TABLETYPE_RF1550 = 10,
+ 	/** Transmit power correction table. */
+-	OPTIC_TABLETYPE_POWER,
++	OPTIC_TABLETYPE_POWER = 11,
+ };
+ 
+ /** Table value quality indication. */
+--- a/src/drv_optic_common.c
++++ b/src/drv_optic_common.c
+@@ -133,6 +133,27 @@
+ /** pointer to control structures. */
+ struct optic_control optic_ctrl[OPTIC_INSTANCES_MAX];
+ 
++/* #FAITHFUL-710: pin the 7.5.1 table geometry at COMPILE time.
++   These are ABI, recovered from the oracle (OPTIC_STATE_MACHINE_ORACLE_SPEC.md §2/§7) and
++   corroborated by the stock userland binary's own `table_read=(%u %u %u %u %u)`. They are
++   asserted rather than commented because the widths are DERIVED from the enum: a future
++   edit that adds a type inside 2..6, or moves INTERN_MAX, silently re-sizes two arrays and
++   shifts every index. The 4-wide quality[] is the one that bites -- before this patch four
++   /proc reads indexed it at 5/6/7/8. */
++typedef char optic710_table_read_is_5[
++	(sizeof(((struct optic_state *)0)->table_read) == 5) ? 1 : -1];
++typedef char optic710_corr_quality_is_4[
++	(sizeof(((struct optic_table_temperature_corr *)0)->quality) == 4) ? 1 : -1];
++typedef char optic710_nom_quality_is_1[
++	(sizeof(((struct optic_table_temperature_nom *)0)->quality) == 1) ? 1 : -1];
++/* The wire values themselves, so a renumber cannot happen silently. */
++typedef char optic710_wire_values[
++	(OPTIC_TABLETYPE_IBIASIMOD == 2 && OPTIC_TABLETYPE_LASERREF == 3 &&
++	 OPTIC_TABLETYPE_VAPD == 4 && OPTIC_TABLETYPE_RSSI1490 == 5 &&
++	 OPTIC_TABLETYPE_TEMPTRANS == 6 && OPTIC_TABLETYPE_PTH > 6 &&
++	 OPTIC_TABLETYPE_MPDRESP > 6 && OPTIC_TABLETYPE_RSSI1550 > 6 &&
++	 OPTIC_TABLETYPE_RF1550 > 6) ? 1 : -1];
++
+ 
+ 
+ enum optic_errorcode optic_temptrans_size_get ( const enum optic_tabletype
+@@ -140,11 +161,12 @@
+ 						uint8_t *size )
+ {
+ 	switch (type) {
+-	case OPTIC_TABLETYPE_PTH:
+-	case OPTIC_TABLETYPE_MPDRESP:
+-	case OPTIC_TABLETYPE_RSSI1490:
+-	case OPTIC_TABLETYPE_RSSI1550:
+-	case OPTIC_TABLETYPE_RF1550:
++	/* #FAITHFUL-710: PTH / MPDRESP / RSSI1550 / RF1550 dropped -- they are now above
++	   OPTIC_TABLETYPE_INTERN_MAX and 7.5.1 has no ioctl for them. This helper sizes the
++	   ioctl layer's copy_{from,to}_user (drv_optic_linux.c set/get arms), so it must not
++	   hand back a size for a type goi_table_set will then refuse: the oracle's
++	   optic_temptrans_size_get @0x6b0 bounds with `sltiu $2,$4,0x7`, i.e. 7 is OUT. */
++	case OPTIC_TABLETYPE_RSSI1490:		/* 7.5.1 type 5 = CORR */
+ 		*size = sizeof(struct optic_tt_factor);
+ 		break;
+ 	case OPTIC_TABLETYPE_LASERREF:
+--- a/src/drv_optic_linux.c
++++ b/src/drv_optic_linux.c
+@@ -1093,10 +1093,17 @@
+ 					quality[OPTIC_TABLETYPE_IBIASIMOD-
+ 						OPTIC_TABLETYPE_TEMP_CORR_MIN]);
+ 
+-			seq_printf(s, "      Pth factor, Ith/SE, age:       %d.%03d (%1d)    %2d.%02d/%3d.%02d (%1d)  %4d:%02d:%02d" OPTIC_CRLF,
++			/* #FAITHFUL-710: quality[] is now 4 wide (TEMP_CORR = types 2..5),
++			   and PTH / MPDRESP / RSSI1550 / RF1550 have moved to 7..10.
++			   Printing quality[X - TEMP_CORR_MIN] for those would index 5/6/7/8
++			   on a 4-element array -- a genuine out-of-bounds READ, found by
++			   enumerating every arithmetic (not case-label) use of the moved
++			   constants BEFORE renumbering. Their VALUES stay in the dump because
++			   the OPTIC_CFACTOR_* slots still exist and still hold their seeded
++			   defaults; only the per-type quality byte is gone, because with no
++			   ioctl to set these tables there is no quality to report. */
++			seq_printf(s, "      Pth factor, Ith/SE, age:       %d.%03d          %2d.%02d/%3d.%02d (%1d)  %4d:%02d:%02d" OPTIC_CRLF,
+ 					pth_high, pth_low,
+-					quality[OPTIC_TABLETYPE_PTH-
+-						OPTIC_TABLETYPE_TEMP_CORR_MIN],
+ 					ith_high, ith_low,
+ 					se_high, se_low,
+ 					quality[OPTIC_TABLETYPE_LASERREF-
+@@ -1105,24 +1112,18 @@
+ 					(tab[i].laserref.age / 60) % 60,
+ 					tab[i].laserref.age % 60);
+ 
+-			seq_printf(s, "      MPDrespCorr factor, Vapd/sat:  %1d.%03d (%1d)    %2d.%02d/%d (%1d)    " OPTIC_CRLF,
++			seq_printf(s, "      MPDrespCorr factor, Vapd/sat:  %1d.%03d          %2d.%02d/%d (%1d)    " OPTIC_CRLF,
+ 				   	corr_high, corr_low,
+-				   	quality[OPTIC_TABLETYPE_MPDRESP-
+-						OPTIC_TABLETYPE_TEMP_CORR_MIN],
+ 					vapd_high, vapd_low,
+ 					tab[i].vapd.sat,
+ 					quality[OPTIC_TABLETYPE_VAPD-
+ 				        	OPTIC_TABLETYPE_TEMP_CORR_MIN]);
+-			seq_printf(s, "      factor [RX1490|RX1550|RF1550]: %1d.%03d (%1d)     %1d.%03d (%1d)     %1d.%03d (%1d)    " OPTIC_CRLF,
++			seq_printf(s, "      factor [RX1490|RX1550|RF1550]: %1d.%03d (%1d)     %1d.%03d         %1d.%03d        " OPTIC_CRLF,
+ 				   	power_high[0], power_low[0],
+ 				   	quality[OPTIC_TABLETYPE_RSSI1490-
+ 						OPTIC_TABLETYPE_TEMP_CORR_MIN],
+ 				   	power_high[1], power_low[1],
+-				   	quality[OPTIC_TABLETYPE_RSSI1550-
+-						OPTIC_TABLETYPE_TEMP_CORR_MIN],
+-				   	power_high[2], power_low[2],
+-				   	quality[OPTIC_TABLETYPE_RF1550-
+-						OPTIC_TABLETYPE_TEMP_CORR_MIN]);
++				   	power_high[2], power_low[2]);
+ 
+ 		}
+ 

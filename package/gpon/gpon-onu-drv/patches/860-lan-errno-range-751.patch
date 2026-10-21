@@ -1,0 +1,270 @@
+#66 A4 LAN errno sweep: 20 range errors returned -6008; 7.5.1 returns the literal -5
+
+The 7.5.1 userland (omcid / onu / ocal) reads driver return codes through the 7.5.1 enum. The
+4.5.0-derived tree returns LAN_STATUS_VALUE_RANGE_ERR = -6008 for every LAN range check; the
+oracle returns the literal -5. Stock userland never sees -6008 from a 7.5.1 driver, so ours is a
+code it cannot interpret.
+
+EVIDENCE — three independent measurements, each anchored on the INSTRUCTION ENCODING, not on a
+grep of the pretty-printed operand (llvm-objdump annotates immediates with `<symbol+0xNNN>`, so a
+bare hex grep matches label suffixes just as readily; that trap already cost two near-misses this
+week).
+
+(1) WHOLE-MODULE COUNT, by raw encoding.
+      `24 02 ff fb`  addiu $2, $zero, -0x5     -> 270 sites in the oracle
+      `24 02 e8 88`  addiu $2, $zero, -0x1778  ->   0 sites in the oracle
+    Ours, on the r72 mod_onu.ko: 13 `-6008` immediates (20 source sites, GCC-folded).
+
+(2) THE BUILT-IN CONTROL — this is what makes the zero above meaningful. A broken matcher returns
+    zero for everything. The rest of the LAN error family is alive and well in the same oracle:
+      -6006 LAN_STATUS_NO_SUPPORT        17 sites
+      -6011 LAN_STATUS_NOT_AVAILABLE      1 site
+      -6012 LAN_STATUS_NOT_INITIALIZED   21 sites
+      -6015 (7.5.1-only, absent from our enum — separate finding, see below)   3 sites
+      -6099 LAN_STATUS_ERR                7 sites
+      -6008 LAN_STATUS_VALUE_RANGE_ERR    0 sites   <=== the one that moved
+    So 7.5.1 did NOT renumber the block; it renumbered exactly this one code to -5. Several
+    functions below hold BOTH forms at once (wol_cfg_set returns -5 for its range check and -6006
+    /-6012 elsewhere), which is the same control at function granularity.
+
+(3) PER-FUNCTION, every site walked. Each of our 20 sites has its oracle counterpart identified by
+    address, and the immediate at that address confirmed to be -5:
+
+      our drv_onu_lan.c        oracle                              site(s)
+      ---------------------    --------------------------------    -----------------------------
+      :377  lan_cfg_set        lan_cfg_set        @0x42b18         0x42b88
+      :1821,:1824,:1826,       lan_port_cfg_set   @0x44850         0x448e8 0x44928 0x44968
+      :1828,:1839                                                  0x449a8 0x449e8 0x44a28
+                                                                   0x44a68 0x44aa8 0x44ae0
+                                                                   0x44b18   (TEN — see note)
+      :2425 lan_counter_threshold_get  @0x4663c                    0x46690
+      :2446 lan_counter_threshold_set  @0x48320                    0x4836c
+      :2469 lan_tca_get                @0x483b4                    0x48420
+      :2633 wol_cfg_set                @0x45500                    0x45554
+      :2690 wol_cfg_get                @0x466e4                    0x46724
+      :2793 mdio_enable                @0x4847c                    0x484b8
+      :2822 mdio_disable               @0x484c8                    0x48504
+      :3008,:3011,:3016  lan_port_capability_cfg_set @0x44428      0x444a4 0x444f0 0x44550
+      :3052 lan_port_capability_cfg_get @0x46824                   0x46864
+
+    The three capability_cfg_set sites load into $18, not $2, because $18 is that function's return
+    accumulator across a 964-byte body; the epilogue is `0x447c4 move $2, $18`. Their gate
+    structure matches ours field-for-field and in the same order: param+0 `sltiu <4` (index);
+    param+4 / param+8 both zero (full_duplex && half_duplex); param+0xc / +0x10 / +0x14 all zero
+    (mbit_10 && mbit_100 && mbit_1000).
+
+    This CLOSES the spec's "PORT-LATER / needs one more disasm" bucket
+    (lan_counter_threshold_*, lan_tca_get, wol_cfg_*) — all five were walked here and all five
+    return -5.
+
+NOT CHANGED, and this is the interesting part: three sites in lan_cfg_set have NO oracle twin at
+all, and one of them guards a field that LEFT THE WIRE in 7.5.1. The oracle's lan_cfg_set contains
+exactly ONE error return in its whole 712-byte body. Its payload is
+{fw_mode, mdio_data_rate, mdio_short_preamble_en, mdio_en} = 16 B — there is no mux_mode and no
+mdio_dev_addr[4]; the oracle hard-codes all four MDIO addresses to -1 (0x42d84/0x42d8c). Our
+`mux_mode` switch-default and the two `mdio_dev_addr` loops are therefore 4.5.0-only checks. They
+are LEFT IN PLACE (deleting the switch default would leave `gmac_mux` uninitialised) but each is
+now labelled in-source as having no twin, with the reason. Their return VALUE is converted along
+with the rest so the file holds one uniform code — see the gate below for why uniformity matters.
+This is not new debt: abi_wire_check.py already carries lan_cfg_set/_get as a reviewed DEFERRED
+16-vs-20 drift row with the same wire layout written out, noting omcid never issues (7,1)/(7,2)
+and lan.sh drives it through the CLI string path instead.
+
+TWO FINDINGS RECORDED IN PASSING, neither acted on here:
+  - The oracle's `lan_port_cfg_set` has TEN range checks; ours has five. A count gap, not an errno
+    gap — all ten return -5, so this patch is correct either way, but the missing five are worth a
+    look under #66.
+  - `lan_port_capability_cfg_set` and `lan_port_cfg_set` both open with a NOT_INITIALIZED gate
+    (`lbu ctrl+0xFDEC`, -6012 at 0x447bc / 0x448a8) that we do not have.
+  - -6015 exists in the 7.5.1 enum (3 sites) and is absent from our drv_onu_error.h.
+
+NEW GATE — build_verify.sh check 2l: the freshly compiled mod_onu.ko must contain ZERO -6008
+immediates, mirroring the oracle's zero. This is why all 20 were converted rather than 17: a
+"must be exactly 3" assertion is unfalsifiable in practice and rots on the next edit, whereas zero
+is a real invariant that a future 4.5.0-shaped patch cannot reintroduce silently. Ratchet-tested
+both ways.
+
+ACCEPTANCE: this changes only the numeric value returned on already-failing input, so there is no
+positive-path behaviour to observe. The assertion is static (check 2l) plus the standing regression
+bar: both ping directions, SSH, rx_dropped=0, IRQ-92 delta 0, no panic, carrier=1. An in-band
+spot-check is available and costs one command — `onu lanpcs 9 ...` (index 9 > 3) must answer
+`errorcode=-5`, where r72 answers `errorcode=-6008`.
+
+diff -ur a/src/drv_onu_lan.c b/src/drv_onu_lan.c
+--- a/src/drv_onu_lan.c
++++ b/src/drv_onu_lan.c
+@@ -369,23 +369,42 @@
+ 		break;
+ 	case LAN_MUX_UNDEFINED:
+ 	default:
+-		return LAN_STATUS_VALUE_RANGE_ERR;
++		/* ⚠ NO ORACLE TWIN. The 7.5.1 lan_cfg_set@0x42b18 performs exactly
++		   ONE range check (see below) and never validates a mux mode — its
++		   word 0 is `fw_mode`, not `mux_mode` (different concept entirely;
++		   see the abi_wire_check REVIEWED note for lan_cfg_set). This guard
++		   is 4.5.0-only and is kept ONLY because deleting it would leave
++		   `gmac_mux` uninitialised on an unhandled enum. The RETURN VALUE is
++		   made 7.5.1-shaped so that if our CLI path ever does trip it, stock
++		   userland sees a code it understands. */
++		return ONU751_VALUE_RANGE_ERR;
+ 	}
+ 
++	/* ✅ THE ONLY oracle-backed range check in this function:
++	   0x42b44 lwl/lwr $2, param+4 ; 0x42b50 sltiu $2,$2,6 ; 0x42b54 bnez
++	   ; else 0x42b88 addiu $2,$zero,-5.  Unsigned `< 6` also rejects
++	   MDIO_MODE_SPEED_UNDEFINED (-1), matching the two-sided test below. */
+ 	if (param->mdio_data_rate < MDIO_MODE_SPEED_2M5 ||
+ 	    param->mdio_data_rate > MDIO_MODE_SPEED_20M)
+-		return LAN_STATUS_VALUE_RANGE_ERR;
++		return ONU751_VALUE_RANGE_ERR;
+ 
++	/* ⚠ NO ORACLE TWIN, and the field itself left the 7.5.1 wire: the 7.5.1
++	   payload is {fw_mode, mdio_data_rate, mdio_short_preamble_en, mdio_en}
++	   (16 B) with NO mdio_dev_addr[] — the oracle HARD-CODES all four slots
++	   to -1 (0x42d84/0x42d8c). Both checks below are therefore inert on any
++	   7.5.1-shaped input (int8_t -1 is neither > 31 nor != ADDR_NULL). Kept
++	   as-is, value made 7.5.1-shaped, pending the lan_cfg_set wire rework
++	   that abi_wire_check already carries as DEFERRED. */
+ 	for (i = 0; i < ONU_GPE_MAX_ETH_UNI; i++) {
+ 		if (param->mdio_dev_addr[i] > 31)
+-			return LAN_STATUS_VALUE_RANGE_ERR;
++			return ONU751_VALUE_RANGE_ERR;
+ 		else
+ 			for (j = i+1; j < ONU_GPE_MAX_ETH_UNI; j++)
+ 				if (param->mdio_dev_addr[i] ==
+ 					param->mdio_dev_addr[j] &&
+ 				    param->mdio_dev_addr[i] !=
+ 					ONU_LAN_MDIO_ADDR_NULL)
+-					return LAN_STATUS_VALUE_RANGE_ERR;
++					return ONU751_VALUE_RANGE_ERR;
+ 	}
+ 
+ 	/* store param->mux_mode in the internal ONU context*/
+@@ -1801,7 +1820,7 @@
+    - nMaxFrameSize: The accepted frame size can be limited. If the given value
+ 		is larger than the physical limit, the physical limit is
+ 		used and an error code is responded
+-		(LAN_STATUS_VALUE_RANGE_ERR).
++		(ONU751_VALUE_RANGE_ERR, the literal -5 that 7.5.1 returns).
+    - bgressLoopbackEnable: Enables the egress loop function, available for all
+ 		physical ports.
+    - bIngressLoopbackEnable: Enables the ingress loop function, available for
+@@ -1818,14 +1837,14 @@
+ 	struct lan_port_cfg port_cfg_curr;
+ 
+ 	if (param->index >= ONU_GPE_MAX_ETH_UNI)
+-		return LAN_STATUS_VALUE_RANGE_ERR;
++		return ONU751_VALUE_RANGE_ERR;
+ 
+ 	if (param->speed_mode > LAN_MODE_SPEED_2500)
+-		return LAN_STATUS_VALUE_RANGE_ERR;
++		return ONU751_VALUE_RANGE_ERR;
+ 	if (param->duplex_mode > LAN_PHY_MODE_DUPLEX_HALF)
+-		return LAN_STATUS_VALUE_RANGE_ERR;
++		return ONU751_VALUE_RANGE_ERR;
+ 	if (param->flow_control_mode > LAN_FLOW_CONTROL_MODE_NONE)
+-		return LAN_STATUS_VALUE_RANGE_ERR;
++		return ONU751_VALUE_RANGE_ERR;
+ 
+ 	if (param->speed_mode == LAN_MODE_SPEED_AUTO &&
+ 	    param->duplex_mode != LAN_PHY_MODE_DUPLEX_AUTO)
+@@ -1836,7 +1855,7 @@
+ 		return LAN_STATUS_NO_SUPPORT;
+ 
+ 	if (param->max_frame_size > ONU_GPE_MAX_ETHERNET_FRAME_LENGTH)
+-		return LAN_STATUS_VALUE_RANGE_ERR;
++		return ONU751_VALUE_RANGE_ERR;
+ 
+ 	/* #FAITHFUL-490 (task #86/#17 ROOT CAUSE): 7.5.1 programs the GMAC mux
+ 	   PER-PORT from lan_port_cfg's gmux field (input word @+0xc, oracle
+@@ -2422,7 +2441,7 @@
+ 	if (in->index >= ONU_GPE_MAX_ETH_UNI) {
+ 		/* 372, not 368 — the index echo at out+0 must be cleared too */
+ 		memset(out, 0x00, sizeof(struct lan_cnt_threshold));
+-		return LAN_STATUS_VALUE_RANGE_ERR;
++		return ONU751_VALUE_RANGE_ERR;
+ 	}
+ 
+ 	memcpy(	&out->threshold,
+@@ -2443,7 +2462,7 @@
+ 	struct onu_control *ctrl = (struct onu_control *)p_dev->ctrl;
+ 
+ 	if (in->index >= ONU_GPE_MAX_ETH_UNI)
+-		return LAN_STATUS_VALUE_RANGE_ERR;
++		return ONU751_VALUE_RANGE_ERR;
+ 
+ 	onu_locked_memcpy(&ctrl->cnt_lock,
+ 	     &ctrl->lan_cnt[0][ONU_COUNTER_THRESHOLD][in->index],
+@@ -2466,7 +2485,7 @@
+ 		/* clear the WHOLE 372-byte payload, echo included — the old
+ 		   sizeof(struct lan_cnt_val) left the pport slot as stale io_buf */
+ 		memset(out, 0x00, sizeof(struct lan_tca));
+-		return LAN_STATUS_VALUE_RANGE_ERR;
++		return ONU751_VALUE_RANGE_ERR;
+ 	}
+ 
+ 	/* echo the requested port at out+0, then the counter block at out+4 */
+@@ -2630,7 +2649,7 @@
+ 	uint32_t mask;
+ 
+ 	if (param->index >= ONU_GPE_MAX_ETH_UNI)
+-		return LAN_STATUS_VALUE_RANGE_ERR;
++		return ONU751_VALUE_RANGE_ERR;
+ 
+ 	if (ctrl->lan_mux_mode == LAN_MUX_UNDEFINED)
+ 		return LAN_STATUS_NOT_INITIALIZED;
+@@ -2687,7 +2706,7 @@
+ 	struct onu_control *ctrl = p_dev->ctrl;
+ 
+ 	if (in->index >= ONU_GPE_MAX_ETH_UNI)
+-		return LAN_STATUS_VALUE_RANGE_ERR;
++		return ONU751_VALUE_RANGE_ERR;
+ 
+ 	if (ctrl->lan_mux_mode == LAN_MUX_UNDEFINED)
+ 		return LAN_STATUS_NOT_INITIALIZED;
+@@ -2790,7 +2809,7 @@
+ 		sys_eth_hw_activate(SYS_ETH_ACT_MDIO);
+ 		break;
+ 	default:
+-		return LAN_STATUS_VALUE_RANGE_ERR;
++		return ONU751_VALUE_RANGE_ERR;
+ 	}
+ 
+ 	return ONU_STATUS_OK;
+@@ -2819,7 +2838,7 @@
+ 		sys_eth_hw_clk_disable(SYS_ETH_CLKCLR_MDIO_CLR);
+ 		break;
+ 	default:
+-		return LAN_STATUS_VALUE_RANGE_ERR;
++		return ONU751_VALUE_RANGE_ERR;
+ 	}
+ 
+ 	return ONU_STATUS_OK;
+@@ -3005,15 +3024,15 @@
+ 	int8_t phy_addr;
+ 
+ 	if (param->index >= ONU_GPE_MAX_ETH_UNI)
+-		return LAN_STATUS_VALUE_RANGE_ERR;
++		return ONU751_VALUE_RANGE_ERR;
+ 
+ 	if (param->full_duplex == false && param->half_duplex == false)
+-		return LAN_STATUS_VALUE_RANGE_ERR;
++		return ONU751_VALUE_RANGE_ERR;
+ 
+ 	if (param->mbit_10 == false &&
+ 	    param->mbit_100 == false &&
+ 	    param->mbit_1000 == false)
+-		return LAN_STATUS_VALUE_RANGE_ERR;
++		return ONU751_VALUE_RANGE_ERR;
+ 
+ 	if (param->eee == true)
+ 		return LAN_STATUS_NO_SUPPORT;
+@@ -3049,7 +3068,7 @@
+ 	uint32_t index;
+ 
+ 	if (in->index >= ONU_GPE_MAX_ETH_UNI)
+-		return LAN_STATUS_VALUE_RANGE_ERR;
++		return ONU751_VALUE_RANGE_ERR;
+ 
+ 	index = in->index;
+ 

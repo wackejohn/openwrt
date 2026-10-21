@@ -1,0 +1,222 @@
+diff -urN a/src/drv_onu_abi751_stubs.c b/src/drv_onu_abi751_stubs.c
+--- a/src/drv_onu_abi751_stubs.c	2026-08-27 15:52:49.960480790 +0100
++++ b/src/drv_onu_abi751_stubs.c	2026-08-27 15:52:49.962288873 +0100
+@@ -168,13 +168,13 @@
+  * removed. LANDMINE COUNT: 5 -> 4. ⛔ phy_led_c_set is NOT ported and its branch is unreachable
+  * on this platform (phy_addr is -1 by construction of the 7.5.1 lan_cfg_set wire); see the body's
+  * header comment for the full oracle decode and why. VERB STILL NOT WIRED. */
+-/* #FAITHFUL-PORT (STUBS_REMAINING_MAP.md §7): oracle lan_port_individual_led_cfg_set@0x440e8
+- * returns LAN_STATUS_NO_SUPPORT (-6006) when the port's PHY-address table entry is -1. The
+- * MA5671A is a single-SGMII-lane SFP with no external LAN PHY, so that entry is -1 for every
+- * port -> return -6006 (the oracle's own no-PHY response; omcid handles it gracefully). Full
+- * MMD/LED register logic stays deferred (PHY_MMD_LED_MAP.md) — dead code while phy==-1. */
+-enum onu_errorcode lan_port_individual_led_cfg_set(struct onu_device *p_dev, void *buf)
+-{ (void)p_dev; (void)buf; return (enum onu_errorcode)LAN_STATUS_NO_SUPPORT; }
++/* lan_port_individual_led_cfg_set: FAITHFUL-PORT in drv_onu_gpe.c (999zzzv6, W111) — stub removed.
++ * ⚠ THE OLD STUB'S REASONING WAS RIGHT ABOUT THE HARDWARE AND WRONG ABOUT THE ABI. It said the
++ * MMD/LED logic is "dead code while phy==-1", which is true — `mdio_dev_addr[]` is -1 on this board
++ * so the leaf is never reached. But it answered -6006 to EVERYTHING, and stock answers -6012 when
++ * the LAN module is unconfigured and -5 for each of six out-of-range fields BEFORE it ever looks at
++ * the PHY address. Six range checks and one init gate were the userland-visible part, and they were
++ * the part the stub skipped. */
+ /* lan_port_lct_vlan_cfg_set: FAITHFUL-PORT in drv_onu_gpe.c (task #66) — stub removed. */
+ /* lan_port_loop_detection_cfg_set: FAITHFUL-PORT in drv_onu_gpe.c (task #66) — stub removed. */
+ /* lan_port_loop_detection_packet_send: FAITHFUL-PORT in drv_onu_gpe.c (task #70) — stub removed.
+diff -urN a/src/drv_onu_gpe.c b/src/drv_onu_gpe.c
+--- a/src/drv_onu_gpe.c	2026-08-27 15:52:49.960240656 +0100
++++ b/src/drv_onu_gpe.c	2026-08-27 15:52:49.961549848 +0100
+@@ -5975,6 +5975,96 @@
+ 	return ret;
+ }
+ 
++/** #FAITHFUL-PORT lan_port_individual_led_cfg_set — oracle @0x440e8. Spec: a4_specs/W111 §8.3.
++ *
++ * ⭐ WHAT THIS ACTUALLY BUYS ON THIS BOARD, stated because it is NOT the LED writes. The MA5671A
++ * has no external LAN PHY, so `mdio_dev_addr[]` is -1 for every port and gate G7 below always
++ * fires — the leaf is never reached and no MMD register is ever written. The GAIN is the
++ * VALIDATION SURFACE in front of it: the old stub answered -6006 to EVERYTHING, where stock
++ * answers **-6012** when the LAN module has not been configured, **-5** for each of six
++ * out-of-range fields, and only THEN -6006 for no-PHY. Those are userland-visible codes on a live
++ * ioctl (`_IOW(0x07,30,24)` = 0x8018071E, lan_function_table[30]) and they were all wrong.
++ *
++ * ⛔⛔ THE RETURN CONVENTION IS THE TRAP, AND IT IS POSITIVE. On leaf failure the oracle returns
++ * **+6001** (`addiu $3,$zero,0x1771` then `movz $3,$zero,$2` @0x44378), i.e. the leaf's own error
++ * code is DISCARDED and replaced. W111 measured `0x1771` occurring exactly TWICE in all 441 KB of
++ * `.text` — here and in the sibling — so it is this pair's private code, not a driver convention,
++ * and the dispatcher stores it VERBATIM with no negation. ⚠ W27's recorded return set
++ * `{-5, -6012}` is incomplete in BOTH directions; the real set is `{0, +6001, -5, -6006, -6012}`.
++ *
++ * ⚠ THE CACHE WRITE IS UNCONDITIONAL and happens AFTER the leaf call, on the same straight line
++ * (164 bytes, no branch — W111 positive-controlled the absence: 0 control transfers in the range
++ * against 23 function-wide). Stock caches what userland ASKED FOR even when the PHY declined it,
++ * so a subsequent GET reports the request rather than the hardware. Do not make it conditional.
++ * ⚠ G7 is the one gate that skips BOTH the leaf and the cache write.
++ *
++ * ⚠ DELIBERATE STORAGE DIVERGENCE, consistent with `lan_common_led_cfg` above: the oracle keeps
++ * this cache inside per-device `onu_control` at `ctrl + 0xFEC9 + 0x124*pport + 24*index`; ours is
++ * a module-level array. Equivalent for a single device, which is what this SFP is, and matching
++ * our own existing common-LED port matters more here than matching an offset.
++ */
++static uint32_t lan_individual_led_cfg[4][3][6];	/* oracle ctrl+0xFEC9+lport*292+idx*24 */
++
++enum onu_errorcode lan_port_individual_led_cfg_set(struct onu_device *p_dev, void *buf)
++{
++	const uint32_t *in = (const uint32_t *)buf;
++	struct onu_control *ctrl = p_dev->ctrl;
++	uint32_t pport, idx;
++	int8_t phy_addr;
++	enum onu_errorcode ret;
++
++	if (!in)
++		return ONU_STATUS_ERR;
++
++	/* G0 — oracle @0x44104/0x44108, literal in the branch's DELAY SLOT @0x4410c. This gate is
++	   FIRST, before every range check, and W108's caller section had it missing entirely. */
++	if (lan_led_capability == 0)
++		return (enum onu_errorcode)LAN_STATUS_NOT_INITIALIZED;	/* -6012 */
++
++	pport = in[0];
++	idx   = in[1];
++
++	/* G1..G6 — all UNSIGNED compares (sltiu), so a negative-looking input is a large unsigned
++	   and is rejected. The bounds are the oracle's enum cardinalities. */
++	if (pport >= 4) {
++		ONU_DEBUG_ERR("lan_port_individual_led_cfg_set: param->pport >= ONU_LAN_MAX");
++		return ONU751_VALUE_RANGE_ERR;
++	}
++	if (idx >= 3) {
++		ONU_DEBUG_ERR("lan_port_individual_led_cfg_set: param->lan_led_index >= ONU_LAN_PORT_PHY_LED_COUNT");
++		return ONU751_VALUE_RANGE_ERR;
++	}
++	if (in[2] > 14) {		/* LAN_LED_STATE_ON_FIBER, bound sltiu 0xf */
++		ONU_DEBUG_ERR("lan_port_individual_led_cfg_set: param->on > LAN_LED_STATE_ON_FIBER");
++		return ONU751_VALUE_RANGE_ERR;
++	}
++	if (in[3] > 12) {		/* LAN_LED_STATE_BLINK_CDIAG, bound sltiu 0xd */
++		ONU_DEBUG_ERR("lan_port_individual_led_cfg_set: param->slow_blink > LAN_LED_STATE_BLINK_CDIAG");
++		return ONU751_VALUE_RANGE_ERR;
++	}
++	if (in[4] > 12) {
++		ONU_DEBUG_ERR("lan_port_individual_led_cfg_set: param->fast_blink > LAN_LED_STATE_BLINK_CDIAG");
++		return ONU751_VALUE_RANGE_ERR;
++	}
++	if (in[5] > 7) {		/* LAN_LED_STATE_PULSE_COL_TXACT_RXACT, bound sltiu 0x8 */
++		ONU_DEBUG_ERR("lan_port_individual_led_cfg_set: param->pulse > LAN_LED_STATE_PULSE_COL_TXACT_RXACT");
++		return ONU751_VALUE_RANGE_ERR;
++	}
++
++	phy_addr = ctrl->mdio_dev_addr[pport & 0x3];
++	if (phy_addr == ONU_LAN_MDIO_ADDR_NULL)		/* G7 — skips the leaf AND the cache */
++		return (enum onu_errorcode)LAN_STATUS_NO_SUPPORT;	/* -6006 */
++
++	/* W111 §8.4: (ctrl, mdio, in[1], in[2], in[3], in[4], in[5]); in[0] is never passed. */
++	ret = lan_phy_led_i_set(ctrl, phy_addr, in[1], in[2], in[3], in[4], in[5]);
++
++	memcpy(lan_individual_led_cfg[pport][idx], in,
++	       sizeof(lan_individual_led_cfg[pport][idx]));	/* 24 B, unconditional */
++
++	/* movz $3,$zero,$2 — on leaf SUCCESS return 0, on ANY leaf failure return +6001. */
++	return (ret == ONU_STATUS_OK) ? ONU_STATUS_OK : (enum onu_errorcode)0x1771;
++}
++
+ enum onu_errorcode lan_port_common_led_cfg_get(struct onu_device *p_dev, const void *in, void *out)
+ {
+ 	uint32_t lport = *(const uint32_t *)in;
+diff -urN a/src/drv_onu_lan_api_intern.h b/src/drv_onu_lan_api_intern.h
+--- a/src/drv_onu_lan_api_intern.h	2026-08-27 15:52:49.960189049 +0100
++++ b/src/drv_onu_lan_api_intern.h	2026-08-27 15:52:49.960992406 +0100
+@@ -156,6 +156,16 @@
+    includes and its only caller (lan_port_common_led_cfg_set) lives there. External linkage for
+    that reason alone; the three return-0 gates and the two MMD 0x1F writes are documented at the
+    definition in drv_onu_lan.c. */
++/* #FAITHFUL-PORT lan_phy_led_i_set = the oracle's phy_led_i_set @0x4217c (W108 §7).
++   ⛔ `phy_addr == -1` returns -6006 HERE and 0 in the c-variant below — deliberate in 7.5.1. */
++enum onu_errorcode lan_phy_led_i_set(struct onu_control *ctrl,
++				     const int8_t phy_addr,
++				     const uint32_t lan_led_index,
++				     const uint32_t on,
++				     const uint32_t slow_blink,
++				     const uint32_t fast_blink,
++				     const uint32_t pulse);
++
+ enum onu_errorcode lan_phy_led_c_set(struct onu_control *ctrl,
+ 				    const int8_t phy_addr,
+ 				    const uint32_t scan,
+diff -urN a/src/drv_onu_lan.c b/src/drv_onu_lan.c
+--- a/src/drv_onu_lan.c	2026-08-27 15:52:49.960042973 +0100
++++ b/src/drv_onu_lan.c	2026-08-27 15:52:49.960874122 +0100
+@@ -1538,6 +1538,74 @@
+ 	return lan_mmd_access(ctrl, phy_addr, 0x1f, 0x01e1, 0xffff, val, NULL);
+ }
+ 
++/** #FAITHFUL-PORT phy_led_i_set — oracle @0x4217c, 372 B (W108 §7).
++ *
++ * The INDIVIDUAL-LED sibling of lan_phy_led_c_set. Same shape, same MMD device, and it shares one
++ * 16-byte `.rodata` template block with the c-variant covering regs 0x01E0..0x01E3 — which is why
++ * W108 insists the masks below stay even though the caller already range-checks every field.
++ *
++ * ⛔⛔ THE ONE THING NOT TO UNIFY WITH THE C-VARIANT: `phy_addr == -1` returns **0** in
++ * lan_phy_led_c_set and **-6006** here. Both were read from the same construct on both sides, so
++ * the asymmetry is deliberate in 7.5.1. Folding the two functions together would change one of the
++ * two answers, and this one is the userland-visible half.
++ *
++ * FOUR GATES, in oracle order:
++ *   G1 `phy_addr == -1`                 -> -6006 (LAN_STATUS_NO_SUPPORT)
++ *   G2 `lan_led_index >= 3`             -> -5    (the 7.5.1 range-error literal)
++ *   G3 fw-version read fails            -> that rc, unchanged
++ *   G4 firmware major < 3               -> 0, SILENTLY, writing no LED register (a CAPABILITY
++ *                                          gate, not an error: an older PHY firmware has no LED
++ *                                          configuration registers and stock just does nothing)
++ * Then two MMD 0x1F writes, `clr_mask = 0xFFFF` (full replace), NULL out-pointer:
++ *   reg 0x01E2 + 2*i  <-  ((on         & 0xF) << 4) | (fast_blink & 0xF)
++ *   reg 0x01E3 + 2*i  <-  ((slow_blink & 0xF) << 4) | (pulse      & 0xF)
++ * ⚠ THE FIELD PAIRING IS NOT THE ARGUMENT ORDER — `on` pairs with `fast_blink`, `slow_blink` with
++ *   `pulse`. W111 confirmed it independently from the caller's register allocation (the two pairs
++ *   are non-adjacent there too). Do not "tidy" it into one expression per argument.
++ * ⚠ i ∈ [0,2] ⇒ 0x01E2/0x01E3, 0x01E4/0x01E5, 0x01E6/0x01E7.
++ * ⚠ EACH CALL SLEEPS: lan_mmd_access -> the autopoll suspend/restore pair, which does
++ *   IFXOS_MSecSleep(20) and then tail-calls IFXOS_MSecSleep(40), WITH ctrl->mdio_lock HELD
++ *   (W111 §2.5). Two writes here ⇒ ~120 ms per ioctl. Faithful, but never call this from an
++ *   atomic context.
++ */
++enum onu_errorcode lan_phy_led_i_set(struct onu_control *ctrl,
++				     const int8_t phy_addr,
++				     const uint32_t lan_led_index,
++				     const uint32_t on,
++				     const uint32_t slow_blink,
++				     const uint32_t fast_blink,
++				     const uint32_t pulse)
++{
++	enum onu_errorcode ret;
++	struct gphy_fw_version fw_ver;
++	uint16_t val;
++
++	memset(&fw_ver, 0, sizeof(fw_ver));
++
++	if (phy_addr == ONU_LAN_MDIO_ADDR_NULL)		/* G1 — NOT 0, unlike the c-variant */
++		return (enum onu_errorcode)LAN_STATUS_NO_SUPPORT;
++
++	if (lan_led_index >= 3)				/* G2 */
++		return ONU751_VALUE_RANGE_ERR;
++
++	ret = lan_phy_fw_ver_get(ctrl, phy_addr, &fw_ver);
++	if (ret != ONU_STATUS_OK)			/* G3 — pass the rc through */
++		return ret;
++
++	if (fw_ver.major < 3)				/* G4 — silent capability gate */
++		return ONU_STATUS_OK;
++
++	val = (uint16_t)(((on & 0xf) << 4) | (fast_blink & 0xf));
++	ret = lan_mmd_access(ctrl, phy_addr, 0x1f,
++			     (uint16_t)(0x01e2 + 2 * lan_led_index), 0xffff, val, NULL);
++	if (ret != ONU_STATUS_OK)
++		return ret;
++
++	val = (uint16_t)(((slow_blink & 0xf) << 4) | (pulse & 0xf));
++	return lan_mmd_access(ctrl, phy_addr, 0x1f,
++			      (uint16_t)(0x01e3 + 2 * lan_led_index), 0xffff, val, NULL);
++}
++
+ STATIC enum onu_errorcode eim_sgmii_rxaneg_get(uint16_t *out)
+ {
+ 	uint32_t tbistat, istat, h, l;

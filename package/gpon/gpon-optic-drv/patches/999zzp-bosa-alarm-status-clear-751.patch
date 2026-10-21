@@ -1,0 +1,147 @@
+#248 — bosa_alarm_status_clear: restore the oracle's 140-byte body, and with it the THIRD and
+       LAST missing interrupt RE-ARM site in mod_optic
+
+⭐ WHAT MAKES THIS MORE THAN NAME PARITY. 7.5.1's pma_tx / pma_rx interrupt sources are ONE-SHOT.
+optic_ll_int_bosa_handle disables every source it services (TX: `mask &= ~accum` at 0x1a2cc;
+RX: `+0x8 &= ~0x1` at 0x1a194) and re-arms NOTHING. The module's complete writer set for either
+`+0x8` enable register is three functions (spec §1.6, taint scan): optic_ll_int_all_set,
+optic_ll_int_bosa_handle and optic_ll_mpd_rogue_int_set. So the ONLY re-arm is
+optic_ll_int_all_set(1), and the oracle calls it from exactly three places:
+
+    optic_bosa_tx_enable  +0x9c  (0xf618)  a0 = 1   -> ours: drv_optic_bosa.c, ported
+    optic_bosa_init       +0x3a4 (0xf9ec)  a0 = 1   -> ours: drv_optic_bosa.c, ported
+    bosa_alarm_status_clear +0x70 (0xf318) a0 = 1   -> ours: ABSENT  <=== this patch
+
+(The two DISABLE sites, optic_ctrl_reset+0x68 and optic_context_free+0x5c, are both ported.)
+⇒ Before this patch a userland FIO_BOSA_ALARM_STATUS_CLEAR cleared the latched alarm bools and
+left the hardware masks exactly as the ISR had left them — so the very sources whose alarm had
+just been acknowledged stayed masked, and no later path re-enabled them short of a full
+tx_enable / bosa_init. All five call sites are now accounted for.
+
+WHAT THE 4.5.0 BODY WAS: `return optic_ll_int_reset(&p_ctrl->state.interrupts);` — 5 lines, one
+callee. The oracle has four callees (optic_fifo_write, optic_gpio_get, optic_alarm_state_reset,
+optic_ll_int_all_set) and this patch adds the three that were missing.
+
+⚠ SEVERITY, STATED HONESTLY AND SPLIT IN TWO — the arms are not equally live:
+  (b) the re-arm executes on EVERY call and is the real content of this patch.
+  (a) the TX-FAULT FIFO announce CANNOT fire on our bench: both tx_fault_pin and tx_disable_pin
+      are OPTIC_PIN_UNUSED until optic_pin_cfg_set is issued from userland (#192, still absent).
+      It is ported for fidelity, and it is still EMITTED — the gate is a runtime read of a .bss
+      byte, not a predicate GCC can fold. That distinction is why this is not the #110
+      synce_mode mistake, where the folded-away arm was the whole point of the patch.
+
+⚠ THE TRAP THIS PATCH HAD TO AVOID, and it is a real one: optic_bosa_tx_enable sits 30 lines
+above in the same file and its head looks almost identical — same two pin fields, same FIFO id,
+same optic_gpio_get call. Its SHAPE IS DIFFERENT. There the fault pin gates the FIFO write and
+the disable pin is an independent interlock that RETURNS -4024. Here both pins gate the SAME
+FIFO write and there is no error return anywhere in the 140 bytes (the immediate inventory is
+0xff, 0x4, 0x8, 0x1, 0x18, 0x68, 0x1460 and frame offsets — no -0xfb8). Transcribing the
+tx_enable shape would have added a refusal path the oracle does not have, on an ioctl whose only
+job is to clear alarms.
+
+⚠ AND THE PAYLOAD DIFFERS PER SITE: 0xf2bc `sw $zero,0x18($sp)` — this site announces 0.
+optic_isr_pma_tx announces 1 on the same FIFO id 8. The id carries a set/clear edge, so lifting
+`txf_msg = 1` from the ISR would report a NEW fault while clearing one.
+
+EVIDENCE — every claim above is from the binary, not from 4.5.0:
+  · full 140-byte disassembly with relocations (llvm-objdump-18 -d -r), branch-by-branch, with
+    all three DELAY SLOTS read: 0xf2d4 and 0xf304 both set $2 = 4 (the fifo LENGTH, the 5th arg
+    via sp+0x10 — the id 8 is $6, set at 0xf2e4), and 0xf314 `move $16,$2` captures the reset's
+    return on both arms of the 0xf310 branch.
+  · re_callees.py --ko mod_optic bosa_alarm_status_clear -> the 4 named callees, 0 jalr.
+  · re_callees.py --ko mod_optic --callers bosa_alarm_status_clear -> ONE call site, in unnamed
+    .text @0x1ee0c (the ioctl dispatch region), so this is a userland-only entry point and no
+    internal caller's expectations change. Ours is dispatched from the LIVE bosa_function_table
+    slot 15 (TE0, FIO_BOSA_ALARM_STATUS_CLEAR) — not a *_dead450 table.
+  · OPTIC_PIN_UNUSED is 0xFF (drv_optic_common.h:1784), matching the oracle's `addiu $2,$zero,0xff`.
+  · OPTIC_FIFO_TX_FAULT is 8 (include/drv_optic_event_interface.h:74), matching `$6 = 8`.
+  · spec: port_scoping/OPTIC_INT_ALL_SET_ORACLE_SPEC_2026-08-18.md (§1.2 call-site table, §1.6
+    writer set, §2.10 the latch-and-mask architecture).
+
+⚠ optic_ll_int_all_set's return is DISCARDED here, deliberately: the oracle is a void leaf (spec
+§1.5 C1 — no `move $2,$zero` and no `li $2,N` anywhere in its 24 instructions). Our signature
+still returns enum optic_errorcode and optic_bosa_init still tests it; that is a PRE-EXISTING
+divergence this patch does not touch, and it is harmless because our only non-OK return is the
+`default:` arm, which #247 established is unreachable by type (enum optic_activation == {0,1}).
+diff -urN a/src/drv_optic_bosa.c b/src/drv_optic_bosa.c
+--- a/src/drv_optic_bosa.c	2026-08-18 13:56:22.553225437 +0100
++++ b/src/drv_optic_bosa.c	2026-08-18 13:56:22.553443166 +0100
+@@ -690,12 +690,77 @@
+ 
+ /**
+ 	Clear the BOSA's alarm status
++
++   #FAITHFUL-PORT 7.5.1 bosa_alarm_status_clear @0xf2a8 (140 B), decoded in full.
++
++   🔴 WHAT WAS HERE WAS THE 4.5.0 BODY — a bare tail-call to optic_ll_int_reset.  The oracle
++     body is 140 B with FOUR callees; the two it adds are the point of this patch:
++       (a) a TX-FAULT event-FIFO announce carrying payload 0, gated on BOTH pins
++       (b) ⭐ optic_ll_int_all_set(ENABLE) — the interrupt RE-ARM.  Without it a userland
++           FIO_BOSA_ALARM_STATUS_CLEAR clears the latched alarm bools and leaves every mask bit
++           that optic_ll_int_bosa_handle disabled while servicing STILL DISABLED, because the
++           handler re-arms nothing (it does mask &= ~serviced on the TX side and +0x8 &= ~0x1 on
++           the RX side).  7.5.1's pma_tx/pma_rx sources are ONE-SHOT until an explicit re-arm,
++           and the module has exactly THREE re-arm sites: optic_bosa_tx_enable (ported),
++           optic_bosa_init (ported) and this one.  ⇒ this was the missing third.
++
++   ⚠ THE GATE IS NOT THE SAME SHAPE AS optic_bosa_tx_enable's, and pattern-matching to that
++     function — which is 30 lines above and does look similar — would be wrong.  There the two
++     pins do DIFFERENT jobs (fault pin → FIFO; disable pin → a -4024 refusal).  Here BOTH pins
++     gate the SAME FIFO write and there is NO error return at all — the only value this
++     function can return is optic_alarm_state_reset's:
++       0xf2c4 `beq $3,$2`  fault   pin == 0xFF → skip straight to the tail
++       0xf2d0 `bne $4,$2`  disable pin != 0xFF → read the pin
++       0xf300 `beqz $2`    gpio == 0           → DO write the FIFO
++     i.e. announce fault-cleared unless the host is holding TX_DISABLE asserted, in which case a
++     dark laser is expected and not a fault.  Inverting the 0xf300 test would announce a
++     spurious TX-FAULT precisely when the host asked for the laser off.
++
++   ⚠ PAYLOAD 0, and the value is PER-SITE: 0xf2bc `sw $zero,0x18($sp)` zeroes the word before
++     the branch.  optic_isr_pma_tx writes 1 to the same FIFO id — so id 8 carries a set/clear
++     edge flag and this site is the CLEAR.  Copying `txf_msg = 1` from that handler would tell
++     userland the fault just APPEARED while we were clearing it.
++
++   ⚠ THE RE-ARM IS CONDITIONAL on the reset succeeding (0xf310 `bnez $2` skips the call), and
++     the returned value is captured in that branch's DELAY SLOT (0xf314 `move $16,$2`), so it is
++     taken on BOTH arms.  optic_ll_int_all_set's result is DISCARDED: the oracle is a void leaf
++     with no return value at all (spec §1.5 C1), so a caller must not test one.
++
++   ⚠ optic_alarm_state_reset is called BY NAME, not optic_ll_int_reset, because that is the
++     oracle's callee (0xf308 R_MIPS_26 optic_alarm_state_reset).  Ours is a one-line wrapper
++     around optic_ll_int_reset, so the reset itself is unchanged — what changes is the name in
++     the callee set and that the result is now PROPAGATED rather than tail-returned unexamined.
++
++   ⬜ NOT BENCH-OBSERVABLE TODAY for (a): both pins are OPTIC_PIN_UNUSED until optic_pin_cfg_set
++     runs (#192), so the FIFO arm never fires on our bench.  (b) fires on every call.  Both arms
++     are still EMITTED — the gate is a runtime read of a .bss field, not a constant GCC can fold
++     (this is NOT the #110 synce_mode mistake).
++     Full decode: port_scoping/OPTIC_INT_ALL_SET_ORACLE_SPEC_2026-08-18.md
+ */
+ enum optic_errorcode bosa_alarm_status_clear ( struct optic_device *p_dev )
+ {
+ 	struct optic_control *p_ctrl = p_dev->p_ctrl;
++	enum optic_errorcode ret;
++	uint32_t msg = 0;
++
++	/* (a) oracle 0xf2c0-0xf2f4 — both pins gate ONE fifo write */
++	if (p_ctrl->tx_fault_pin != OPTIC_PIN_UNUSED) {
++		if ((p_ctrl->tx_disable_pin == OPTIC_PIN_UNUSED) ||
++		    (optic_gpio_get ( p_ctrl->tx_disable_pin ) == 0))
++			(void) optic_fifo_write ( &(p_ctrl->event_worker),
++						  &(p_ctrl->fifo_worker),
++						  OPTIC_FIFO_TX_FAULT,
++						  (void *) &msg, sizeof(msg) );
++	}
++
++	/* oracle 0xf308 `jal optic_alarm_state_reset`, a0 = p_ctrl in the delay slot */
++	ret = optic_alarm_state_reset ( p_ctrl );
++
++	/* (b) oracle 0xf310 `bnez $2` / 0xf318 `jal optic_ll_int_all_set`, a0 = 1 in the slot */
++	if (ret == OPTIC_STATUS_OK)
++		(void) optic_ll_int_all_set ( OPTIC_ENABLE );
+ 
+-	return optic_ll_int_reset ( &(p_ctrl->state.interrupts) );
++	return ret;
+ }
+ 
+ /**

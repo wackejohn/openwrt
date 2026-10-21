@@ -1,0 +1,137 @@
+#110 D7 (cont.): the GTCLOF leg, and the ACK that masked with the wrong dsimask
+==============================================================================
+Second half of the `onu_gtc_ds_handle` work started in 999v. ORACLE @0x21544..0x2191c.
+
+🔴 FIRST, A CORRECTION TO MY OWN JUSTIFICATION FOR SPLITTING THIS OUT
+999v's header and #110 both said this change was held back because it is "plausibly
+BENCH-OBSERVABLE — DLOS is asserted continuously on a fiber-less bench". **Measured on the
+spare, and it is not.** With the register map anchored first (108 = 0xa2, 0a8 = 0x7ff07ff,
+06c = 0xfe, all exact):
+    dsstat_1  = 0x0        -> STATE_HUNT + SFSTATE_SF_HUNT, no sync of any kind
+    dsistat_1 = 0x2000     -> GTC_DSISTAT_1_CNTOFL only. **DLOS(0x1000) is CLEAR.**
+                              GTCLOF(0x40) is clear. Read twice, same value: not clear-on-read.
+    dsimask_1 = 0x18C1     -> RXDAT|GTCLOF|GTCLSF|DLOS|SF
+⇒ Neither leg this patch touches fires fiber-less, so it needed no separate probe and no
+separate boot; it belongs in the bundle like the rest of D7. This is mistake pattern 8 in
+miniature — I reasoned about the subsystem ("no light, therefore LOS") when a single register
+read settles it, and the reasoning was simply wrong. (It is also the second time today that
+reading an actual value reversed a decision; the first was `onu_los_gpio5_claim`.)
+
+W1. THE GTCLOF LEG — one oracle leg replaces two of ours, and both of ours were wrong
+    ORACLE @0x2174c-0x21780:  if (dsistat & 0x40) { if (curr_state != O1) {
+                                  event |= 0x60;  synce_lof_flag = 1; } }
+    Ours:  if (dsistat & DLOS)            event |= PLOAM_LOS;
+           if (dsistat & (GTCLSF|GTCLOF)) event |= PLOAM_LOS;   <- says LOF, sets LOS
+    · **0x60 == PLOAM_LOS(0x20) | PLOAM_LOF(0x40).** The oracle raises BOTH. Ours raised only
+      LOS from a branch labelled LOF — the FSM was never told the difference between losing
+      light and losing frame lock. Reads like a carried 4.5.0 bug.
+    · **The oracle never tests DLOS anywhere in this function.** Verified exhaustively rather
+      than by absence-of-grep: the only dsistat tests in 0x21544..0x2191c are 0x98C0, 0x40 and
+      0x8000&dsimask, and the three anon callees are the @0x1e9b0 LOS predicate, @0x213fc (×2,
+      BER) and the @0x21480 state-change log. DLOS stays UNMASKED so it still wakes the
+      handler; the oracle just does not turn it into a PLOAM event here.
+    · **The `curr_state != O1` gate.** In O1 the ONU is hunting for frame sync and the O1 leg
+      (999v) owns that transition. Ungated, we injected LOS into the very state whose job is to
+      acquire sync.
+    ⬜ NOT ported: the SyncE GTC-LOF flag ctrl+0x1364E = 1 @0x21778. `ctx_access.py` shows its
+    only other users are `onu_synce_gtc_lof_handle` (3 sites) and `gtc_init`, and we have
+    NEITHER — the store would be to a never-READ static that GCC deletes together with the
+    variable. Invisible, not merely inert. It lands with its consumer.
+
+W2. THE ACK MASKED WITH A FRESH REGISTER READ INSTEAD OF THE SHADOW
+    ORACLE @0x218e0 `lw $2,-0xf8c($16)` = ctrl+0xF074 = ploam_ctx->dsimask. We re-read the
+    hardware DSIMASK_1 instead.
+    ⭐ Ours was inconsistent with ITSELF — the BER test a few lines earlier already uses
+    ploam_ctx->dsimask. Two sources for one quantity inside one function.
+    ⚠ Behaviour-identical today, CHECKED not assumed: the shadow is initialised to
+    RXDAT|GTCLOF|GTCLSF|DLOS|SF (drv_onu_ll_gtc.c:278) = 0x18C1 and the live register reads
+    exactly 0x18C1. The point is that they CAN diverge, and the oracle's choice keeps the ACK
+    consistent with the mask the handler actually filtered on.
+    ⇒ Side effect that makes this checkable: our `onu_register_read` count in this function
+    drops 3 → **2, the oracle's exact count**. A callee COUNT, which is the axis ko_audit
+    cannot see and the axis that found #151, #161 and #92.
+
+NOT BENCH-TESTABLE FIBER-LESS (measured above). Gate 2bl is the check; rides in the bundle boot.
+--- a/src/drv_onu_common.c
++++ b/src/drv_onu_common.c
+@@ -468,15 +468,13 @@
+ 	static unsigned long old_jiffies;
+ #endif
+ 	struct ploam_context *ploam_ctx = &ctrl->ploam_ctx;
+-	vuint32_t downstr_gtc_dsistat_1, downstr_gtc_dsstat_1,
+-		  downstr_gtc_dsimask_1;
++	vuint32_t downstr_gtc_dsistat_1, downstr_gtc_dsstat_1;
+ #ifdef ONU_LIBRARY
+ 	if (!ctrl->ploam_fsm_enable)
+ 		return ret;
+ #endif
+ 	downstr_gtc_dsistat_1 = gtc_r32(downstr_gtc_dsistat_1);
+ 	downstr_gtc_dsstat_1 = gtc_r32(downstr_gtc_dsstat_1);
+-	downstr_gtc_dsimask_1 = gtc_r32(downstr_gtc_dsimask_1);
+ 
+ 	if (timer_no == ONU_MAX_TIMER) {
+ 		/* #FAITHFUL-PORT (#110 D7, patch 999v). ORACLE @0x215b4: `andi $2,$2,0x98c0`.
+@@ -566,14 +564,35 @@
+ 		}
+ 	}
+ 
+-	/* LOS */
+-	if (downstr_gtc_dsistat_1 & GTC_DSISTAT_1_DLOS)
+-		ploam_ctx->event |= PLOAM_LOS;
+-
+-	/* LOF */
+-	if (downstr_gtc_dsistat_1 &
+-	    (GTC_DSISTAT_1_GTCLSF | GTC_DSISTAT_1_GTCLOF))
+-		ploam_ctx->event |= PLOAM_LOS;
++	/* LOF — #FAITHFUL-PORT (#110 D7, patch 999w). ORACLE @0x2174c-0x21780.
++	   This replaces TWO legs that were both wrong:
++	       if (dsistat & DLOS)            event |= PLOAM_LOS;
++	       if (dsistat & (GTCLSF|GTCLOF)) event |= PLOAM_LOS;   <- note: LOS, not LOF
++	   The oracle has ONE leg. It tests GTCLOF(0x40) alone, gates on the PLOAM state, and raises
++	   BOTH alarms — `ori $3,$4,0x60` @0x2177c, and 0x60 is exactly
++	   PLOAM_LOS(0x20)|PLOAM_LOF(0x40). Ours raised only PLOAM_LOS from a branch whose own
++	   comment said "LOF", which reads like a carried 4.5.0 bug: the FSM was never told the
++	   difference between losing light and losing frame lock.
++	   ⚠ THE ORACLE NEVER TESTS DLOS IN THIS FUNCTION. Verified exhaustively, not assumed: the
++	   only dsistat tests in 0x21544..0x2191c are 0x98C0 (the poll early-out), 0x40 here, and
++	   0x8000 & dsimask (BER); its three anon callees are the @0x1e9b0 LOS predicate, @0x213fc
++	   (twice, BER) and the @0x21480 state-change log — none of them a DLOS handler. DLOS stays
++	   UNMASKED in dsimask, so it still wakes the handler; the oracle simply does not turn it
++	   into a PLOAM event here.
++	   ⚠ The `curr_state != O1` gate matters: in O1 the ONU is hunting for frame sync, and the
++	   O1 leg above already owns that transition. Without the gate we injected LOS into the very
++	   state whose job is to acquire sync. */
++	if (downstr_gtc_dsistat_1 & GTC_DSISTAT_1_GTCLOF) {	/* @0x21750 */
++		if (ploam_ctx->curr_state != PLOAM_STATE_O1) {	/* @0x2176c */
++			ploam_ctx->event |= (PLOAM_LOS | PLOAM_LOF);	/* @0x2177c */
++			/* ⬜ the oracle also sets the SyncE GTC-LOF flag ctrl+0x1364E = 1
++			   @0x21778. Held back: ctx_access.py shows its only other users are
++			   onu_synce_gtc_lof_handle (3 sites) and gtc_init, and we have NEITHER,
++			   so the store would be to a never-READ static that GCC deletes along
++			   with the variable — invisible, not merely inert. It lands with its
++			   consumer. Tracked on #110. */
++		}
++	}
+ 
+ 	/* SF */
+ 	gtc_refresh_rdi();
+@@ -682,7 +701,18 @@
+ 				  ploam_ctx->elapsed_msec);
+ 
+ err:
+-	gtc_w32(downstr_gtc_dsistat_1 & downstr_gtc_dsimask_1,
++	/* #FAITHFUL-PORT (#110 D7, patch 999w). ORACLE @0x218e0-0x218f4: the ACK masks with
++	   `lw $2,-0xf8c($16)` = ctrl+0xF074 = ploam_ctx->dsimask, the SOFTWARE SHADOW — not a fresh
++	   read of the hardware DSIMASK_1 register, which is what we were doing.
++	   ⭐ Ours was inconsistent with ITSELF: the BER test a few lines up already uses
++	   ploam_ctx->dsimask. Two sources for one quantity in one function.
++	   ⚠ Behaviour-identical TODAY and checked rather than assumed — the shadow is initialised to
++	   RXDAT|GTCLOF|GTCLSF|DLOS|SF (drv_onu_ll_gtc.c:278) = 0x18C1, and the live register on the
++	   bench reads exactly 0x18C1. The point is that they can DIVERGE (anything that writes
++	   DSIMASK_1 without updating the shadow, or vice versa), and the oracle's choice is the one
++	   that keeps the ACK consistent with the mask the handler actually filtered on.
++	   ⇒ This also removes our third onu_register_read, taking the count to the oracle's 2. */
++	gtc_w32(downstr_gtc_dsistat_1 & ploam_ctx->dsimask,
+ 		downstr_gtc_dsistat_1);
+ 
+ 	return ret;

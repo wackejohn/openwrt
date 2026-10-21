@@ -1,0 +1,145 @@
+diff -urN a/src/drv_onu_gpe.c b/src/drv_onu_gpe.c
+--- a/src/drv_onu_gpe.c	2026-08-27 09:37:09.856749618 +0100
++++ b/src/drv_onu_gpe.c	2026-08-27 09:37:09.859412933 +0100
+@@ -5770,6 +5770,7 @@
+ 	struct onu_control *ctrl = p_dev->ctrl;
+ 	uint32_t pport;
+ 	int8_t phy_addr;
++	enum onu_errorcode ret;
+ 
+ 	if (!in)
+ 		return ONU_STATUS_ERR;
+@@ -5795,13 +5796,19 @@
+ 	if (phy_addr == ONU_LAN_MDIO_ADDR_NULL)		/* oracle @0x44020 */
+ 		return (enum onu_errorcode)-0x1776;	/* LAN_STATUS_NO_SUPPORT */
+ 
+-	/* ⛔ UNREACHABLE HERE — see the header comment. The oracle calls
+-	   phy_led_c_set(ctrl, phy_addr, in[1], in[2], in[3], in[4], in[5]) @0x44034, stores the
+-	   payload, and returns 0 / +0x1771. We store and report NO_SUPPORT until the PHY MMD chain
+-	   (phy_led_c_set -> phy_fw_ver_get + phy_mmd_access) is ported. */
++	/* ✅ NOW REACHED (999zzzv4). The oracle calls
++	   phy_led_c_set(ctrl, phy_addr, in[1], in[2], in[3], in[4], in[5]) @0x44034 and then stores
++	   the payload. Our leaf is `lan_phy_led_c_set` (drv_onu_lan.c) — same seven parameters, same
++	   positional order, W108 §6.
++	   ⚠ THE STORE HAPPENS REGARDLESS OF THE CALL'S RESULT, and that is the oracle's order: the
++	   24-byte payload copy is at @0x44098-0x440c4, AFTER the call site, on the path that reaches
++	   the normal exit. Stock caches what userland asked for even when the PHY declines it, so a
++	   subsequent GET reports the request rather than the hardware. Do not "fix" this by making
++	   the store conditional. */
++	ret = lan_phy_led_c_set(ctrl, phy_addr, in[1], in[2], in[3], in[4], in[5]);
+ 	memcpy(lan_common_led_cfg[pport], in,
+ 	       sizeof(lan_common_led_cfg[pport]));	/* 24 B, oracle @0x44098-0x440c4 */
+-	return (enum onu_errorcode)-0x1776;
++	return ret;
+ }
+ 
+ enum onu_errorcode lan_port_common_led_cfg_get(struct onu_device *p_dev, const void *in, void *out)
+diff -urN a/src/drv_onu_lan_api_intern.h b/src/drv_onu_lan_api_intern.h
+--- a/src/drv_onu_lan_api_intern.h	2026-08-27 09:37:09.856700536 +0100
++++ b/src/drv_onu_lan_api_intern.h	2026-08-27 09:37:09.859050905 +0100
+@@ -145,6 +145,25 @@
+    - -1 error
+    - 0 success
+ */
++/* ⚠ FORWARD DECLARATION REQUIRED. This header never mentions `struct onu_control` otherwise, so
++   without this line C scopes a NEW incomplete `struct onu_control` to the prototype below and every
++   caller gets "passing argument 1 from incompatible pointer type". Measured while writing 999zzzv4.
++   drv_onu_lan_api.h does not need it because it already uses the type earlier. */
++struct onu_control;
++
++/* #FAITHFUL-PORT lan_phy_led_c_set = the oracle's phy_led_c_set @0x42030 (W108 SS6).
++   Declared HERE, not in drv_onu_lan_api.h, because this is the lan header drv_onu_gpe.c already
++   includes and its only caller (lan_port_common_led_cfg_set) lives there. External linkage for
++   that reason alone; the three return-0 gates and the two MMD 0x1F writes are documented at the
++   definition in drv_onu_lan.c. */
++enum onu_errorcode lan_phy_led_c_set(struct onu_control *ctrl,
++				    const int8_t phy_addr,
++				    const uint32_t scan,
++				    const uint32_t nacs,
++				    const uint32_t complex_blink,
++				    const uint32_t slow_blink_freq,
++				    const uint32_t fast_blink_freq);
++
+ int net_cb_list_register(const uint8_t netdev_port, struct net_cb *list);
+ 
+ /** \todo add description
+diff -urN a/src/drv_onu_lan.c b/src/drv_onu_lan.c
+--- a/src/drv_onu_lan.c	2026-08-27 09:37:09.856545244 +0100
++++ b/src/drv_onu_lan.c	2026-08-27 09:37:09.857360737 +0100
+@@ -1468,6 +1468,76 @@
+  * ⚠ The debug print is oracle level 1, which is SILENT at our init level (ONU_DBG_ERR), matching
+  *   stock — and it fires only when `istat != 0`. Its format string has no trailing newline.
+  */
++/** #FAITHFUL-PORT phy_led_c_set — oracle @0x42030, 332 B (W108 §6).
++ *
++ * Named `lan_phy_led_c_set` here to match this file's existing `lan_phy_*` convention (our
++ * `lan_mmd_access` / `lan_phy_fw_ver_get` are the same renames of the oracle's `phy_mmd_access` /
++ * `phy_fw_ver_get`, both already carrying RENAME verdicts in ko_audit's LEDGER).
++ *
++ * SEVEN parameters, in the oracle's positional order. Its caller passes
++ * `(ctrl, phy_addr, in[1], in[2], in[3], in[4], in[5])` @0x44034, and the field names come from
++ * that caller's OWN validation strings, i.e. `abi_string` grade rather than inference.
++ *
++ * ⛔ THREE GATES, AND ALL THREE RETURN 0 — NOT AN ERROR. A port that turns any of them into a
++ * failure code changes an ioctl's answer:
++ *   G1 `phy_addr == -1` (no PHY on this port) -> return 0, and make NO bus access at all.
++ *   G2 `lan_phy_fw_ver_get` rc != 0           -> return THAT rc unchanged (`bnez $2,0x42160`,
++ *                                                delay slot restores $ra; $2 is passed through).
++ *   G3 firmware field `(fw_ver >> 8) & 0x7f < 3` -> return 0 and write NO LED register
++ *                                                (`bnez $2,0x42078` @0x420b0).
++ * ⚠ G3 is a FIRMWARE CAPABILITY GATE, not an error: an older PHY firmware simply has no LED
++ *   configuration registers, so stock silently does nothing. Do not log, do not fail.
++ *
++ * The two writes both go to MMD devad 0x1F with `clr_mask = 0xFFFF` (a full replace, not an RMW)
++ * and a NULL out-pointer (`sw $zero,0x18($sp)` @0x42134):
++ *     reg 0x01E0 <- (nacs & 7) | ((slow_blink_freq & 3) << 4) | ((fast_blink_freq & 3) << 6)
++ *     reg 0x01E1 <- (complex_blink & 7) | ((scan & 7) << 4)
++ * ⚠ THE MASKS ARE NOT DECORATION even though the caller already range-checks every field: W108
++ *   notes `phy_led_i_set` shares this exact code shape, and the masks are what make the two
++ *   independent of their callers' validation. Keep them.
++ * ⚠ 0x01E0 takes the two FREQUENCY fields and 0x01E1 the two STATE fields — the pairing is not
++ *   the argument order, so do not "tidy" it into one expression per argument.
++ * ⚠ A failing write returns its rc immediately (`bnez $2,0x4215c` @0x42144); success is 0.
++ */
++enum onu_errorcode lan_phy_led_c_set(struct onu_control *ctrl,
++				    const int8_t phy_addr,
++				    const uint32_t scan,
++				    const uint32_t nacs,
++				    const uint32_t complex_blink,
++				    const uint32_t slow_blink_freq,
++				    const uint32_t fast_blink_freq)
++{
++	enum onu_errorcode ret;
++	struct gphy_fw_version fw_ver;
++	uint16_t val;
++
++	memset(&fw_ver, 0, sizeof(fw_ver));
++
++	if (phy_addr == ONU_LAN_MDIO_ADDR_NULL)		/* G1, oracle: return 0, no bus access */
++		return ONU_STATUS_OK;
++
++	ret = lan_phy_fw_ver_get(ctrl, phy_addr, &fw_ver);
++	if (ret != ONU_STATUS_OK)			/* G2, oracle passes the rc through */
++		return ret;
++
++	/* G3, capability gate -> silent 0. W108 gives the field as MDIO reg 0x1E bits [14:8]; on
++	   BIG-ENDIAN MIPS that is exactly `struct gphy_fw_version.major` (release:1 occupies bit 15,
++	   major:7 bits 14..8, minor:8 bits 7..0), so our already-decoded struct field IS the oracle's
++	   shift-and-mask — and the two agreeing is independent corroboration of the bit range. */
++	if (fw_ver.major < 3)
++		return ONU_STATUS_OK;
++
++	val = (uint16_t)((nacs & 7)
++			 | ((slow_blink_freq & 3) << 4)
++			 | ((fast_blink_freq & 3) << 6));
++	ret = lan_mmd_access(ctrl, phy_addr, 0x1f, 0x01e0, 0xffff, val, NULL);
++	if (ret != ONU_STATUS_OK)
++		return ret;
++
++	val = (uint16_t)((complex_blink & 7) | ((scan & 7) << 4));
++	return lan_mmd_access(ctrl, phy_addr, 0x1f, 0x01e1, 0xffff, val, NULL);
++}
++
+ STATIC enum onu_errorcode eim_sgmii_rxaneg_get(uint16_t *out)
+ {
+ 	uint32_t tbistat, istat, h, l;

@@ -1,0 +1,82 @@
+From: OpenWrt MA5671A port
+Subject: [PATCH] mtd: spi-nor: take the MTD name from the device tree
+
+Adds support for a "linux,mtd-name" property on a spi-nor flash node, so the
+board can give the MTD master the name its boot loader uses.
+
+WHY THIS TARGET NEEDS IT (#387, spec port_scoping/a4_specs/W320_*).
+U-Boot on the Lantiq FALC-ON GPON SFP passes the whole partition table on the
+kernel command line and RENAMES the two firmware slots on every boot according
+to ${committed_image}:
+
+  committed_image=0  mtdparts=sflash:256k(uboot)ro,512k(uboot_env),7424k(linux),8192k(image1)
+  committed_image=1  mtdparts=sflash:256k(uboot)ro,512k(uboot_env),7424k(image0),8192k(linux)
+
+i.e. the partition called "linux" is ALWAYS the slot that is booting, which is
+exactly what CONFIG_MTD_SPLIT_FIRMWARE_NAME="linux" wants.
+
+That command line is inert on mainline, and silently so. drivers/mtd/mtdpart.c
+tries "cmdlinepart" before "ofpart" (default_mtd_part_types[]), and
+parse_cmdline_partitions() matches the <mtd_id> before the ':' against
+master->name.  On 6.x the spi-nor master is named by spi_nor_probe():
+
+	nor->mtd.name = spi_mem_get_name(spimem);
+
+and spi_mem_probe() sets mem->name = dev_name(&spi->dev) whenever the
+controller has no ->get_name (spi-falcon has none), so master->name is
+"spi0.0".  "sflash" can therefore never match, cmdlinepart returns 0, and the
+kernel falls through to the in-DTS fixed-partitions table -- whose labels are
+fixed at build time and so describe the WRONG SLOT on half of all boots.
+
+Measured consequence on a unit with committed_image=1 (wake_logs/bootlog_nand.txt):
+U-Boot loaded the kernel from 0x800000, the kernel created its partitions from
+the DTS ("4 fixed-partitions partitions found on MTD device spi0.0"), mtdsplit
+split the 0xc0000 slot because the DTS calls that one "linux", and the kernel
+mounted the OTHER slot's rootfs -- a foreign firmware, with no /lib/modules for
+the running kernel.
+
+Stock's 3.10 vendor kernel does not have this problem because its flash driver
+names the master "sflash", so U-Boot's mtdparts always wins.  This patch
+restores that behaviour without hard-coding a name in the driver.
+
+The DTS keeps its fixed-partitions table: it is still used verbatim when the
+boot loader passes no mtdparts= (e.g. our RAM-boot path), and cmdlinepart's
+search_fixed_partition() still adopts the matching DT node for nvmem.
+
+Ported from target/linux/ath79/patches-6.12/400-mtd-nor-support-mtd-name-from-device-tree.patch
+(Abhimanyu Vishwakarma, Imagination Technologies, 2017), restricted to the
+spi-nor hunk.  The ath79 version also patches mtd_set_dev_defaults() in
+mtdcore.c; that hunk is deliberately NOT taken here -- it is unreachable for
+spi-nor (mtd->name is always already set by spi_nor_probe()), and its
+if/else-if structure skips the mtd->owner assignment for any other driver whose
+node carries the property.
+
+--- a/drivers/mtd/spi-nor/core.c
++++ b/drivers/mtd/spi-nor/core.c
+@@ -3526,12 +3526,25 @@
+ {
+ 	struct mtd_info *mtd = &nor->mtd;
+ 	struct device *dev = nor->dev;
++	struct device_node *np = spi_nor_get_flash_node(nor);
++	const char __maybe_unused *of_mtd_name = NULL;
+ 
+ 	spi_nor_set_mtd_locking_ops(nor);
+ 	spi_nor_set_mtd_otp_ops(nor);
+ 
+ 	mtd->dev.parent = dev;
+-	if (!mtd->name)
++#ifdef CONFIG_MTD_OF_PARTS
++	/*
++	 * The board's boot loader may name this chip on the kernel command
++	 * line (mtdparts=<mtd_id>:...); cmdlinepart matches <mtd_id> against
++	 * master->name, which would otherwise be the SPI device name
++	 * ("spi0.0") and could never match. Let the DT carry the name.
++	 */
++	of_property_read_string(np, "linux,mtd-name", &of_mtd_name);
++#endif
++	if (of_mtd_name)
++		mtd->name = of_mtd_name;
++	else if (!mtd->name)
+ 		mtd->name = dev_name(dev);
+ 	mtd->type = MTD_NORFLASH;
+ 	mtd->flags = MTD_CAP_NORFLASH;

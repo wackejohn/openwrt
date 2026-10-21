@@ -1,0 +1,205 @@
+W325 wave 2 — five more oracle divergences on the OMCI/GPE path, from the constant-vocabulary triage
+(96 further OMCI-table functions Sonnet-triaged, 9 Opus-verified, 6 confirmed; gpe_capability_get is
+TASKS #405 because its fix touches init ordering and needs the full 9-arm decode first).
+
+  1. gpe_aging_time_set    prints the violated bound at level 2 (@0x3be04-0x3be28) — ours was silent;
+                           and the "age time: %u" MSG is the SETTER's (@0x3be34-0x3be40, unconditional,
+                           before the dedupe) — ours had moved it into _modify, whose oracle body has
+                           exactly one literal ("Aging Process Trigger failed!").
+  2. gpe_egress_port_delete prints "!param->is_uni && param->index >= ONU_GPE_MAX_TCONT_PORT" at level 2
+                           before the -5 (@0x26278-0x262a4). Ours silent.
+  3. gpe_arbiter_set       prints the arb_mode bound at level 2 before the -5 (@0x29744-0x2975c). Silent.
+  4. gpe_init              is a 12-byte thunk into gpe_modules_init (@0x2ba48). ctrl->init has ONE writer
+                           in the whole oracle: the tail of gpe_low_level_modules_enable (@0x228f4/
+                           0x228f8). Ours also set it when gpeinit succeeded, opening every
+                           onu_is_initialized() gate (gpe_omci_send, net_pdu_write, net_rx_enable) and
+                           the aging-time apply gate between omcid's gpeinit and gpellme.
+  5. gpe_fsqm_check / fsqm_check  mask the length to 16 bits at BOTH sites (@0x25654, @0x53e50) and
+                           treat len == 0 as "walk what OFSC says" (@0x53ea4/0x53ee0). With a uint16_t
+                           parameter GCC emitted no mask, so the dispatcher's 32-bit io_buf word drove
+                           `reg == len' and a negative `len - 1', skipping the LLT walk stock performs;
+                           and `onu gpefc 0' returned 1 where stock returns 0.
+
+Why the ERR lines matter on fibre (METHOD 13): in mod_onu an absent ERR line is the only evidence a
+capture carries; a rejected ioctl that stock names and ours does not is indistinguishable from one
+never attempted in the tester's pon_report.tgz.
+
+Generator: port_scoping/patch_scripts/gen_999zzzzt2_const_triage_wave2.py (patch_gen.py; anchors from
+build_dir with 999zzzzt1 applied; dry-run --fuzz=0 clean).
+
+diff -urN a/src/drv_onu_gpe_api.h b/src/drv_onu_gpe_api.h
+--- a/src/drv_onu_gpe_api.h	2026-09-15 23:30:00.332729083 +0100
++++ b/src/drv_onu_gpe_api.h	2026-09-15 23:30:00.341940654 +0100
+@@ -389,7 +389,10 @@
+ gpe_flat_egress_path_create(struct onu_device *p_dev,
+ 			    const struct gpe_flat_egress_path *param);
+ 
+-enum onu_errorcode gpe_fsqm_check(struct onu_device *p_dev, uint16_t len);
++/* #FAITHFUL-999zzzzt2: the argument arrives as a full 32-bit word (the ABI dispatcher passes io_buf by value,
++   as stock does -- see drv_onu_abi751_tables.c); the oracle masks it to 16 bits itself
++   (`andi $4,$5,0xffff' @0x25654), so the parameter is a u32 and the mask is explicit. */
++enum onu_errorcode gpe_fsqm_check(struct onu_device *p_dev, uint32_t len_arg);
+ 
+ enum onu_errorcode gpe_cop_download(struct onu_device *p_dev,
+ 				    const struct cop_download_cfg *param);
+diff -urN a/src/drv_onu_gpe.c b/src/drv_onu_gpe.c
+--- a/src/drv_onu_gpe.c	2026-09-15 23:30:00.332333205 +0100
++++ b/src/drv_onu_gpe.c	2026-09-15 23:30:00.342356102 +0100
+@@ -8428,15 +8428,19 @@
+ 	return ONU_STATUS_OK;
+ }
+ 
++/* #FAITHFUL-999zzzzt2 (W325 wave 2): ORACLE gpe_init @0x2ba48 is a 12-byte thunk -- `move $6,$5; j 0x2b430;
++   move $5,$zero' = gpe_modules_init(dev, 0, param) -- exactly like gpe_debug_init @0x2ba54.
++   A whole-.text scan of every `sb' finds ONE store to ctrl->init (ctrl+0xE938): `addiu
++   $2,$zero,1; sb $2,-0x16c8($23)' @0x228f4/@0x228f8, the unconditional TAIL of
++   gpe_low_level_modules_enable (our drv_onu_gpe.c copy of that tail is oracle-faithful).
++   We ALSO set it here, the moment gpeinit succeeded, so every onu_is_initialized() gate
++   (gpe_omci_send, net_pdu_write, net_rx_enable, ...) and gpe_aging_time_set's apply gate
++   opened in the window between omcid's gpeinit and its gpellme, where stock still rejects
++   with -1 and defers the aging time to the cache. */
+ enum onu_errorcode gpe_init(struct onu_device *p_dev,
+ 			    const struct gpe_init_data *param)
+ {
+-	enum onu_errorcode ret = gpe_modules_init(p_dev, false, param);
+-
+-	if (ret == ONU_STATUS_OK)
+-		((struct onu_control *)p_dev->ctrl)->init = true;
+-
+-	return ret;
++	return gpe_modules_init(p_dev, false, param);	/* @0x2ba4c, $5 = 0 in the delay slot */
+ }
+ 
+ enum onu_errorcode gpe_debug_init(struct onu_device *p_dev,
+@@ -8886,8 +8890,12 @@
+ {
+ 	UNUSED_PARAM_DEV;
+ 
+-	if (param->arb_mode < ARB_MODE_NA || param->arb_mode > ARB_MODE_GIG2_5)
++	if (param->arb_mode < ARB_MODE_NA || param->arb_mode > ARB_MODE_GIG2_5) {
++		/* #FAITHFUL-999zzzzt2 (W325 wave 2): ORACLE gpe_arbiter_set @0x29714 prints $LC133 at level 2
++		   (@0x29744-0x29750, line 1018) before `li $2,-0x5' @0x2975c. Ours was silent. */
++		ONU_DEBUG_ERR("param->arb_mode < ARB_MODE_NA || param->arb_mode > ARB_MODE_GIG2_5");
+ 		return ONU751_VALUE_RANGE_ERR;
++	}
+ 
+ 	gpearb_init(param->arb_mode);
+ 
+@@ -9452,8 +9460,12 @@
+ {
+ 	UNUSED_PARAM_DEV;
+ 
+-	if (!param->is_uni && param->index >= ONU_GPE_MAX_TCONT_PORT)
++	if (!param->is_uni && param->index >= ONU_GPE_MAX_TCONT_PORT) {
++		/* #FAITHFUL-999zzzzt2 (W325 wave 2): ORACLE gpe_egress_port_delete @0x26254 prints $LC92 at level 2
++		   (@0x26278-0x26298, line 1460) before `addiu $2,$zero,-0x5' @0x262a4. Ours was silent. */
++		ONU_DEBUG_ERR("!param->is_uni && param->index >= ONU_GPE_MAX_TCONT_PORT");
+ 		return ONU751_VALUE_RANGE_ERR;
++	}
+ 
+ 	tmu_egress_port_link_set(param->index, 0x3F);
+ 
+@@ -17891,12 +17903,18 @@
+ }
+ 
+ #if !defined(ONU_LIBRARY)
+-enum onu_errorcode gpe_fsqm_check(struct onu_device *p_dev, uint16_t len)
++enum onu_errorcode gpe_fsqm_check(struct onu_device *p_dev, uint32_t len_arg)
+ {
+ 	UNUSED_PARAM_DEV;
+ 	/* #FAITHFUL D-wave5: oracle @0x2565c xori $2,1 inverts fsqm_check's pass/fail
+-	   polarity before returning it as an onu_errorcode (1=healthy -> 0=OK). */
+-	return (enum onu_errorcode)(fsqm_check(len) ^ 1);
++	   polarity before returning it as an onu_errorcode (1=healthy -> 0=OK).
++	   #FAITHFUL-999zzzzt2 (W325 wave 2): the oracle masks the argument to 16 bits in the jal's delay
++	   slot, `andi $4,$5,0xffff' @0x25654, and fsqm_check masks it AGAIN @0x53e50. With a
++	   `uint16_t' parameter GCC assumed the caller had truncated it and emitted NO mask on
++	   either side, so the dispatcher's 32-bit io_buf value reached the walk unmasked: the
++	   `reg == len' compare could never match and `len - 1' went negative, skipping the whole
++	   LLT walk stock performs. */
++	return (enum onu_errorcode)(fsqm_check(len_arg & 0xffffU) ^ 1);
+ }
+ #endif
+ 
+diff -urN a/src/drv_onu_gpe_tables.c b/src/drv_onu_gpe_tables.c
+--- a/src/drv_onu_gpe_tables.c	2026-09-15 23:30:00.332113466 +0100
++++ b/src/drv_onu_gpe_tables.c	2026-09-15 23:30:00.334424904 +0100
+@@ -3911,8 +3911,10 @@
+ 
+ 	/* The range check lives in gpe_aging_time_set now, exactly as the oracle splits it: only the
+ 	   SETTER validates (@0x3bdf8 `sltu $2,$6,0xdb61`), and _modify is also reached from gpellme,
+-	   where the value was already validated on its way into the store. */
+-	ONU_DEBUG_MSG("age time: %u", aging_time);
++	   where the value was already validated on its way into the store.
++	   #FAITHFUL-999zzzzt2: the "age time: %u" MSG belongs to the SETTER (oracle @0x3be34-0x3be40); the
++	   oracle's _modify @0x3bc8c carries exactly one literal, $LC349 "Aging Process Trigger
++	   failed!". */
+ 
+ 	prescale = (uint16_t)onu_round_div(
+ 				aging_time * ONU_GPE_COP_PSCALE_FAC_SET,
+@@ -3989,8 +3991,19 @@
+ 	struct onu_control *ctrl = (struct onu_control *)p_dev->ctrl;
+ 
+ 	/* check max range: 15,6 [h] * 3600 */
+-	if (in->aging_time > ONU_GPE_COP_AGE_MAX)
++	if (in->aging_time > ONU_GPE_COP_AGE_MAX) {
++		/* #FAITHFUL-999zzzzt2 (W325 wave 2): ORACLE @0x3be04-0x3be28 prints the violated condition at
++		   level 2 (onu_debug_print(2, "%s [%d] : %s", "gpe_aging_time_set", 4318, $LC228))
++		   before the -5 in the j's delay slot @0x3be30. Ours was silent. */
++		ONU_DEBUG_ERR("in->aging_time > ONU_GPE_COP_AGE_MAX");
+ 		return ONU751_VALUE_RANGE_ERR;		/* oracle @0x3be30: literal -5 */
++	}
++
++	/* #FAITHFUL-999zzzzt2: `move $4,$zero' + onu_debug_print($LC229 "age time: %u", in->aging_time)
++	   @0x3be34-0x3be40 -- level 0, UNCONDITIONAL, before the dedupe compare @0x3be58; the
++	   oracle's gpe_aging_time_modify has no such line (its only literal is $LC349). We had
++	   moved it into _modify, i.e. printed only when the value reached the COP. */
++	ONU_DEBUG_MSG("age time: %u", in->aging_time);
+ 
+ 	if (gpe_aging_time_stored == in->aging_time)	/* oracle @0x3be58 */
+ 		return ONU_STATUS_OK;			/* unchanged -> total no-op */
+diff -urN a/src/drv_onu_ll_fsqm.c b/src/drv_onu_ll_fsqm.c
+--- a/src/drv_onu_ll_fsqm.c	2026-09-15 23:30:00.332786360 +0100
++++ b/src/drv_onu_ll_fsqm.c	2026-09-15 23:30:00.343795332 +0100
+@@ -616,8 +616,9 @@
+ #if !defined(ONU_LIBRARY)
+ static bool touched[ONU_GPE_LLT_MAX];
+ 
+-bool fsqm_check(uint16_t len)
++bool fsqm_check(uint32_t len_arg)
+ {
++	uint16_t len = (uint16_t)(len_arg & 0xffffU);	/* #FAITHFUL-999zzzzt2: `andi $18,$4,0xffff' @0x53e50 */
+ 	bool pass;
+ 	uint16_t reg;
+ 	uint16_t cnt;
+@@ -653,9 +654,16 @@
+ 	     segments` message, which is on the REFUTED list. */
+ 	fsqm_w32_mask(0, FSQM_CTRL_ALLOC_DIS, ctrl);
+ 
+-	/* check: free segment queue is back at its original length */
++	/* check: free segment queue is back at its original length.
++	   #FAITHFUL-999zzzzt2 (W325 wave 2): ORACLE @0x53ea4 `beqz $18,0x53ee0' -- a ZERO length means "walk
++	   whatever OFSC says": no print, pass stays true, and $17 (the walk length) is left at
++	   the OFSC value read @0x53ea0. Only a non-zero length is compared (`bne $17,$18'
++	   @0x53eac). Ours compared 0 against OFSC, printed the error, cleared pass and skipped
++	   the walk -- `onu gpefc 0' returned 1 where stock returns 0. */
+ 	reg = fsqm_r32(ofsc);
+-	if (reg == len) {
++	if (len == 0) {
++		len = reg;					/* @0x53ee0: $17 = OFSC */
++	} else if (reg == len) {
+ 		ONU_DEBUG_WRN("pass: OFSC is back at its expected value");
+ 	} else {
+ 		ONU_DEBUG_WRN(	"error: OFSC is NOT back "
+diff -urN a/src/drv_onu_ll_fsqm.h b/src/drv_onu_ll_fsqm.h
+--- a/src/drv_onu_ll_fsqm.h	2026-09-15 23:30:00.332838697 +0100
++++ b/src/drv_onu_ll_fsqm.h	2026-09-15 23:30:00.343668836 +0100
+@@ -119,7 +119,7 @@
+ void fsqm_fsqm_interrupt_capture_get(uint32_t *capt);
+ #endif /* #ifdef INCLUDE_UNUSED_LL_FUNCTIONS*/
+ 
+-bool fsqm_check(uint16_t len);
++bool fsqm_check(uint32_t len_arg);	/* #FAITHFUL-999zzzzt2: masked to 16 bits inside, oracle @0x53e50 */
+ 
+ #if defined(INCLUDE_DUMP)
+ 

@@ -1,0 +1,191 @@
+# 999d-optic-dac-set-sign-bits-751
+#
+# ⭐⭐ THIS IS THE SAFE HALF OF THE ORIGINAL 999d, RE-LANDED ALONE AFTER r156 REGRESSED.
+# The original patch had three parts. Part 1 (arming the mixed-sign reject) caused
+# `goi_init/optic_bosa_init: -4002` x3, an UNARMED laser and an unprogrammed DAC, and is DEFERRED
+# to #200. Parts 2 and 3 are independent of that doubt, are each verified on their own terms, and
+# land here. The withdrawn patch is kept at
+# patches-disabled/999d-optic-dac-set-sign-rule-751.patch.REGRESSES-OPTIC-INIT.
+#
+# ══════════════════════════════════════════════════════════════════════════════════════════════
+# PART 2 — THE SIGN BITS ARE NOT INDEPENDENT (the encoder fix).
+#   Oracle rule, from the full truth table of optic_ll_mpd_cf_code @0x163a8-0x163e0:
+#       bit_A = (A < 0) || (A == 0 && B < 0)      bit_B = (B < 0) || (B == 0 && A < 0)
+#   A field whose value is ZERO still gets its sign bit when the OTHER field is negative. Ours
+#   computed each from its own field alone, so dac_set(P0, 0, -5) programmed a word stock never
+#   emits.
+#   ⚠ FOUR OF THE SIX ESTABLISHING INSTRUCTIONS ARE IN DELAY SLOTS, so they run unconditionally
+#     and a top-to-bottom reading gets the rule wrong: 163ac `move $4,$zero` (delay of bgez),
+#     163b8 `sllv $4,$9,$6` (delay of bnez), 163c4 `or` (delay of j), 163d8 `or` (delay of bnez).
+#   ⭐ AND THE SCOPE IS SETTLED: the oracle's optic_ll_mpd_dac_set does NOT open-code this. It
+#     builds the 12-word descriptor on the stack — seeding the shifts 8, 9 and 0x11 (=17), which
+#     are exactly the two sign-bit positions our own PMA_P0LEVEL_LEVELCOARSE_MASK 0x1FF /
+#     LEVELFINE_MASK 0x3FE00 imply — and then `jal optic_ll_mpd_cf_code` @0x1653c, storing the
+#     returned word. So cf_code's rule IS dac_set's rule; we inline what the oracle delegates.
+#   ⭐⭐ THIS HALF IS ALSO THE PREREQUISITE FOR EVER RE-ARMING THE REJECT. Because mixed pairs are
+#     refused before encoding and any negative field sets BOTH bits, every word the oracle writes
+#     has both sign bits or neither — an invariant an independent decoder can never read back as
+#     mixed. Our old encoder violated it; this restores it.
+#
+# PART 3 — RELEASE dac_lock ON THE dac_set ERROR PATHS.
+#   optic_mpd_offset_cancel and optic_mpd_ratio_measure both hold access.dac_lock across a bare
+#   `return ret;` on a dac_set failure, skipping their own IFXOS_MutexRelease. With the reject
+#   deferred those arms are latent again, but the fix is correct on our own structure — the
+#   function acquires the lock and releases it at its normal exit, so ownership is function-local
+#   and every exit owes a release — and r156 PROVED it works (both captures completed, no wedge).
+#   ⚠ EXACTLY 2 SITES, MEASURED, NOT 4. Each function has a second `return` between its Get and
+#     its Release, and that one is CORRECT: it follows `IFXOS_MutexGet(...) != IFX_SUCCESS`, where
+#     the ACQUIRE FAILED so no lock is held. Releasing there would be a release-without-acquire —
+#     the very defect the oracle decode flagged inside optic_mpd_actual_levels. Fixing all four
+#     would have introduced a new bug.
+#   ⚠ NOT AN ORACLE-FIDELITY CLAIM: both enclosing functions are name-stripped statics in the
+#     oracle (`./re_callees.py --ko mod_optic optic_mpd_offset_cancel` -> "symbol not found"), so
+#     no by-name comparison exists. It rests on our own structure, which is why it is safe here.
+#
+# ⬜ WHAT IS STILL OPEN (#200): the oracle's optic_ll_mpd_level_set equivalent writes single fields
+# too, so stock is exposed to the same read-back — decode it and the oracle's offset_cancel to see
+# how stock survives its own reject. That is a code question, not a boot.
+diff -urN a/src/drv_optic_ll_mpd.c b/src/drv_optic_ll_mpd.c
+--- a/src/drv_optic_ll_mpd.c	2026-08-12 20:26:27.922178894 +0100
++++ b/src/drv_optic_ll_mpd.c	2026-08-12 20:26:27.922497656 +0100
+@@ -1004,12 +1004,91 @@
+ 	/*  DAC is not triggered if value is already in register, so drive delta
+ 	 * (avoid bootup problem, when analog is floating but digital was reset) */
+ 
+-	sign_c = (val_coarse < 0) ? (1 << 8) : 0;
+-	sign_f = (val_fine < 0) ? (1 << 8) : 0;
+-	if (((sign_c != 0) && (sign_f !=0)) &&
+-			(dac != OPTIC_DAC_TIA_OFFSET) &&
+-			(sign_c != sign_f))
+-		return OPTIC_STATUS_DAC_SIGN_CONFLICT;
++	/* 🔴 THE SIGN BITS ARE NOT INDEPENDENT.
++	   #200-adjacent, patch 999d. Both verified against the oracle's
++	   optic_ll_mpd_dac_set @0x16448 and optic_ll_mpd_cf_code @0x16354.
++
++	   PART 1 - THE OLD MIXED-SIGN REJECT IS DELETED, AND NOT YET REPLACED.
++	     ⬜ THE CORRECT REJECT IS DEFERRED. Do not read this block as having
++	       restored it - see the deferral note at the end of this comment.
++	     The old predicate was
++	       (sign_c != 0 && sign_f != 0) && dac != TIA && (sign_c != sign_f)
++	     and each sign_* is either 0 or (1<<8). Requiring BOTH non-zero forces
++	     them EQUAL, so `sign_c != sign_f` can never hold: the whole condition
++	     is a contradiction and OPTIC_STATUS_DAC_SIGN_CONFLICT was DEAD CODE.
++	     Stock refuses a mixed-sign pair outright; we silently programmed the
++	     register. The oracle's test, twice (once per LEVEL-DAC arm):
++	         16498  mul  $2, $8, $5
++	         1649c  bltz $2, 0x16558        -> returns -0x10d3 = -4307
++	         164b0  mul  $2, $8, $5
++	         164b4  bltz $2, 0x16558
++	     ⚠ IT IS A PRODUCT, NOT A SIGN COMPARISON, AND THE DIFFERENCE IS
++	       LOAD-BEARING. `neg_c != neg_f` would REJECT (0, -5); the oracle's
++	       product is 0, which is NOT < 0, so the oracle ACCEPTS it - and then
++	       sets both sign bits (defect 2). Writing this as a boolean inequality
++	       would be wrong, not merely unfaithful.
++	     ⚠ Only TWO of the three arms carry the test, matching our
++	       `dac != OPTIC_DAC_TIA_OFFSET`. The oracle's `which` values are 2 and
++	       3 where our enum has P0_LEVEL=1 and P1_LEVEL=2 - base-1 vs base-0 for
++	       the SAME two LEVEL DACs, so the predicate is already equivalent and
++	       must NOT be "corrected" into a numeric comparison.
++	     🔴🔴 WHY THE REJECT IS NOT IN THIS PATCH: arming it REGRESSED r156.
++	       `goi_init/optic_bosa_init: -4002` x3, laser UNARMED, temperature stuck
++	       at the 300 K temp_ref seed, bias 653 (= the bare +653 constant at DAC
++	       code 0, i.e. an unprogrammed DAC). Cause, measured afterwards:
++	       `optic_ll_mpd_level_set` (this file, ~line 373) writes ONE FIELD AT A
++	       TIME with `sign = (level < 0) ? (1<<8) : 0` computed from that field
++	       alone, so it can leave a word with exactly ONE sign bit set.
++	       `optic_ll_mpd_dac_get` (~1172) then decodes the two bits INDEPENDENTLY
++	       and hands back a MIXED pair, which `optic_mpd_offset_cancel` replays
++	       verbatim into dac_set - so the reject refuses the restore path its own
++	       read-back and aborts bosa_init.
++	       ⭐ THE CROSS-FIELD RULE BELOW IS WHAT MAKES THE REJECT SATISFIABLE, and
++	         that is why this half lands first: the oracle NEVER writes a
++	         single-sign-bit word (mixed pairs are rejected before encoding, and
++	         if either field is negative cf_code sets BOTH bits), so every word it
++	         writes has both bits or neither and can never read back as mixed.
++	       ⬜ STILL TO DECODE before the reject can return: the oracle's
++	         `optic_ll_mpd_level_set` equivalent and its `offset_cancel` (both
++	         name-stripped statics), to see how stock avoids the same read-back.
++	         Tracked in #200.
++
++	   DEFECT 2 - THE SIGN BITS ARE NOT INDEPENDENT.
++	     The oracle sets a field's sign bit when that field is negative OR when
++	     it is ZERO and the OTHER field is negative. Truth table walked over
++	     0x163a8-0x163e0 in optic_ll_mpd_cf_code, delay slots included:
++	       163a8  bgez $2, 0x163c8      ; A >= 0 ?
++	       163ac  move $4, $zero        ; DELAY - accumulator cleared ALWAYS
++	       163b4  bnez $5, 0x163c8      ; A < 0: is B non-zero ?
++	       163b8  sllv $4, $9, $6       ; DELAY - A's sign bit set ALWAYS
++	       163bc  sllv $7, $9, $7       ; A < 0 AND B == 0 ...
++	       163c4  or   $4, $4, $7       ; DELAY - ... so B's bit TOO
++	       163c8  bgez $5, 0x163e4      ; B >= 0 ?
++	       163d4  bnez $2, 0x163e4      ; B < 0: is A non-zero ?
++	       163d8  or   $4, $4, $7       ; DELAY - B's sign bit set ALWAYS
++	       163dc  sllv $6, $9, $6       ; B < 0 AND A == 0 ...
++	       163e0  or   $4, $4, $6       ; ... so A's bit TOO
++	     ⇒ bit_A = (A < 0) || (A == 0 && B < 0)
++	       bit_B = (B < 0) || (B == 0 && A < 0)
++	     Ours computed each from its own field alone, so `dac_set(P0, 0, -5)`
++	     programmed a code word stock never emits.
++	     ⭐ The two rules are consistent with each other: the reject removes
++	       every strictly-mixed pair, so the only way a zero field can meet a
++	       negative one is the case this arm handles.
++
++	   ⚠ SIGN-BIT POSITION IS INSIDE THE FIELD, NOT THE REGISTER. (1<<8) is bit
++	     8 of the 9-bit value, OR'd in BEFORE the field shift - confirmed by our
++	     own PMA_P0LEVEL_LEVELCOARSE_MASK 0x1FF / LEVELFINE_MASK 0x3FE00, which
++	     put the two sign bits at register bits 8 and 17. The oracle reaches the
++	     same placement with `sllv` on shifts carried in its descriptor.
++
++	   ⚠ THIS PATCH CHANGES NO RETURN CODE. It only changes the ENCODED WORD, and
++	     only for a pair where one field is 0 and the other is negative. Every
++	     caller that succeeded before still succeeds. */
++	sign_c = ((val_coarse < 0) || ((val_coarse == 0) && (val_fine < 0)))
++		 ? (1 << 8) : 0;
++	sign_f = ((val_fine < 0) || ((val_fine == 0) && (val_coarse < 0)))
++		 ? (1 << 8) : 0;
+ 	switch (dac) {
+ 	case OPTIC_DAC_TIA_OFFSET:
+ 		old = pma_r32 ( gpon_bfd_slice_pdi_tiaoffset );
+diff -urN a/src/drv_optic_mpd.c b/src/drv_optic_mpd.c
+--- a/src/drv_optic_mpd.c	2026-08-12 20:26:27.922278239 +0100
++++ b/src/drv_optic_mpd.c	2026-08-12 20:26:27.927246877 +0100
+@@ -760,8 +760,18 @@
+ 	/* recover DAC settings P0, P1 */
+ 	for (d = OPTIC_DAC_P0_LEVEL; d <= OPTIC_DAC_P1_LEVEL; d++ ) {
+ 		ret = optic_ll_mpd_dac_set ( d, dac_c[d], dac_f[d] );
+-		if (ret != OPTIC_STATUS_OK)
++		if (ret != OPTIC_STATUS_OK) {
++			/* 🔴 RELEASE THE LOCK BEFORE BAILING. Patch 999d made
++			   optic_ll_mpd_dac_set able to return -4307, so this arm
++			   became reachable for the first time - and it used to skip
++			   the IFXOS_MutexRelease below, leaking access.dac_lock and
++			   deadlocking every later taker. The bare `return` two lines
++			   after the MutexGet is NOT this bug: there the ACQUIRE
++			   failed, so the lock is not held and releasing would be a
++			   release-without-acquire. */
++			IFXOS_MutexRelease (&p_ctrl->access.dac_lock);
+ 			return ret;
++		}
+ 	}
+ 
+ 	IFXOS_MutexRelease(&p_ctrl->access.dac_lock);
+@@ -926,8 +936,18 @@
+ 	/* recover DAC settings P0, P1 */
+ 	for (d = OPTIC_DAC_P0_LEVEL; d <= OPTIC_DAC_P1_LEVEL; d++ ) {
+ 		ret = optic_ll_mpd_dac_set ( d, dac_c[d], dac_f[d] );
+-		if (ret != OPTIC_STATUS_OK)
++		if (ret != OPTIC_STATUS_OK) {
++			/* 🔴 RELEASE THE LOCK BEFORE BAILING. Patch 999d made
++			   optic_ll_mpd_dac_set able to return -4307, so this arm
++			   became reachable for the first time - and it used to skip
++			   the IFXOS_MutexRelease below, leaking access.dac_lock and
++			   deadlocking every later taker. The bare `return` two lines
++			   after the MutexGet is NOT this bug: there the ACQUIRE
++			   failed, so the lock is not held and releasing would be a
++			   release-without-acquire. */
++			IFXOS_MutexRelease (&p_ctrl->access.dac_lock);
+ 			return ret;
++		}
+ 	}
+ 
+ 

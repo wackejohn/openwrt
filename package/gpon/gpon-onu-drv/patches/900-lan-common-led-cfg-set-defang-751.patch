@@ -1,0 +1,208 @@
+#68: de-fang and implement lan_port_common_led_cfg_set — landmine 5 -> 4 (the re-application of 880)
+
+⚠ THIS PATCH IS NUMBERED 900, NOT 880. It is the same port that was written, built and PARKED
+earlier today as 880; 890 (#134) took the next slot in between, and 890 is precisely what makes this
+one compile to real code. The AUDIT_FIX_LOG stanza that discusses "patch 880" is about this body.
+
+`lan_port_common_led_cfg_set` was one of the SEVEN `stub_p1`/`stub_p2` landmines. `onu_abi751_stub_p1`
+memsets `ONU_IO_BUF_SIZE` = 8192 bytes into whatever pointer it is handed: correct on the ioctl path
+(where `buf` IS `p_dev->io_buf`, 8192 B) and an 8184-byte kernel-stack overrun the moment a CLI
+wrapper passes `&param`. That is how patch 580 panicked the box (`epc=0, ra=0`, all-zero stack).
+Count: 7 -> 6 (810, `onu_ssb_check`) -> 5 (870, `gpe_ntr_pin_cfg_set`) -> 4 with this one.
+
+WHY THIS ONE NEXT, of the five that remained: it has the FEWEST genuinely-missing callees — one,
+`phy_led_c_set`, and that one is provably unreachable on this platform (below). The two synce
+handlers look more urgent because `lan.sh` calls them every boot, but that is a PRIORITY argument,
+not a FEASIBILITY one: measured by relocation, `lan_synce_cfg_set` is missing three callees and
+`lan_synce_pin_cfg_set` five, one of which is laser-wave gated. Ordering by missing-callee count is
+the constraint that actually applies.
+
+ORACLE `lan_port_common_led_cfg_set` @0x43e50 (664 B), disassembled in full. Wire = 24 B, six u32,
+order taken from the oracle's own CLI usage[] text (`strings -n 3 mod_onu.ko | grep -A25 'Long Form:
+lan_port_common_led_cfg_get'`):
+    pport · scan · nacs · complex_blink · slow_blink_freq · fast_blink_freq
+Control flow, in the oracle's order — note the CAPABILITY GATE COMES FIRST, before any range check:
+    43e6c  lbu  ctrl+0xFDEC ; beqz -> return -0x177c (-6012 NOT_INITIALIZED) @0x43e74
+    43e80  sltiu in[0] < 4  -> else onu_debug_print(line 0xb03) + -5 @0x43eb8
+    43ec4  sltiu in[1] < 8  -> else line 0xb04 + -5          (scan)
+    43f04  sltiu in[2] < 8  -> else line 0xb05 + -5          (nacs)
+    43f44  sltiu in[3] < 8  -> else line 0xb06 + -5          (complex_blink)
+    43f84  sltiu in[4] < 4  -> else line 0xb07 + -5          (slow_blink_freq)
+    43fc4  sltiu in[5] < 4  -> else line 0xb08 + -5          (fast_blink_freq)
+    44018  lb   ctrl+0xFE1F + pport*292                      (phy_addr)
+    44020  beq  phy_addr, -1 -> return -0x1776 (-6006 NO_SUPPORT) @0x44024
+    44034  jal  phy_led_c_set(ctrl, phy_addr, scan, nacs, complex_blink, slow, fast)
+    44098  store the 24-byte payload to ctrl+0xFEB0 + pport*292 + 1
+    440c8  return phy_led_c_set(...) == 0 ? 0 : 0x1771
+The eight-value bounds (4/8/8/8/4/4) match the enums the same usage[] block enumerates: 8 scan
+states, 8 complex-blink states, 4 blink frequencies, 4 ports. Independent agreement, not a guess.
+
+⚠ THE FINAL RETURN IS ODD AND IS COPIED VERBATIM: 0x1771 is **+6001** — POSITIVE, and not a member
+of the LAN_STATUS_* family (-6005..-6099). Not a sign-extension artefact: the encoding is
+`24 03 17 71`, and the module holds ZERO `-0x1771` immediates against TWO `+0x1771`. Either the
+vendor meant -6001 and shipped the wrong sign, or the path is dead enough that nobody noticed. Copy,
+flag, do not "fix".
+
+⛔ phy_led_c_set IS NOT PORTED AND ITS BRANCH CANNOT EXECUTE HERE. phy_addr comes from
+ctrl->mdio_dev_addr[], which our cli_lan_cfg_set hard-codes to ONU_LAN_MDIO_ADDR_NULL (-1) on all
+four ports — a property of the 7.5.1 wire, not a bench accident: the 7.5.1 lan_cfg_set payload has
+no mdio_dev_addr[] at all and the oracle likewise hard-codes -1 at 0x42d84/0x42d8c. Control always
+stops at the -6006 return. Porting it means 840 B more across phy_led_c_set (332) -> phy_fw_ver_get
+(96) + phy_mmd_access (412): MMD register machinery for a copper PHY this SFP does not have.
+
+🔴 WHY THE FIRST ATTEMPT WAS PARKED, AND WHY THAT MATTERS MORE THAN THE PATCH. Source-identical,
+it compiled to SIX INSTRUCTIONS: `return in ? -6012 : -1`. `lan_led_capability` was never written
+anywhere in drv_onu_gpe.c, so GCC proved the opening gate always fires and dead-code-eliminated
+everything after it. A faithful source produced a binary indistinguishable from the stub it
+replaced — and the landmine count would have read 4 while nothing had been ported.
+
+⭐ The GATE caught it and MY FIRST INSTINCT WAS WRONG. Check 2o asserts the handler reaches its
+payload store. It failed, and I assumed the gate was too strict — GCC does inline small
+constant-size memcpys, so that was a plausible story. Disassembling instead of theorising showed the
+function had no body at all. **A content gate that fails is a claim to check, not a nuisance to
+weaken.** Had I relaxed it to "stub_p1 is gone", the stub would have shipped as a port.
+
+WHAT CHANGED SINCE: patch 890 (#134) added the write the oracle performs at the tail of lan_cfg_set
+(`sb 1, ctrl+0xFDEC` @0x42d6c, on every boot via `lan.sh:514`). The static is now written inside its
+own translation unit, GCC can no longer prove it constant, and this body survives compilation.
+
+⚠ ONE DEVIATION FROM "VERBATIM": the payload store is `memcpy(lan_common_led_cfg[pport], in,
+sizeof(...))` rather than a literal 24, because 890 retyped the shadows from uint8_t[24] to
+uint32_t[6] so its default seeding could assign fields naturally. Same 24 bytes, same wire image.
+
+⛔ NO VERB IS WIRED. BODY FIRST, VERB SECOND — the whole lesson of 580. A verb (and a raw-ioctl
+round-trip probe in the style of port_scoping/guard_probe_130.c) belongs in a separate patch so a
+bisect stays one variable wide.
+
+⚠ BEHAVIOUR ON THIS BOARD, stated plainly: with 890 in place the capability gate now PASSES, so this
+handler runs its six range checks and then returns -6006 NO_SUPPORT at the phy_addr test — the
+oracle's own answer for a port with no PHY. It stores nothing on that path, exactly like stock.
+
+STILL LANDMINED (4), in the order the missing-callee count dictates: `gpe_tod_sync_status_get`
+(116 B, 1 missing — but HOLD: the banked draft passes (lo, hi) where the oracle passes (hi, lo), and
+its o[4] latch has no producer in our tree) · `lan_synce_cfg_set` (380 B, 3 missing, itself blocked
+on eim_sgmii_tx_amplitude_get/set) · `gpe_tod_pin_cfg_set` (840 B, 4 missing) ·
+`lan_synce_pin_cfg_set` (352 B, 5 missing, ⛔ LAST — needs optic_register_los_pin_update, which optic
+patch 650 deliberately withheld because its only consumer optic_check_rx_alarm does not exist here).
+
+ACCEPTANCE: gate 2o, restored and written against the MEASURED disassembly rather than against an
+expectation — it asserts the stub funnel is gone, that all six oracle range bounds survive as
+operand-anchored immediates, that both distinctive returns (-0x177c, -0x1776) are present, and that
+the function is a real body rather than a folded stub. Both directions, ratchet-tested. Plus the
+standing bench bar: both ping directions, SSH, rx_dropped=0, IRQ-92 delta 0, carrier=1, no panic.
+
+diff -ur a/src/drv_onu_abi751_stubs.c b/src/drv_onu_abi751_stubs.c
+--- a/src/drv_onu_abi751_stubs.c	2026-08-01 14:42:08.847427918 +0100
++++ b/src/drv_onu_abi751_stubs.c	2026-08-01 14:42:20.646755708 +0100
+@@ -136,8 +136,10 @@
+ 	return ONU_STATUS_OK;
+ }
+ /* lan_port_802_1x_auth_cfg_set: FAITHFUL-PORT in drv_onu_gpe.c (task #66) — stub removed. */
+-enum onu_errorcode lan_port_common_led_cfg_set(struct onu_device *p_dev, void *buf)
+-{ return onu_abi751_stub_p1(p_dev, buf); }
++/* lan_port_common_led_cfg_set: FAITHFUL-PORT in drv_onu_gpe.c (task #68, patch 900) — stub
++ * removed. LANDMINE COUNT: 5 -> 4. ⛔ phy_led_c_set is NOT ported and its branch is unreachable
++ * on this platform (phy_addr is -1 by construction of the 7.5.1 lan_cfg_set wire); see the body's
++ * header comment for the full oracle decode and why. VERB STILL NOT WIRED. */
+ /* #FAITHFUL-PORT (STUBS_REMAINING_MAP.md §7): oracle lan_port_individual_led_cfg_set@0x440e8
+  * returns LAN_STATUS_NO_SUPPORT (-6006) when the port's PHY-address table entry is -1. The
+  * MA5671A is a single-SGMII-lane SFP with no external LAN PHY, so that entry is -1 for every
+diff -ur a/src/drv_onu_gpe.c b/src/drv_onu_gpe.c
+--- a/src/drv_onu_gpe.c	2026-08-01 14:42:08.849111738 +0100
++++ b/src/drv_onu_gpe.c	2026-08-01 14:42:50.760551382 +0100
+@@ -4546,6 +4546,95 @@
+ 	return ONU_STATUS_OK;
+ }
+ 
++/**
++   Configure the common (per-port shared) LED behaviour.
++
++   #FAITHFUL-PORT (task #68, patch 900). Was a landmine stub funnelling into onu_abi751_stub_p1
++   (8192-byte memset -> 8184-byte kernel-stack overrun the moment a CLI wrapper passes &param;
++   patch 580's panic). LANDMINE 5 -> 4.
++
++   7.5.1 ORACLE lan_port_common_led_cfg_set @0x43e50 (664 B), disassembled in full. Wire is 24 B =
++   six u32 in this order (from the oracle's own CLI usage[] text):
++      pport · scan · nacs · complex_blink · slow_blink_freq · fast_blink_freq
++   Control flow, in the oracle's order — the CAPABILITY GATE COMES FIRST, before any range check:
++      43e6c  lbu  ctrl+0xFDEC ; beqz -> return -0x177c (-6012 NOT_INITIALIZED) @0x43e74
++      43e80  sltiu in[0] < 4  -> else print(line 0xb03) + -5 @0x43eb8
++      43ec4  sltiu in[1] < 8  -> else line 0xb04 + -5
++      43f04  sltiu in[2] < 8  -> else line 0xb05 + -5
++      43f44  sltiu in[3] < 8  -> else line 0xb06 + -5
++      43f84  sltiu in[4] < 4  -> else line 0xb07 + -5
++      43fc4  sltiu in[5] < 4  -> else line 0xb08 + -5
++      44018  lb   ctrl+0xFE1F + pport*292        ; phy_addr
++      44020  beq  phy_addr, -1 -> return -0x1776 (-6006 NO_SUPPORT) @0x44024
++      44034  jal  phy_led_c_set(ctrl, phy_addr, scan, nacs, complex_blink, slow, fast)
++      44098  store the 24-byte payload to ctrl+0xFEB0 + pport*292 + 1   (note the +1: unaligned,
++             hence swl/swr — and our lan_common_led_cfg[4][6] static already carries that comment)
++      440c8  return phy_led_c_set(...) == 0 ? 0 : 0x1771
++
++   ⚠ THAT LAST RETURN IS ODD AND IS REPRODUCED VERBATIM: 0x1771 is **+6001**, POSITIVE, and it is
++   not a member of the LAN_STATUS_* family (which runs -6005..-6099). It is not a sign-extension
++   artefact — the encoding is `24 03 17 71`, and the oracle contains ZERO `-0x1771` immediates
++   against TWO `+0x1771`. Either the vendor intended -6001 and shipped the wrong sign, or the code
++   is dead enough that nobody noticed. We copy it rather than "fix" it, and flag it here.
++
++   ⛔ phy_led_c_set IS NOT PORTED, and the branch that calls it CANNOT EXECUTE on this platform.
++   phy_addr comes from ctrl->mdio_dev_addr[], which our cli_lan_cfg_set hard-codes to
++   ONU_LAN_MDIO_ADDR_NULL (-1) on all four ports — not a bench accident but a property of the
++   7.5.1 wire, whose lan_cfg_set payload has no mdio_dev_addr[] at all (the oracle likewise
++   hard-codes -1 at 0x42d84/0x42d8c). So control always stops at the -6006 return above.
++   Porting it would mean 840 B more across phy_led_c_set (332 B) -> phy_fw_ver_get (96 B) +
++   phy_mmd_access (412 B): PHY MMD register machinery for a copper PHY this SFP does not have,
++   untestable here, and reachable only once someone ports GPHY capability detection.
++
++   ⚠ THE FIRST ATTEMPT AT THIS PATCH (numbered 880) WAS PARKED, AND THE REASON IS THE POINT.
++   Source-identical to this one, it compiled to SIX INSTRUCTIONS — `return in ? -6012 : -1`.
++   lan_led_capability was never written anywhere in this translation unit, so GCC proved the
++   opening gate always fires and dead-code-eliminated everything after it: a faithful source that
++   produced a binary indistinguishable from the stub it replaced. Patch 890 (#134) added the
++   write the oracle performs in lan_cfg_set, which is what makes this body survive compilation.
++   Build gate 2o asserts it BY EFFECT — the handler must reach its payload memcpy — precisely
++   because "the source says so" is not evidence about emitted code.
++*/
++enum onu_errorcode lan_port_common_led_cfg_set(struct onu_device *p_dev, void *buf)
++{
++	const uint32_t *in = (const uint32_t *)buf;
++	struct onu_control *ctrl = p_dev->ctrl;
++	uint32_t pport;
++	int8_t phy_addr;
++
++	if (!in)
++		return ONU_STATUS_ERR;
++
++	if (lan_led_capability == 0)			/* oracle @0x43e6c, BEFORE the range checks */
++		return (enum onu_errorcode)-0x177c;	/* LAN_STATUS_NOT_INITIALIZED */
++
++	pport = in[0];
++	if (pport >= 4) {				/* oracle @0x43e80 */
++		ONU_DEBUG_ERR("lan_port_common_led_cfg_set: invalid pport %u", pport);
++		return ONU751_VALUE_RANGE_ERR;
++	}
++	if (in[1] >= 8 || in[2] >= 8 || in[3] >= 8) {	/* scan / nacs / complex_blink @0x43ec4-0x43f44 */
++		ONU_DEBUG_ERR("lan_port_common_led_cfg_set: invalid LED state scan/nacs/blink");
++		return ONU751_VALUE_RANGE_ERR;
++	}
++	if (in[4] >= 4 || in[5] >= 4) {			/* slow/fast blink freq @0x43f84/0x43fc4 */
++		ONU_DEBUG_ERR("lan_port_common_led_cfg_set: invalid blink frequency");
++		return ONU751_VALUE_RANGE_ERR;
++	}
++
++	phy_addr = ctrl->mdio_dev_addr[pport & 0x3];	/* mirrors phy_addr_get(), oracle @0x44018 */
++	if (phy_addr == ONU_LAN_MDIO_ADDR_NULL)		/* oracle @0x44020 */
++		return (enum onu_errorcode)-0x1776;	/* LAN_STATUS_NO_SUPPORT */
++
++	/* ⛔ UNREACHABLE HERE — see the header comment. The oracle calls
++	   phy_led_c_set(ctrl, phy_addr, in[1], in[2], in[3], in[4], in[5]) @0x44034, stores the
++	   payload, and returns 0 / +0x1771. We store and report NO_SUPPORT until the PHY MMD chain
++	   (phy_led_c_set -> phy_fw_ver_get + phy_mmd_access) is ported. */
++	memcpy(lan_common_led_cfg[pport], in,
++	       sizeof(lan_common_led_cfg[pport]));	/* 24 B, oracle @0x44098-0x440c4 */
++	return (enum onu_errorcode)-0x1776;
++}
++
+ enum onu_errorcode lan_port_common_led_cfg_get(struct onu_device *p_dev, const void *in, void *out)
+ {
+ 	uint32_t lport = *(const uint32_t *)in;

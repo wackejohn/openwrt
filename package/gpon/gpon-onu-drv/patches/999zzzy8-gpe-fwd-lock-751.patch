@@ -1,0 +1,236 @@
+# 999zzzy8-gpe-fwd-lock-751
+#
+# We had NO gpe_fwd_lock at all. The entire GPE forwarding path ran UNSERIALISED where 7.5.1 holds
+# a down_interruptible semaphore at EIGHTEEN call sites.
+#
+# THE LOCK: `onu_control + 0xe93c`, named "&ctrl->gpe_fwd_lock" by 7.5.1's OWN .rodata. Our
+# onu_control had four onu_sema_t members -- cnt_lock, mdio_lock, lan_lock[], irq_mask_sema -- and
+# this was not one of them. `grep -rn gpe_fwd_lock src/` returned NOTHING before this patch.
+#
+# Decode and the split rules: port_scoping/a4_specs/W148_FWD_LOCK_SPLIT.md §7.
+#
+# ⛔⛔ WHY THIS IS A SPLIT AND NOT FOUR ONE-LINE WRAPS. W148 §7.0 gives FOUR criteria and records
+# that its own author got it wrong trying to state it as one. The governing property:
+#   **the acquire lives at exactly ONE level (the ioctl handler); nothing reachable below it may
+#   acquire.**
+#   C1 MUST SPLIT          -- the body has a caller that is NOT an ioctl handler
+#   C2 must stay SHARED    -- >=2 handler callers, no worker caller
+#   C3 safe to merge       -- exactly one caller
+#   C4 must stay LOCK-FREE -- callers both under and not under the lock
+#
+# THE C1 DEADLOCK IS REAL IN OUR TREE AND I MEASURED IT, not inherited it from the spec.
+# `re_callees --callers` on OUR OWN BUILT MODULE:
+#     gpe_short_fwd_add     <- gpe_short_fwd_mc_port_add_modify     (a WORKER)
+#     gpe_short_fwd_delete  <- gpe_short_fwd_mc_port_delete         (a WORKER)
+# A naive acquire on those two handlers self-deadlocks the moment the multicast paths acquire.
+# ⇒ Each is split into a LOCK-FREE inner (`*_nolock`, STATIC) plus an acquiring handler, and the two
+#   worker call sites are rewired to the inner. That is the oracle's own shape.
+#
+# THE ORACLE'S ACQUIRE/RELEASE SITES:
+#   gpe_short_fwd_add     @0x2cefc  92 B — acquire 0x2cf24, release 0x2cf38 (rc captured in the
+#                                          release's DELAY SLOT @0x2cf3c)
+#   gpe_short_fwd_delete  @0x35f60 108 B — acquire 0x35f90, release 0x35fa8
+#   gpe_long_fwd_add      @0x37ee8 172 B — bound `bridge_index < 8` + -5 BEFORE the acquire 0x37f58,
+#                                          release 0x37f70
+#
+# ⚠ gpe_long_fwd_add IS IN THIS PATCH ON PURPOSE. W148 §7.1: "A port that fixes only A1/A2 and then
+# makes gpe_long_fwd_add faithful reintroduces the same defect through A3." Its only in-driver
+# caller is cli_gpe_long_fwd_add -- a CLI entry, handler level -- so a direct wrap cannot nest. Our
+# bound check was ALREADY ordered before the acquire point, matching the oracle.
+# ⚠ gpe_long_fwd_forward has ZERO in-driver callers (same probe), so it is a pure handler.
+#
+# ⚠ `p_dev->ctrl` is a `void *` in this file, so every acquire casts it exactly as the file's own
+# `struct onu_control *ctrl = (struct onu_control *)p_dev->ctrl;` lines do. The first build of this
+# patch failed on precisely that and the compiler caught it.
+#
+# NOT IN THIS PATCH, each for a stated reason:
+#  · gpe_fwd_tables_cleanup — still a stub here; wrapping a stub serialises nothing. Its port is
+#    TASKS 0b/0f, and W148 §7.3 notes it has no worker at all, so a port wraps its body.
+#  · The Tier B bodies (anon@0x37f94, anon@0x38838, anon@0x36640) must stay SHARED; we do not have
+#    them as separate functions yet, so there is nothing to split.
+#  · The multicast handlers' own acquires -- the next step, and where C1 bites hardest.
+#
+# ⭐ THE INVARIANT TO GATE THIS WITH (W148 §7.4, phrased as a property, not a decode): compute the
+# set S transitively reachable from every call site inside a gpe_fwd_lock acquire->release region.
+# **S must contain no acquire of gpe_fwd_lock and no indirect call.** In the ORACLE |S| = 65, with
+# 0 acquires and 0 `jalr` (control: 55 `jalr` module-wide).
+#
+# ⚠ BEHAVIOUR CHANGE: four forwarding ioctls now serialise against each other, as stock does. The
+# lock SLEEPS (down_interruptible), legal here -- these are ioctl handlers in process context, and
+# r303 already established our sleeping-lock callers are.
+#
+# ⚠ NOT claimed: bench validation. No concurrent OMCI client drives these paths here.
+#
+diff -urN a/src/drv_onu_api.h b/src/drv_onu_api.h
+--- a/src/drv_onu_api.h	2026-08-29 17:25:31.023868031 +0100
++++ b/src/drv_onu_api.h	2026-08-29 17:25:31.024257327 +0100
+@@ -600,6 +600,11 @@
+ 	    event_add -> IFXOS_MutexGet -> down. Take it with _onu_lock_get / release with
+ 	    onu_lock_release. Every holder is process context — verified mechanically by
+ 	    walking the built .ko forward from every interrupt entry point (#124). */
++	/* #FAITHFUL D-wave8g: the oracle's gpe_fwd_lock — `onu_control + 0xe93c`, named
++	   "&ctrl->gpe_fwd_lock" by 7.5.1's OWN .rodata and taken at EIGHTEEN `_onu_lock_get`
++	   sites. We had NO such lock at all: the whole GPE forwarding path ran unserialised.
++	   Decode and the split rules: a4_specs/W148_FWD_LOCK_SPLIT.md §7. */
++	onu_sema_t gpe_fwd_lock;
+ 	onu_sema_t cnt_lock;
+ 	/** MDIO access lock*/
+ 	/* #FAITHFUL D-wave8d: also a SEMAPHORE in the oracle (ctrl+0xF128), taken by
+diff -urN a/src/drv_onu_gpe_tables.c b/src/drv_onu_gpe_tables.c
+--- a/src/drv_onu_gpe_tables.c	2026-08-29 17:25:31.024041559 +0100
++++ b/src/drv_onu_gpe_tables.c	2026-08-29 17:25:31.028129761 +0100
+@@ -2556,8 +2556,13 @@
+ /** Hardware Programming Details:
+ 	The short forwarding tables are microcode supported.
+ */
+-enum onu_errorcode gpe_short_fwd_add(struct onu_device *p_dev,
+-				     struct gpe_table_entry *in)
++/* #FAITHFUL D-wave8g TIER A (W148 §7.1 A1): the LOCK-FREE inner worker. It must stay
++   separately callable because a NON-HANDLER caller reaches it --
++   `gpe_short_fwd_mc_port_add_modify`, measured with `re_callees --callers` on our own
++   built module. Merging this into the acquiring handler is W148's criterion C1 and
++   SELF-DEADLOCKS the multicast path. */
++STATIC enum onu_errorcode gpe_short_fwd_add_nolock(struct onu_device *p_dev,
++						   struct gpe_table_entry *in)
+ {
+ 	struct gpe_table_entry entry;
+ 
+@@ -2569,6 +2574,21 @@
+ 	return gpe_table_entry_do(p_dev, &entry, IF_FWD_ADD);
+ }
+ 
++/* #FAITHFUL D-wave8g: the ioctl HANDLER. ORACLE gpe_short_fwd_add @0x2cefc (92 B):
++   acquire @0x2cf24, release @0x2cf38, with the return code captured in the release's
++   DELAY SLOT @0x2cf3c. The acquire lives at exactly ONE level -- the handler -- and
++   nothing reachable below it may acquire (W148 §7.4). */
++enum onu_errorcode gpe_short_fwd_add(struct onu_device *p_dev,
++				     struct gpe_table_entry *in)
++{
++	enum onu_errorcode ret;
++
++	_onu_lock_get(&((struct onu_control *)p_dev->ctrl)->gpe_fwd_lock, "&ctrl->gpe_fwd_lock");
++	ret = gpe_short_fwd_add_nolock(p_dev, in);
++	onu_lock_release(&((struct onu_control *)p_dev->ctrl)->gpe_fwd_lock);
++	return ret;
++}
++
+ /** The gpe_short_fwd_delete function is used to delete
+ 	an entry from the short forwarding table.
+ 
+@@ -2581,8 +2601,10 @@
+ /** Hardware Programming Details:
+ 	The short forwarding tables are microcode supported.
+ */
+-enum onu_errorcode gpe_short_fwd_delete(struct onu_device *p_dev,
+-					struct gpe_table_entry *in)
++/* #FAITHFUL D-wave8g TIER A (W148 §7.1 A2): LOCK-FREE inner worker. Non-handler caller
++   measured in our tree: `gpe_short_fwd_mc_port_delete`. */
++STATIC enum onu_errorcode gpe_short_fwd_delete_nolock(struct onu_device *p_dev,
++						      struct gpe_table_entry *in)
+ {
+ 	struct gpe_table_entry entry;
+ 
+@@ -2594,6 +2616,19 @@
+ 	return gpe_table_entry_do(p_dev, &entry, IF_FWD_REMOVE);
+ }
+ 
++/* #FAITHFUL D-wave8g: the ioctl HANDLER. ORACLE gpe_short_fwd_delete @0x35f60 (108 B):
++   acquire @0x35f90, release @0x35fa8. */
++enum onu_errorcode gpe_short_fwd_delete(struct onu_device *p_dev,
++					struct gpe_table_entry *in)
++{
++	enum onu_errorcode ret;
++
++	_onu_lock_get(&((struct onu_control *)p_dev->ctrl)->gpe_fwd_lock, "&ctrl->gpe_fwd_lock");
++	ret = gpe_short_fwd_delete_nolock(p_dev, in);
++	onu_lock_release(&((struct onu_control *)p_dev->ctrl)->gpe_fwd_lock);
++	return ret;
++}
++
+ /** The gpe_short_fwd_relearn function is used to relearn
+ 	an entry to the short forwarding table.
+ 
+@@ -2820,7 +2855,9 @@
+ 						 one_port_map_indicator = 1;
+ 		entry_search.data.short_fwd_table_mac_mc.include_enable = 1;
+ 
+-		gpe_short_fwd_add(p_dev, &entry_search);
++		/* #FAITHFUL D-wave8g: a WORKER call -- it must NOT re-acquire gpe_fwd_lock.
++		   This is the caller that makes gpe_short_fwd_add a W148 criterion-C1 split. */
++		gpe_short_fwd_add_nolock(p_dev, &entry_search);
+ 	} else {
+ 		table.id = table_id;
+ 		table.index = entry.index;
+@@ -2967,7 +3004,8 @@
+ 				gpe_mc_filter_channel_release(p_dev, 4,
+ 					entry.data.short_fwd_table_mac_mc.
+ 							source_filter_pointer);
+-			gpe_short_fwd_delete(p_dev, &entry);
++			/* #FAITHFUL D-wave8g: WORKER call, lock-free inner (W148 C1). */
++			gpe_short_fwd_delete_nolock(p_dev, &entry);
+ 		} else
+ 			gpe_table_entry_write(p_dev, &entry);
+ 	}
+@@ -3633,6 +3671,7 @@
+ 				    const struct gpe_table_entry *in)
+ {
+ 	struct gpe_table_entry entry;
++	enum onu_errorcode ret;
+ 
+ 	/* wire+0x04 = bridge_index; see the block comment above. Oracle @0x37f0c. */
+ 	if (in->instance >= ONU_GPE_MAX_BRIDGES)
+@@ -3641,9 +3680,19 @@
+ 	memcpy( &(entry.data.message.data[0]), &(in->data.message.data[0]),
+ 		sizeof(entry.data.message));
+ 
+-	return general_add(p_dev, &entry,
+-			   ONU_GPE_LONG_FWD_HASH_TABLE_ID,
+-			   ONU_GPE_LONG_FWD_TABLE_IPV6_ID);
++	/* #FAITHFUL D-wave8g (W148 §7.1 A3): ORACLE gpe_long_fwd_add @0x37ee8 (172 B) puts the
++	   `bridge_index < 8` bound and its -5 BEFORE the acquire @0x37f58, release @0x37f70.
++	   Ours already ordered the bound first, so the acquire goes here. ⚠ W148: "A port that
++	   fixes only A1/A2 and then makes gpe_long_fwd_add faithful reintroduces the same defect
++	   through A3" -- which is why this one is in the SAME patch as the two splits.
++	   Its only in-driver caller is cli_gpe_long_fwd_add, a CLI entry at handler level, so a
++	   direct wrap cannot nest. */
++	_onu_lock_get(&((struct onu_control *)p_dev->ctrl)->gpe_fwd_lock, "&ctrl->gpe_fwd_lock");
++	ret = general_add(p_dev, &entry,
++			  ONU_GPE_LONG_FWD_HASH_TABLE_ID,
++			  ONU_GPE_LONG_FWD_TABLE_IPV6_ID);
++	onu_lock_release(&((struct onu_control *)p_dev->ctrl)->gpe_fwd_lock);
++	return ret;
+ }
+ 
+ /** The gpe_long_fwd_add function is used to delete
+@@ -3694,13 +3743,19 @@
+ 					struct gpe_table_entry *in)
+ {
+ 	struct gpe_table_entry entry;
++	enum onu_errorcode ret;
+ 
+ 	entry.id = ONU_GPE_LONG_FWD_TABLE_IPV6_ID;
+ 	entry.index = 0;
+ 	memcpy( &(entry.data.message.data[0]), &(in->data.message.data[0]),
+ 		sizeof(entry.data.message));
+ 
+-	return gpe_table_entry_do(p_dev, &entry, IF_IPV6_FORWARD);
++	/* #FAITHFUL D-wave8g: measured ZERO in-driver callers (`re_callees --callers` on our
++	   built module), so this is a pure ioctl handler and a direct wrap cannot nest. */
++	_onu_lock_get(&((struct onu_control *)p_dev->ctrl)->gpe_fwd_lock, "&ctrl->gpe_fwd_lock");
++	ret = gpe_table_entry_do(p_dev, &entry, IF_IPV6_FORWARD);
++	onu_lock_release(&((struct onu_control *)p_dev->ctrl)->gpe_fwd_lock);
++	return ret;
+ }
+ 
+ /** The gpe_tagging_filter_do function is used to perform a
+diff -urN a/src/drv_onu_linux.c b/src/drv_onu_linux.c
+--- a/src/drv_onu_linux.c	2026-08-29 17:25:31.023964373 +0100
++++ b/src/drv_onu_linux.c	2026-08-29 17:25:31.024549829 +0100
+@@ -2368,6 +2368,7 @@
+ 	   or timer thread can ever meet an uninitialised-and-therefore-locked semaphore. */
+ 	for (i = 0; i < MAX_ONU_INSTANCES; i++)
+ 		sema_init(&onu_control[i].cnt_lock, 1);
++		sema_init(&onu_control[i].gpe_fwd_lock, 1);	/* #FAITHFUL D-wave8g */
+ 
+ 	for (i = 0; i < ARRAY_SIZE(onu_reg_tbl); i++) {
+ 		*onu_reg_tbl[i].reg = onu_probe(onu_reg_tbl[i].base,

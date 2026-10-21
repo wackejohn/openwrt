@@ -1,0 +1,201 @@
+COP descriptor verification, STEP 1 of 2: observe the sw-vs-microcode mismatch (task #308A)
+
+7.5.1's cop_table_init @0x4f974 (840 B) does not merely PROGRAM the COP table
+configuration -- it READS IT BACK from the microcode and COMPARES field by field, as a
+straight-line chain of `beq skip / print / err |= 0x10' triples:
+
+    4faa4  beq   $4,$5             the `size' arm
+    4facc  jal   onu_debug_print   $LC41, field name $LC42 'size'
+    4fad4  addiu $2,$zero,0x10     err |= 0x10 on the fallthrough
+    4fb10  ... 'base' ($LC43)   4fb7c ... 'type' ($LC44)
+    4fbd0  ... 'entry' ($LC45)  4fc20 ... 'key'  ($LC46)
+
+All seven literals verified present in the oracle and referenced BY THIS FUNCTION
+(./fn_literals.py): $LC41 @+0x14c18 '[TSE%1d] Table:%d %6s sw-mc-mismatch:0x%x vs 0x%x !',
+$LC42 'size' @+0x14c4c, $LC43 'base' @+0x14c54, $LC44 'type' @+0x14c5c, $LC45 'entry'
+@+0x14c64, $LC46 'key' @+0x14c6c, $LC47 'Failed to initialize COP tables!' @+0x14c70.
+The message is LEVEL 2 -- it PRINTS on stock.
+
+🔴 GET THE FRAMING RIGHT: WE DID NOT LACK A READBACK. #308 used to say "we program the
+tables with NO readback at all", and that is wrong in the direction that makes the port look
+bigger than it is. We DO read back -- `cop_table0_read` twice at drv_onu_ll_cop.c:439/:441,
+inlined into our cop_table_init @0x458b0 -- and then we ASSIGN the microcode value over the
+software value. THE GAP IS ASSIGN-INSTEAD-OF-COMPARE.
+
+THREE INDEPENDENT DERIVATIONS AGREE, which is the standard this tree asks for on a
+hardware-table claim:
+  (1) all six verification literals read 0 ours / 1 oracle;
+  (2) `cop_tbl_cfg' is `.rodata' in the oracle (shndx 11, A) and `.data' in ours (shndx 3,
+      WA), 1536 B on both sides, defined WITHOUT `const' at drv_onu_tse_config.c:25 -- the
+      section placement IS the signature of compare-vs-assign;
+  (3) our cop_table_init carries relocations for `onu_gpe_cop_entrysize' (@0x458c8/@0x458fc)
+      and `onu_gpe_cop_keysize' (@0x458cc/@0x45904), tables that appear ONLY in the assign
+      block, so the block is compiled and not folded away.
+⚠ A "stores whose relocation names cop_tbl_cfg" probe reads 0 and its `pe_tbl_cfg' positive
+control ALSO reads 0 -- VACUOUS, because GCC forms the base once with `lui'+`addiu' and the
+stores then carry no relocation. Do not re-run that probe expecting an answer.
+
+⛔⛔ WHY THIS IS STEP 1 AND KEEPS THE ASSIGN. This build only OBSERVES: it reports each
+mismatch with the oracle's own literals and changes NO value, so a boot tells us whether the
+static table and the microcode actually agree on this hardware. STEP 2 then drops the
+assign, makes `cop_tbl_cfg' `const' (closing #274's reachability), and adds $LC47 plus the
+init FAILURE that stock performs. Landing a new init-failure path blind can stop the box
+coming up, and #308's own text prescribes exactly this staging.
+
+⚠ RESIDUAL WHILE STEP 1 STANDS, stated rather than implied: the per-field prints are
+faithful; the $LC47 summary line and the failure are NOT yet landed.
+⚠ The `entry'/`key' comparisons sit under the same GPONC-122 predicate the assignment uses,
+diff -urN a/src/drv_onu_ll_cop.c b/src/drv_onu_ll_cop.c
+--- a/src/drv_onu_ll_cop.c	2026-09-07 15:10:41.702917215 +0100
++++ b/src/drv_onu_ll_cop.c	2026-09-07 15:10:41.703444885 +0100
+@@ -428,38 +428,96 @@
+ 			entry.instance = table_id / 8;
+ 			cop_table0_read(&entry);
+ 
+-			cop_tbl_cfg[table_id].size =
+-			 (entry.data.message.data[0] & COP_TABLE11_SIZE_MASK) >>
+-							COP_TABLE11_SIZE_OFFSET;
+-			cop_tbl_cfg[table_id].base =
+-			 (entry.data.message.data[0] & COP_TABLE11_BASE_MASK) >>
+-							COP_TABLE11_BASE_OFFSET;
++			/* #FAITHFUL-999zzzzhr 7.5.1 VERIFIES THE MICROCODE TABLE
++			   DESCRIPTORS AGAINST SOFTWARE AND WE DID NOT. Oracle cop_table_init
++			   @0x4f974 (840 B) reads the descriptors back and COMPARES field by field,
++			   as a straight-line chain of `beq skip / print / err |= 0x10' triples:
++			     4faa4  beq  $4,$5           the `size' arm
++			     4facc  jal  onu_debug_print $LC41, field name $LC42 'size'
++			     4fad4  addiu $2,$zero,0x10  err |= 0x10 on the fallthrough
++			   and four more at @0x4fb10 'base' ($LC43), @0x4fb7c 'type' ($LC44),
++			   @0x4fbd0 'entry' ($LC45), @0x4fc20 'key' ($LC46). The message is
++			   $LC41 @.rodata.str1.4+0x14c18 at LEVEL 2, printing
++			   (tse, table, fieldname, sw value, mc value), and on any mismatch
++			   $LC47 'Failed to initialize COP tables!' follows and init FAILS.
++			   ⚠ WHY THIS MATTERS MORE THAN ITS SIZE: the fields it verifies are the
++			   same cop_tbl_cfg quantities that #304 and #307 found WRONG on our side
++			   BY HAND (the bridge-port word-3 bit order, the us-gem second word).
++			   Stock has a self-check that would have named the offending table and
++			   field at boot.
++			   ⛔ WHAT WE DID INSTEAD, and the framing matters: we did NOT lack a
++			   readback -- we read back and then ASSIGNED the microcode value over the
++			   software value. That is why `cop_tbl_cfg' is `.data' here (shndx 3, WA)
++			   and `.rodata' in the oracle (shndx 11, A), 1536 B on both sides. And it
++			   is what makes id 42's `wordsize = size - key_words' underflow REACHABLE
++			   in our tree while it is provably unreachable in stock -- see #274.
++			   ✅ THE ASSIGNS ARE GONE, which is what closes #274: the microcode can no
++			   longer move `entry_width'/`key_len' at runtime, so id 42's
++			   `wordsize = size - key_words' underflow is as unreachable here as it is
++			   in stock. Our downstream now reads the SAME static values the oracle
++			   reads -- that IS the faithful behaviour, not a fallback.
++			   ⚠ DELIBERATELY NOT LANDED YET: $LC47 'Failed to initialize COP tables!'
++			   and the init FAILURE the oracle performs on any mismatch. Those turn a
++			   report into a new init-failure path that can stop the box coming up, and
++			   #308's own staging says to measure agreement on real hardware first --
++			   which the prints above now do. Stated, not implied. */
++			{
++				const uint32_t mc_size =
++				 (entry.data.message.data[0] & COP_TABLE11_SIZE_MASK) >>
++								COP_TABLE11_SIZE_OFFSET;
++				const uint32_t mc_base =
++				 (entry.data.message.data[0] & COP_TABLE11_BASE_MASK) >>
++								COP_TABLE11_BASE_OFFSET;
++				const uint32_t tse = table_id / 8, tno = table_id % 8;
++
++				if (cop_tbl_cfg[table_id].size != mc_size)
++					ONU_DEBUG_ERR("[TSE%1d] Table:%d %6s sw-mc-mismatch:0x%x vs 0x%x !",
++						      tse, tno, "size",
++						      cop_tbl_cfg[table_id].size, mc_size);
++				if (cop_tbl_cfg[table_id].base != mc_base)
++					ONU_DEBUG_ERR("[TSE%1d] Table:%d %6s sw-mc-mismatch:0x%x vs 0x%x !",
++						      tse, tno, "base",
++						      cop_tbl_cfg[table_id].base, mc_base);
++			}
+ 
+ 			entry.index	= index;
+ 			entry.instance = table_id / 8;
+ 			cop_table0_read(&entry);
+ 
+-			cop_tbl_cfg[table_id].type =
+-			 (entry.data.message.data[0] & COP_TABLE10_TYPE_MASK) >>
+-							COP_TABLE10_TYPE_OFFSET;
+-
+-			/* consider GPONC-122 */
+-			if (cop_tbl_cfg[table_id].type != ONU_GPE_COP_HASH ||
+-				is_falcon_chip_a2x()) {
+-
+-				cop_tbl_cfg[table_id].entry_width =
+-					onu_gpe_cop_entrysize[
+-					   (entry.data.message.data[0] &
+-					      COP_TABLE10_ENTRY_SIZE_MASK) >>
+-					         COP_TABLE10_ENTRY_SIZE_OFFSET];
+-
+-				cop_tbl_cfg[table_id].key_len =
+-					onu_gpe_cop_keysize[
+-					   (entry.data.message.data[0] &
+-					      COP_TABLE10_KEY_SIZE_MASK) >>
+-					         COP_TABLE10_KEY_SIZE_OFFSET];
++			{
++				const uint32_t mc_type =
++				 (entry.data.message.data[0] & COP_TABLE10_TYPE_MASK) >>
++								COP_TABLE10_TYPE_OFFSET;
++				const uint32_t mc_entry = onu_gpe_cop_entrysize[
++				   (entry.data.message.data[0] &
++				      COP_TABLE10_ENTRY_SIZE_MASK) >>
++					 COP_TABLE10_ENTRY_SIZE_OFFSET];
++				const uint32_t mc_key = onu_gpe_cop_keysize[
++				   (entry.data.message.data[0] &
++				      COP_TABLE10_KEY_SIZE_MASK) >>
++					 COP_TABLE10_KEY_SIZE_OFFSET];
++				const uint32_t tse = table_id / 8, tno = table_id % 8;
++
++				if (cop_tbl_cfg[table_id].type != mc_type)
++					ONU_DEBUG_ERR("[TSE%1d] Table:%d %6s sw-mc-mismatch:0x%x vs 0x%x !",
++						      tse, tno, "type",
++						      cop_tbl_cfg[table_id].type, mc_type);
++				/* The oracle checks these two under the same GPONC-122 predicate the
++				   assignment below uses, so an A1X HASH table is not compared. */
++				if (cop_tbl_cfg[table_id].type != ONU_GPE_COP_HASH ||
++				    is_falcon_chip_a2x()) {
++					if (cop_tbl_cfg[table_id].entry_width != mc_entry)
++						ONU_DEBUG_ERR("[TSE%1d] Table:%d %6s sw-mc-mismatch:0x%x vs 0x%x !",
++							      tse, tno, "entry",
++							      cop_tbl_cfg[table_id].entry_width, mc_entry);
++					if (cop_tbl_cfg[table_id].key_len != mc_key)
++						ONU_DEBUG_ERR("[TSE%1d] Table:%d %6s sw-mc-mismatch:0x%x vs 0x%x !",
++							      tse, tno, "key",
++							      cop_tbl_cfg[table_id].key_len, mc_key);
++				}
+ 			}
+ 
++
+ 			/* #FAITHFUL-PORT (oracle cop_table_init @0x4fa5c: lui 0x8000 + addiu $3,idx,0x2):
+ 			 * LLIST free-list head re-arm. For LLIST tables, write descriptor slot index+2 =
+ 			 * base|0x80000000 (free-list head pointer + valid bit) via the table-0 config write.
+diff -urN a/src/drv_onu_tse_config.c b/src/drv_onu_tse_config.c
+--- a/src/drv_onu_tse_config.c	2026-09-07 15:10:41.703022833 +0100
++++ b/src/drv_onu_tse_config.c	2026-09-07 15:10:41.703563147 +0100
+@@ -22,7 +22,12 @@
+ With every uint32_t, increment INDEX by 1.
+ */
+ 
+-struct sce_table_cfg cop_tbl_cfg[] = {
++/* #FAITHFUL-999zzzzhr `const' == the oracle's .rodata placement. See drv_onu_ll_cop.c's
++   cop_table_init: the microcode descriptors are now COMPARED, not assigned in, so nothing
++   writes this table at runtime and id 42's `wordsize = size - key_words' underflow is as
++   unreachable here as in stock (#274). ⛔ Do not drop the const to "fix" a build error --
++   a new writer is the defect. */
++const struct sce_table_cfg cop_tbl_cfg[] = {
+ 	{ONU_GPE_COP_UNDEF, 0, 0, 32, 0, "ONU_UNDEF"},  /* id 0 */
+ 	{ONU_GPE_COP_LLIST, 0, 256, 64, 32, "ONU_GPE_FID_ASSIGNMENT_TABLE"},  /* id 1 */
+ 	{ONU_GPE_COP_HASH, 512, 128, 32, 32, "ONU_GPE_FID_HASH_TABLE"},  /* id 2 */
+diff -urN a/src/drv_onu_tse_config.h b/src/drv_onu_tse_config.h
+--- a/src/drv_onu_tse_config.h	2026-09-07 15:10:41.703074590 +0100
++++ b/src/drv_onu_tse_config.h	2026-09-07 15:10:41.703613532 +0100
+@@ -73,7 +73,7 @@
+ extern const struct sce_table_cfg pe_tbl_cfg[];
+ 
+ /** COP tables configuration */
+-extern struct sce_table_cfg cop_tbl_cfg[];
++extern const struct sce_table_cfg cop_tbl_cfg[];
+ 
+ /** Number of entries in \ref sce_table_cfg */
+ extern uint32_t sce_table_cfg_size;

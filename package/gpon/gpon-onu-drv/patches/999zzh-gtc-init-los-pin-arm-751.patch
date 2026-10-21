@@ -1,0 +1,117 @@
+#228 — gtc_init must arm the LOS pin: ctrl+0x1364E = 1, then onu_los_pin_update(1).
+
+THE GAP. Our gtc_init performed the gtc_ll_init guard and the serial_number_request_threshold
+seed but dropped the two statements BETWEEN them. Oracle gtc_init @0x3d4a0, decoded in full:
+
+  3d4b8  jal   gtc_ll_init
+  3d4bc  lw    $17, 0x2d94($16)   ; DELAY SLOT -> ctrl loaded unconditionally
+  3d4c0  bnez  $2, 0x3d4f0        ; gtc_ll_init != 0 -> return -1   (bnez, NOT bltz)
+  3d4c4  lui   $2, 0x1            ; DELAY SLOT
+  3d4c8  addu  $17, $17, $2       ; ctrl + 0x10000
+  3d4cc  addiu $2, $zero, 0x1
+  3d4d0  sb    $2, 0x364e($17)    ; ctrl+0x1364E = 1              <-- MISSING IN OURS
+  3d4d4  jal   onu_los_pin_update
+  3d4d8  addiu $4, $zero, 0x1     ; DELAY SLOT: a0 = 1            <-- MISSING IN OURS
+  3d4dc  lw    $3, 0x2d84($16)
+  3d4e0  addiu $4, $zero, 0xa
+  3d4e8  j     0x3d4f4
+  3d4ec  sw    $4, 0x730($3)      ; threshold = 10, delay slot -> unconditional on this path
+  3d4f0  addiu $2, $zero, -0x1    ; the error return
+
+WHY THE ORDER IS LOAD-BEARING. ctrl+0x1364E (our onu_synce_gtc_lof_flag) means "the LOS pin is
+currently asserted because of GTC LOF", and the oracle sets it BEFORE driving the pin.
+onu_synce_gtc_lof_handle reads that flag to decide whether it already owns the pin. Writing the
+flag after the drive would leave a window in which a concurrent LOF handler sees an asserted pin
+with a clear flag and deasserts a pin GTC init has just armed.
+
+CROSS-TU EXPOSURE. onu_los_pin_update was file-static in drv_onu_gpe.c and gtc_init lives in
+drv_onu_gtc.c, so the call was not merely omitted — it was not expressible. This patch drops the
+`static`, adds the declaration to drv_onu_gpe_api.h beside 999zzd's onu_tod_pin_latch_probe, and
+declares both symbols in drv_onu_gtc.c in the same local-extern style drv_onu_common.c:545
+already uses for onu_synce_gtc_lof_flag. The two existing inlined call sites in drv_onu_gpe.c are
+unaffected; GCC keeps its inlined copies and emits one out-of-line body.
+
+⚠ NOT BENCH-OBSERVABLE, stated so a clean boot is not over-read. onu_los_pin_value is -1 without
+pin_cfg.sh (#111), so onu_los_pin_update early-returns on this bench and drives nothing. Both
+new strings would be WRN-level and mod_onu's default level is ERR, so there is no absence-probe
+either. The evidence is the disassembly; the state it arms matters on fiber.
+
+Source: port_scoping/GTC_INIT_STATUS_WIRING_SPEC_2026-08-14.md (Edge 2), independently
+re-verified against the oracle before writing.
+
+diff -urN a/src/drv_onu_gpe_api.h b/src/drv_onu_gpe_api.h
+--- a/src/drv_onu_gpe_api.h	2026-08-14 00:53:36.932030914 +0100
++++ b/src/drv_onu_gpe_api.h	2026-08-14 00:53:36.933723395 +0100
+@@ -538,6 +538,8 @@
+     point rather than living inline. MUST be called LATE in onu_init, matching the
+     oracle's position immediately before its `return 0`. */
+ void onu_tod_pin_latch_probe(void);
++/* #228: no longer file-static — gtc_init (drv_onu_gtc.c) calls it, as the oracle does. */
++void onu_los_pin_update(const uint32_t val);
+ 
+ /*! @} */
+ 
+diff -urN a/src/drv_onu_gpe.c b/src/drv_onu_gpe.c
+--- a/src/drv_onu_gpe.c	2026-08-14 00:53:36.931748092 +0100
++++ b/src/drv_onu_gpe.c	2026-08-14 00:53:36.933428120 +0100
+@@ -4510,7 +4510,7 @@
+     `pin=-1` on the clone). That is FAITHFUL — stock ships pin_cfg.sh and we do not (#111) — so do
+     NOT "helpfully" default the pin to 5: GPIO5 is the fiber-less RX_LOS override this bench
+     depends on. */
+-static void onu_los_pin_update(const uint32_t val)
++void onu_los_pin_update(const uint32_t val)
+ {
+ 	if (onu_los_pin_value == -1)				/* @0x1fc50 */
+ 		return;
+diff -urN a/src/drv_onu_gtc.c b/src/drv_onu_gtc.c
+--- a/src/drv_onu_gtc.c	2026-08-14 00:53:36.932083142 +0100
++++ b/src/drv_onu_gtc.c	2026-08-14 00:53:36.934378155 +0100
+@@ -25,6 +25,11 @@
+ #include "drv_onu_gpe_interface.h"
+ #include "drv_onu_event_interface.h"
+ 
++/* #228: both live in drv_onu_gpe.c. Declared here in the same local-extern style
++   drv_onu_common.c already uses for onu_synce_gtc_lof_flag. */
++extern uint8_t onu_synce_gtc_lof_flag;		/* oracle ctrl+0x1364E */
++extern void onu_los_pin_update(const uint32_t val);
++
+ #define UNUSED_PARAM_DEV (void)p_dev
+ #define UNUSED_PARAM (void)param
+ 
+@@ -51,6 +56,36 @@
+ 	if (gtc_ll_init(p_dev->ploam_ctx, param) != 0)
+ 		return ONU_STATUS_ERR;
+ 
++	/* #FAITHFUL-PORT (#228): GTC_INIT_ARMS_THE_LOS_PIN — we performed the guard and the
++	   threshold seed but DROPPED the two statements between them. Oracle gtc_init @0x3d4a0,
++	   decoded end to end:
++
++	     3d4b8  jal   gtc_ll_init
++	     3d4bc  lw    $17, 0x2d94($16)     ; DELAY SLOT: ctrl, loaded unconditionally
++	     3d4c0  bnez  $2, 0x3d4f0          ; != 0  ->  -1   ⚠ bnez, NOT bltz
++	     3d4c4  lui   $2, 0x1              ; DELAY SLOT
++	     3d4c8  addu  $17, $17, $2         ; ctrl + 0x10000
++	     3d4cc  addiu $2, $zero, 0x1
++	     3d4d0  sb    $2, 0x364e($17)      ; ctrl+0x1364E = 1      <-- WE DROPPED THIS
++	     3d4d4  jal   onu_los_pin_update
++	     3d4d8  addiu $4, $zero, 0x1       ; DELAY SLOT: a0 = 1    <-- AND THIS
++	     3d4dc  lw    $3, 0x2d84($16)
++	     3d4e0  addiu $4, $zero, 0xa
++	     3d4ec  sw    $4, 0x730($3)        ; threshold = 10 (delay slot of the j)
++
++	   ⚠ ORDER IS LOAD-BEARING AND IT IS NOT ARBITRARY. The flag is the "LOS pin is asserted
++	   because of GTC LOF" state (ctrl+0x1364E, our onu_synce_gtc_lof_flag), and it is set
++	   BEFORE the pin is driven. onu_synce_gtc_lof_handle reads that flag to decide whether it
++	   already owns the pin; setting it after the drive would open a window where a concurrent
++	   LOF handler sees the pin asserted but the flag clear, and deasserts a pin GTC init had
++	   just armed.
++
++	   ⚠ onu_los_pin_update is a NO-OP on this bench, so a clean boot proves nothing here:
++	   onu_los_pin_value is -1 without pin_cfg.sh (#111), so the function early-returns. The
++	   evidence is the disassembly, and the state it arms matters on fiber. */
++	onu_synce_gtc_lof_flag = 1;		/* oracle @0x3d4d0, ctrl+0x1364E */
++	onu_los_pin_update(1);			/* oracle @0x3d4d4, a0 = 1 in the delay slot */
++
+ 	/* #FAITHFUL patch 690: the oracle's gtc_init seeds this default BEFORE any gtc_cfg_set,
+ 	   so a gtc_cfg_get issued before the first SET returns 10 rather than 0.
+ 	   Oracle @0x3d4e0 `addiu $4,$zero,0xa` then @0x3d4ec `sw $4,0x730($3)`. */

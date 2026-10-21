@@ -1,0 +1,124 @@
+#170 LOOP DETECTION: the probe MAC array was ALREADY in the tree — 999z added a second, empty one
+=================================================================================================
+This is a fix to patch 999z, found one day later while working #170 ("port
+lan_port_loop_detection_packet_send — without it 999z's detector cannot fire").
+
+THE TASK RECORD WAS WRONG ON BOTH HALVES, and measuring first is what caught it:
+
+  1. The transmitter is NOT missing. `lan_port_loop_detection_packet_send` has been in
+     drv_onu_gpe.c since patch 810 (task #70), fully ported and byte-traced.
+
+  2. The reason the detector could not fire was MY OWN 999z: it declared
+     `static uint8_t lan_loop_det_mac[4][6];` for oracle ctrl+0x102F0 and pointed the RX
+     memcmp at it — but `lan_mac_cache[11][6]` was ALREADY in the same file, annotated with
+     the very same oracle address (`ctrl+0x10000+0x2f0+lport*6`), already written by
+     lan_port_mac_set, and already read by the transmitter. Nothing ever wrote the new copy,
+     so the RX branch compared every frame against six zero bytes and was dead code.
+
+WHAT LANDS
+  - DELETE  lan_loop_det_mac[4][6]                    (duplicate of lan_mac_cache)
+  - the RX memcmp now reads lan_mac_cache[idx]        drv_onu_gpe.c
+  - the declaration comment records why the duplicate existed, so it is not re-added
+
+WHY THE DUPLICATE WAS CREATED — the misreading, stated so it does not recur
+  999z's comment asserted "NEVER WRITTEN YET: our lan_port_loop_detection_packet_send does not
+  set it (task #170) ... cannot fire until the transmitter lands." The oracle's transmitter does
+  not write that array either — it READS it:
+        45bb8  addu $2,$17,$2          ; $17 = ctrl, $2 = 0x102F0 + lport*6
+        45bbc  lwl  $3,0x0($2)         ; unaligned READ of the 6-byte MAC
+        45bc8  lwr  $3,0x3($2)
+        45bd0  swl  $3,0x26($sp)       ; -> frame[14]
+  The writer is lan_port_mac_set @0x49f6c, which we already had. Reader and writer were both
+  already correct; the duplicate was the entire defect.
+
+TWO-SIDED CONFIRMATION THAT BOTH ENDS USE THE **LOGICAL** PORT
+  This feature genuinely uses BOTH indices — ctrl+0x102C0 by pport, ctrl+0x102F0 by lport — so
+  the index had to be proven, not assumed (mixing them is exactly the #161 defect):
+    TX  45ba4  addu  $2,$2,$18         $18 = 0x102F0 (45b78), $2 = lport*6 (45b88/8c/90)
+    RX  68374  addiu $2,$2,0x2f6       base 0x102F0, index idx = (pkt[1]>>6)&3 (ext @0x68334)
+
+  🔴🔴 THE RX INSTRUCTION IS A TRAP WORTH RECORDING. At 0x68374 register `$2` still holds
+  **0xFFFA**, the SPECTAG constant just compared at 0x6835c/0x68360 (`ori $3,$zero,0xfffa` /
+  `bne $2,$3`). GCC reused the compared constant as the addend, so the base is
+  0xFFFA + 0x2F6 = 0x102F0. Read `addiu $2,$2,0x2f6` without carrying the compare's register
+  state forward and you derive a different base address entirely. This is the ordinary
+  delay-slot/register-provenance discipline applied to a NON-delay-slot instruction: the value
+  in a register at instruction N is a fact about the whole preceding block, not about line N.
+
+ORACLE FACTS RE-VERIFIED THIS SESSION (llvm-objdump-18 -d -r, oracle mod_onu.ko)
+  lan_port_loop_detection_packet_send  @0x45ad8  0x23c B
+  lan_port_loop_detection_cfg_set      @0x45f8c  0x0b4 B
+  lan_port_loop_detection_cfg_get      @0x46040  0x09c B
+  ctrl+0xFDD9            lport2pport.cnt_lport   (the oracle NAMES it, $LC47 =
+                         'param->lport >= ctrl->lport2pport.cnt_lport')
+  ctrl+0xFDDA + lport    lport2pport.pport[]
+  ctrl+0x102B1 + pport   detection_enable        ctrl+0x102B5 + pport  already-reported latch
+  ctrl+0x102B9 + pport   lan_port_auto_shutdown  ctrl+0x102C0 + pport*12  seq{tx,last_rx,ack}
+  ctrl+0x102F0 + lport*6 probe source MAC        ($LC48 = 'Loop Test%u' payload)
+  Layout is self-consistent: 0x102C0 + 4*12 == 0x102F0 exactly.
+
+ORACLE_FAITHFUL. No behavioural divergence introduced; this restores the RX branch to comparing
+against the array the oracle compares against.
+
+NOT BENCH-OBSERVABLE, and stated explicitly rather than implied: firing the detector needs a
+looped UNI cable reflecting our own probe frame. On the fiber-less bench nothing reflects it, so
+a clean boot is NOT evidence this works. The evidence is the two-sided index proof above plus
+gate 2bp.
+--- a/src/drv_onu_gpe.c
++++ b/src/drv_onu_gpe.c
+@@ -1530,16 +1530,28 @@
+ 	uint32_t seq[3];	/* oracle ctrl+0x102C0 + 12*v: tx / last_rx / ack */
+ } lan_loop_det[4];
+ 
+-/* Our own loop-detection probe source MAC, per LOGICAL port (oracle ctrl+0x102F0 + 6*idx).
+-   ⚠⚠ INDEXED BY THE LOGICAL PORT, NOT BY pport — the oracle uses BOTH indices in this one
+-   feature and mixing them is exactly the #161 defect. Confirmed two-sided: the transmitter
+-   lan_port_loop_detection_packet_send @0x45b78 indexes 0x102C0 by v and 0x102F0 by the logical
+-   port, the same split the RX side uses.
+-   🔴 NEVER WRITTEN YET: our lan_port_loop_detection_packet_send does not set it (task #170), so it
+-   stays all-zero and no real frame can match the memcmp below. The DETECTOR is complete and
+-   correct; it simply cannot fire until the transmitter lands. static_audit will (correctly) report
+-   this as never-WRITTEN — ledger it against #170 rather than silencing it. */
+-static uint8_t lan_loop_det_mac[4][6];
++/* Our own loop-detection probe source MAC lives at oracle ctrl+0x102F0 + 6*<LOGICAL port>.
++   ⭐ THAT ARRAY IS ALREADY IN THIS FILE: `lan_mac_cache[11][6]` below, annotated with the very
++   same oracle address (ctrl+0x10000+0x2f0+lport*6), populated by lan_port_mac_set on every
++   successful MAC write (oracle @0x49f6c), and already read by our transmitter. 999z declared a
++   SECOND copy, `lan_loop_det_mac[4][6]`, and pointed the RX comparison at it — so the detector
++   compared every candidate frame against an array nothing ever wrote and could never fire.
++   Deleted; the reader uses lan_mac_cache directly. Same family as #155's three duplicate buffers.
++   🔴 THE PREMISE OF THAT DUPLICATE WAS A MISREADING OF THE ORACLE, and it is worth stating so it
++   is not re-introduced: 999z assumed the TRANSMITTER writes this array ("NEVER WRITTEN YET ...
++   cannot fire until the transmitter lands", task #170). It does not — the oracle's
++   lan_port_loop_detection_packet_send only READS it, `lwl $3,0x0($2)` / `lwr $3,0x3($2)` @0x45bbc
++   with $2 = ctrl + 0x102F0 + lport*6 (built @0x45ba4 from $18=0x102F0 and $2=lport*6). Both the
++   reader and the writer were ALREADY correct and already present; the duplicate WAS the defect.
++   ⚠ Both sides index by the LOGICAL port — confirmed two-sided against the oracle, which matters
++   because this one feature genuinely uses BOTH indices (0x102C0 by pport, 0x102F0 by lport) and
++   mixing them is exactly the #161 defect:
++     TX @0x45ba4  addu  $2,$2,$18        $18 = 0x102F0, $2 = lport*6
++     RX @0x68374  addiu $2,$2,0x2f6      base = 0x102F0, index = idx = (pkt[1] >> 6) & 3
++   🔴🔴 THAT RX INSTRUCTION IS A TRAP: `$2` still holds 0xFFFA from the etype compare @0x68360, so
++   the base is 0xFFFA + 0x2F6 = 0x102F0. GCC reused the just-compared constant as the addend. Read
++   `addiu $2,$2,0x2f6` in isolation — without carrying the compare's register state forward — and
++   you derive a completely different base address. */
+ 
+ /* #FAITHFUL-999z: oracle lan_ingress_port_enable @0x485d4, 32 B — a pure tail-call wrapper.
+        485d4 andi  $4,$4,0x3
+@@ -11045,9 +11057,14 @@
+ 			if ((uint32_t)hlen + 9u < net_buf->len) {
+ 				etype = ((uint16_t)pkt[8 + hlen] << 8) | pkt[9 + hlen];
+ 				/* 0x68360: must be the 0xFFFA special tag, and
+-				 * 0x68388: the source MAC must be OUR probe MAC */
++				 * 0x68388: the source MAC must be OUR probe MAC.
++				 * The compare base is ctrl+0x102F0 + 6*idx = lan_mac_cache[idx]
++				 * — the SAME array our transmitter reads (see the note at its
++				 * declaration; 999z wrongly compared against a private empty
++				 * copy, so this branch could never be taken). idx is 2 bits
++				 * (ext $4,$4,0x6,0x2 @0x68334) so it can never exceed 3. */
+ 				if (etype == 0xFFFAu &&
+-				    memcmp(pkt + 14, lan_loop_det_mac[idx], 6) == 0) {
++				    memcmp(pkt + 14, lan_mac_cache[idx], 6) == 0) {
+ 					uint8_t v = onu_lport2pport.map[idx];	/* ctrl+0xFDDA */
+ 					uint32_t seq;
+ 

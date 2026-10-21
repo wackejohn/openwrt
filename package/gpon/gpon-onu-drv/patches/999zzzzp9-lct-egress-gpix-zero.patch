@@ -1,0 +1,97 @@
+Subject: [999zzzzp9] lct0..3 egress programs GPIX 0, not 0xFF — the one wire-visible change, isolated (#372)
+
+DEPENDS ON 999zzzzp5 (it anchors on that patch's comment and reads its descriptor table). Deliberately split out of
+it: p5 is wire-neutral by construction and this is the only hunk in the set that changes a byte on the link, so it
+can be reverted alone.
+ORACLE: `net_pdu_write` @0x67bd8 resolves a1 with ONE selector — `beq $3,$2` @0x67e58, `$3` = bit4 of the kind word
+(set by `ori $11,$5,0x10` @0x67cc4 iff `desc.f0c == 2`), `$2` = bit31 of the direction word (set iff
+`desc.f10 & 0xffff` is 4 or 8, `beq $8,$2(=8)` @0x67ccc / `bne $8,$2(=4)` @0x67cd4). AGREE -> `lbu $5,0x32($sp)`
+(the DELAY SLOT, = `desc.b14` from `lbu $4,0x14($2)` @0x67c50); DISAGREE -> `lw $5,0x30($sp)` / `andi $5,$5,0xf`
+@0x67e60-0x67e64 (= `desc.b15 & 0xF` from `lbu $7,0x15($2)` @0x67c54 + `ins $5,$7,0x0,0x4` @0x67c6c).
+For rows 1..4 kind is 2 (bit4 SET) and f10 is 0x80/0x88/0x90/0x98 (neither 4 nor 8, bit31 CLEAR) => they disagree =>
+the NIBBLE is taken => `desc.b15 & 0xF` = **0x00** in all four rows (bytes at .rodata+0x1E2C5/0x1E2E5/0x1E305/
+0x1E325, file offsets 0x8AB65/0x8AB85/0x8ABA5/0x8ABC5).
+THE CONSUMER, decoded rather than assumed: `ssb_equeue_write` @0x5fca8 builds cmd[3] as
+  0x25000000 | ((a1 << 16) & 0x00ff0000) | (total & 0xffff)
+— `lui $6,0x2500` @0x5fd64 + `or $6,$9,$6` @0x5fd78 · `sll $19,$19,0x10` @0x5fd54 + `lui $3,0xff` @0x5fd48 +
+`and $19,$19,$3` @0x5fd60 + `or $19,$6,$19` @0x5fd90 · `andi $16,$16,0xffff` @0x5fd94 + `or $16,$19,$16` @0x5fda4.
+**a1 is the ONLY source of the GPIX field in that function — there is no constant GPIX anywhere in its 312 bytes.**
+Our constant part already matches to the bit: COL 1<<24 | CMD 1<<26 | REQ_C 1<<29 = 0x25000000 = the oracle's
+`lui $6,0x2500`, and PLEN/QOSL/QID/HLSA/TLSA were reconciled by 999zzzzo0.
+OURS: `net_pdu_write` declares `uint8_t qid, pix = 0xFF;` and the LCT arm assigns only `qid`, so `pix` reaches
+`ssb_equeue_write` as 0xFF and `RVAL(0xFF, GPIX)` puts **0x00FF0000** in cmd[3] where 7.5.1 puts 0.
+WIRE EFFECT: GPIX is the GEM-port index the packet engine resolves the egress GEM header from. Today every lct0..3
+management frame requests port 255; stock requests the descriptor's 0. Never exercised on fibre (the PON side is
+unrun) and invisible on the fibre-less bench, where lct traffic terminates in the GPE with no GEM header — which is
+exactly why a value wrong since 4.5.0 survived to r498.
+WHY FAITHFUL: written as the DESCRIPTOR READ, not as a literal `pix = 0` — the 0 is a property of the table row, so
+changing the table changes this with it, which is the oracle's own coupling.
+⚠ THE OTHER THREE GPIX SITES ARE ALREADY EXACT AND ARE NOT TOUCHED: `ssb_iqueue_write` takes a1 the same way
+(`sll $17,$17,0x10` @0x5ffcc + `lui $3,0xff` @0x5ffd0 + `and $3,$17,$3` @0x5ffd4, no constant); `ssb_cmd_write` uses
+the LITERAL 0xFF (`lui $3,0xff` @0x600f8 + `or $4,$4,$3` @0x600fc), which our `RVAL(0xFF, GPIX)` reproduces — do NOT
+"harmonise" it to 0; and the exception arms take a1 from the packet header, matching W146 §3.4.
+GATE (proposed 2ft, two clauses, both able to fail on correct code):
+  (a) IMMEDIATE CENSUS on the EMITTED `net_pdu_write` span, our build only, with the PRE-PATCH build as the positive
+      control: the number of `0xff` immediates drops by exactly the one that fed the equeue call — pre-register the
+      before and after counts and read them, do not assume. ⚠ Do NOT assert "zero 0xff in net_pdu_write": the
+      exception arm's `andi ...,0xff` and the `plen` masks are legitimately there.
+  (b) TWO-BINARY ARGUMENT: `arg_diff.py --module onu` on the `ssb_equeue_write` CALL from `net_pdu_write` — the a1
+      operand must be a value derived from `.rodata` (our `net_port_desc_tbl`) on our side and from `.rodata` on the
+      oracle's, with NO literal 0xFF immediate in the 24 instructions preceding either call. The oracle side is the
+      positive control, so the clause cannot pass vacuously.
+  ⚠ Do NOT gate on `pix = 0xFF` disappearing from the SOURCE — the initialiser must stay (the exception arms rely on
+    the compiler seeing every path assign it, and removing it invites a -Wmaybe-uninitialized regression).
+BLAST RADIUS: ONE assignment. No struct, no ABI, no ioctl, no MMIO register — `reg_effect` and `wire_layout`
+unchanged; the change is in a value written into an SSB *command word*, which is memory, not a register block.
+`byte_account`/`ko_audit` move on `net_pdu_write` only. 🔴 THIS IS THE ONE PATCH IN THE #372 SET THAT CAN CHANGE
+BENCH BEHAVIOUR ON lct0: it moves us ONTO 7.5.1's value from an ours-only one, so a regression here would be stock's
+behaviour and not a new one — but it is the hunk to revert first if lct0 RX/TX changes after this bundle.
+
+diff -urN a/src/drv_onu_lan.c b/src/drv_onu_lan.c
+--- a/src/drv_onu_lan.c	2026-09-09 17:29:37.870133081 +0100
++++ b/src/drv_onu_lan.c	2026-09-09 17:29:37.871016872 +0100
+@@ -5245,12 +5245,38 @@
+ 		   bit stays 0 -- the two DISAGREE, the nibble is taken, and desc.b15 is 0x00 in
+ 		   all four rows. W146 3.4 already tabulated `1 lct0 | ssb_equeue_write | 0x80 |
+ 		   0 |` in 2026-08 and the value never reached the code.
+-		   ⚠ THE FIX IS DELIBERATELY *NOT* IN THIS PATCH. It is the only WIRE-VISIBLE
+-		     change in the set and it lands on lct0, which is this bench's management
+-		     path, so it is split into its own one-line patch LATER in this same series
+-		     (the lct-egress-gpix patch) that can be reverted alone without giving up the
+-		     descriptor table. This patch is wire-neutral by construction: it adds data,
+-		     two unreachable-today port arms, and two shape changes. */
++		   ⚠ 999zzzzp5 deliberately did NOT fix it — it is the only WIRE-VISIBLE change in
++		     that set and it lands on lct0, this bench's management path, so it was split
++		     into this patch, which can be reverted alone without giving up the table. */
++		/* #FAITHFUL-999zzzzp9 (#372): THE FIX. `desc.b15 & 0xF` is what the oracle
++		   selects here, and it is 0 in all four LCT rows, so this assigns 0 — but it is
++		   written as the DESCRIPTOR READ rather than as a literal `pix = 0`, because the
++		   0 is a property of the table, not of the arm: change the table and this follows.
++		   THE SITE THAT CONSUMES IT, decoded so the wire effect is not inferred:
++		     `ssb_equeue_write` @0x5fca8 builds cmd[3] as
++		       0x25000000 | ((a1 << 16) & 0x00ff0000) | (total & 0xffff)
++		     — `lui $6,0x2500` @0x5fd64 + `or $6,$9,$6` @0x5fd78 (the constant part),
++		       `sll $19,$19,0x10` @0x5fd54 + `lui $3,0xff` @0x5fd48 + `and $19,$19,$3`
++		       @0x5fd60 + `or $19,$6,$19` @0x5fd90 (GPIX from a1, and a1 is the ONLY
++		       source of that field — there is no constant GPIX anywhere in the function),
++		       `andi $16,$16,0xffff` @0x5fd94 + `or $16,$19,$16` @0x5fda4 (PLEN).
++		     Our own constant part already matches to the bit: COL_MASK 0x03000000 <<24
++		     with col 1, CMD_MASK 0x0C000000 <<26 with cmd 1, REQ_C 1<<29 — 0x01000000 |
++		     0x04000000 | 0x20000000 = 0x25000000, the oracle's `lui $6,0x2500`.
++		   ⇒ WIRE EFFECT: every lct0..3 egress ENQUEUE_REQUEST currently programs
++		     GPIX = 0xFF (255) in cmd[3]{23:16}; stock programs 0. GPIX is the GEM-port
++		     index the PE resolves the egress GEM header from, so on a provisioned link
++		     lct management traffic has been requesting an unconfigured port 255 rather
++		     than the descriptor's 0. It has never been exercised on fibre (the whole PON
++		     side is unrun), and on the fibre-less bench lct0 traffic terminates in the
++		     GPE without a GEM header, which is why it has been invisible.
++		   ⚠ The other three GPIX sites are ALREADY oracle-exact and are NOT touched:
++		     `ssb_iqueue_write` takes a1 the same way (`sll $17,$17,0x10` @0x5ffcc +
++		     `lui $3,0xff` @0x5ffd0 + `and $3,$17,$3` @0x5ffd4, no constant), and
++		     `ssb_cmd_write` uses the LITERAL 0xFF (`lui $3,0xff` @0x600f8 +
++		     `or $4,$4,$3` @0x600fc), which our `RVAL(0xFF, GPIX)` reproduces. Do not
++		     "harmonise" ssb_cmd_write to 0. */
++		pix = net_port_desc_tbl[netdev_port].pix_nibble & 0x0F;
+ 		ssb_write = ssb_equeue_write;
+ 		/* #FAITHFUL-999zzzzo2 (#365): tag sources 2 and 3, the ORACLE's f04 == 1
+ 		   arm — entered only for descriptor rows 1..4, i.e. lct0..3, i.e. exactly

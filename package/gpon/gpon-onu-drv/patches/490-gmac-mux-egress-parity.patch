@@ -1,0 +1,180 @@
+--- a/src/drv_onu_lan.c
++++ b/src/drv_onu_lan.c
+@@ -431,8 +431,14 @@
+ 	}
+ 
+ 	for (i = 0; i < ONU_GPE_MAX_ETH_UNI; i++) {
+-		/* configure multiplexer */
+-		sys_eth_gmac_mux_set(i, gmac_mux[i]);
++		/* #FAITHFUL-490: GMUXC write DELETED. The 7.5.1 oracle lan_cfg_set
++		   (@0x42b18-0x42de0, full span personally disasm-verified) programs NO
++		   GMAC mux at all — the mux is per-port, set by lan_port_cfg_set from
++		   its gmux_mode input (oracle @0x44e9c). The 4.5.0 tables here are
++		   STALE for 7.5.1 (live stock GMUXC=0x4210 = reset {0,1,2} + lanpcs-set
++		   GMAC3<-SGMII; this loop produced 0x524 = SGMII on GMAC0 = the lane
++		   muxed to a clock-dead, unconfigured MAC = zero frames both ways).
++		   gmac_mux[] is still used for eim_gphy_cfg_addr_set below. */
+ 		if (param->mdio_dev_addr[i] != ONU_LAN_MDIO_ADDR_NULL) {
+ 			/* set address for internal PHY */
+ 			eim_gphy_cfg_addr_set(gmac_mux[i],
+@@ -500,7 +506,14 @@
+ {
+ 	uint32_t epn;
+ 
+-	if (octrll_port_get(uni_port_id, &epn) != 0)
++	/* #FAITHFUL-490: oracle net-enable helper @0x433f4 (personally disasm-verified
++	   @0x43400-0x43414: `$4 = 3 - port` feeds octrll_port_get) resolves the EPN of
++	   the PHYSICAL octrll (Option-B logical-UNI -> 3-idx inversion, same as the
++	   verified counter/status getters). Passing the logical id armed octrll0's
++	   EPN 64 while the SGMII MAC drains octrll3/EPN 67 (live EPT dump: port 64
++	   epe=1 sbid=NIL, port 67 epe=0 vs stock port 67 epe=1 sbid=0x43) -> TX
++	   frames enqueued to qid 128 were never scheduled out (octrll txpcnt=0). */
++	if (octrll_port_get(ONU_GPE_MAX_ETH_UNI - 1 - uni_port_id, &epn) != 0)
+ 		return;
+ 
+ 	if(ena) {
+@@ -1375,7 +1388,13 @@
+ 	if (port_sts_prev != sts.up) {
+ 		memcpy(&ctrl->lan_link_status[port_num], &sts,
+ 		       sizeof(ctrl->lan_link_status[port_num]));
+-		lan_egress_port_enable(ctrl, port_num, sts.up ? true : false);
++		/* #FAITHFUL-490: oracle status-commit anon@0x46d74 ALWAYS runs the
++		   net-disable first (@0x46e08: enqueue off -> tmu port off = flush),
++		   then re-arms on link-up (tail @0x46e64: tmu on -> enqueue on).
++		   RE2_LINK_COMMIT_TRACE.md S1; helper = anon@0x433f4. */
++		lan_egress_port_enable(ctrl, port_num, false);
++		if (sts.up)
++			lan_egress_port_enable(ctrl, port_num, true);
+ 	}
+ 	return ONU_STATUS_OK;
+ }
+@@ -1661,6 +1680,43 @@
+ 	if (param->max_frame_size > ONU_GPE_MAX_ETHERNET_FRAME_LENGTH)
+ 		return LAN_STATUS_VALUE_RANGE_ERR;
+ 
++	/* #FAITHFUL-490 (task #86/#17 ROOT CAUSE): 7.5.1 programs the GMAC mux
++	   PER-PORT from lan_port_cfg's gmux field (input word @+0xc, oracle
++	   lan_port_cfg_set @0x44850) — 4.5.0's global lan_cfg_set tables are
++	   stale and muxed SGMII onto GMAC0. Personally disasm-verified:
++	   (a) STEAL pass @0x44c94-0x44d20: if another GMAC(3-i) currently owns
++	       the requested source, an ACTIVE owner (stored mode != OFF) is a
++	       -6015 conflict (@0x45060 li -0x177f); an idle owner is handed our
++	       GMAC's old source (mux swap) and the loop exits (@0x44d10).
++	   (b) gmux range check < 7 -> -6026 (@0x44d30/0x45068 li -0x178a).
++	   (c) sys_eth_gmac_mux_set(3 - index, gmux) AFTER the cfg store
++	       (@0x44e9c, a1 = param+0xc in the jal delay slot).
++	   Live-validated 2026-07-23 before codify: hand-poking GMUXC 0x524 ->
++	   0x4520 (SGMII->GMAC3) made wire frames enter ictrll3 (rxpcnt 0->6,
++	   first RX ingress ever) with DRS re-latching GMAC3=2.5G instantly. */
++	if (param->gmux_mode >= 7)
++		return (enum onu_errorcode)-6026;	/* oracle @0x45068 */
++	{
++		enum gmac_mux_mode cur_mux, other_mux;
++		uint8_t i2;
++
++		sys_eth_gmac_mux_get((uint8_t)(ONU_GPE_MAX_ETH_UNI - 1 -
++					       param->index), &cur_mux);
++		for (i2 = 0; i2 < ONU_GPE_MAX_ETH_UNI; i2++) {
++			if (i2 == param->index)
++				continue;
++			sys_eth_gmac_mux_get((uint8_t)(ONU_GPE_MAX_ETH_UNI -
++						       1 - i2), &other_mux);
++			if (other_mux != (enum gmac_mux_mode)param->gmux_mode)
++				continue;
++			if (ctrl->lan_port_cfg[i2].mode != LAN_MODE_OFF)
++				return (enum onu_errorcode)-6015; /* in use, oracle @0x45060 */
++			sys_eth_gmac_mux_set((uint8_t)(ONU_GPE_MAX_ETH_UNI -
++						       1 - i2), cur_mux);
++			break;
++		}
++	}
++
+ 	/* get the current config */
+ 	memcpy(&port_cfg_curr, &ctrl->lan_port_cfg[param->index],
+ 		sizeof(struct lan_port_cfg));
+@@ -1702,14 +1758,27 @@
+ 		if (ret == ONU_STATUS_OK) {
+ 			memcpy(&ctrl->lan_port_cfg[param->index], param,
+ 			       sizeof(struct lan_port_cfg));
++			/* #FAITHFUL-490: oracle sets the mux AFTER the cfg store
++			   (@0x44e9c): GMAC(3-index) <- gmux_mode. This is what puts
++			   the SGMII lane on GMAC3 (stock GMUXC=0x4210). */
++			sys_eth_gmac_mux_set((uint8_t)(ONU_GPE_MAX_ETH_UNI - 1 -
++						       param->index),
++					     (enum gmac_mux_mode)
++					     param->gmux_mode);
+ 			if (param->uni_port_en) {
+ 				uint32_t ovfl;
++				/* #FAITHFUL-490: oracle @0x44f1c-0x44f28 shifts the
++				   OVFL enable by the PHYSICAL port (8 << (3-p),
++				   sllv via $fp=3-index) — ours shifted by the
++				   logical index (wrong port's overflow IRQ). */
+ 				if (is_falcon_chip_a1x())
+ 					ovfl = EIM_EIM_IER_A1X_LAN_IG_OVFL_0_EN
+-						<< param->index;
++						<< (ONU_GPE_MAX_ETH_UNI - 1 -
++						    param->index);
+ 				else
+ 					ovfl = EIM_EIM_IER_A2X_LAN_IG_OVFL_0_EN
+-						<< param->index;
++						<< (ONU_GPE_MAX_ETH_UNI - 1 -
++						    param->index);
+ 				eim_central_interrupt_enable_set (0x0, ovfl);
+ 			}
+ 			if (ctrl->lan_port_en_fct != NULL)
+@@ -3263,12 +3332,13 @@
+ 				gphy_err_cnt[i]++;
+ 				if (gphy_err_cnt[i] > 2) {
+ 					ONU_DEBUG_ERR ("GPHY#%d MAC errors (SSDERR=%d)!", i, gphy_err & 0xff);
+-					if (ctrl->lan_mux_mode == LAN_MUX_UNDEFINED ||
+-						ctrl->lan_port_en_fct[i] == NULL) {
+-						ctrl->lan_port_en_fct[i](ctrl, i, true);
+-					}
+-					else
+-						/* restart auto-negotiation */
++					/* #FAITHFUL-490: the 4.5.0 `if (mux==UNDEFINED ||
++					   en_fct==NULL) en_fct(...)` block was an INVERTED
++					   NULL check (guaranteed NULL-deref when it fired)
++					   and is NOT in the oracle: RE2_LINK_COMMIT_TRACE.md
++					   S3 (lan_traffic_watchdog @0x4a0bc) shows the only
++					   action after the print is the MDIO BMCR
++					   restart-autoneg write (data 0x200). DELETED. */
+ 						lan_mdio_access(ctrl,
+ 							phy_addr_get(ctrl, i), 
+ 							MDIO_PHY_MODE_CTRL, 0, 
+--- a/src/drv_onu_cli.c
++++ b/src/drv_onu_cli.c
+@@ -8599,9 +8599,13 @@
+ 		  sgmii_polarity_set((uint8_t)param.index, (uint8_t)invtx, (uint8_t)invrx); }
+ 		/* SPEC 751-remap Opt-B sec.3: DROP the SGMII value-forcing. The
+ 		 * parsed mode (incl. 15 = TBI_AUTODETECT), duplex, flow, speed
+-		 * and autoneg now pass THROUGH to the 14/15-capable
+-		 * sgmii_config_set. gmux_mode is parsed but not acted on here. */
+-		(void)gmux_mode;
++		 * and autoneg pass THROUGH to the 14/15-capable sgmii_config_set. */
++		/* #FAITHFUL-490: gmux_mode is NO LONGER dropped — it is THE mux
++		 * authority in 7.5.1 (oracle lan_port_cfg_set input word @+0xc ->
++		 * sys_eth_gmac_mux_set(3-index, gmux) @0x44e9c). Dropping it left
++		 * GMUXC on the stale 4.5.0 lan_cfg_set table (SGMII on GMAC0,
++		 * clock-dead) = zero frames both ways. Stock passes 4 (SGMII). */
++		param.gmux_mode = gmux_mode;
+ 	}
+ 	fct_ret = lan_port_cfg_set(p_dev, &param);
+ 	return sprintf(p_out, "errorcode=%d " ONU_CRLF, (int)fct_ret);
+--- a/src/include/drv_onu_lan_interface.h
++++ b/src/include/drv_onu_lan_interface.h
+@@ -224,6 +224,14 @@
+ 	uint32_t lpi_enable;
+ 	/** SGMII autonegotiation selection */
+ 	enum sgmii_autoneg_mode autoneg_mode;
++	/** #FAITHFUL-490: GMAC mux source for this port (enum gmac_mux_mode,
++	    0-6; 4 = SGMII). 7.5.1 carries this in its lan_port_cfg (input word
++	    @+0xc, oracle lan_port_cfg_set @0x44850) and programs
++	    GMAC(3-index) <- gmux_mode per port; the stock lanpcs CLI passes it
++	    (stock lan.sh: port_mux=4 for the SGMII lane). Appended at the END of
++	    the 4.5.0 struct: internal/CLI consumers only — the 751 IOCTL layout
++	    (52B, different field order) still needs its own unmarshal (ledger). */
++	uint32_t gmux_mode;
+ } __PACKED__;
+ 
+ /** Union to retrieve LAN port configuration data.

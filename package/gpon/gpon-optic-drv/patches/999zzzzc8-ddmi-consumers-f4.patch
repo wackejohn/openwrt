@@ -1,0 +1,158 @@
+Faithful 7.5.1 (W46 F4): the four DDMI consumers — the selector's type-16 arm, the optic_mm_power_get
+pass with its settling gate, the INIT round-robin slot, and site H (the RUN predicate).
+
+Depends on 999zzzzc4 (the enum), c5 (the prepare arms) and c7 (the settle counter + channel map).
+After this patch the value is MEASURED and STORED; only the ioctl verb is still missing (F5, next).
+
+FOUR THINGS THIS PATCH GETS RIGHT THAT ARE EASY TO GET WRONG, each measured:
+
+1. THE vref IS A LITERAL 1, not a config field. The oracle's selector arm does
+   `addiu $5,$zero,0x1` @0x9438 where its neighbours load ctrl+0x66c (type 17) and ctrl+0x668
+   (type 18). ⭐ Corroborated from an unrelated function: the callee's jump-table arm 16 hardcodes
+   0x4080 == VREF_VAL(1) | TSTRP — the same 1, reached by a completely different route.
+
+2. THE t_src PREDICATE'S POLARITY. The oracle branches `bnez` on t_src (`lw $2,0x688($16)` /
+   `bnez $2,0xa164`), so **t_src == 0 is the FALL-THROUGH** to the 1490 current/power chain and
+   t_src != 0 is the detour that measures DDMI. W29 §1.4's annotation has this inverted, and W46
+   flags that; getting it backwards would measure DDMI exactly when stock does not, and skip the
+   1490 power chain exactly when stock runs it. The getter (F5) branches on the SAME field —
+   two independently decoded functions agreeing on one predicate is what makes both credible.
+
+3. THE SETTLING GATE IS THE THIRD LEG OF AN ATOMIC TRIPLE, and this is the one ordering rule in
+   the whole cluster whose violation would break something that works TODAY. c7 landed the seed
+   and the decrement together precisely so that this consumer could be added without freezing the
+   counter at 150 — which would return -4802 from optic_mm_power_get forever, aborting before
+   optic_calc_current_1490, optic_calc_power_rssi1490 and BOTH optic_calc_power calls, i.e. taking
+   out meas_power_1490_rssi, meas_power_1550_rssi and meas_power_1550_rf. Seed+decrement THEN
+   consumer; never the other order, and never the consumer alone (that arm would be vacuous).
+
+4. SITE H IS DIRECTIONALLY ORDERED BEHIND SITE D. Dropping the `mode != OPTIC_MEASUREMODE_RSSI`
+   term is only safe because c7 already set channel[POWER_RSSI_1490] = 19. With the mode term gone
+   but the channel still 9, optic_mm_prepare would set start = end = 9 in RUN+RSSI mode, so nine of
+   the ten channels would keep whatever type was prepared last and mm_rssi_measure's ten-channel
+   average would be taken over the wrong M_SET configuration. D may precede H; H may never precede D.
+
+⚠ TWO CORRECTIONS TO W46, BOTH VERIFIED IN OUR TREE:
+  · F4(b) returns `OPTIC_STATUS_VALUE_NOT_READY` for the oracle's +4012 @0xa18c. **That enumerator
+    does not exist in our error enum.** 4012 is OPTIC_STATUS_GAIN_SELECTOR_UPDATED
+    (include/drv_optic_error.h:81), which is what this patch returns. The VALUE in the spec is
+    right and the NAME is not — the usual split: trust a spec's offsets, re-derive its names.
+  · F4(b) omits a guard the oracle has: it re-tests a state word (`lw $3,0x790(...)` against 10,
+    @0xa170-0xa178) before the DDMI pass, and the same test guards the main loop at 0xa0d8. Our
+    loop has never carried it, so adding it for the DDMI arm alone would create an asymmetry inside
+    one function. Left out DELIBERATELY and recorded as a pre-existing gap, not this cluster's.
+
+⭐ WHY THE WALK ORDER MATTERS, and it is the structural payoff of c4's renumber: placing DDMI
+between VOLTAGE_PN and RF_1550 makes our INIT sequence
+VDD_HALF -> VBE1 -> VBE2 -> VOLTAGE_PN -> VOLTAGE_DDMI -> RF_1550 -> RSSI_1550, which is exactly the
+oracle's walk table at .rodata+0x700 = {12,13,14,15,16,17,18}. That table is a CONTIGUOUS RANGE, and
+it is contiguous only because 7.5.1 numbers DDMI 16 and RSSI-1490 19. Our old numbering forced a
+special case; the oracle's removes the need for one.
+
+diff -urN a/src/drv_optic_mm.c b/src/drv_optic_mm.c
+--- a/src/drv_optic_mm.c	2026-08-22 21:58:22.342678280 +0100
++++ b/src/drv_optic_mm.c	2026-08-22 21:58:22.346102491 +0100
+@@ -485,8 +485,15 @@
+ 	}
+ 
+ 	/* run mode: one measurement per channel */
+-	if (p_ctrl->state.current_state == OPTIC_STATE_RUN &&
+-	    p_ctrl->calibrate.measurement.mode != OPTIC_MEASUREMODE_RSSI) {
++	/* #FAITHFUL-W46 F4(d) (site H): the oracle's predicate is the SINGLE state test
++	   (0x8f70-0x8f78: `lw $3,0x78c($18)' / `$2 = 9' / `bne'), with no measurement-mode
++	   term. ⛔ THIS EDIT IS ORDER-DEPENDENT ON channel[POWER_RSSI_1490] == 19, which
++	   999zzzzc7 landed first: with the mode term gone but channel still 9,
++	   optic_mm_prepare would set start = end = 9 in RUN+RSSI mode, so nine of the ten
++	   channels would keep whatever type was prepared last and mm_rssi_measure's
++	   ten-channel average would be computed over the wrong M_SET. D before H, never
++	   H before D. */
++	if (p_ctrl->state.current_state == OPTIC_STATE_RUN) {
+ 		if (meas->channel[type] < OPTIC_MM_CHANNELS) {
+ 			/* usually: measure type -> channel */
+ 			start = meas->channel[type];
+@@ -775,6 +782,25 @@
+ 		p_gain_selector = &(meas->gain_selector_1550rx);
+ 		p_meas_voltage = &(cal->meas_voltage_1550_rssi);
+ 		break;
++	case OPTIC_MEASURE_VOLTAGE_DDMI:
++		/* #FAITHFUL-W46 F4(a) -- oracle selector (anon @0x93b8) arm for type 16.
++		   Three things make this arm unlike its neighbours, all read off the
++		   binary:
++		     · vref is the LITERAL 1 (`addiu $5,$zero,0x1' @0x9438), not a config
++		       field -- 17 reads ctrl+0x66c and 18 reads ctrl+0x668, but 16 reads
++		       nothing. ⭐ Corroborated from the other side: the callee's jump-table
++		       arm 16 hardcodes 0x4080 == VREF_VAL(1) | TSTRP, the same 1.
++		     · the gain-selector pointer is ctrl+0x16e, our gain_selector_ddmi.
++		     · there is NO measure_index/AVG_DEPTH gate here. The neighbours gate
++		       inside this switch; for type 16 the oracle gates in the CALLER
++		       (optic_mm_power_get @0xa180-0xa188), which is where F4(b) puts it.
++		   ⚠ The pointer-forming addiu for this arm is at 0x943c and FALLS THROUGH
++		   from 0x9438; three of the four arms' pointers sit in DELAY SLOTS, so an
++		   address-ordered read assigns 0x580/0x582 to the wrong types. */
++		vref = (enum optic_vref) 1;
++		p_gain_selector = &(meas->gain_selector_ddmi);
++		p_meas_voltage = &(cal->meas_voltage_ddmi);
++		break;
+ 	default:
+ 		return OPTIC_STATUS_POOR;
+ 	}
+@@ -1006,6 +1032,17 @@
+ 		if (ret != OPTIC_STATUS_OK)
+ 			return ret;
+ 
++		/* #FAITHFUL-W46 F4(c): DDMI sits BETWEEN VOLTAGE_PN and RF_1550, giving
++		   VDD_HALF -> VBE1 -> VBE2 -> VOLTAGE_PN -> VOLTAGE_DDMI -> RF_1550 ->
++		   RSSI_1550 == the oracle's walk table .rodata+0x700 = {12,13,14,15,16,17,18}.
++		   ⭐ That table is a CONTIGUOUS RANGE, and it is contiguous only because 7.5.1
++		   numbers DDMI 16 and RSSI-1490 19 -- which is the structural point of the
++		   renumber in 999zzzzc4. Appending DDMI at 19 instead would have left the
++		   walk needing a special case forever. */
++		ret = optic_mm_prepare (p_ctrl, OPTIC_MEASURE_VOLTAGE_DDMI);
++		if (ret != OPTIC_STATUS_OK)
++			return ret;
++
+ 		ret = optic_mm_prepare ( p_ctrl, OPTIC_MEASURE_POWER_RF_1550);
+ 		if (ret != OPTIC_STATUS_OK)
+ 			return ret;
+@@ -1950,6 +1987,41 @@
+ 			return ret;
+ 	}
+ 
++	/* #FAITHFUL-W46 F4(b) -- the DDMI pass, oracle 0xa11c-0xa1b0.
++	   ⚠ THE PREDICATE'S POLARITY IS THE EASY THING TO GET BACKWARDS: the oracle
++	   branches `bnez' on t_src (`lw $2,0x688($16)' / `bnez $2,0xa164' @0xa11c-0xa120),
++	   so t_src == 0 is the FALL-THROUGH straight to the 1490 current/power chain and
++	   t_src != 0 is the DETOUR that measures DDMI. ctrl+0x688 is t_src per our own
++	   note in optic_mm_prepare; and the getter branches on the SAME field, returning a
++	   constant when it is 0 -- two independently decoded functions, one predicate.
++	   ⚠ The oracle's loop above walks types {19,17,18} in ITS numbering, i.e. exactly
++	   our {RSSI_1490, RF_1550, RSSI_1550} -- that loop was already faithful.
++	   ⚠ 4012 is OPTIC_STATUS_GAIN_SELECTOR_UPDATED. W46 F4(b) calls this return
++	   `OPTIC_STATUS_VALUE_NOT_READY', which DOES NOT EXIST in our error enum -- the
++	   value 0xfac @0xa18c is right, the name in the spec is not.
++	   ⚠ NOT PORTED HERE, deliberately: the oracle also re-tests a state word
++	   (`lw $3,0x790(...)' vs 10 @0xa170-0xa178) before this pass, and the same test
++	   guards its main loop at 0xa0d8. Our loop has never had it, so adding it only for
++	   the DDMI arm would be an asymmetry; it is a pre-existing gap, not this cluster's. */
++	if (p_ctrl->config.measurement.t_src != 0) {
++		if (cal->measurement.measure_index[OPTIC_MEASURE_VOLTAGE_DDMI] <
++		    OPTIC_MM_AVG_DEPTH(OPTIC_MEASURE_VOLTAGE_DDMI))
++			return OPTIC_STATUS_GAIN_SELECTOR_UPDATED;
++
++		ret = optic_mm_powervoltage_get ( p_ctrl,
++						 OPTIC_MEASURE_VOLTAGE_DDMI );
++		if (ret != OPTIC_STATUS_OK)
++			return ret;
++
++		/* oracle @0xa1a4-0xa1b0: `lbu 0x4ee' / `beqz' -> continue, else -4802.
++		   The counter is seeded 150 and decremented per tick by 999zzzzc7, so
++		   this arm is live for the first 150 ticks after optic_mm_init and inert
++		   afterwards -- which is why the seed and the decrement had to land
++		   together, BEFORE this consumer. */
++		if (cal->measurement.ddmi_settle != 0)
++			return OPTIC_STATUS_CAL_CONFIG_INCOMPLETE;
++	}
++
+ 	ret = optic_calc_current_1490 ( meas->rssi_1490_mode,
+ 				cal->meas_voltage_1490_rssi,
+ 				p_ctrl->config.dcdc_apd.ext_att,

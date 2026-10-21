@@ -1,0 +1,602 @@
+PLOAM upstream burst-timing chain -> 7.5.1 oracle-exact (PLOAM-4/5/6/8)
+
+7.5.1 REWROTE how the start-offset correction reaches hardware, and we had shipped 4.5.0's
+version. This is the machinery that positions our upstream burst inside the OLT's grant.
+
+  4.5.0 (ours): fold offset_corr*8 into RTIME_2 via gtc_ranged_delay_set(), plus a
+                fine_ranged_delay running average gated on a |delta| < 5 threshold.
+  7.5.1 (stock): program the RAW equalisation delay into RTIME_2; pass offset_curr << 3
+                as gtc_delay_adjust()'s NEW THIRD ARGUMENT, where it becomes
+                    size_fifo = 0x800 - tod_off + (psdel >> 1) - dsdly_adj
+                and the laser bit-delay becomes (ranged_delay & 3) + (size_fifo & 3).
+
+The oracle still computes eqd + (offset_corr << 3) in its O5 handler - but ONLY as an
+argument to a debug print (@0x68874-0x68898); the value never reaches a register.
+
+FIVE FINDINGS, each independently oracle-cited. Full derivation with disassembly:
+port_scoping/PLOAM_RANGING_ORACLE_SPEC.md
+
+ PLOAM-4  gtc_delay_adjust @0x56F5C takes THREE arguments, not one. Confirmed at ALL TEN
+          call sites (0x688BC 0x695B4 0x6A368 0x6A3D8 0x6A4C8 0x6A954 0x6AC30 0x6B134
+          0x6B274 0x6B308). Sub-defects fixed: the "- tod_off" term was absent entirely,
+          so the correction reached hardware by NO route; psdel was used unshifted where
+          the oracle uses psdel >> 1; the dsdly correction was missing; and
+          optic_ll_tx_laserdelay_set() was never called from here.
+          Also dropped: the is_falcon_chip_a2x() ? 2048 : 436 split, which is 4.5.0-only
+          (7.5.1 uses a flat 0x800). INERT on this silicon - we are a2x and 2048 == 0x800 -
+          so the A12 arm was dead code, not a behaviour change.
+ PLOAM-5  gtc_ranged_delay_set @0x55B98 is a BARE register write to gtc+0x104. Ours also
+          called optic_ll_tx_laserdelay_set(delay & 3) - wrong value, wrong place, and it
+          pre-empted the correct write. Removed.
+ PLOAM-6a gtc_offset_set @0x55F60 takes (offset_in_bytes, uint16_t *out) and does NO
+          arithmetic. Ours took (bits, sstart_min, out) and SUBTRACTED sstart_min whenever
+          it was not the 0xFFFF sentinel. No oracle call site subtracts anything, and
+          gtc+0x14C has only three references in the whole oracle (this write plus reads in
+          gtc_onu_resp_time_ds_bit_get @0x56BCC and gtc_dump @0x57E74).
+          Why it mattered: sstart_min starts 0xFFFF but is LOWERED at drv_onu_gtc.c:1034
+          from upstr_gtc_frm_range once an OLT sends bandwidth maps - dormant on the bench,
+          live on fiber.
+ PLOAM-7  fsm_o4's tail now matches the oracle @0x6A938-0x6A960: offset_corr in BYTES not
+          bits, RTIME_2 gets the raw ranged_delay unconditionally, and the correction goes
+          through gtc_delay_adjust's tod_off. This could NOT be deferred: keeping both
+          mechanisms would apply the correction TWICE.
+          Also moved gtc_delay_adjust out of the header-recreate block - the oracle's single
+          O4 call happens AFTER the offset recompute, so ours was using a stale offset_curr.
+ PLOAM-8  fsm_o5_rng_time_handle rewritten to the oracle's seven statements @0x68850.
+          DELETED as 4.5.0-only: the |delta| < 5 threshold and the fine_ranged_delay
+          running average. Aside: 4.5.0's delta >= 5 arm programmed a value computed from
+          the OLD ranged_delay, before the assignment - wrong on its own terms too.
+
+VERIFIED ON THE BUILT MODULE, by the same metric that found the bugs - callee-set equality
+with the oracle:
+    gtc_delay_adjust     -> {onu_register_read, optic_ll_gtc_dsdly_get, optic_ll_tx_fifo_get,
+                             optic_ll_tx_fifo_set, optic_ll_tx_laserdelay_set}
+    gtc_ranged_delay_set -> {onu_register_write}
+Both now match the oracle's sets exactly. Constants re-derived from our own headers rather
+than transcribed: downstr_gtc_dsdelstat is offset 0x04 (oracle reads gtc+0x04) and
+GTC_DSDELSTAT_PSDEL_MASK is 0x1F (oracle masks 0x1f).
+
+KNOWN-INCOMPLETE, deliberately, and marked in-code so it is not mistaken for done:
+ - tod_reload_update(0, ranged_delay), which the oracle calls on EVERY equalisation-delay
+   change (@0x688D0, @0x695CC), does not exist anywhere in our tree. Oracle @0x66E3C,
+   0x360 bytes. Omitted; PLOAM-9, task #68.
+ - fsm_o4's offset_o5 branch is still 4.5.0-shaped. The oracle branches on a byte latch at
+   ploam_ctx+0x6EA whose special arm sets START_OFFSET := 0 and has no offset_o5 concept.
+   offset_o5 IS written on fiber (drv_onu_gtc.c:993, 19439 - sstop_max), so this is a real
+   live divergence - but correcting it needs the 0x6EA semantics decoded first (task #117),
+   and a half-guessed change there would be worse than a documented one.
+ - the oracle's gtc_delay_adjust carries three onu_debug_print calls we do not reproduce;
+   diagnostics only, which is the whole of the remaining size delta (ours 0xF0, oracle 0x168).
+
+EXPECTED SIDE EFFECT, not an oversight: ploam_ctx->fine_ranged_delay and
+ploam_ctx->sstart_min are now write-only (initialised, and sstart_min still computed in
+drv_onu_gtc.c, but never read). That is the correct signature of having removed the 4.5.0
+mechanisms completely. Do not "restore" a reader for them.
+
+⛔ FIBER-ONLY EFFECT, so the bench cannot validate this. Every changed path runs on PLOAM
+state transitions, which require an OLT. Acceptance = oracle-exactness by construction plus
+ZERO bench regression (both ping directions, SSH, rx_dropped=0, IRQ-92 delta 0, no panic).
+Do NOT expect any bench-observable improvement, and do not read its absence as failure.
+
+Requires optic patch 640 (exports optic_ll_gtc_dsdly_get).
+
+--- a/src/drv_onu_ll_gtc.h
++++ b/src/drv_onu_ll_gtc.h
+@@ -245,10 +245,9 @@
+ 			       const uint8_t t3_pattern,
+ 			       const uint8_t delimiter[3]);
+ 
+-/** Fix the frame offset
+-*/
+-void gtc_offset_set(const uint16_t hdrlength, const uint16_t sstart_min,
+-		    uint16_t *offset_max);
++/** Fix the frame offset. 7.5.1 oracle @0x55F60: (offset_in_bytes, out) - the
++    caller computes the byte count, the callee neither derives nor clamps it. */
++void gtc_offset_set(const uint32_t offset, uint16_t *offset_curr);
+ 
+ /** Enable upstream transmission
+ 
+@@ -391,8 +390,9 @@
+ /** Return true if the BW-Map Trace is enabled */
+ uint32_t gtc_trace_enabled(void);
+ 
+-/** adjust the delay in the transmission path */
+-void gtc_delay_adjust(uint32_t reset);
++/** Adjust the delay in the transmission path. 7.5.1 oracle @0x56F5C takes THREE
++    arguments; tod_off is ploam_ctx->offset_curr << 3 (start offset in bits). */
++void gtc_delay_adjust(uint32_t reset, uint32_t ranged_delay, uint32_t tod_off);
+ 
+ /** Get GEM Receive Byte Counter
+ 
+--- a/src/drv_onu_ll_gtc.c
++++ b/src/drv_onu_ll_gtc.c
+@@ -25,6 +25,9 @@
+ 			 uint16_t *delay_disable,
+ 			 uint16_t *size_fifo );
+ int optic_ll_tx_laserdelay_set(const uint8_t bitdelay );
++/* 7.5.1 parity: oracle mod_optic.ko optic_ll_gtc_dsdly_get @0x19760 - the
++   GTC_PMA.DRC DSDLY field, bits [18:16]. Consumed by gtc_delay_adjust(). */
++int optic_ll_gtc_dsdly_get(uint8_t *dsdly );
+ 
+ #define MAX_PLOAM_TX_FIFO 128
+ 
+@@ -655,10 +658,24 @@
+ 	    GTC_RTIME_1_RANDEL_OFFSET;
+ }
+ 
++/**
++   Program the ranged (equalisation) delay into GTC_RTIME_2.
++
++   7.5.1 ORACLE: gtc_ranged_delay_set @0x55B98 is the whole function -
++      lui/lw  gtc ; addiu $4, $2, 0x104 ; move $5, $4 ; jal onu_register_write
++   i.e. a bare register write to gtc+0x104 and `return 0`. Note the oracle
++   clobbers a1 with `move $5,$4`, so callers that pass a second argument have it
++   ignored - do not be misled into thinking it takes two.
++
++   DIVERGENCE FIXED (spec PLOAM-5): the 4.5.0 code additionally called
++   optic_ll_tx_laserdelay_set(delay & 3) here. In 7.5.1 the laser bit-delay is
++   programmed ONLY inside gtc_delay_adjust(), and as
++   (ranged_delay & 3) + (size_fifo & 3) - not (delay & 3). Setting it here both
++   used the wrong value and pre-empted the correct write.
++*/
+ int gtc_ranged_delay_set(const uint32_t delay)
+ {
+ 	gtc_w32(delay, upstr_gtc_rtime_2);
+-	optic_ll_tx_laserdelay_set( delay & 0x3 );
+ 	return 0;
+ }
+ 
+@@ -813,34 +830,41 @@
+ 	return 0;
+ }
+ 
+-void gtc_offset_set(const uint16_t hdrlength, const uint16_t sstart_min,
+-		    uint16_t *offset_max)
+-{
+-	uint16_t offset, bytes;
++/**
++   Program GTC_START_OFFSET and echo the applied value back to the caller.
+ 
+-	bytes = hdrlength / 8;
+-	bytes += 3;		/* BIP, ONU-ID and indication byte */
++   7.5.1 ORACLE: gtc_offset_set @0x55F60 is the whole function -
++      lui/lw gtc ; andi $16, $4, 0xffff ; addiu $4, $2, 0x14c
++      jal onu_register_write ; sh $16, 0($17)
++   i.e. two parameters: the already-computed offset IN BYTES, and a uint16_t* that
++   receives it. The callee performs NO arithmetic and NO clamping.
++
++   DIVERGENCE FIXED (spec PLOAM-6a): the 4.5.0 callee took (hdrlength_in_bits,
++   sstart_min, out), derived the byte count itself, and then SUBTRACTED sstart_min
++   whenever it was not the 0xFFFF sentinel. The oracle does no such subtraction -
++   all six of its call sites (0x6A34C, 0x6A8F8, 0x6A92C, 0x6AC1C, 0x6AD70,
++   0x6B120) pass (guard+t1+t2+t3+0x30)>>3 straight through - and gtc+0x14C has
++   only three references in the whole oracle: this write plus two reads
++   (gtc_onu_resp_time_ds_bit_get @0x56BCC, gtc_dump @0x57E74).
++
++   Why that mattered: ploam_ctx->sstart_min starts at 0xFFFF but is LOWERED at
++   drv_onu_gtc.c:1034 from upstr_gtc_frm_range as soon as an OLT sends bandwidth
++   maps. So the subtraction was dormant on the bench and would have silently
++   displaced START_OFFSET the moment fiber was attached.
++
++   NOT a divergence, do not "fix" it: the caller-side "+0x30 then >>3" is
++   algebraically identical to 4.5.0's "+24 bits then /8 + 3", because
++   floor(x/8) + 3 == floor((x + 24)/8) for all x.
+ 
+-	ONU_DEBUG_MSG("hdrlength:%d sstart_min:%d bytes:%d", hdrlength,
+-							     sstart_min, bytes);
+-
+-	/* here we use a global sstart_min value and calculate
+-	   the offset. */
+-	if (sstart_min == 0xffff) {
+-		ONU_DEBUG_MSG("OFFSET: %d (init)", bytes);
+-		*offset_max = bytes;
+-		/* FIXME: A21 has other range! */
+-		gtc_w32(bytes, upstr_gtc_start_offset);
+-	} else {
+-		if (sstart_min <= bytes)
+-			offset = bytes - sstart_min;
+-		else
+-			offset = 0;
+-		ONU_DEBUG_MSG("OFFSET: %d", offset);
+-		*offset_max = offset;
+-		/* FIXME: A21 has other range! */
+-		gtc_w32(offset, upstr_gtc_start_offset);
+-	}
++   \param offset      Start offset in BYTES, computed by the caller
++   \param offset_curr Receives the applied offset
++*/
++void gtc_offset_set(const uint32_t offset, uint16_t *offset_curr)
++{
++	uint16_t val = (uint16_t)(offset & 0xFFFF);
++
++	gtc_w32(val, upstr_gtc_start_offset);
++	*offset_curr = val;
+ }
+ 
+ int gtc_tx_enable(const uint32_t enable)
+@@ -1267,37 +1291,98 @@
+ 	gtc_w32(dsimask, downstr_gtc_dsimask_1);
+ }
+ 
+-void gtc_delay_adjust(uint32_t reset)
++/**
++   Recompute the upstream TX FIFO size and the laser bit-delay.
++
++   This is THE function that positions our upstream burst inside the OLT's grant,
++   and 7.5.1 rewrote it. Full derivation in
++   port_scoping/PLOAM_RANGING_ORACLE_SPEC.md (PLOAM-4).
++
++   7.5.1 ORACLE gtc_delay_adjust @0x56F5C, transcribed:
++      uint16_t de=0, dd=0, sf=0;
++      if (optic_ll_tx_fifo_get(&de,&dd,&sf) != 0) return;
++      bitdelay = 0;
++      if (reset) sf = 0x800;
++      else {
++          psdel = onu_register_read(gtc+0x04) & 0x1F;    // DSDELSTAT.PSDEL
++          optic_ll_gtc_dsdly_get(&dsdly);                // GTC_PMA.DRC[18:16]
++          adj = (dsdly == 3) ? -4 : (int8_t)(dsdly << 2);
++          sf  = (0x800 - tod_off + (psdel >> 1) - adj) & 0xFFFF;
++          bitdelay = (ranged_delay & 3) + (sf & 3);
++      }
++      optic_ll_tx_fifo_set(de, dd, sf);
++      optic_ll_tx_laserdelay_set(bitdelay);
++
++   Arity confirmed at ALL TEN oracle call sites (0x688BC 0x695B4 0x6A368 0x6A3D8
++   0x6A4C8 0x6A954 0x6AC30 0x6B134 0x6B274 0x6B308). Beware: at several of them a2
++   is loaded in a BRANCH-DELAY SLOT (e.g. 0x56FB4, 0x57090), which is how an
++   earlier reading of this function wrongly concluded it took fewer arguments.
++   The invariant across the sites: reset calls pass (1,0,0); every non-reset call
++   passes tod_off = ploam_ctx->offset_curr << 3, with ranged_delay supplied in the
++   post-ranging states (O4/O5/O6) and 0 in the pre-ranging ones (O2/O3).
++
++   DIVERGENCES FIXED vs the 4.5.0 code this replaces:
++     4a  arity 1 -> 3; ranged_delay and tod_off never reached the function at all
++     4b  the "- tod_off" term was entirely absent, so the start-offset correction
++         never reached hardware by ANY route (4.5.0 instead folded it into
++         RTIME_2 at the call sites - see PLOAM-8)
++     4c  psdel was used unshifted; the oracle uses psdel >> 1
++     4d  the dsdly correction was absent (needed optic_ll_gtc_dsdly_get, now
++         exported by the companion optic patch)
++     4e  optic_ll_tx_laserdelay_set() was never called from here
++     4f  the is_falcon_chip_a2x() ? 2048 : 436 split is 4.5.0-only; 7.5.1 uses a
++         flat 0x800. INERT on this silicon (we are a2x and 2048 == 0x800), so the
++         A12 arm was dead code. Dropped to match the oracle.
++
++   \param reset        Reset the FIFO to its mean value
++   \param ranged_delay ploam_ctx->ranged_delay (RTIME_2 value), 0 pre-ranging
++   \param tod_off      ploam_ctx->offset_curr << 3, i.e. the start offset in BITS
++*/
++void gtc_delay_adjust(uint32_t reset, uint32_t ranged_delay, uint32_t tod_off)
+ {
+ 	uint16_t delay_enable = 0;
+ 	uint16_t delay_disable = 0;
+-	uint16_t size_fifo = 0, size_fifo_mean;
+-	uint8_t psdel;
++	uint16_t size_fifo = 0;
++	uint8_t bitdelay = 0;
+ 
+-	/* GPONSW-924:
+-	 * LDD Power Save truncates end of burst in extended burst
+-	 * length mode against ALU OLT
+-	 */
+-	if(is_falcon_chip_a2x())
+-		size_fifo_mean = 2048; /* bits -> 512 nibbles */
+-	else /* A12 */
+-		size_fifo_mean = 436; /* bits -> 109 nibbles */
++	/* 7.5.1 uses a flat mean; the 4.5.0 A12/a2x split is gone (4f). */
++	const uint32_t size_fifo_mean = 0x800;
+ 
+ 	if (optic_ll_tx_fifo_get(&delay_enable, &delay_disable,
+-				 &size_fifo ) == 0) {
+-		if (reset) {
+-			size_fifo = size_fifo_mean;
+-		} else {
+-			/* psdel is a bit value */
+-			psdel = gtc_r32(downstr_gtc_dsdelstat) &
++				 &size_fifo ) != 0)
++		return;
++
++	if (reset) {
++		size_fifo = (uint16_t)size_fifo_mean;
++	} else {
++		uint32_t psdel;
++		uint8_t dsdly = 0;
++		int32_t adj;
++
++		/* psdel is a bit value */
++		psdel = gtc_r32(downstr_gtc_dsdelstat) &
+ 						       GTC_DSDELSTAT_PSDEL_MASK;
+-			/* A12: max value would be +8 nibbles -> 117 nibbles
+-			 * A22: max value is dont care, fifo is big enough */
+-			size_fifo = psdel + size_fifo_mean;
+-		}
+-		/* nibble calculation is done inside function */
+-		optic_ll_tx_fifo_set(delay_enable, delay_disable, size_fifo);
++
++		optic_ll_gtc_dsdly_get(&dsdly);
++
++		/* Oracle @0x56FDC-0x56FF8: dsdly == 3 is special-cased to -4;
++		   otherwise the value is (dsdly << 2) sign-extended from a byte.
++		   dsdly is a 3-bit field (max 7 -> 28), so the sign extension
++		   can never actually trigger - reproduced for exactness. */
++		if (dsdly == 3)
++			adj = -4;
++		else
++			adj = (int32_t)(int8_t)(uint8_t)(dsdly << 2);
++
++		size_fifo = (uint16_t)((size_fifo_mean - tod_off +
++					(psdel >> 1) - adj) & 0xFFFF);
++
++		bitdelay = (uint8_t)((ranged_delay & 0x3) + (size_fifo & 0x3));
+ 	}
++
++	/* nibble calculation is done inside function */
++	optic_ll_tx_fifo_set(delay_enable, delay_disable, size_fifo);
++	optic_ll_tx_laserdelay_set(bitdelay);
+ }
+ 
+ uint32_t gtc_gem_rxbcnt_get(void)
+--- a/src/drv_onu_ploam.c
++++ b/src/drv_onu_ploam.c
+@@ -228,13 +228,16 @@
+ 		return -1;
+ 	}
+ 
+-	gtc_offset_set(ploam_ctx->guard_bits +
+-		       ploam_ctx->t1_bits +
+-		       ploam_ctx->t2_bits +
+-		       ploam_ctx->t3_pre_ranged_bits + 24,
+-		       ploam_ctx->sstart_min, &ploam_ctx->offset_curr);
++	/* ORACLE fsm_o2 @0x6B0FC: (guard + t1 + t2 + t3_pre_ranged + 0x30) >> 3,
++	   passed through to gtc_offset_set with no sstart_min correction. */
++	gtc_offset_set((ploam_ctx->guard_bits +
++			ploam_ctx->t1_bits +
++			ploam_ctx->t2_bits +
++			ploam_ctx->t3_pre_ranged_bits + 0x30) >> 3,
++		       &ploam_ctx->offset_curr);
+ 
+-	gtc_delay_adjust(false);
++	/* ORACLE @0x6B134: pre-ranging state, so ranged_delay is 0 here. */
++	gtc_delay_adjust(false, 0, (uint32_t)ploam_ctx->offset_curr << 3);
+ 
+ 	gtc_ploam_request_only_enable(true);
+ 	gtc_tx_enable(true);
+@@ -325,11 +328,14 @@
+ 
+ 	octrlg_w32_table(ploam_ctx->onu_id, gpixtable, OMCI_GPIX);
+ 
+-	gtc_offset_set(ploam_ctx->guard_bits +
+-		       ploam_ctx->t1_bits +
+-		       ploam_ctx->t2_bits +
+-		       ploam_ctx->t3_pre_ranged_bits + 24,
+-		       ploam_ctx->sstart_min, &ploam_ctx->offset_curr);
++	/* ORACLE fsm_o3 @0x6AD4C-0x6AD70. Note there is deliberately NO
++	   gtc_delay_adjust() after this one - the oracle's second fsm_o3
++	   offset_set has no adjust either, matching our structure exactly. */
++	gtc_offset_set((ploam_ctx->guard_bits +
++			ploam_ctx->t1_bits +
++			ploam_ctx->t2_bits +
++			ploam_ctx->t3_pre_ranged_bits + 0x30) >> 3,
++		       &ploam_ctx->offset_curr);
+ 
+ 	ONU_DEBUG_MSG("FSM O3 assign ONU-ID = 0x%02x", ploam_ctx->onu_id);
+ 	ONU_DEBUG_MSG("FSM O3->O4 received Assign_ONU-ID message");
+@@ -407,13 +413,15 @@
+ 		return -1;
+ 	}
+ 
+-	gtc_offset_set(ploam_ctx->guard_bits +
+-		       ploam_ctx->t1_bits +
+-		       ploam_ctx->t2_bits +
+-		       val_max + 24,
+-		       ploam_ctx->sstart_min, &ploam_ctx->offset_curr);
++	/* ORACLE fsm_o3 @0x6ABF8-0x6AC1C, then the adjust at 0x6AC30. */
++	gtc_offset_set((ploam_ctx->guard_bits +
++			ploam_ctx->t1_bits +
++			ploam_ctx->t2_bits +
++			val_max + 0x30) >> 3,
++		       &ploam_ctx->offset_curr);
+ 
+-	gtc_delay_adjust(false);
++	/* ORACLE @0x6AC30: pre-ranging state, ranged_delay is 0 here. */
++	gtc_delay_adjust(false, 0, (uint32_t)ploam_ctx->offset_curr << 3);
+ 	gtc_tx_enable(true);
+ 
+ 	return 0;
+@@ -440,13 +448,11 @@
+ 	    msg->ranging_time.delay[1] << 16 |
+ 	    msg->ranging_time.delay[2] << 8 | msg->ranging_time.delay[3];
+ 
+-	gtc_ranged_delay_set(ploam_ctx->ranged_delay);
+-	gtc_ranged_delay_enable(true);
++	/* ORACLE @0x6A938-0x6A960: RTIME_2 and RANGED_DELAY_ENABLE are programmed
++	   at the END of this handler, AFTER the start offset has been recomputed,
++	   because gtc_delay_adjust() needs the new offset. Moved down. */
+ 	ploam_ctx->sn_mode = false;
+ 
+-	ONU_DEBUG_MSG("FSM O4 using RangedDelay=0x%x (corrected 0x%x)",
+-			      ploam_ctx->ranged_delay, ploam_ctx->ranged_delay);
+-
+ 	ONU_DEBUG_MSG("FSM O4->O5 enable upstream transmission");
+ 	ploam_fsm_state_set(ploam_ctx, PLOAM_STATE_O5);
+ 
+@@ -465,38 +471,56 @@
+ 			    ("FSM O4 - creation of Upstream Header failed");
+ 			return -1;
+ 		}
+-		gtc_delay_adjust(false);
+-
++		/* gtc_delay_adjust() moved to the tail - the oracle's single O4
++		   call (@0x6A954) happens AFTER the offset recompute, so calling
++		   it here would have used a stale ploam_ctx->offset_curr. */
+ 	}
+ 
+ 	tmp_off = ploam_ctx->offset_curr;
+ 
+ 	if (ploam_ctx->offset_o5 == 0xFFFF) {
+-		gtc_offset_set(ploam_ctx->guard_bits +
+-					ploam_ctx->t1_bits +
+-					ploam_ctx->t2_bits +
+-					ploam_ctx->t3_ranged_bits + 24,
+-					ploam_ctx->sstart_min,
+-					&ploam_ctx->offset_curr);
++		gtc_offset_set((ploam_ctx->guard_bits +
++				ploam_ctx->t1_bits +
++				ploam_ctx->t2_bits +
++				ploam_ctx->t3_ranged_bits + 0x30) >> 3,
++			       &ploam_ctx->offset_curr);
+ 	} else {
+-		/* Here we use a forced START_OFFSET value for State O5.
+-		 * It was learned from a previous ranging when a need
+-		 * to change the OFFSET arose. */
++		/* ⚠ PLOAM-6b / PLOAM-7 REMNANT, still 4.5.0-shaped - see
++		   port_scoping/PLOAM_RANGING_ORACLE_SPEC.md and task #117.
++		   The oracle's fsm_o4 (@0x6A8E8) branches on a BYTE LATCH at
++		   ploam_ctx+0x6EA and its special arm calls gtc_offset_set(0, ...)
++		   i.e. START_OFFSET := 0. It has no offset_o5 concept and never
++		   writes gtc+0x14C outside gtc_offset_set().
++		   offset_o5 is set from the bandwidth map at drv_onu_gtc.c:993
++		   (19439 - sstop_max), so this arm DOES go live on fiber.
++		   Left as-is deliberately: correcting it requires decoding the
++		   0x6EA latch semantics first (oracle 0x68938), and a half-guessed
++		   change here would be worse than a documented divergence. */
+ 		ploam_ctx->offset_curr = ploam_ctx->offset_o5;
+ 		gtc_w32(ploam_ctx->offset_o5, upstr_gtc_start_offset);
+ 		ONU_DEBUG_MSG("Forced O5 OFFSET: %d", ploam_ctx->offset_o5);
+ 	}
+ 
+-	if (ploam_ctx->offset_curr != tmp_off) {
+-		ploam_ctx->offset_corr = (tmp_off - ploam_ctx->offset_curr) * 8;
++	/* ORACLE @0x6A938-0x6A960, transcribed. Three things differ from the
++	   4.5.0 code this replaces (spec PLOAM-7):
++	     - offset_corr is stored in BYTES, not bits (no "* 8"). The oracle
++	       does `sh` here and reads it back with `lh`, so it is signed 16-bit;
++	       our struct field is already int16_t.
++	     - RTIME_2 gets the RAW ranged_delay, UNCONDITIONALLY. 4.5.0 folded
++	       offset_corr into it and only when the offset had changed.
++	     - the correction reaches hardware via gtc_delay_adjust()'s tod_off
++	       argument instead. Keeping BOTH mechanisms would apply the
++	       correction twice, which is why this could not be deferred. */
++	ploam_ctx->offset_corr = (int16_t)(tmp_off - ploam_ctx->offset_curr);
+ 
+-		gtc_ranged_delay_set(ploam_ctx->ranged_delay +
+-						ploam_ctx->offset_corr);
++	gtc_ranged_delay_set(ploam_ctx->ranged_delay);
++	gtc_delay_adjust(false, ploam_ctx->ranged_delay,
++			 (uint32_t)ploam_ctx->offset_curr << 3);
++	gtc_ranged_delay_enable(true);
+ 
+-		ONU_DEBUG_MSG("FSM O4 using corrected RangedDelay=0x%x",
+-						ploam_ctx->ranged_delay +
+-							ploam_ctx->offset_corr);
+-	}
++	ONU_DEBUG_MSG("FSM O4 RangedDelay=0x%x offset=%d corr=%d",
++		      ploam_ctx->ranged_delay, ploam_ctx->offset_curr,
++		      ploam_ctx->offset_corr);
+ 
+ 	gtc_tx_enable(true);
+ 	gtc_ploam_request_only_enable(false);
+@@ -593,41 +617,41 @@
+ STATIC INLINE int fsm_o5_rng_time_handle(struct ploam_context *ploam_ctx,
+ 					 union ploam_dn_msg *msg)
+ {
+-	uint32_t dif = 0;
+-	uint32_t tmp = msg->ranging_time.delay[0] << 24 |
++	/* 7.5.1 ORACLE @0x68850, transcribed in full - seven statements. 7.5.1
++	   REWROTE this handler; what follows is the oracle's version, not an
++	   edit of 4.5.0's. Spec: PLOAM-8.
++
++	   DELETED, because the oracle has no trace of them:
++	     - the dif = |eqd - ranged_delay| threshold of 5
++	     - the ploam_ctx->fine_ranged_delay running average (fine + eqd) >> 1
++	     - folding offset_corr into the value written to RTIME_2
++	   ⭐ The oracle DOES compute eqd + (offset_corr << 3) - but only as an
++	   argument to a debug print (@0x68874-0x68898, the value never reaches a
++	   register). The correction reaches hardware exclusively through
++	   gtc_delay_adjust()'s tod_off argument. Reproduced below exactly.
++
++	   Aside: 4.5.0's `dif >= 5` arm programmed `val`, which was computed
++	   from the OLD ranged_delay before the assignment - wrong even on its
++	   own terms. Moot now, recorded so the deletion is not second-guessed. */
++	uint32_t eqd = msg->ranging_time.delay[0] << 24 |
+ 	    msg->ranging_time.delay[1] << 16 |
+ 	    msg->ranging_time.delay[2] << 8 | msg->ranging_time.delay[3];
+-	uint32_t val = ploam_ctx->ranged_delay + ploam_ctx->offset_corr;
+ 
+-	if (tmp > ploam_ctx->ranged_delay) {
+-		dif = tmp - ploam_ctx->ranged_delay;
+-	} else {
+-		dif = ploam_ctx->ranged_delay - tmp;
+-	}
+-	ONU_DEBUG_MSG("FSM O5 old RangedDelay=0x%x old "
+-		      "RangedDelay=0x%x diff=%d", ploam_ctx->ranged_delay,
+-						  tmp, dif);
+-	ploam_ctx->ranged_delay = tmp;
+-
+-	if (dif < 5) {
+-		if (ploam_ctx->fine_ranged_delay == 0xffffffff)
+-			ploam_ctx->fine_ranged_delay = tmp;
+-		else
+-			ploam_ctx->fine_ranged_delay =
+-				      (ploam_ctx->fine_ranged_delay + tmp) >> 1;
+-
+-		ONU_DEBUG_MSG("FSM O5 using fine RangedDelay=0x%x",
+-					ploam_ctx->fine_ranged_delay +
+-							ploam_ctx->offset_corr);
++	ploam_ctx->ranged_delay = eqd;
+ 
+-		gtc_ranged_delay_set(ploam_ctx->fine_ranged_delay +
+-							ploam_ctx->offset_corr);
+-	} else {
+-		ONU_DEBUG_MSG("FSM O5 using RangedDelay=0x%x", val);
+-		gtc_ranged_delay_set(val);
+-	}
++	ONU_DEBUG_MSG("FSM O5 RangedDelay=0x%x (corrected 0x%x)",
++		      eqd, eqd + ((int32_t)ploam_ctx->offset_corr << 3));
++
++	gtc_ranged_delay_set(ploam_ctx->ranged_delay);
++	gtc_delay_adjust(false, ploam_ctx->ranged_delay,
++			 (uint32_t)ploam_ctx->offset_curr << 3);
+ 	gtc_ranged_delay_enable(true);
+ 
++	/* ⚠ ORACLE @0x688D0 also calls tod_reload_update(0, ranged_delay) here,
++	   i.e. stock reloads the ToD counter on EVERY equalisation-delay change.
++	   That function (oracle @0x66E3C, 0x360 B) does not exist anywhere in our
++	   tree - PLOAM-9, tracked under #68. Omitted, NOT forgotten. */
++
+ 	ONU_DEBUG_MSG("FSM O5 received Ranging_Time message");
+ 	return 0;
+ }
+@@ -1251,7 +1275,10 @@
+ 			    ("FSM O6 - creation of Upstream Header failed");
+ 			return -1;
+ 		}
+-		gtc_delay_adjust(false);
++		/* ORACLE fsm_o6 @0x6A3D8: post-ranging state, so ranged_delay
++		   is valid and IS passed. */
++		gtc_delay_adjust(false, ploam_ctx->ranged_delay,
++				 (uint32_t)ploam_ctx->offset_curr << 3);
+ 		gtc_tx_enable(true);
+ 		gtc_ploam_request_only_enable(false);
+ 		ONU_DEBUG_MSG("FSM O6->O4 received broadcast POPUP message");
+@@ -1264,7 +1291,9 @@
+ 		gtc_ploam_request_only_enable(false);
+ 		ONU_DEBUG_MSG("FSM O5 enable upstream transmission");
+ 		ONU_DEBUG_MSG("FSM O6->O5 received directed POPUP message");
+-		gtc_delay_adjust(false);
++		/* ORACLE fsm_o6 @0x6A4C8. */
++		gtc_delay_adjust(false, ploam_ctx->ranged_delay,
++				 (uint32_t)ploam_ctx->offset_curr << 3);
+ 		ploam_fsm_state_set(ploam_ctx, PLOAM_STATE_O5);
+ 		return 0;
+ 	}
+@@ -1433,7 +1462,8 @@
+ 	onu_timer_stop(ONU_TIMER_TO1);
+ 	onu_timer_stop(ONU_TIMER_TO2);
+ 
+-	gtc_delay_adjust(true);
++	/* ORACLE @0x6B274 / 0x6B308: the reset calls pass (1, 0, 0). */
++	gtc_delay_adjust(true, 0, 0);
+ 
+ 	/* ONU achieves PSync synchronization */
+ 	if (ploam_ctx->event & PLOAM_GTC_FRAME_SYNC) {

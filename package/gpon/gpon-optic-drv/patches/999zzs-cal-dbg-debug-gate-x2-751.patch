@@ -1,0 +1,117 @@
+#250 / A4 — the last TWO of EIGHT `cal_*_dbg_*_set` sites were missing the +4801 debug gate
+
+⭐ THE MECHANISM WAS ALREADY PORTED SIX TIMES; THIS IS SITES 7 AND 8. The oracle guards every
+`cal_*_dbg_*_set` verb with the same three-instruction idiom — load `p_dev->p_ctrl` from +0x1460,
+load the cal-debug flag from +0x77c, `beqz` to a return whose DELAY SLOT carries
+`addiu $2,$zero,0x12c1` = **+4801, positive**:
+
+    0x1089c  lw    $5, 0x1460($4)      ; ctx1 = p_dev->p_ctrl
+    0x108a0  lbu   $4, 0x77c($5)       ; the cal-debug flag
+    0x108a4  beqz  $4, 0x108d8         ; clear -> RETURN, and NO store happens
+    0x108a8  addiu $2, $zero, 0x12c1   ; DELAY SLOT: +4801
+
+Measured: **8 sites in the oracle, all `cal_*_dbg_*_set`, none in the `dbg_*_get` functions.** Our
+tree has 8 such functions and SIX already carried the gate (cal_mpd_dbg_gain_set,
+cal_mpd_dbg_offset_set, cal_dbg_cfratio_set, cal_dbg_gain_correction_set, cal_dbg_mpdxt_set,
+cal_dbg_scalefactor_set). The two that did not are the two this patch fixes:
+**`cal_mpd_dbg_cal_current_set`** and **`cal_mpd_dbg_ref_codeword_set`**.
+`OPTIC_STATUS_CAL_DEBUG_DISABLED = 4801` already existed in drv_optic_error.h with a note that the
+positive sign is deliberate — the constant was decoded before, just never wired at these two.
+
+⭐ +4801 IS THE DEFAULT ANSWER, NOT AN EDGE CASE. The flag is {0,1}: zeroed by
+`optic_ctrl_reset+0xac`, set to 1 only by `optic_debug_switch+0x2c`, driven by
+`FIO_CAL_DEBUG_ENABLE`/`_DISABLE`. So unless userland has explicitly enabled cal-debug mode, stock's
+answer to both of these verbs is +4801 — and it performs no store.
+
+THREE THINGS CHANGE, and only the first is a return code:
+  1. the code: 0 → +4801 when debug mode is off. It reaches userland as the reply's FIRST WORD (the
+     oracle's dispatcher does `sw $2,0x0($17)` after each handler call), so "applied" and "ignored
+     because debug mode is off" were indistinguishable to stock omcid before this.
+  2. ⭐ THE STORE NO LONGER HAPPENS. `cal_mpd_dbg_cal_current_set` was committing
+     `config.debug.cal_current`, and `cal_mpd_dbg_ref_codeword_set` was committing all FOUR of
+     `dcal_ref_p0/p1` and `dref_p0/p1`, before discovering debug mode was off. Four values that
+     nothing would then apply, left in the config.
+  3. ⚠ THE CHECK ORDER, for `cal_mpd_dbg_cal_current_set`: the debug test comes BEFORE the range
+     check, so a garbage `cal_current` with debug mode off returns **+4801, not -4001**. This is the
+     oracle's SEMANTICS rather than its instruction selection — the two tests return different
+     codes, so GCC is not free to reorder them, which makes the order a real property and not an
+     accident of compilation. (Same reasoning the sibling fix at drv_optic_cal.c:900 records.)
+
+⚠ `cal_mpd_dbg_ref_codeword_set` keeps its now-redundant `if (debug_mode == true)` around the two
+calibration CALLS. Collapsing it would restructure a control-flow shape that is already matched; the
+redundancy is cheap and tidiness is not a reason to touch it.
+
+EVIDENCE — the row was found by A4 (`./ret_set.py`) and the mechanism decoded by a starved oracle-RE
+agent that could read only the oracle `.ko`:
+  · A4: `cal_mpd_dbg_cal_current_set` ORACLE-ONLY `const:4801`, 3 return points each side;
+    `cal_mpd_dbg_ref_codeword_set` ORACLE-ONLY `const:4801`, 2 each side.
+  · the immediate read exactly: `108a8: 24 02 12 c1 addiu $2,$zero,0x12c1`, immediate bit 15 clear
+    ⇒ **positive 4801**, and the exhaustive 72-byte span contains no `subu`/`negu`/`sub`/`nor`, so it
+    is not a negated form.
+  · TWO INDEPENDENT WITNESSES ON THE COUNT: the agent measured 8 idiom sites in the oracle from the
+    binary; a grep of our tree finds exactly 8 `cal_*_dbg_*_set` functions. They agree.
+  · spec: port_scoping/a4_specs/W2_CAL_MPD_RETURNS.md · adjudication:
+    port_scoping/A4_RETURN_SET_RESULTS_2026-08-18.md
+
+VERIFICATION, stated before the build: `./ret_set.py --diff --fn cal_mpd_dbg_cal_current_set` and
+`--fn cal_mpd_dbg_ref_codeword_set` must both stop reporting an ORACLE-ONLY `const:4801`, and our
+built module's count of `OPTIC_STATUS_CAL_DEBUG_DISABLED` return sites must go 6 → 8. No boot is owed:
+this is a return code and a store, both of which the binaries settle.
+diff -urN a/src/drv_optic_cal.c b/src/drv_optic_cal.c
+--- a/src/drv_optic_cal.c	2026-08-18 16:28:22.359255436 +0100
++++ b/src/drv_optic_cal.c	2026-08-18 16:28:22.380195304 +0100
+@@ -1024,11 +1024,33 @@
+ 	if (param == NULL)
+ 		return OPTIC_STATUS_ERR;
+ 
++	/* ⭐ THE DEBUG GATE — oracle cal_mpd_dbg_cal_current_set @0x10898 (72 B):
++	     0x1089c lw    $5,0x1460($4)       ; ctx1 = p_dev->p_ctrl
++	     0x108a0 lbu   $4,0x77c($5)        ; the cal-debug flag
++	     0x108a4 beqz  $4,0x108d8          ; flag clear -> RETURN, no store
++	     0x108a8 addiu $2,$zero,0x12c1     ; DELAY SLOT: +4801, POSITIVE
++	   ⚠ ORDER IS THE ORACLE'S SEMANTICS, NOT ITS INSTRUCTION SELECTION: the debug test comes
++	     BEFORE the range check, so a garbage cal_current with debug mode OFF returns +4801, not
++	     -4001. The two tests return different codes, so GCC is not free to swap them.
++	   ⚠ AND THE STORE MUST NOT HAPPEN. The oracle exits before touching
++	     config.debug.cal_current; we committed a value nothing would then apply.
++	   ⭐ THIS IS THE 7th AND 8th SITE OF AN IDIOM ALREADY PORTED AT SIX SIBLINGS
++	     (cal_mpd_dbg_gain_set, cal_mpd_dbg_offset_set, cal_dbg_cfratio_set,
++	      cal_dbg_gain_correction_set, cal_dbg_mpdxt_set, cal_dbg_scalefactor_set) — measured
++	     8 sites in the oracle, all `cal_*_dbg_*_set`, and 6 of ours already had it. The flag
++	     itself is {0,1}: zeroed by optic_ctrl_reset+0xac, set only by optic_debug_switch+0x2c
++	     via FIO_CAL_DEBUG_ENABLE/_DISABLE, so **+4801 is the DEFAULT answer, not an edge case**.
++	   ⚠ +4801 is a POSITIVE status and reaches userland as the reply's first word (the oracle's
++	     dispatcher does `sw $2,0x0($17)` after each handler call), so "worked" and "ignored
++	     because debug mode is off" are distinguishable to stock omcid only if we return it. */
++	if (p_ctrl->config.debug_mode == false)
++		return OPTIC_STATUS_CAL_DEBUG_DISABLED;		/* +4801, @0x108a8 */
++
+ 	if ((param->cal_current != OPTIC_CAL_OFF) &&
+ 	    (param->cal_current != OPTIC_CAL_OPEN) &&
+ 	    (param->cal_current != OPTIC_CAL_100UA) &&
+ 	    (param->cal_current != OPTIC_CAL_1MA))
+-		return OPTIC_STATUS_POOR;
++		return OPTIC_STATUS_POOR;			/* -4001, @0x108cc */
+ 
+ 	p_ctrl->config.debug.cal_current = param->cal_current;
+ 
+@@ -1162,6 +1184,19 @@
+ 	if (param == NULL)
+ 		return OPTIC_STATUS_ERR;
+ 
++	/* ⭐ THE SAME DEBUG GATE, and here it changes MORE than the return code: the oracle exits
++	   with +4801 BEFORE the four stores, so with debug mode off it leaves config.debug.dcal_ref_*
++	   and dref_* untouched. We stored them and then skipped the work — leaving four committed
++	   values that nothing applies, and returning 0 as if the request had taken effect.
++	   Oracle cal_mpd_dbg_ref_codeword_set: the flag load / `beqz` / `addiu $2,$zero,0x12c1`
++	   delay-slot triple is the identical idiom (8 sites module-wide, all `cal_*_dbg_*_set`).
++	   ⚠ The `if (debug_mode == true)` below is now redundant on the true path but is KEPT: it
++	   guards the two calibration CALLS, and collapsing it would change which of them run on a
++	   path the oracle reaches differently. Faithfulness first; tidiness is not a reason to
++	   restructure a control-flow shape that has already been matched. */
++	if (p_ctrl->config.debug_mode == false)
++		return OPTIC_STATUS_CAL_DEBUG_DISABLED;		/* +4801 */
++
+ 	p_ctrl->config.debug.dcal_ref_p0 = param->dcal_ref_p0;
+ 	p_ctrl->config.debug.dcal_ref_p1 = param->dcal_ref_p1;
+ 	p_ctrl->config.debug.dref_p0 =     param->dref_p0;

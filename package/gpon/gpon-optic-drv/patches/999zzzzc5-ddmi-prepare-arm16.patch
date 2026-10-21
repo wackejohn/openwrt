@@ -1,0 +1,97 @@
+Faithful 7.5.1 (W57 §4): give measurement type 16 (VOLTAGE_DDMI) its prepare arms — the caller arm in
+optic_mm_prepare (gain selector ctrl+0x16e, mode and vref left at 0) and the jump-table arm value in
+optic_ll_mm_prepare (0x4080). Depends on 999zzzzc4, which creates the enum member and the selector.
+
+THE ARM VALUE, AND WHY 0x4080 IS NOT A MAGIC NUMBER HERE. optic_ll_mm_prepare @0x16150 bounds
+`type < 0x14' and jumps through a 20-entry table at .rodata+0x5940 (`type << 2'). All 20 slots carry
+R_MIPS_32 relocations against .text with the addend IN PLACE — MIPS ET_REL is REL, not RELA, so the
+target is read from the section data, not from an addend field. Entry 16 is .text 0x161d0:
+
+    161d0: j     0x1622c            ; the common tail, shared with every other arm
+    161d4: addiu $3,$zero,0x4080    ; DELAY SLOT -- this is the value
+
+⭐ Arm 16 is the ONLY tail arm that is unconditional. Its neighbours all carry structure: 15 and 19
+use a `movz' on `sltiu $6,$5,0x5' (gain_select < 5) to pick between two constants, and 17/18 build
+theirs from an argument as `(($7 << 14) & 0xffff) | 0x40' / `| 0x20'. So there is no hidden predicate
+to miss here — which is precisely why this arm is the cheap one to land.
+
+0x4080 decomposes exactly as (1 << PMA_M_SET_VREF_VAL_OFFSET) | PMA_M_SET_TSTRP: a vref field of 1
+plus the TSTRP channel select (drv_optic_reg_pma.h:840, PMA_M_SET_TSTRP 0x00000080).
+⭐⭐ AND THE `1' IS CORROBORATED FROM AN UNRELATED FUNCTION. The producer's type-16 arm passes the
+literal vref 1 (`0x9438: addiu $5,$zero,0x1'), reached by the branch at 0x93ec whose DELAY SLOT
+(0x93f0) sets the gain-selector pointer. Two independent reads — a .rodata jump table and a register
+argument in a different function — produce the same 1. That is the kind of agreement worth writing
+down, because neither read could have been calibrated against the other.
+
+⚠ EMITTED AS THE ORACLE'S CONSTANT, NOT VIA THE RUNTIME `vref' ARGUMENT. The oracle's arm 16 does not
+read the vref it was passed; routing our value through `vref' would compile to the same bits TODAY
+(the caller passes 0, and this arm would then have to hardcode 1 anyway) while silently tracking a
+value the hardware arm never sees. Per the callee's own #FAITHFUL-TYPEMAP note the table supplies mode
+only for oracle types 15/19 and vref only for 17/18; type 16 gets 0/0, and that is what the caller arm
+added here passes.
+
+⚠ A WHOLE-MODULE COUNT OF 0x4080 IS AN UNUSABLE GATE. AUDIT_FIX_LOG.md:1621-1623 records ours already
+carrying 0x4080 once in an unrelated function, so any ratchet on this constant must be
+FUNCTION-SCOPED with both endpoints measured. The assertable property is the arm, not the literal.
+
+⭐ A PRIOR SESSION GOT THIS BIT WRONG IN THE OTHER DIRECTION, and the correction is worth keeping:
+it claimed bit 7 of 0x4080 "has no name in drv_optic_reg_pma.h, which is a finding in itself". It is
+PMA_M_SET_TSTRP, line 840, and W43's inventory of bits 0..21 found no gaps. The claim was an absence
+assertion with no method and no span — and, as the reviewing agent put it, "it arrived wearing
+caution." A hedge is not a method. This patch names the bit from the header.
+
+⬜ STILL INERT AFTER THIS PATCH. Type 16 can now be prepared, but nothing asks for it yet: the
+producer call and mm slot 10 are the next two patches (W57 §7).
+
+diff -urN a/src/drv_optic_ll_mm.c b/src/drv_optic_ll_mm.c
+--- a/src/drv_optic_ll_mm.c	2026-08-22 19:53:07.561544377 +0100
++++ b/src/drv_optic_ll_mm.c	2026-08-22 19:53:07.561940385 +0100
+@@ -147,6 +147,28 @@
+ 			       PMA_M_SET_TSPN |
+ 			       PMA_M_SET_VREF;
+ 		break;
++	case OPTIC_MEASURE_VOLTAGE_DDMI:
++		/* #FAITHFUL-W57 §4 -- jump-table arm 16. The table lives at
++		 * .rodata+0x5940 (20 entries, R_MIPS_32 against .text, addend
++		 * in place because MIPS ET_REL is REL not RELA); entry 16 is
++		 * .text 0x161d0:
++		 *     161d0: j     0x1622c            ; the common tail
++		 *     161d4: addiu $3,$zero,0x4080    ; DELAY SLOT = the value
++		 * ⭐ It is the ONLY tail arm with neither a `movz' gain-select
++		 * conditional (15, 19) nor an arg-derived shift (17, 18): the
++		 * value is UNCONDITIONAL. 0x4080 decomposes exactly as
++		 * (1 << PMA_M_SET_VREF_VAL_OFFSET) | PMA_M_SET_TSTRP, i.e. a
++		 * vref field of 1 plus the TSTRP channel select -- and that 1
++		 * is INDEPENDENTLY corroborated from the other side: the
++		 * producer's type-16 arm passes the literal vref 1
++		 * (0x9438: addiu $5,$zero,0x1). Two unrelated reads, same 1.
++		 * ⛔ Emitted as the oracle's constant, NOT from the runtime
++		 * `vref' argument -- the oracle does not read one here, and
++		 * routing it through vref would silently track a value the
++		 * hardware arm never sees. */
++		reg |= ((uint32_t)1 << PMA_M_SET_VREF_VAL_OFFSET) |
++			PMA_M_SET_TSTRP;
++		break;
+ 	case OPTIC_MEASURE_POWER_RSSI_1490:
+ 		/* #FAITHFUL (W43 §7.2 / W31 §1.8a(ii)): oracle arm @0x161d8 is `movz $3,$4,$6' --
+ 		   TOTAL on mode, with NO reject: mode ? 0xc00 : 0x1400. The inner switch and its
+diff -urN a/src/drv_optic_mm.c b/src/drv_optic_mm.c
+--- a/src/drv_optic_mm.c	2026-08-22 19:53:07.561437324 +0100
++++ b/src/drv_optic_mm.c	2026-08-22 19:53:07.561825789 +0100
+@@ -445,6 +445,16 @@
+ 		/* oracle caller arm @0x8ee8 (type 15): gain=ctrl+0x16b, mode=(ctrl+0x688==1). */
+ 		mm_prepare_mode = (cf_m->t_src == 1);
+ 		break;
++	case OPTIC_MEASURE_VOLTAGE_DDMI:
++		gain_selector = meas->gain_selector_ddmi;
++		/* #FAITHFUL-W57 §4 -- oracle type 16. Gain byte is ctrl+0x16e
++		 * (the one byte between our _1550rf at 0x16d and _1550rx at
++		 * 0x16f). NEITHER mode NOR vref is passed: the callee's jump
++		 * table arm 16 hardcodes its entire register value, so both
++		 * stay at their 0 defaults -- consistent with the #FAITHFUL-
++		 * TYPEMAP note above, which records the table as giving mode
++		 * only for oracle 15/19 and vref only for oracle 17/18. */
++		break;
+ 	case OPTIC_MEASURE_POWER_RSSI_1490:
+ 		gain_selector = meas->gain_selector_1490rx;
+ 		/* #FAITHFUL (W43 §7.2): the oracle's caller hands the callee the BOOLEAN

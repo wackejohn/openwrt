@@ -1,0 +1,342 @@
+# #152 BUNDLE A / S4-D6 -- the DEBUG CHANNEL layer: two unported functions, one unported gate, and
+# the two call sites in the O5 Configure-Port-ID handler that reach them.
+#
+# 🔴🔴 THE GATE IS THE REAL FINDING, AND IT IS A DEFECT WE INTRODUCED BY INLINING.
+# Our gpe_modules_init carried this comment: "oracle sub_22488 @0x22488, the UNCONDITIONAL final
+# step of gpe_modules_init @0x2b9d8". The CALL SITE is unconditional -- and checking the call site
+# is exactly where the earlier audit stopped. The CALLEE opens with a gate:
+#       224b0  lw    $3, 0x2ffc($2)      ; olt_type
+#       224b8  sh    $4, 0x3000($2)      ; dbg_channel_port_id = 0xFFFF     <-- on BOTH paths
+#       224bc  addiu $2, $3, -0x1
+#       224c0  sltiu $2, $2, 0x2         ; (unsigned)(olt_type - 1) < 2  ==  olt_type in {1,2}
+#       224c4  bnez  $2, 0x224e4
+#       224d4  jal   onu_debug_print     ; $LC4 = "Skip Debug Channel initialization"
+#       224dc  j     0x2258c ; move $2,$zero (delay slot)   -> return 0
+# ⇒ with olt_type == 0, stock performs NO exception-profile-6 setup and NO GEM-254 binding.
+# ⇒ WE PERFORMED BOTH, ON EVERY BOOT, ON A UNIT WHERE STOCK PERFORMS NEITHER.
+#
+# ⭐⭐ TWO INDEPENDENT ARTEFACTS AGREE, WHICH IS WHY THIS IS NOT A READING OF ONE BRANCH.
+#   · the string at .rodata.str1.4+0xb870 is literally "Skip Debug Channel initialization";
+#   · the stock userland carries the SAME predicate in shell -- `dbc.sh` ("dbc" = Debug CHannel):
+#         dbc_is_expected() { case $(falcon_olt_type_get) in 1|2) return 0;; *) return 1;; esac }
+# and this unit is in the skipped case: `strings device_backup/mtd1_uboot_env.bin` -> `olt_type=0`,
+# with falcon_olt_type_get falling back to UCI gpon.default.olt_type (also 0) when the env is absent.
+#
+# ⚠ SO THIS PATCH REMOVES TWO DATAPATH INIT STEPS FROM OUR BENCH BOOT. That is the whole reason it
+# is bench-observable and must not travel as a PON-only patch: profile 6 + the DS GEM-254 binding
+# are real GPE state. The bidirectional lct0 path uses profile 1 / queue 176 / port 70 and should
+# be untouched, but "should be" is what the boot is for. Pre-registered falsification is in
+# port_scoping/r95_boot_falsification_2026-08-06.txt.
+#
+# WHAT ELSE LANDS
+# 1. gpe_dbg_channel_activate  ORACLE @0x29464, 396 B. One caller: the ACTIVATE arm of handler 14
+#    @0x69188. Derives a SECOND GEM port from the OMCI port the OLT just configured --
+#      olt_type 1 (ALU_FTTU) -> omci + 0xFBA   @0x294e0 ; olt_type 2 (ALU_ISAM) -> 0x7FC - omci
+#    -- masks to 16 bits, range-checks < 0x1000, and stands a non-OMCI channel up on it with
+#    type 0 (not OMCI's 1), is_omci 0, GPIX 0xFE (not 0xFF).
+#    ⚠ `sh $16,0x3000($17)` @0x295a0 is in the DELAY SLOT of `beqz $2` -> the new port id is
+#    recorded UNCONDITIONALLY, even on the failure return.
+# 2. gpe_dbg_channel_deactivate  ORACLE @0x295f0, 136 B. ⚠ ALWAYS returns 0 (@0x2966c
+#    `move $2,$zero` on the single exit) -- a failed gem_port_remove is logged and swallowed.
+# 3. gpe_dbg_channel_port_id, the ctrl+0x13000 file-static. ⚠ SENTINEL IS 0xFFFF, NOT 0 -- a BSS
+#    zero would mean "GEM port 0" and make the first deactivate call gem_port_remove(0).
+# 4. Neither return value is folded into the handler's `error` word (@0x69190 / @0x691d8 guard log
+#    lines only), so a failed debug channel must NOT fail Configure-Port-ID.
+#
+# ⭐ NOTHING HAD TO BE INVENTED FOR THE ARGUMENT: the oracle passes ctx+0x718, its ploam_context ->
+# onu_control back-pointer, and our struct ploam_context already carries `void *ctrl` set in
+# ploam_context_init -- gpe_enqueue_enable already passes it the same way.
+#
+# ⚠ STILL OWED and now unreachable on this unit (do not mistake the gate for having closed it):
+# the oracle's step (e) @0x22540-@0x22588 -- DS_GEM_PORT table id 0x19 entry 254, `ins`
+# interworking_option=6 into bits [2:0] and valid=1 into bit 31, committed with
+# gpe_table_entry_intcmd. Recorded as outstanding before this patch and still outstanding.
+#
+# VERIFY (build_verify gates 2as/2at/2au).
+--- a/src/drv_onu_gpe.c	2026-08-06 02:09:27.509350362 +0100
++++ b/src/drv_onu_gpe.c	2026-08-06 02:12:09.555200798 +0100
+@@ -5636,10 +5636,25 @@
+    kzalloc'd cold-start (ctrl+0x2ef6 is 0 until gpe_init runs) -- do NOT pre-seed. */
+ static uint16_t gpe_fsqm_llt_min_store;	/* oracle ctrl+0x12ef4 */
+ static uint16_t gpe_fsqm_llt_max_store;	/* oracle ctrl+0x12ef6 -- D73 reads this */
+-/* olt_type companion (oracle ctrl+0x12ffc, .ko @0x2b684 full 32-bit `sw`). Only reader is
+-   gpe_status_get, itself unported/stale -> write-only for now (cf. gpe_vinax_tag_shadow). */
++/* olt_type companion (oracle ctrl+0x12ffc, .ko @0x2b684 full 32-bit `sw`).
++   ⚠ THE OLD COMMENT HERE SAID "only reader is gpe_status_get, itself unported/stale ->
++   write-only for now" AND WAS WRONG IN BOTH DIRECTIONS by patch 999h: gpe_status_get IS
++   ported and reads it, and `./ctx_access.py --ctrl 0x12ffc` lists FOUR oracle accessors --
++   @0x2b684 (the store, in gpe_init), @0x22c00 (gpe_status_get), @0x2294b0 (gpe_dbg_channel_init)
++   and @0x294d0 (gpe_dbg_channel_activate). The last two are what 999h ports; the field is a
++   live INPUT to the debug-channel layer, not a write-only echo of the init parameter. */
+ static uint32_t gpe_olt_type_store;
+ 
++/* #FAITHFUL-PORT (patch 999h): the DEBUG CHANNEL's GEM Port-ID. ORACLE ctrl+0x13000, a
++   16-bit halfword -- `./ctx_access.py --ctrl 0x13000` lists six accessors, all of them in
++   the three debug-channel functions plus the `sh 0xFFFF` reset @0x224b8. ctrl+0x1xxxx has no
++   counterpart in our onu_control, so it becomes a file-static like its neighbours above.
++   ⚠ 0xFFFF, NOT 0, IS THE 'no channel' SENTINEL (oracle `addiu $2,$zero,-0x1` + `sh`
++   @0x2964c/@0x29650, and the `ori $2,$zero,0xffff` compares @0x294b0/@0x29610). A BSS zero
++   would mean 'GEM port 0' and make the first deactivate call gem_port_remove(0). The
++   initialiser here covers the cold start; gpe_dbg_channel_init re-arms it on every gpei. */
++static uint16_t gpe_dbg_channel_port_id = 0xFFFF;	/* oracle ctrl+0x13000 */
++
+ /** #FAITHFUL-560 (task #88/#63): faithful port of the oracle's per-VUNI egress-path
+     builder, mod_onu.ko anon sub_2b258 (.text 0x2b258..0x2b430). It has exactly THREE
+     call sites, all inside gpe_init's body (sub_2b430): epn 0x44 @0x2b8a8, epn 0x45
+@@ -5737,6 +5752,76 @@
+ 	return ONU_STATUS_OK;
+ }
+ 
++/* #FAITHFUL-PORT (patch 999h): the oracle's name-stripped static @0x22488, 288 B, whose ONE
++   caller is `jal 0x22488` @0x2b9d8 -- the last step of gpe_init. Our tree had its BODY
++   inlined into gpe_modules_init and, in doing so, had lost the thing that makes it a
++   function: THE GATE AT ITS HEAD.
++
++   🔴 THE DEFECT THIS FIXES, AND WHY THE EARLIER AUDIT MISSED IT. Our source comment read
++   "oracle sub_22488 @0x22488, the UNCONDITIONAL final step of gpe_modules_init @0x2b9d8".
++   The CALL SITE is indeed unconditional -- and that is all the earlier audit checked. The
++   CALLEE is not:
++       224b0  lw    $3, 0x2ffc($2)        ; olt_type
++       224b8  sh    $4, 0x3000($2)        ; dbg_channel_port_id = 0xFFFF   <-- ALWAYS
++       224bc  addiu $2, $3, -0x1
++       224c0  sltiu $2, $2, 0x2           ; (unsigned)(olt_type - 1) < 2  ==  olt_type in {1,2}
++       224c4  bnez  $2, 0x224e4           ; ... yes -> do the setup
++       224d4  jal   onu_debug_print       ; ... no  -> "Skip Debug Channel initialization"
++       224dc  j     0x2258c ; move $2,$zero (delay slot)  -> return 0
++   so with olt_type == 0 stock performs NO exception-profile setup and NO GEM-254 binding,
++   while we performed both on every boot.
++
++   ⭐⭐ CONFIRMED INDEPENDENTLY BY THE STOCK USERLAND, WHICH IS WHY THIS IS NOT A GUESS.
++   `dbc.sh` -- Debug CHannel -- carries the identical predicate in shell:
++       dbc_is_expected() { case $(falcon_olt_type_get) in 1|2) return 0;; *) return 1;; esac }
++   and `$LC4` at .rodata.str1.4+0xb870 is literally "Skip Debug Channel initialization".
++   Two independent artefacts, the binary and the vendor's own init script, agree on the same
++   two values.
++
++   ⚠ AND THIS UNIT IS IN THE SKIPPED CASE: `strings device_backup/mtd1_uboot_env.bin` gives
++   `olt_type=0`, and falcon_olt_type_get falls back to UCI gpon.default.olt_type (also 0)
++   when the env is absent. So on our hardware the gate is FALSE and this whole body is dead
++   -- which is exactly the point: we were running two datapath steps stock does not run.
++
++   ⚠ STILL OWED, unchanged by this patch and now unreachable on this unit: the oracle's
++   step (e) @0x22540-@0x22588 -- read DS_GEM_PORT table id 0x19 entry 254 via
++   gpe_table_entry_intresp, `ins` interworking_option=6 into bits [2:0] and valid=1 into bit
++   31, write back with gpe_table_entry_intcmd. It was already recorded as outstanding before
++   999h and stays that way; do not mistake the gate for having closed it. */
++static enum onu_errorcode gpe_dbg_channel_init(struct onu_device *p_dev)
++{
++	/* ORACLE @0x224b8: the reset happens BEFORE the gate, on both paths. */
++	gpe_dbg_channel_port_id = 0xFFFF;
++
++	/* ONU_OLT_TYPE_ALU_FTTU == 1, ONU_OLT_TYPE_ALU_ISAM == 2 (drv_onu_cli_751.h, which this
++	   file does not include -- the literals are what the oracle compares against). */
++	if (gpe_olt_type_store != 1 && gpe_olt_type_store != 2) {
++		ONU_DEBUG_MSG("Skip Debug Channel initialization");
++		return ONU_STATUS_OK;
++	}
++
++	/* #FAITHFUL-AUDIT default-exc (oracle @0x224ec): enable EXCEPTION profile 6,
++	   ingress_exception_flag_mask |= 0x1. VERIFIED vs .ko: profile=6, ing_set=0x1 -- NOT the
++	   0x10488000 our old #42 recipe used (that value is absent from the entire oracle .ko). */
++	{
++		enum onu_errorcode err = gpe_exception_profile_setup(p_dev, 6, 0x1, 0, 0, 0);
++		if (err != ONU_STATUS_OK)
++			return err;
++	}
++
++	/* #FAITHFUL-AUDIT default-exc GEM-254 binding (oracle @0x22504-@0x22534): bind reserved
++	   DS GEM port 254 -> ds_exception_profile = 6. The oracle does get-modify-set; ours is a
++	   direct set because GEM 254 is fresh at init, so the preserve is a no-op here. */
++	{
++		struct gpe_ani_exception_cfg acfg;
++
++		memset(&acfg, 0, sizeof(acfg));
++		acfg.gem_port_index = 254;
++		acfg.ds_exception_profile = 6;
++		return gpe_ani_exception_cfg_set(p_dev, &acfg);
++	}
++}
++
+ static enum onu_errorcode gpe_modules_init(struct onu_device *p_dev,
+ 					   const bool debug,
+ 					   const struct gpe_init_data *param)
+@@ -5935,26 +6020,12 @@
+ 		if (err != ONU_STATUS_OK)
+ 			return err;
+ 
+-		/* #FAITHFUL-AUDIT default-exc (oracle sub_22488 @0x22488, the UNCONDITIONAL final step of
+-		   gpe_modules_init @0x2b9d8): enable EXCEPTION profile 6, ingress_exception_flag_mask |= 0x1.
+-		   VERIFIED vs .ko (0x224ec): profile=6, ing_set=0x1 — NOT the 0x10488000 our #42 recipe uses
+-		   (that value is absent from the entire oracle .ko). The oracle also binds DS GEM port 254 ->
+-		   ds_exception_profile=6 + valid + interworking_option=6 (steps c/d/e); that GEM-254 binding is
+-		   the immediate follow-up (needs gpe_ani_exception_cfg get/set signature verification — deferred
+-		   here only for context budget, see AUDIT_FIX_LOG queue). */
+-		(void)gpe_exception_profile_setup(p_dev, 6, 0x1, 0, 0, 0);
+-		/* #FAITHFUL-AUDIT default-exc GEM-254 binding (oracle sub_22488 step d @0x22524): bind
+-		   reserved DS GEM port 254 -> ds_exception_profile = 6 (activates profile 6). Direct set
+-		   (us_exception_profile=0: GEM 254 is fresh at init, so the oracle's get-preserve is a no-op
+-		   here). Oracle step e (DS_GEM_PORT[254] valid=1 + interworking_option=6) needs the ds_gem_port
+-		   struct field verify — remaining bit, see AUDIT_FIX_LOG queue. */
+-		{
+-			struct gpe_ani_exception_cfg acfg;
+-			memset(&acfg, 0, sizeof(acfg));
+-			acfg.gem_port_index = 254;
+-			acfg.ds_exception_profile = 6;
+-			(void)gpe_ani_exception_cfg_set(p_dev, &acfg);
+-		}
++		/* #FAITHFUL-PORT (patch 999h): ORACLE `jal 0x22488` @0x2b9d8, the last step of gpe_init.
++		   The body -- and, crucially, the olt_type gate our inlined copy had dropped -- now lives
++		   in gpe_dbg_channel_init above, 1:1 with the oracle's own function boundary.
++		   ⚠ The oracle ignores the return here too (@0x2b9d8 is the tail call; its result is the
++		   caller's), so a failure inside the debug-channel setup does not abort gpe_init. */
++		(void)gpe_dbg_channel_init(p_dev);
+ 	}
+ 
+ 	((struct onu_control*)p_dev->ctrl)->gpe_init = true;
+@@ -6295,6 +6366,100 @@
+ 	return ONU_STATUS_OK;
+ }
+ 
++/* #FAITHFUL-PORT (patch 999h): ORACLE gpe_dbg_channel_activate @0x29464, 396 B. Called from
++   exactly one place -- the ACTIVATE arm of the O5 Configure-Port-ID handler @0x69188, with
++   `lw $4, 0x718($16)` in the delay slot. ctx+0x718 is the ploam_context's back-pointer to
++   onu_control (stored @0x699a4 in ploam_context_init), so the oracle's argument IS ctrl.
++
++   What it does: derive a second GEM port from the OMCI port the OLT just configured, and
++   stand a parallel non-OMCI channel up on it. The derivation is the OLT vendor's convention:
++       olt_type 1 (ALU_FTTU)  ->  dbg = omci + 0xFBA     @0x294e0 `addiu $16,$16,0xfba`
++       olt_type 2 (ALU_ISAM)  ->  dbg = 0x7FC - omci     @0x294f4/@0x294f8 `addiu 0x7fc; subu`
++   both masked back to 16 bits (`andi 0xffff` @0x294e8/@0x29500) and then range-checked
++   `< 0x1000` @0x29518. Any other olt_type prints "Skip Debug Channel connection" and returns
++   0 -- which is the case on THIS unit (olt_type=0 in the U-Boot env), so the body below is
++   inert here and only matters on an ALU OLT.
++
++   ⚠ NOTE THE THREE PLACES IT DIFFERS FROM THE OMCI CHANNEL IT SHADOWS, all deliberate:
++     · gtc_port_id_type_set(dbg, 0)   -- type 0, NOT the OMCI type 1 (`move $5,$zero` @0x29544)
++     · ictrlg_gem_port_set(dbg, 0, 0, 0xFE, 3) -- is_omci = 0 and GPIX 0xFE, not OMCI's 0xFF
++     · octrlg_gem_port_set(dbg, 0xFE, 3)
++   ⚠ AND THE ERROR ACCUMULATION IS NOT WHAT IT LOOKS LIKE: the store of the new port id
++   @0x295a0 `sh $16, 0x3000($17)` is in the DELAY SLOT of `beqz $2` @0x2959c, so it happens
++   UNCONDITIONALLY -- the id is recorded even when the bring-up failed and -1 is returned. */
++int gpe_dbg_channel_activate(struct onu_control *ctrl)
++{
++	struct ploam_context *ploam_ctx = &ctrl->ploam_ctx;
++	uint16_t omci = ploam_ctx->omci_port_id;
++	uint16_t dbg;
++	int err = 0;
++
++	/* ORACLE @0x29484-@0x2948c: compared against 0xFF, the OMCI 'unset' sentinel. */
++	if (omci == 0xFF) {
++		ONU_DEBUG_ERR("OMCI GEM port ID not set");
++		return -1;
++	}
++
++	/* ORACLE @0x294ac-@0x294c4: tear the previous debug channel down first, if any. */
++	if (gpe_dbg_channel_port_id != 0xFFFF)
++		err = gem_port_remove(gpe_dbg_channel_port_id);
++
++	if (gpe_olt_type_store == 1) {
++		dbg = (uint16_t)(omci + 0xFBA);
++	} else if (gpe_olt_type_store == 2) {
++		dbg = (uint16_t)(0x7FC - omci);
++	} else {
++		ONU_DEBUG_MSG("Skip Debug Channel connection");
++		return 0;
++	}
++
++	if (dbg >= 0x1000) {
++		ONU_DEBUG_ERR("Invalid Debug channel GEM port ID %hu", dbg);
++		return -1;
++	}
++
++	err |= gtc_port_id_type_set(dbg, 0);
++	err |= gtc_port_id_enable(dbg, true);
++	err |= ictrlg_gem_port_set(dbg, false, false, 0xFE,
++				   GPE_DIRECTION_BIDIRECTIONAL);
++	err |= octrlg_gem_port_set(dbg, 0xFE, GPE_DIRECTION_BIDIRECTIONAL);
++
++	/* ORACLE @0x295a0: in the delay slot of the error test -> UNCONDITIONAL. */
++	gpe_dbg_channel_port_id = dbg;
++
++	if (err != 0) {
++		ONU_DEBUG_ERR("Activate new Debug Channel connection failed");
++		return -1;
++	}
++
++	ONU_DEBUG_MSG("Activate new Debug Channel connection %d", dbg);
++
++	return 0;
++}
++
++/* #FAITHFUL-PORT (patch 999h): ORACLE gpe_dbg_channel_deactivate @0x295f0, 136 B. One caller,
++   the DEACTIVATE arm of the same handler @0x691d0.
++   ⚠ IT ALWAYS RETURNS 0, even when gem_port_remove failed -- @0x2966c `move $2,$zero` is on
++   the single exit path. The failure is reported through the log only, so the handler's own
++   error accumulator never sees it. Faithful: do not "improve" this into a real return. */
++int gpe_dbg_channel_deactivate(struct onu_control *ctrl)
++{
++	(void)ctrl;
++
++	if (gpe_dbg_channel_port_id != 0xFFFF) {
++		if (gem_port_remove(gpe_dbg_channel_port_id) != 0)
++			ONU_DEBUG_ERR("GEM port ID %hu remove failed",
++				      gpe_dbg_channel_port_id);
++	}
++
++	/* ORACLE @0x2964c/@0x29650: back to the 'no channel' sentinel, unconditionally. */
++	gpe_dbg_channel_port_id = 0xFFFF;
++
++	ONU_DEBUG_MSG("Deactivate Debug Channel connection");
++
++	return 0;
++}
++
+ /** The gpe_arbiter_get function is used to get an the setting of
+     the GPE arbiter
+ */
+--- a/src/drv_onu_ploam.c	2026-08-06 02:09:27.512220532 +0100
++++ b/src/drv_onu_ploam.c	2026-08-06 02:12:09.555666740 +0100
+@@ -24,6 +24,15 @@
+ #include "drv_onu_ll_ictrll.h"
+ 
+ extern int gem_port_remove(const uint16_t gem_port_id);
++/* #FAITHFUL-PORT (patch 999h): the debug-channel pair, defined in drv_onu_gpe.c next to
++   gpe_arbiter_get exactly as the oracle places them (@0x29464 / @0x295f0, immediately before
++   gpe_arbiter_get @0x29678). Declared locally, the same idiom this file already uses for
++   gem_port_remove one line above.
++   ⭐ ploam_ctx->ctrl IS the oracle's ctx+0x718 -- our struct already carries the back-pointer
++   (`void *ctrl`, set in ploam_context_init) and gpe_enqueue_enable already passes it, so the
++   argument these two want was modelled all along and nothing new had to be invented. */
++extern int gpe_dbg_channel_activate(struct onu_control *ctrl);
++extern int gpe_dbg_channel_deactivate(struct onu_control *ctrl);
+ void ploam_fsm_state_set(struct ploam_context *ploam_ctx,
+ 				enum ploam_state new_state);
+ STATIC void ploam_fsm_cleanup(struct ploam_context *ploam_ctx);
+@@ -1340,10 +1349,27 @@
+ 
+ 		ONU_DEBUG_MSG("FSM O5 set new OMCI connection %d",
+ 			      ploam_ctx->omci_port_id);
++
++		/* #FAITHFUL-PORT (patch 999h) S4-D6: ORACLE @0x69188, `lw $4,0x718($16)` in the
++		   delay slot -> gpe_dbg_channel_activate(ctrl). ⚠ ITS RETURN IS *NOT* FOLDED INTO
++		   `error`: @0x69190 `beqz $2` only guards a log line, and the handler's own error
++		   word ($17) is untouched on this leg. So a failed debug channel must NOT make
++		   Configure-Port-ID fail -- the OMCI connection the OLT actually asked for is
++		   already up by this point. */
++		if (gpe_dbg_channel_activate(ploam_ctx->ctrl) != 0)
++			ONU_DEBUG_ERR("Debug Channel activate failed");
+ 	} else { /* deactivate */
+ 		ONU_DEBUG_MSG("FSM O5 deactivate OMCI connection");
+ 		error |= gem_port_remove(ploam_ctx->omci_port_id);
+ 		ploam_ctx->omci_port_id = ONU_ID_VALUE_BROADCAST;
++
++		/* #FAITHFUL-PORT (patch 999h) S4-D6: ORACLE @0x691d0, with the
++		   `sh $2,0x38($16)` that clears omci_port_id to 0xFF in its DELAY SLOT -- which is
++		   why the order above (remove, then clear, then deactivate) is the oracle's and not
++		   an arrangement of mine. Return ignored here as well (@0x691d8 guards a log only,
++		   and the callee cannot return non-zero anyway). */
++		if (gpe_dbg_channel_deactivate(ploam_ctx->ctrl) != 0)
++			ONU_DEBUG_ERR("Debug Channel deactivate failed");
+ 	}
+ 
+ 	if (error != 0) {

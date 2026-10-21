@@ -1,0 +1,364 @@
+Faithful 7.5.1: port `optic_debug_switch` (@0xfaa8, 460 B) by moving the body OUT of our two cal
+handlers, which 7.5.1 keeps as 36 B / 32 B thin wrappers. Depends on 999zzzzd4
+(`optic_mpd_ota_calibration`, its last absent callee).
+
+⭐ A BODY MOVE, NOT A DELETION. The filed concern was that "gutting `cal_debug_enable`/`_disable`
+deletes LIVE ioctl behaviour at cal slots 0 and 1". Measured: the oracle's two handlers are 36 B and
+32 B with `optic_debug_switch` their ONLY callee; ours carried the whole body inline at 372 B / 204 B.
+Both table rows keep their handlers — they now delegate, exactly as stock does.
+
+🔴 THE FILED BLOCKER WAS STALE — THE NINTH SUCH ROW THIS SESSION. `port_queue.py:150` and this
+ledger both said *"7 of the 19 shadow pairs have no destination member and 2 have no source array
+either."* W66 re-measured all 44 rows at `struct_offset.py` rc 0: **19 of 19 sources and 19 of 19
+destinations are PRESENT** — patches 999o/999p/999w/999x/999y landed every one. **Zero struct
+members, enumerators, macros or asserts needed adding.** Nine of the nineteen rows were wrong.
+
+🔴🔴 THE ONE THING THAT WOULD HANG THE BOARD, AND MY OWN EARLIER PATCH CREATED IT.
+On the DISABLE path this function tail-calls `optic_mpd_ota_calibration`, whose first act (via
+`optic_ll_set_calibration_mode`, drv_optic_ll_mpd.c:3330) is `IFXOS_MutexGet(&access.dac_lock)` —
+**the same count-1 semaphore this function holds.** `IFXOS_MutexGet` resolves to `down()`, an
+UNINTERRUPTIBLE sleep, so calling it while holding the lock is a self-deadlock that not even SIGKILL
+breaks, and it wedges the measure thread and every other cal ioctl behind it. The oracle releases at
+`0xfc2c` and only then tail-calls at `0xfc4c`; its `optic_bosa_powerlevel_set` drops its own lock
+immediately before the same call — two independent sites, one convention.
+⇒ **The `IFXOS_MutexRelease` MUST precede the call, unconditionally.** Reproducing the oracle's
+instruction ORDER is the safety property; moving the release to the end of the function would be the
+bug. ⚠ Worth noting how this arrived: two hours before this patch it was a paragraph of theory about
+an absent function. 999zzzzd4 landing the callee turned it into reachable code **without anyone
+editing drv_optic_cal.c** — a hazard's severity can change because something else landed.
+
+⚠ AND THE "spin_lock_irqsave" CLAIM IN FOUR LIVE COMMENTS IS REFUTED for this lock family. Traced
+through the typedef: `IFXOS_MutexGet(&access.dac_lock)` → `down()` on a `struct semaphore`
+(cross-checked against the 16-byte DWARF size). It is sleepable on BOTH sides, so the ~minutes-long
+hold is legal for us. `spin_lock_irqsave` reaches only `optic_fifo.lock`, which is in none of these
+paths. `drv_optic_cal.c:2864` and `drv_optic_ll_mpd.c:1360/1620/1990` all assert the opposite and are
+wrong; not touched here, but do not build on them.
+
+SEVEN DIVERGENCES FROM OUR OLD INLINE CODE, each adjudicated in W66 §3 and commented at the code:
+1. the `== 0` seed guards are GONE — the oracle copies unconditionally (`lh`+`sh`, no test);
+2. `optic_mpd_gainctrl_set` is GONE from ENABLE — the oracle's arm is {MutexGet, tia_offset_set,
+   MutexRelease} only, and ours additionally LEAKED the mutex on its error path;
+3. on DISABLE it is REPLACED by the narrow primitive `optic_ll_mpd_gain_tia_set(value)` (oracle
+   @0xfc18) — `gainctrl_set` also zeroes PMA gain_ctrl bits [4:3], which the oracle never does here;
+4. `optic_fcsi_predriver_update` is GONE — eight FCSI predriver registers the oracle never touches;
+5. the rc tests on `optic_mpd_tia_offset_set` are GONE — the oracle's `$2` is clobbered by the next
+   `jal`, and our `return ret` there LEAKED `dac_lock`;
+6. the MutexGet-failure path returns `OPTIC_STATUS_OK` (the oracle's `move $2,$zero`); ours
+   previously returned an UNINITIALISED `ret` on the DISABLE side;
+7. all 19 pairs are now handled in BOTH directions. Ours seeded 12 and cleared 11, with the two sets
+   DIFFERENT — eight shadows never cleared, seven never seeded, and three of the never-seeded have
+   ten consumers between them. ⚠ A comment in this very file told the reader that asymmetry was
+   "the oracle's" and not to fix it; the spec's own field census refutes that.
+
+🔴 ONE CLEAR IS `0xFF`, NOT 0 — the only non-zero clear in the whole 20-field block (oracle
+`addiu $2,$zero,-0x1` @0xfbb0 + `sb $2,0x714($4)` @0xfbbc, and the spec warns that `-1` is DATA here,
+not a return code). With 0, `debug->tia_gain_selector` would read as a VALID selector 0 and
+`optic_mpd_gainctrl_set`'s debug fork would program gain 0 into PMA gain_ctrl [2:0].
+
+⚠ KEPT DELIBERATELY: `optic_powerlevel2gainbank`'s bounds check, which the oracle does not have — it
+turns an out-of-range powerlevel into an error instead of an out-of-bounds read (W66 §3.1).
+⚠ PRESERVED STATEMENT BY STATEMENT: the mixed `[gainbank_active]` / `[powerlevel]` indexing. Our own
+note in this file proves the two select the same slot (`optic_powerlevel2gainbank` is the identity
+over 0..2), so normalising them would be churn with a nonzero chance of introducing a real change.
+⚠ NOT static, and not by accident: the oracle's other callers are `optic_bosa_powerlevel_set` (1x)
+and `optic_target_level_find` (2x), both outside this file. Declared in `drv_optic_api.h`.
+⚠ No absolute `optic_control+0xNNN` appears in this patch or any gate clause for it: W66 measured
+**21 of its 44 offsets moving inside one session**, and the row's bias even changes by 2 mid-row
+(`+0x1ee` for pairs 9-14, `+0x1ec` for 16-19, because pair 15 lives in `optic_control`, not
+`optic_calibrate`). Field PATHS are the durable content; numbers get resolved.
+
+diff -urN a/src/drv_optic_api.h b/src/drv_optic_api.h
+--- a/src/drv_optic_api.h	2026-08-23 09:10:04.776007322 +0100
++++ b/src/drv_optic_api.h	2026-08-23 09:10:04.777253467 +0100
+@@ -296,6 +296,14 @@
+ 
+ /* Calibration block -> drv_optic_cal_interface.h, drv_optic_cal.c */
+ enum optic_errorcode cal_debug_enable ( struct optic_device *p_dev );
++/** #FAITHFUL-PORT 7.5.1 optic_debug_switch @0xfaa8 (460 B) — the body behind the two 36 B/32 B
++    cal_debug_{enable,disable} wrappers.  NOT static: the oracle's other callers are
++    optic_bosa_powerlevel_set (1x) and optic_target_level_find (2x), both outside
++    drv_optic_cal.c.  ⛔ On the DISABLE path it tail-calls optic_mpd_ota_calibration AFTER
++    releasing access.dac_lock — see the deadlock note at the definition; that ORDER is the
++    invariant, not the lock's presence. */
++enum optic_errorcode optic_debug_switch ( struct optic_control *p_ctrl,
++                                          const bool mode );
+ enum optic_errorcode cal_debug_disable ( struct optic_device *p_dev );
+ enum optic_errorcode cal_mm_enable ( struct optic_device *p_dev );
+ enum optic_errorcode cal_mm_disable ( struct optic_device *p_dev );
+diff -urN a/src/drv_optic_cal.c b/src/drv_optic_cal.c
+--- a/src/drv_optic_cal.c	2026-08-23 09:10:04.775865335 +0100
++++ b/src/drv_optic_cal.c	2026-08-23 09:10:04.777165001 +0100
+@@ -46,106 +46,129 @@
+ 	Activates debug mode. Now special debug setting is used instead of
+ 	powerlevel depending configuration
+ */
+-enum optic_errorcode cal_debug_enable ( struct optic_device *p_dev )
++/**
++	Enter or leave calibration DEBUG mode.
++
++	#FAITHFUL-PORT 7.5.1 `optic_debug_switch` @0xfaa8 (460 B).  Decode:
++	`port_scoping/OPTIC_DEBUG_SWITCH_ORACLE_SPEC_2026-08-12.md`; ours-side disposition,
++	field map and the locking analysis: `port_scoping/a4_specs/W66_DEBUG_SWITCH_RESTRUCTURE_OURS.md`.
++
++	⭐ THIS IS A BODY MOVE, NOT NEW BEHAVIOUR.  In 7.5.1 `cal_debug_enable`/`cal_debug_disable`
++	are 36 B / 32 B THIN WRAPPERS whose only callee is this function; ours carried the whole
++	body inline at 372 B / 204 B.  The two cal ioctl handlers keep their table rows and now
++	delegate, exactly as stock does.
++
++	⛔⛔ THE RELEASE MUST PRECEDE THE TAIL CALL.  On the DISABLE path this function ends by
++	calling `optic_mpd_ota_calibration`, whose first act (via `optic_ll_set_calibration_mode`,
++	drv_optic_ll_mpd.c:3330) is `IFXOS_MutexGet(&p_ctrl->access.dac_lock)` -- THE SAME count-1
++	semaphore held here.  `IFXOS_MutexGet` is `down()`, an UNINTERRUPTIBLE sleep, so calling it
++	while still holding the lock is a self-deadlock that no signal can break and that also
++	wedges the measure thread and every other cal ioctl.  The oracle releases at 0xfc2c and only
++	then tail-calls at 0xfc4c; its `optic_bosa_powerlevel_set` drops its own lock immediately
++	before the same call for the same reason.  ⇒ Reproducing the oracle's ORDER is what keeps
++	this safe.  "Tidying" the release to the end of the function is the bug.
++
++	⚠ SEVEN DIVERGENCES FROM OUR OLD INLINE CODE, each adjudicated in W66 §3:
++	1. THE `== 0` SEED GUARDS ARE GONE.  The oracle copies the four dcal/dref shadows
++	   UNCONDITIONALLY (lh+sh pairs @0xfb08-0xfb1c, no test).  Seed-if-zero was a 4.5.0
++	   divergence that could silently keep a stale shadow.
++	2. `optic_mpd_gainctrl_set` IS GONE FROM THE ENABLE PATH.  The oracle's ENABLE callee set
++	   is {MutexGet, mpd_tia_offset_set, MutexRelease} only -- ours was an extra PMA write, and
++	   its error path leaked the mutex.
++	3. ON DISABLE IT IS REPLACED BY THE NARROW PRIMITIVE `optic_ll_mpd_gain_tia_set(value)`
++	   (oracle @0xfc18, a0 = lbu 0x690($2)).  `optic_mpd_gainctrl_set` additionally zeroes PMA
++	   gain_ctrl bits [4:3] via bfd_calibration_set(0); the oracle writes bits [2:0] only.
++	4. `optic_fcsi_predriver_update` IS GONE.  It wrote eight FCSI predriver registers the
++	   oracle never touches here.
++	5. THE rc TESTS ON `optic_mpd_tia_offset_set` ARE GONE: the oracle's `$2` is immediately
++	   clobbered by the following `jal IFXOS_MutexRelease`, so the value is discarded -- and our
++	   `return ret` on that path LEAKED `dac_lock`.
++	6. THE MutexGet FAILURE PATH RETURNS OPTIC_STATUS_OK, matching the oracle's `move $2,$zero`
++	   exit.  On the DISABLE side ours previously returned an UNINITIALISED `ret`.
++	7. ALL 19 SHADOW PAIRS ARE NOW HANDLED IN BOTH DIRECTIONS.  Ours seeded 12 of 19 and cleared
++	   11 of 19, with the two sets DIFFERENT: eight shadows were never cleared and seven never
++	   seeded, and three of the never-seeded had ten consumers between them.  A comment in this
++	   file claimed that asymmetry was "the oracle's"; the spec's own field census refutes it.
++
++	🔴 ONE CLEAR IS 0xFF, NOT 0.  `debug->tia_gain_selector` is cleared to 0xFF (oracle
++	`addiu $2,$zero,-0x1` @0xfbb0 + `sb $2,0x714($4)` @0xfbbc) -- the ONLY non-zero clear in the
++	whole 20-field block.  With 0 it would read as a VALID TIA gain selector 0 and
++	`optic_mpd_gainctrl_set`'s debug fork would program gain 0 into PMA gain_ctrl [2:0].
++
++	⚠ KEPT AS A DELIBERATE DEVIATION: `optic_powerlevel2gainbank`'s bounds check.  The oracle
++	trusts `pl` and has no check.  Ours is cheap and turns an out-of-range powerlevel into an
++	error instead of an out-of-bounds array read; W66 §3.1 recommends keeping it.
++	⚠ The mixed `[gainbank_active]` / `[powerlevel]` indexing is PRESERVED statement by
++	statement, and it is safe: `optic_powerlevel2gainbank` is the identity over 0..2 (see the
++	note further down this file), so the two spellings select the same slot.
++
++	\param p_ctrl Pointer to the optic control structure
++	\param mode   true = enter debug mode, false = leave it
++	\return OPTIC_STATUS_OK, or a propagated error
++*/
++enum optic_errorcode optic_debug_switch ( struct optic_control *p_ctrl,
++                                          const bool mode )
+ {
+-	struct optic_control *p_ctrl = p_dev->p_ctrl;
+ 	enum optic_powerlevel powerlevel = p_ctrl->calibrate.powerlevel;
+ 	struct optic_config_debug *debug = &(p_ctrl->config.debug);
+ 	struct optic_config_monitor *monitor = &(p_ctrl->config.monitor);
+-	struct optic_calibrate *cal= &(p_ctrl->calibrate);
++	struct optic_calibrate *cal = &(p_ctrl->calibrate);
+ 	enum optic_gainbank gainbank_active;
+-	enum optic_errorcode ret = OPTIC_STATUS_OK;
++	enum optic_errorcode ret;
+ 
+-	p_ctrl->config.debug_mode = true;
++	/* the oracle stores the ARGUMENT here, one instruction for both arms */
++	p_ctrl->config.debug_mode = mode;
+ 
+ 	ret = optic_powerlevel2gainbank ( powerlevel, &gainbank_active );
+ 	if (ret != OPTIC_STATUS_OK)
+ 		return ret;
+ 
+-	if (debug->dcal_ref_p0 == 0)
+-		debug->dcal_ref_p0 = monitor->dcal_ref_p0[powerlevel];
+-
+-	if (debug->dcal_ref_p1 == 0)
+-		debug->dcal_ref_p1 = monitor->dcal_ref_p1[powerlevel];
+-
+-	if (debug->dref_p0 == 0)
+-		debug->dref_p0 = monitor->dref_p0[powerlevel];
+-
+-	if (debug->dref_p1 == 0)
+-		debug->dref_p1 = monitor->dref_p1[powerlevel];
+-
+-	if (IFXOS_MutexGet(&p_ctrl->access.dac_lock) != IFX_SUCCESS)
+-		return ret;
+-
+-	ret = optic_mpd_gainctrl_set ( p_ctrl, gainbank_active,
+-					     OPTIC_CAL_OFF );
+-	if (ret != OPTIC_STATUS_OK)
+-		return ret;
+-
+-	/* GPONSW-818 */
+-	cal->dbg_dac_offset_tia_c = cal->dac_offset_tia_c[gainbank_active];
+-	cal->dbg_dac_offset_tia_f = cal->dac_offset_tia_f[gainbank_active];
+-	/* 999o — seed the P0 shadows too.  Without this the P0 debug pair would read 0 while
+-	   the P1 pair carried a live value, so entering debug mode would SILENTLY ZERO the P0
+-	   delta — the same asymmetry this patch exists to remove, reintroduced one layer up. */
+-	cal->dbg_dac_offset_delta_p0_c = cal->dac_offset_delta_p0_c[gainbank_active];
+-	cal->dbg_dac_offset_delta_p0_f = cal->dac_offset_delta_p0_f[gainbank_active];
+-	cal->dbg_dac_offset_delta_p1_c = cal->dac_offset_delta_p1_c[gainbank_active];
+-	cal->dbg_dac_offset_delta_p1_f = cal->dac_offset_delta_p1_f[gainbank_active];
+-	/* 999w — seed the two gain-correction shadows.  Oracle optic_debug_switch:
+-	     fb88: lhu $2, 0x526($17)   ; $17 = ctrl + 2*powerlevel
+-	     fb8c: sh  $2, 0x544($16)
+-	     fb90: lhu $2, 0x52c($17)
+-	     fb98: sh  $2, 0x546($16)
+-	   ⭐ INDEXED BY `powerlevel` because that is what the oracle's index register holds: it is
+-	     loaded from ctrl+0x558, which ./ctx_access.py names via optic_powerlevel_get and
+-	     bosa_powerlevel_get.  Spelling it `powerlevel` says so at the point of use.
+-	   ⚠ `[gainbank_active]`, as the six lines above use, would select the IDENTICAL slot —
+-	     optic_powerlevel2gainbank (drv_optic_calc.c:461) is the exact identity over 0..2 and
+-	     errors otherwise, so the two are the same number by construction.  An earlier draft of
+-	     this comment called that a one-past-the-end write; it is not, and the claim is corrected
+-	     rather than left standing (#210).  The real hazard for a [OPTIC_POWERLEVEL_MAX] array is
+-	     a RAW gainbank — OPTIC_GAINBANK_GLOBAL is 3 and there is no slot 3. */
+-	cal->dbg_gain_correct_p0 = cal->gain_correct_p0[cal->powerlevel];
+-	cal->dbg_gain_correct_p1 = cal->gain_correct_p1[cal->powerlevel];
+-	/* GPONSW-818 end */
+-
+-	ret = optic_mpd_tia_offset_set ( p_ctrl, gainbank_active );
+-	if (ret != OPTIC_STATUS_OK)
+-		return ret;
+-
+-	IFXOS_MutexRelease(&p_ctrl->access.dac_lock);
+-
+-	return ret;
+-}
+-
+-/**
+-	Deactivates debug mode. In normal mode power level depending
+-	configuration is used.
+-*/
+-enum optic_errorcode cal_debug_disable ( struct optic_device *p_dev )
+-{
+-	struct optic_control *p_ctrl = p_dev->p_ctrl;
+-	struct optic_calibrate *cal = &(p_ctrl->calibrate);
+-	enum optic_powerlevel powerlevel = p_ctrl->calibrate.powerlevel;
+-	enum optic_gainbank gainbank_active;
+-	enum optic_errorcode ret;
+-
+-	p_ctrl->config.debug_mode = false;
++	if (mode) {
++		/* ---- ENABLE: seed all 19 shadows, unconditionally ---------------- */
++		debug->tia_gain_selector = monitor->tia_gain_selector[gainbank_active];
++		debug->cal_current       = (uint8_t) monitor->cal_current[gainbank_active];
++		debug->scalefactor_mod   = monitor->scalefactor_mod[powerlevel];
++		debug->dcal_ref_p0       = monitor->dcal_ref_p0[powerlevel];
++		debug->dcal_ref_p1       = monitor->dcal_ref_p1[powerlevel];
++		debug->dref_p0           = monitor->dref_p0[powerlevel];
++		debug->dref_p1           = monitor->dref_p1[powerlevel];
++		debug->mpd_xt            = monitor->mpd_xt[powerlevel];
++
++		if (IFXOS_MutexGet(&p_ctrl->access.dac_lock) != IFX_SUCCESS)
++			return OPTIC_STATUS_OK;
++
++		/* GPONSW-818 */
++		cal->dbg_dac_offset_tia_c      = cal->dac_offset_tia_c[gainbank_active];
++		cal->dbg_dac_offset_tia_f      = cal->dac_offset_tia_f[gainbank_active];
++		cal->dbg_dac_offset_delta_p0_c = cal->dac_offset_delta_p0_c[gainbank_active];
++		cal->dbg_dac_offset_delta_p0_f = cal->dac_offset_delta_p0_f[gainbank_active];
++		cal->dbg_dac_offset_delta_p1_c = cal->dac_offset_delta_p1_c[gainbank_active];
++		cal->dbg_dac_offset_delta_p1_f = cal->dac_offset_delta_p1_f[gainbank_active];
++		p_ctrl->dbg_coarse_fine_ratio_mpd =
++					p_ctrl->coarse_fine_ratio_mpd[powerlevel];
++		cal->dbg_ratio_p0              = cal->ratio_p0[powerlevel];
++		cal->dbg_ratio_p1              = cal->ratio_p1[powerlevel];
++		cal->dbg_gain_correct_p0       = cal->gain_correct_p0[powerlevel];
++		cal->dbg_gain_correct_p1       = cal->gain_correct_p1[powerlevel];
++		/* GPONSW-818 end */
++
++		(void) optic_mpd_tia_offset_set ( p_ctrl, gainbank_active );
++
++		IFXOS_MutexRelease(&p_ctrl->access.dac_lock);
++
++		return OPTIC_STATUS_OK;
++	}
++
++	/* ---- DISABLE: clear all 19, and ONE of them is 0xFF ---------------------- */
++	debug->tia_gain_selector       = 0xFF;	/* 0x714 — NOT 0, see the note above */
++	debug->cal_current             = 0;	/* 0x715 */
++	debug->scalefactor_mod         = 0;	/* 0x716 */
++	debug->dcal_ref_p0             = 0;	/* 0x718 */
++	debug->dcal_ref_p1             = 0;	/* 0x71a */
++	debug->dref_p0                 = 0;	/* 0x71c */
++	debug->dref_p1                 = 0;	/* 0x71e */
++	debug->mpd_xt                  = 0;	/* 0x720 */
+ 
+-	/* 999w — TEAR DOWN THE WHOLE DEBUG SHADOW ROW.  We zeroed NONE of it; the oracle
+-	   zeroes ALL ELEVEN cells, as eleven consecutive `sh $zero` immediately after clearing
+-	   the debug flag (optic_debug_switch @0xfbb4 `sw $zero,0x77c`, then):
+-	     fbd8 0x532  fbdc 0x534  fbe0 0x536  fbe4 0x538  fbe8 0x53a  fbec 0x53c
+-	     fbf0 0x53e  fbf4 0x540  fbf8 0x542  fbfc 0x544  fc00 0x546
+-	   No gaps, stride 2 — which is also the proof that the row is exactly eleven cells wide
+-	   and that the two added by this patch belong at its end.
+-	   ⚠ Three of the eleven (0x53e/0x540/0x542 = cfratio_mpd, ratio_p0, ratio_p1) are NOT
+-	     re-seeded by cal_debug_enable, and that asymmetry is the oracle's: they are written
+-	     only by cal_dbg_cfratio_set.  So after a disable/enable cycle they legitimately read
+-	     0 until userland sets them again.  Do not "fix" that by seeding them here.
+-	   ⚠ dbg_coarse_fine_ratio_mpd (0x53e) lives in struct optic_control, not optic_calibrate
+-	     — the one cell of the row that is not a `cal->` member. */
+ 	cal->dbg_dac_offset_tia_c      = 0;	/* 0x532 */
+ 	cal->dbg_dac_offset_tia_f      = 0;	/* 0x534 */
+ 	cal->dbg_dac_offset_delta_p0_c = 0;	/* 0x536 */
+@@ -158,32 +181,35 @@
+ 	cal->dbg_gain_correct_p0       = 0;	/* 0x544 */
+ 	cal->dbg_gain_correct_p1       = 0;	/* 0x546 */
+ 
+-	/* recover normal mode configuration */
+-
+-	ret = optic_powerlevel2gainbank ( powerlevel, &gainbank_active );
+-	if (ret != OPTIC_STATUS_OK)
+-		return ret;
+-
+-	ret = optic_fcsi_predriver_update ( powerlevel,
+-					    &(p_ctrl->config.fcsi) );
+-	if (ret != OPTIC_STATUS_OK)
+-		return ret;
+-
+ 	if (IFXOS_MutexGet(&p_ctrl->access.dac_lock) != IFX_SUCCESS)
+-		return ret;
++		return OPTIC_STATUS_OK;
+ 
+-	ret = optic_mpd_gainctrl_set ( p_ctrl, gainbank_active,
+-					     OPTIC_CAL_OFF );
+-	if (ret != OPTIC_STATUS_OK)
+-		return ret;
++	/* the NARROW primitive — PMA gain_ctrl [2:0] only (oracle @0xfc18) */
++	optic_ll_mpd_gain_tia_set ( monitor->tia_gain_selector[gainbank_active] );
+ 
+-	ret = optic_mpd_tia_offset_set ( p_ctrl, gainbank_active );
+-	if (ret != OPTIC_STATUS_OK)
+-		return ret;
++	(void) optic_mpd_tia_offset_set ( p_ctrl, gainbank_active );
+ 
++	/* ⛔⛔ BEFORE the tail call — see the deadlock note above. */
+ 	IFXOS_MutexRelease(&p_ctrl->access.dac_lock);
+ 
+-	return ret;
++	return optic_mpd_ota_calibration ( p_ctrl );
++}
++
++enum optic_errorcode cal_debug_enable ( struct optic_device *p_dev )
++{
++	/* thin wrapper — the oracle's is 36 B and does exactly this: the
++	   container->ctrl step (`lw $4,0x1460($4)`) plus the call. */
++	return optic_debug_switch ( p_dev->p_ctrl, true );
++}
++
++/**
++	Deactivates debug mode. In normal mode power level depending
++	configuration is used.
++*/
++enum optic_errorcode cal_debug_disable ( struct optic_device *p_dev )
++{
++	/* thin wrapper — the oracle's is 32 B. */
++	return optic_debug_switch ( p_dev->p_ctrl, false );
+ }
+ 
+ /**

@@ -1,0 +1,87 @@
+A2-F6b / #247 — optic_ll_int_all_set: rewrite the masks on EVERY call (drop 4.5.0's memoisation)
+
+⭐ THIS IS NOT ONLY A FIDELITY FIX — IT MAKES AN ALREADY-LANDED FAITHFUL PATCH ACTUALLY EXECUTE.
+Our optic_bosa_tx_enable already carries the oracle's `optic_ll_int_all_set(OPTIC_ENABLE)` call with
+the oracle offset in its own comment ("(d) oracle 0xf618 `jal optic_ll_int_all_set` with
+`addiu $4,$zero,0x1` in the slot"). The 4.5.0 memoisation at the top of int_all_set silently skipped
+the whole body whenever `mode` repeated — and at runtime, on the tx-enable path, it usually does.
+So the ported call was reached and then did nothing.
+
+ORACLE, mod_optic.ko optic_ll_int_all_set @0x1a050, size 0x60, LEAF (0 callees, 0 jalr), the whole
+body wrapped in di/ei. ONE argument; $5/$6/$7 are never read; no return value is ever set (at
+`jr $ra` $2 still holds the irq-flags bit from 0x1a054 and all five callers ignore it).
+Guard is EQUALITY WITH 1, not truthiness:  0x1a05c addiu $3,$zero,0x1  /  0x1a060 bne $4,$3
+  arm A (arg0 == 1):  0x1a074 sw $4,0x8($5) -> pma_intrx+0x8 = 1
+                        [$4 IS PROVABLY 1 on this path: the bne was not taken, so $4 == $3 == 1]
+                      0x1a080 sw $4,0x8($3) -> pma_inttx+0x8 = 0x43
+                        [DELAY SLOT of the j at 0x1a07c, so arm-A only; 0x43 is a literal at
+                         0x1a078 `addiu $4,$zero,0x43` = bits 0,1,6]
+  arm B (arg0 != 1):  pma_intrx+0x8 = 0  AND  pma_inttx+0x8 = 0
+Two arms, two writes each. No early return. No static. No lock (di/ei only). No NULL check.
+Full decode: port_scoping/OPTIC_INT_ALL_SET_ORACLE_SPEC_2026-08-18.md
+
+⛔ DO NOT "FIX" ARM A INTO A READ-MODIFY-WRITE. The absolute 0x43 is the point: it CLEARS the
+rogue/mpd enables (bits 2 and 4) that optic_ll_mpd_rogue_int_set installs. The oracle's
+optic_bosa_tx_enable does exactly that pair, 0xf610 then 0xf618. An RMW would preserve bits the
+oracle deliberately drops.
+
+WHAT THIS PATCH DOES NOT CHANGE, and why each is correct as-is:
+  · The `default: return OPTIC_STATUS_POOR` arm STAYS. `enum optic_activation` is exactly
+    {OPTIC_DISABLE, OPTIC_ENABLE} = {0,1} (src/include/drv_optic_interface.h:169-174) and the
+    oracle's five call sites pass only 0 or 1 (spec §1.2: optic_ctrl_reset 0, optic_context_free 0,
+    bosa_alarm_status_clear 1, optic_bosa_tx_enable 1, optic_bosa_init 1). So that arm is
+    UNREACHABLE BY TYPE and is not a behavioural divergence from the oracle's two arms.
+  · The VALUES are already oracle-exact: our enable arm writes pma_intrx+0x8 = OPTIC_INTRX_SET = 1
+    and pma_inttx+0x8 = MODL|BIASL|OV = 0x43 (verified in our own disassembly at 0x1c81c and
+    0x1c830). Three "value divergences" I suspected from the register-effect row list were all
+    refuted by reading the binary.
+  · The extra `pma_int200_w32(OPTIC_INT200_RESET, irnen)` writes stay FOR NOW — removing the
+    pma_int200 block is the rest of #247 and must go together with its ioremap, or code would write
+    through a NULL pointer. Note they write 0 (disable) and carry 4.5.0's own "GPONSW-588, never
+    enable HW interrupt for 200MHz" comment, so they are defensive, not an enable.
+
+PRE-REGISTERED GATE EXPECTATION: 0 NEW static_audit rows. Removing a file-static can UNMASK a
+same-named one from another TU (patch 999zzm did exactly that with `cnt`), and there IS a second
+`mode_old` at drv_optic_common.c:2714 — but it is both read (2721/2735/2995) and written (3041), so
+it is live and must not surface. Checked before building, not after.
+
+diff -urN a/src/drv_optic_ll_int.c b/src/drv_optic_ll_int.c
+--- a/src/drv_optic_ll_int.c	2026-08-18 12:12:37.637798622 +0100
++++ b/src/drv_optic_ll_int.c	2026-08-18 12:12:37.637932705 +0100
+@@ -104,18 +104,31 @@
+ 
+ enum optic_errorcode optic_ll_int_all_set ( const enum optic_activation mode )
+ {
+-	static enum optic_activation mode_old = OPTIC_DISABLE;
+ #if defined(LINUX) && !defined(OPTIC_SIMULATION)
+ 	unsigned long flags;
+ #endif
+-	if (mode == mode_old)
+-		return OPTIC_STATUS_OK;
++	/* 7.5.1 REWRITES THE MASKS ON EVERY CALL -- the oracle has NO such guard.
++	 * 4.5.0 memoised on a `static mode_old` and returned OPTIC_STATUS_OK without
++	 * touching hardware when the mode repeated. The oracle's optic_ll_int_all_set
++	 * (mod_optic.ko 0x1a050, 0x60 bytes, a leaf) is two arms and nothing else: on
++	 * arg0 == 1 it writes pma_intrx+0x8 = 1 (0x1a074) and pma_inttx+0x8 = 0x43
++	 * (0x1a080, in the delay slot of the j at 0x1a07c); otherwise it writes both
++	 * to 0. There is no early return and no static.
++	 * ⭐ WHY IT MATTERS HERE, not merely as fidelity: the 0x43 write is ABSOLUTE and
++	 * that is deliberate -- it DESTROYS the rogue/mpd enables (bits 2 and 4) that
++	 * optic_ll_mpd_rogue_int_set installs. optic_bosa_tx_enable performs exactly
++	 * that pair (oracle 0xf610 then 0xf618), and our optic_bosa_tx_enable already
++	 * carries the ported call with the oracle offset in its comment -- so the
++	 * memoisation was SILENTLY DEFEATING that patch whenever the mode was already
++	 * OPTIC_ENABLE, which at runtime it usually is. Removing the guard is what makes
++	 * the existing faithful call actually execute.
++	 * ⚠ enum optic_activation is exactly {OPTIC_DISABLE, OPTIC_ENABLE} = {0,1}, and
++	 * the oracle's five call sites pass only 0 or 1, so the `default:` arm below is
++	 * unreachable by type -- it is NOT a divergence from the oracle's two arms. */
+ #if defined(LINUX) && !defined(OPTIC_SIMULATION)
+ 	spin_lock_irqsave(&irq_lock, flags);
+ #endif
+ 
+-	mode_old = mode;
+-
+ 	switch (mode) {
+ 	case OPTIC_ENABLE:
+ 		/* GPONSW-588, never enable HW interrupt for 200MHz */

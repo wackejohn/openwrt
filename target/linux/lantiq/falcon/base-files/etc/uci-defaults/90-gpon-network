@@ -1,0 +1,72 @@
+#!/bin/sh
+#
+# 90-gpon-network — the ONE thing config_generate structurally cannot emit for this board.
+# #370, wave-7 agent D draft (2026-09-09). Runs at /etc/init.d/boot S10 (uci_apply_defaults),
+# i.e. AFTER preinit's /bin/config_generate and BEFORE lct.sh (START=65). Deleted after it runs.
+#
+# WHY A uci-defaults SCRIPT AND NOT board.d:
+#   board.d feeds /etc/board.json, and config_generate's generate_network() reads exactly seven
+#   keys out of it — device, macaddr, metric, protocol, ipaddr, netmask, vlan. Anything else in
+#   the json is DROPPED. The vendor GPON userland reads three options that are not in that set:
+#     * network.lct.ifname   — /etc/init.d/lct.sh:48 derives the LAN_PORT index from it
+#                              ("${lctname##lct}") and REFUSES to program the punt-path unicast
+#                              filter without it; /etc/init.d/omcid.sh:113 cases on it for -gN.
+#     * network.lct.macaddr  — lct.sh:36 -> onu lan_port_mac_cfg_set = the LAN_PORT row-0
+#                              mac_address, the unicast filter inbound frames are matched against.
+#                              Getting this wrong took inbound RX on lct0 to ZERO (r350).
+#                              config_generate puts a MAC on a separate `config device` section,
+#                              never on the interface, so it cannot produce this field.
+#     * network.host.macaddr — read by omcid.real and sfp_i2c.real (literal `uci get
+#                              network.host.macaddr` in both binaries) and by config_onu.sh:198.
+#   plus `option zone`, which is netifd's own attribute (interface.c IFACE_ATTR_ZONE) and is NOT
+#   one of generate_network()'s seven keys.
+#
+# WHY `option zone` AND NOT AN /etc/config/firewall OVERLAY:
+#   netifd exports it at data.zone (ubus.c:942) and fw4 auto-adds any network whose data.zone
+#   matches a zone name (fw4.uc read_ubus + related_ubus_networks). That is the supported way to
+#   put a non-standard-named interface into the STOCK lan/wan zones, so the pristine
+#   package/network/config/firewall/files/firewall.config needs no edit at all.
+#
+. /lib/functions.sh
+
+[ "$(board_name)" = "lantiq,falcon-sfp" ] || exit 0
+
+[ -r /lib/falcon.sh ] || exit 0
+. /lib/falcon.sh
+
+_mac() {			# echo a valid colon-form MAC or nothing
+	local m
+	m=$(falcon_mac_get "$1" 2>/dev/null)
+	case "$m" in
+		[0-9a-fA-F][0-9a-fA-F]:*:*:*:*:[0-9a-fA-F][0-9a-fA-F]) echo "$m" ;;
+	esac
+}
+
+lct_mac=$(_mac lct0)
+host_mac=$(_mac host)
+
+uci -q batch <<-EOC
+	set network.lct.ifname='lct0'
+	set network.lct.zone='lan'
+	set network.host.zone='wan'
+EOC
+
+[ -n "$lct_mac" ]  && uci -q set network.lct.macaddr="$lct_mac"
+[ -n "$host_mac" ] && uci -q set network.host.macaddr="$host_mac"
+
+# Normalise the address to the plain dotted-quad + netmask form.
+# REASON (boot, not cosmetic): config_generate writes `list ipaddr '192.168.1.1/24'`, but
+# lct.sh:87/98/101 write `option ipaddr <dotted quad>` + `option netmask` on ANY boot whose
+# cmdline carries ip= (the spare's U-Boot does: ip=192.168.1.10:...). Leaving the CIDR list would
+# give the same image two different shapes for the same field depending on the boot path, and
+# config_onu.sh:194/set_ip and the LuCI page (datatype ip4addr) both read it as a dotted quad.
+_ip=$(uci -q get network.lct.ipaddr)
+case "$_ip" in
+	*/*)
+		uci -q delete network.lct.ipaddr
+		uci -q set network.lct.ipaddr="${_ip%%/*}"
+		uci -q set network.lct.netmask='255.255.255.0'
+		;;
+esac
+
+exit 0

@@ -1,0 +1,107 @@
+W325 salvage verdicts, second bundle — the bridge-port counter gates (TASKS #406) and general_delete's
+existence-exit code, both Opus-verified against mod_onu.ko (W325 S-§3, S-§4).
+
+  1. gpe_bridge_port_cnt_get (the leaf) is memset + the five-counter read loop in the oracle
+     (@0x3b58c-0x3b674): no index bound, no gpe_bridge_port_valid() gate. Both belong to the callers —
+     gpe_bridge_port_cnt_update tests the bound @0x29dd4 and the validity @0x29e84 (invalid -> shadow),
+     gpe_bridge_port_total_counter_get @0x28e74. Ours had copied both into the leaf, changing its return
+     set and making the caller's own gate unreachable. The leaf is memory-safe without them.
+  2. gpe_bridge_port_cnt_update regains the oracle's caller gate (`jal gpe_bridge_port_valid' @0x29e84,
+     `bnez' @0x29e8c -> shadow, `movn $fp,$23,$2' @0x29ec0 on a leaf failure).
+  3. gpe_bridge_port_total_counter_get returns -1 when the leaf fails (`bnez $2' @0x28ea8 -> @0x28ec4);
+     ours discarded the code and reported zeros as a successful read (`move $2,$zero' @0x26df0).
+  4. general_delete: the two "entry does not exist" exits return -0x1020 (`addiu $18,$zero,-0x1020' @0x35ae0,
+     reached from @0x35ad4 and @0x35b98) instead of -1. Live for ARRAY/VARRAY table ids; dead for the
+     LLIST/HASH ids gpe_fid_delete passes, where intresp cannot return 0 with result != 8.
+
+Fibre relevance: the PM counter path omcid polls for bridge-port statistics (OMCI ME 51/52); a failing COP
+counter read now surfaces the way stock surfaces it instead of as zeros.
+
+Generator: port_scoping/patch_scripts/gen_999zzzzt5_bridge_port_cnt_delete_exits.py (patch_gen.py; anchors
+from build_dir with 999zzzzt4 applied; dry-run --fuzz=0 clean).
+
+diff -urN a/src/drv_onu_gpe.c b/src/drv_onu_gpe.c
+--- a/src/drv_onu_gpe.c	2026-09-16 00:42:14.902924078 +0100
++++ b/src/drv_onu_gpe.c	2026-09-16 00:42:14.907738215 +0100
+@@ -2378,8 +2378,12 @@
+ 		memset((uint8_t *)out + 4, 0, sizeof(struct gpe_cnt_bridge_port_val));
+ 		return ONU_STATUS_ERR;
+ 	}
+-	gpe_bridge_port_cnt_get(p_dev->ctrl, port,
+-				(struct gpe_cnt_bridge_port_val *)((uint8_t *)out + 4));
++	/* #FAITHFUL-999zzzzt5 (W325 S-§4): ORACLE @0x28ea8 `bnez $2' -> @0x28ec4 returns -1 when the leaf fails; the
++	   port echo and the copy happen only on the success path (@0x28eb4). Ours discarded the rc
++	   (`move $2,$zero' @0x26df0) and reported zeros as a successful read. */
++	if (gpe_bridge_port_cnt_get(p_dev->ctrl, port,
++				    (struct gpe_cnt_bridge_port_val *)((uint8_t *)out + 4)) != ONU_STATUS_OK)
++		return ONU_STATUS_ERR;			/* @0x28ec4 */
+ 	*(uint32_t *)out = port;			/* echo */
+ 	return ONU_STATUS_OK;
+ }
+@@ -15815,9 +15819,14 @@
+ 		shadow = (uint64_t *) &ctrl->
+ 			bridge_port_cnt[k][ONU_COUNTER_SHADOW][index].
+ 			learning_discard;
+-		src = gpe_bridge_port_cnt_get(ctrl, index, &bridge_port_cnt)
+-							!= ONU_STATUS_OK ?
+-		      shadow : (uint64_t *) &bridge_port_cnt;
++		/* #FAITHFUL-999zzzzt5 (W325 S-§4): ORACLE gpe_bridge_port_cnt_update -- `jal gpe_bridge_port_valid'
++		   @0x29e84, `bnez $2,0x29eac' @0x29e8c (invalid -> src = shadow), else the leaf and
++		   `movn $fp,$23,$2' @0x29ec0 (leaf rc != 0 -> shadow). Moved here from the leaf. */
++		if (!gpe_bridge_port_valid(ctrl, index)) src = shadow;
++		else
++			src = gpe_bridge_port_cnt_get(ctrl, index, &bridge_port_cnt)
++								!= ONU_STATUS_OK ?
++			      shadow : (uint64_t *) &bridge_port_cnt;
+ 		for (i = 0; i < sizeof(bridge_port_cnt) / sizeof(uint64_t); i++) {
+ 			ret |= onu_counter_value_update(&dest[i], threshold[i],
+ 							&tca[i], &shadow[i],
+diff -urN a/src/drv_onu_gpe_tables.c b/src/drv_onu_gpe_tables.c
+--- a/src/drv_onu_gpe_tables.c	2026-09-16 00:42:14.902695164 +0100
++++ b/src/drv_onu_gpe_tables.c	2026-09-16 00:42:14.909195224 +0100
+@@ -613,8 +613,13 @@
+ 		return ret;
+ 
+ 	/* 2.) check existence, otherwise exit */
++	/* #FAITHFUL-999zzzzt5 (W325 S-§3): ORACLE anon@0x359e4 leaves both existence checks through `addiu
++	   $18,$zero,-0x1020' @0x35ae0 (reached from @0x35ad4 here and @0x35b98 below) -- the COP
++	   entry-not-found sentinel, not -1. Live for every ARRAY/VARRAY table_id; for the LLIST/HASH
++	   ids the FID delete passes, intresp cannot return 0 with result != 8, so the arm is dead
++	   there. */
+ 	if (entry.result != COP_STATUS_SUCCESS)
+-		return ONU_STATUS_ERR;
++		return GPE_STATUS_COP_ENTRY_NOT_FOUND;		/* -0x1020 @0x35ae0 */
+ 
+ 	hash_idx = entry.index;
+ 	/* extract start index */
+@@ -634,7 +639,7 @@
+ 
+ 	/* check existence, otherwise exit */
+ 	if (entry.result != COP_STATUS_SUCCESS)
+-		return ONU_STATUS_ERR;
++		return GPE_STATUS_COP_ENTRY_NOT_FOUND;		/* #FAITHFUL-999zzzzt5: @0x35b98 -> @0x35ae0, -0x1020 */
+ 
+ 	/* save delete index */
+ 	delete_idx = entry.index;
+@@ -2009,14 +2014,15 @@
+ 
+ 	memset(out, 0, sizeof(*out));
+ 
+-	if(index >= ONU_GPE_BRIDGE_PORT_TABLE_SIZE)
+-		return ONU751_VALUE_RANGE_ERR;
+-
++	/* #FAITHFUL-999zzzzt5 (W325 S-§4, TASKS #406): ORACLE gpe_bridge_port_cnt_get @0x3b58c-0x3b674 is the memset
++	   above and the read loop below -- NO index bound and NO gpe_bridge_port_valid() gate. Both
++	   lived in the CALLERS: gpe_bridge_port_cnt_update tests the bound @0x29dd4 and the validity
++	   @0x29e84 (falling back to the shadow), gpe_bridge_port_total_counter_get @0x28e74. Ours had
++	   copied both into the leaf, where the bound was dead behind the callers' own 0x58 and the
++	   validity gate changed the leaf's return set. Memory-safe without them: `index' only feeds
++	   the COP counter address src_addr[i] + index, and every store goes through off[] into out. */
+ 	idxmax = sizeof(src_addr) / sizeof(uint32_t);
+ 
+-	if(gpe_bridge_port_valid(ctrl, index) == false)
+-		return -1;
+-
+ 	/* read cnt_ibp_good */
+ 	for (i = 0; i < idxmax; i++) {
+ 		ret = sce_cnt_get(ctrl, &entry, src_addr[i] + index);

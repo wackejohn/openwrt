@@ -1,0 +1,141 @@
+# #152 BUNDLE A -- two defects, both .ko-verified.
+#
+# ⚠⚠ FILENAME: this is `999a-`, NOT `1000-`. OpenWrt applies patches in LEXICAL order, so
+# "1000-" sorts BEFORE "110-" and long before "999-". It touches drv_onu_ploam.c, the same file
+# as 991-999, so it MUST sort after them: "999-" < "999a-" because '-' (0x2D) < 'a' (0x61).
+# The existing 1000-/1010- files get away with their position only because they share no file
+# with the 9xx series. See the 991 header for the hunk failure that established this.
+#
+# 1. 🔴 THE UPSTREAM ACKNOWLEDGE CARRIED THE WRONG ONU-ID.
+#    ORACLE ploam_ack_send @0x69dbc: `lbu $5, 0x14($17)` @0x69df0 -> us[0] @0x69e08. ctx+0x14 is
+#    the ONU's OWN assigned ONU-ID. Ours used `msg->message.onu_id` — the DOWNSTREAM ADDRESS
+#    field of the message being acknowledged. Identical for unicast; WRONG for broadcast, where
+#    we stamped the upstream Acknowledge with 0xFF instead of our own ID. Six handlers ack
+#    unconditionally (O5 8/10/14/18/19 + the O4 path).
+#    ⚠⚠ THE ARITY WAS THE ROOT CAUSE. Our version had dropped the `ctx` parameter altogether,
+#    and with ctx gone `msg[0]` is the ONLY ONU-ID in scope — the wrong source becomes the only
+#    reachable one. Restoring the oracle's `(ctx, msg)` signature is what makes the right field
+#    available, and it also lets us stop passing NULL as the context to ploam_msg_send().
+#    5 call sites updated.
+#
+# 2. 🔴 fsm_o4's Ranging_Time announced O5 FIRST; the oracle does it LAST (@0x6a9ac), after
+#    gtc_ploam_flush, the EqD capture, gtc_upstream_header_create, gtc_offset_set,
+#    gtc_ranged_delay_set/_enable, gtc_ll_bwmstat_set, the counter clears and gtc_tx_control(1,0).
+#    ploam_fsm_state_set is not a passive assignment — it runs the O5 ENTRY ACTION
+#    (link_data_request(1), oracle @0x6a034) — so we were starting the O5 machinery while the
+#    upstream path was still being reconfigured. INIT-ORDER, and the class of bug this project
+#    has been bitten by before (#132's second fsqm_init, patch 780's ordering).
+#
+--- a/src/drv_onu_ploam.c
++++ b/src/drv_onu_ploam.c
+@@ -129,21 +129,35 @@
+ 
+    \return 0
+ */
+-int ploam_ack_send(union ploam_dn_msg *msg)
++/* #FAITHFUL-PORT (#152 BUNDLE A, patch 999a) 🔴 THE UPSTREAM ACK CARRIED THE WRONG ONU-ID.
++   ORACLE ploam_ack_send @0x69dbc: `lbu $5, 0x14($17)` @0x69df0 -> stored to us[0] @0x69e08.
++   ctx+0x14 is the ONU's OWN assigned ONU-ID. Ours read `msg->message.onu_id` — the
++   DOWNSTREAM ADDRESS field of the message being acknowledged.
++   ⚠ Identical for a unicast PLOAMd, WRONG for a broadcast one: on `msg[0] == 0xFF` we sent
++   an upstream Acknowledge stamped with ONU-ID 0xFF instead of our own. Six O5 handlers ack
++   unconditionally (8/10/14/18/19 and the O4 path), so a broadcast Assign_Alloc-ID or
++   Configure_Port-ID produced a malformed upstream frame. Only handler 23 suppresses its ack
++   for broadcast, which is a separate oracle behaviour (@0x69518).
++   ⚠⚠ THE ARITY CHANGE IS THE ROOT CAUSE, NOT A SIDE EFFECT. Our version had dropped `ctx`
++   entirely, and once it is gone `msg[0]` is the only ONU-ID in scope — the wrong source
++   becomes the only available one. Restoring the oracle's `(ctx, msg)` signature is what
++   makes the correct field reachable, and it also lets us pass the real ctx to
++   ploam_msg_send() where we were passing NULL. */
++int ploam_ack_send(struct ploam_context *ploam_ctx, union ploam_dn_msg *msg)
+ {
+ 	union ploam_up_msg msg_up;
+ 
+ 	ONU_DEBUG_MSG("Send ack on msg_id=0x%04x", msg->message.msg_id);
+ 
+ 	msg_up.ack.msg_id = PLOAM_UP_ACKNOWLEDGE;
+-	msg_up.ack.onu_id = msg->message.onu_id;
++	msg_up.ack.onu_id = ploam_ctx->onu_id;
+ 	msg_up.ack.dm_id = msg->message.msg_id;
+ 
+ 	/* copy part of the ds message to the ack bufffer */
+ 	memcpy(msg_up.ack.dm_byte, &msg->message, 9);
+ 
+ 	/* the log moved INTO ploam_msg_send, matching the oracle @0x69D58 */
+-	ploam_msg_send(NULL, &msg_up, 1);
++	ploam_msg_send(ploam_ctx, &msg_up, 1);
+ 
+ 	return 0;
+ }
+@@ -574,7 +588,6 @@
+ 	ploam_ctx->sn_mode = false;
+ 
+ 	ONU_DEBUG_MSG("FSM O4->O5 enable upstream transmission");
+-	ploam_fsm_state_set(ploam_ctx, PLOAM_STATE_O5);
+ 
+ 	gtc_tx_enable(false);
+ 	if (ploam_ctx->t3_pre_ranged_bits != ploam_ctx->t3_ranged_bits) {
+@@ -648,6 +661,18 @@
+ 	gtc_tx_enable(true);
+ 	gtc_ploam_request_only_enable(false);
+ 
++
++	/* #FAITHFUL-PORT (#152 BUNDLE A, patch 999a) 🔴 INIT ORDER — the transition is the
++	   LAST action, not the first. ORACLE fsm_o4 @0x6a9ac: ploam_fsm_state_set(ctx, 5) is
++	   the final call of the Ranging_Time block, AFTER gtc_ploam_flush, the EqD capture,
++	   gtc_upstream_header_create, gtc_offset_set, gtc_ranged_delay_set/_enable,
++	   gtc_ll_bwmstat_set, the counter clears and gtc_tx_control(1,0).
++	   ⚠ Ours announced O5 to the rest of the driver BEFORE configuring the upstream path.
++	   ploam_fsm_state_set is not a passive assignment — it runs the O5 ENTRY ACTION
++	   (link_data_request(1), oracle @0x6a034), and anything reading ploam_ctx->curr_state
++	   concurrently would see O5 while the framer was still mid-reconfiguration. */
++	ploam_fsm_state_set(ploam_ctx, PLOAM_STATE_O5);
++
+ 	return 0;
+ }
+ 
+@@ -882,7 +907,7 @@
+ {
+ 	ONU_DEBUG_MSG("FSM O5 received Encrypted_Port-ID message");
+ 
+-	ploam_ack_send(msg);
++	ploam_ack_send(ploam_ctx, msg);
+ 
+ 	if (ploam_ctx->ds_repeat_count)
+ 		return 0;
+@@ -963,7 +988,7 @@
+ 	uint32_t repn, pepn;
+ 	uint32_t tcont;
+ 
+-	ploam_ack_send(msg);
++	ploam_ack_send(ploam_ctx, msg);
+ 
+ 	if (ploam_ctx->ds_repeat_count) {
+ 		ONU_DEBUG_MSG
+@@ -1167,7 +1192,7 @@
+ 
+ 	ONU_DEBUG_MSG("FSM O5 received Configure Port-ID message");
+ 
+-	ploam_ack_send(msg);
++	ploam_ack_send(ploam_ctx, msg);
+ 
+ 	if (ploam_ctx->ds_repeat_count) {
+ 		ONU_DEBUG_MSG(
+@@ -1388,7 +1413,7 @@
+ {
+ 	uint32_t val;
+ 
+-	ploam_ack_send(msg);
++	ploam_ack_send(ploam_ctx, msg);
+ 
+ 	if (ploam_ctx->ds_repeat_count) {
+ 		ONU_DEBUG_MSG(
+@@ -1425,7 +1450,7 @@
+ {
+ 	ONU_DEBUG_MSG("FSM O5 received Key switching Time message");
+ 
+-	ploam_ack_send(msg);
++	ploam_ack_send(ploam_ctx, msg);
+ 
+ 	if (ploam_ctx->ds_repeat_count)
+ 		return 0;

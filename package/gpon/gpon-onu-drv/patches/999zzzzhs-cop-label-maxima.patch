@@ -1,0 +1,166 @@
+COP label maxima: 256 -> 26 and 64 -> 10, the oracle's own numbers (task #259)
+
+These were 4.5.0 SCAFFOLDING. Measured from both binaries with `readelf -sW'; the
+44-byte labelmapping STRIDE was already correct and reconciled three ways (999zzzze8),
+and the strides agree on both sides -- only the COUNT differed:
+
+    tse_interface[ONU_GPE_COP_LABEL_MAX]      oracle   80 B = 10 entries · ours 64 (512 B)
+    labelmapping[ONU_GPE_ALL_COP_LABEL_MAX]   oracle 1144 B = 26 entries · ours 256 (11264 B)
+
+⇒ Our tree held THREE different numbers for ONE label-id space (256 / 26 / 19) where the
+oracle holds ONE. That incoherence, not the ~10 KB of wasted .bss, is the reason to fix it.
+⭐ And our own tree had already measured it and not acted: drv_onu_ll_cop.h:182 says
+"320 == 10*32, i.e. ONU_GPE_COP_LABEL_MAX*STR_SIZE_MAX for the ORACLE's label max" while the
+#define two screens up still read 64. A measurement in a comment is not a check.
+
+26 IS CONFIRMED TWO INDEPENDENT WAYS, neither needing a boot:
+ (a) our own `gpe_table_raw_do' already bounds `in->label_id' to [1,25], a bound written
+     against the oracle -- so 26 is the ACCEPT bound as well as the array extent;
+ (b) our tse[0-5].bin blobs are BYTE-SIZE-IDENTICAL to the live unit's
+     (697/812/575/603/431/597 B, checked against device_backup/gpon_stack.tar.gz), and stock
+     runs those exact blobs against a 26-entry array.
+⚠ I tried to answer it by PARSING the blobs first and the parser desynchronised immediately
+(record-type histogram came back as {0:6, 3:1, 2:1, 100:1, 24:1, 64:1, ...} -- garbage types),
+so its "0 interface ids in all six blobs" was VACUOUS. A total zero is the signature of a
+parser that cannot match. The two arguments above need no parse.
+
+⛔ THE SHRINK IS NOT SAFE ON ITS OWN, which is why this patch also adds a bound. The reader
+set was enumerated BY ARRAY NAME (a macro-keyed grep misses every consumer):
+ · definitions drv_onu_ll_cop.c:42,44 · externs drv_onu_gpe.c:127,129 and
+   drv_onu_gpe_tables.c:58,66 · init loops cop_code_set (write-only, bounded by our maxima)
+ · reader cop_table_entry_exec -- `labelmapping[instruction_id]', reached from
+   gpe_table_raw_do whose label_id is bounded [1,25] ⇒ safe at 26, and the positive control
+ · dump gpe_cop_table_display -- walks to IF_LABEL_MAX = 19 ⇒ safe at 26
+ · 🔴 TWO WALKS whose subscripts are UNBOUNDED IN STOCK: `cop_code_set' and
+   `gpe_cop_download'. `label_idx' advances with no limit (the oracle does the same,
+   `addiu $6,$6,0x8' @0x289c4, relying on a terminating zero entry) and
+   `tse_interface[].id' is a uint16_t straight out of the MICROCODE via tse_load(), used
+   directly as a labelmapping subscript. At 256 entries an id in [26,255] landed in slack and
+   was absorbed; at the oracle's 26 it would corrupt adjacent .bss. Shrinking to stock's size
+   WITHOUT a bound converts a harmless waste into memory corruption.
+
+⇒ #FAITHFUL-DEVIATION(cop label bound), the SEVENTH sanctioned bound deviation, same family
+as the six existing ones: in-range behaviour is byte-identical, and the residual is stated --
+stock would accept a label id >= 26 and scribble, we log and skip it. ⛔ Do NOT remove these
+checks to "match stock"; that reintroduces a microcode-driven out-of-bounds write.
+
+⚠ IF_LABEL_MAX (19) IS DELIBERATELY LEFT ALONE. gpe_cop_table_display walks the label NAME
+diff -urN a/src/drv_onu_gpe.c b/src/drv_onu_gpe.c
+--- a/src/drv_onu_gpe.c	2026-09-07 15:34:53.922395489 +0100
++++ b/src/drv_onu_gpe.c	2026-09-07 15:34:53.927022658 +0100
+@@ -16493,16 +16493,25 @@
+ 	   ⚠ The unbounded `label_idx` advance is FAITHFUL and stays: the oracle advances its own
+ 	   label pointer every iteration with no bound either (`addiu $6,$6,0x8` @0x289c4), so
+ 	   stock carries the identical exposure. Do not "fix" that without an oracle basis. */
+-	while (tse_interface[cop_label_idx].id != 0) {
++  /* #FAITHFUL-DEVIATION(cop label bound) #FAITHFUL-999zzzzhs — the second copy of the walk;
++     see the long note at drv_onu_ll_cop.c's cop_code_set. Both subscripts are bounded for the
++     same reason (the arrays are now the oracle's 10 and 26), and the FAITHFUL unbounded
++     `label_idx' advance the comment above describes is preserved in spirit: we still advance
++     it every iteration, we merely refuse to index out of range. */
++  while (cop_label_idx < ONU_GPE_COP_LABEL_MAX &&
++         label_idx < ONU_GPE_COP_LABEL_MAX &&
++         tse_interface[cop_label_idx].id != 0) {
++    const uint16_t _lid = tse_interface[label_idx].id;
+ 
+-		if (strcmp(labelmapping[tse_interface[label_idx].id].label_name,
+-		           tse_interface[cop_label_idx].name) == 0) {
+-			labelmapping[tse_interface[label_idx].id].func_addr =
+-					tse_interface[cop_label_idx].addr >> 1;
+-			cop_label_idx++;
+-		}
+-		label_idx++;
+-	}
++    if (_lid < ONU_GPE_ALL_COP_LABEL_MAX &&
++        strcmp(labelmapping[_lid].label_name,
++               tse_interface[cop_label_idx].name) == 0) {
++      labelmapping[_lid].func_addr =
++          tse_interface[cop_label_idx].addr >> 1;
++      cop_label_idx++;
++    }
++    label_idx++;
++  }
+ 
+ 	return ONU_STATUS_OK;
+ }
+diff -urN a/src/drv_onu_ll_cop.c b/src/drv_onu_ll_cop.c
+--- a/src/drv_onu_ll_cop.c	2026-09-07 15:34:53.922326750 +0100
++++ b/src/drv_onu_ll_cop.c	2026-09-07 15:34:53.923022633 +0100
+@@ -194,16 +194,38 @@
+ 
+ 		/* map the physical address of microcode function pointers to
+ 		   logical IDs */
+-		while (tse_interface[label_idx].id != 0) {
+-			labelmapping[tse_interface[label_idx].id].cop_id = cop_id;
+-			labelmapping[tse_interface[label_idx].id].func_addr =
+-					     tse_interface[label_idx].addr >> 1;
+-			strcpy(
+-			   labelmapping[tse_interface[label_idx].id].label_name,
+-			   tse_interface[label_idx].name);
++    /* #FAITHFUL-DEVIATION(cop label bound) #FAITHFUL-999zzzzhs, SEVENTH SANCTIONED BOUND
++       DEVIATION, and it exists only because the array above shrank to the oracle's 26.
++       BOTH indices here are unbounded in stock: `label_idx' advances with no limit (the
++       oracle does the same, `addiu $6,$6,0x8' @0x289c4) and it relies on a terminating
++       zero entry; and `tse_interface[].id' is a uint16_t straight out of the MICROCODE via
++       tse_load(), used directly as a labelmapping subscript. At our old 256 entries an id
++       in [26,255] landed in slack and was absorbed. At the oracle's 26 it would corrupt
++       adjacent .bss -- so shrinking to stock's size WITHOUT this bound would convert a
++       harmless waste into memory corruption.
++       ⇒ Same family as the six existing sanctioned bounds: in-range behaviour is
++       byte-identical, and the residual is stated -- stock would accept a label id >= 26
++       and scribble, we skip it. ⛔ Do NOT "restore faithfulness" by removing the check. */
++    while (label_idx < ONU_GPE_COP_LABEL_MAX &&
++           tse_interface[label_idx].id != 0) {
++      const uint16_t _lid = tse_interface[label_idx].id;
+ 
+-			label_idx++;
+-		}
++      /* SILENT BY DESIGN. CLAUDE.md's 999zzzzg0 lesson: a bound that must never fire in
++         correct operation does not need a voice -- the oracle's own reject arms are bare
++         epilogues with no onu_debug_print, so a diagnostic here would be BOTH an ours-only
++         divergence AND, via cold-path outlining, a way to blind every name-keyed probe on
++         this function. */
++      if (_lid >= ONU_GPE_ALL_COP_LABEL_MAX) {
++        label_idx++;
++        continue;
++      }
++
++      labelmapping[_lid].cop_id = cop_id;
++      labelmapping[_lid].func_addr = tse_interface[label_idx].addr >> 1;
++      strcpy(labelmapping[_lid].label_name, tse_interface[label_idx].name);
++
++      label_idx++;
++    }
+ 	}
+ 
+ 	return COP_STATUS_OK;
+diff -urN a/src/drv_onu_ll_cop.h b/src/drv_onu_ll_cop.h
+--- a/src/drv_onu_ll_cop.h	2026-09-07 15:34:53.922206163 +0100
++++ b/src/drv_onu_ll_cop.h	2026-09-07 15:34:53.922809408 +0100
+@@ -162,9 +162,24 @@
+ #define ONU_GPE_COP_CMDSIZE_MAX 	2
+ 
+ /* Maximum number of labels at one COP, based on COP loader toolchain */
+-#define ONU_GPE_COP_LABEL_MAX 		64
++/* #FAITHFUL-999zzzzhs 64 -> 10 and 256 -> 26: these were 4.5.0 SCAFFOLDING. Measured from both
++   binaries with `readelf -sW' -- the strides agree on both sides, so only the COUNT differed:
++     tse_interface[ONU_GPE_COP_LABEL_MAX]      oracle 80 B = 10 entries, ours was 64 (512 B)
++     labelmapping[ONU_GPE_ALL_COP_LABEL_MAX]   oracle 1144 B = 26 entries, ours was 256 (11264 B)
++   ⇒ Our tree held THREE numbers for ONE label-id space (256 / 26 / 19) where the oracle holds
++   ONE. That incoherence, not the ~10 KB of .bss, was the reason to fix it.
++   ⭐ 26 IS CONFIRMED TWO INDEPENDENT WAYS, neither of which needs a boot:
++     (a) our own gpe_table_raw_do already bounds `in->label_id' to [1,25] (drv_onu_gpe_tables.c),
++         a bound written against the oracle -- so 26 is the accept bound as well as the extent;
++     (b) our tse[0-5].bin blobs are BYTE-SIZE-IDENTICAL to the live unit's
++         (697/812/575/603/431/597 B, checked against device_backup/gpon_stack.tar.gz), and stock
++         runs those exact blobs against a 26-entry array.
++   ⚠ IF_LABEL_MAX (19) is DELIBERATELY LEFT ALONE: gpe_cop_table_display walks the label NAME
++   list to 19, and raising it needs the 7 missing names supplied, not just a bigger bound.
++   19 < 26 so that walk stays in range. */
++#define ONU_GPE_COP_LABEL_MAX 		10
+ /* Maximum number of ALL labels togehter */
+-#define ONU_GPE_ALL_COP_LABEL_MAX 	256
++#define ONU_GPE_ALL_COP_LABEL_MAX 	26
+ /* Maximum string size for one COP label */
+ #define ONU_GPE_COP_LABEL_STR_SIZE_MAX  32
+ /** Bytes of scratch handed to tse_load() for the label NAME table.

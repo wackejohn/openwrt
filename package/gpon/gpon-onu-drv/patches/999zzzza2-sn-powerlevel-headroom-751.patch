@@ -1,0 +1,84 @@
+ORACLE FIDELITY: the Serial_Number_ONU PLOAM advertises the power-levelling
+headroom, not a hardcoded 1.
+
+`onu_serial_number_send` builds the upstream Serial_Number_ONU message.  Our
+copy wrote the low field of random_delay[1] as a literal 0x01.  The oracle
+computes it from `ploam_ctx->powerlevel` (+0x6FD) as a saturating 2 - powerlevel
+and ORs it in at 0x69EDC.  Full decode, with the delay slots, in the added
+comment.
+
+This surfaced as an ARITY-DRIFT row (the oracle takes one argument, we take two)
+and the first reading -- that the extra argument was a repeat count the oracle
+computed internally -- was WRONG: the oracle passes a literal 1 to
+ploam_msg_send, so the extra parameter is inert and the real divergence was the
+message byte.  Recorded in the comment so the next reader does not re-derive it.
+
+Not observable on this bench: it is an upstream field only an OLT can read.
+diff -urN a/src/drv_onu_ploam.c b/src/drv_onu_ploam.c
+--- a/src/drv_onu_ploam.c	2026-08-29 20:11:01.842980140 +0100
++++ b/src/drv_onu_ploam.c	2026-08-29 20:11:01.843383998 +0100
+@@ -198,6 +198,7 @@
+ 					const uint8_t repeat)
+ {
+ 	union ploam_up_msg msg_up;
++	uint8_t pl_headroom;
+ 
+ 	memset(&msg_up, 0, sizeof(union ploam_up_msg));
+ 	msg_up.sn.msg_id = PLOAM_UP_SERIAL_NUMBER_ONU;
+@@ -205,8 +206,54 @@
+ 	memcpy(&msg_up.sn.vendor_id[0], &ploam_ctx->vendor_sn[0], 4);
+ 	memcpy(&msg_up.sn.vendor_sn[0], &ploam_ctx->vendor_sn[4], 4);
+ 	msg_up.sn.random_delay[0] = (ploam_ctx->rand_delay >> 4) & 0xFF;
+-	/* GEM supported, medium power */
+-	msg_up.sn.random_delay[1] = (ploam_ctx->rand_delay << 4) | 0x04 | 0x01;
++
++	/* #FAITHFUL-PORT(999zzzza2): ORACLE onu_serial_number_send @0x69E5C-0x69E7C.
++	   The low field of random_delay[1] is NOT the constant 1 this line used to
++	   carry.  It is the power-levelling headroom the ONU advertises, computed
++	   from ploam_ctx->powerlevel -- oracle ploam_ctx+0x6FD, which is the very
++	   byte the oracle's own Power_Level handler stores at
++	   0x6b04c `sb $4,0x6fd($16)` / 0x6b054 `sb $zero,0x6fd(...)`:
++
++	       69e5c  lbu   $2,0x6fd($4)     ; $2 = powerlevel
++	       69e64  beq   $2,$3,0x69e7c    ; powerlevel == 1 ?
++	       69e68    move  $16,$4         ;   (delay slot -- always executes)
++	       69e6c  addiu $6,$zero,0x2     ;   no  -> 2
++	       69e70  xori  $2,$2,0x2
++	       69e74  j     0x69e80
++	       69e78    movz  $6,$zero,$2    ;   (delay slot) ...but 0 when pl == 2
++	       69e7c  addiu $6,$zero,0x1     ;   yes -> 1
++	       69ed8  ori   $7,$7,0x4        ; GEM supported
++	       69edc  or    $6,$6,$7         ; <- the computed value joins the byte
++	       69eec  sb    $6,0x33($sp)     ; = random_delay[1]
++
++	   i.e. 2 - powerlevel: pl 0 -> 2, pl 1 -> 1, pl 2 -> 0.  Written as the
++	   oracle's own three-way mapping rather than as `2 - powerlevel`, because
++	   the two DIVERGE above 2 (the oracle answers 2, a subtract answers -1).
++	   Our Power_Level handler clamps to [0,2] at both ends, so they agree in
++	   practice -- the mapping is simply the faithful form of the two.
++
++	   ⚠ THE PROLOGUE VALUE IS NOT A REPEAT COUNT, which is what the arity
++	   difference against the oracle looked like at first: the oracle passes a
++	   LITERAL 1 as ploam_msg_send's third argument (`addiu $6,$zero,0x1` in the
++	   delay slot of the `jal ploam_msg_send` @0x69F38), exactly as every one of
++	   our five call sites passes 1.  Our extra `repeat` parameter is therefore
++	   inert 4.5.0 scaffolding and is left alone; the divergence was this byte.
++	   ⛔ NOT BENCH-OBSERVABLE.  It is an UPSTREAM PLOAM field, so nothing short
++	   of an OLT can see it -- which is why it survived every boot to date. */
++	switch (ploam_ctx->powerlevel) {
++	case 1:
++		pl_headroom = 1;
++		break;
++	case 2:
++		pl_headroom = 0;
++		break;
++	default:
++		pl_headroom = 2;
++		break;
++	}
++	/* GEM supported, power-levelling headroom */
++	msg_up.sn.random_delay[1] =
++		(ploam_ctx->rand_delay << 4) | 0x04 | pl_headroom;
+ 
+ 	ONU_DEBUG_MSG("onu_serial_number_send %02x.%02x.%02x.%02x.%02x.%02x.%02x.%02x",
+ 			 msg_up.sn.vendor_id[0],

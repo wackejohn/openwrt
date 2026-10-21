@@ -1,0 +1,109 @@
+Add the missing +4801 debug gate to cal_mpd_dbg_tia_offset_set (7.5.1 cal_mpd_dbg_offset_set @0x11cb4)
+
+A LIVE, userland-visible ABI defect on an EXISTING verb — not a coverage gap.  Our handler stored the
+six dbg_* offset shadows unconditionally and returned 0; the oracle exits FIRST when calibration
+debug mode is off, storing nothing and returning +4801 (OPTIC_STATUS_CAL_DEBUG_DISABLED).
+
+Oracle, verified in the .ko (not from the spec):
+    11cc0: lw    $4, 0x77c($6)       ; config.debug_mode
+    11cc4: beqz  $4, 0x11d54         ; -> the shared `jr $ra`
+    11cc8: addiu $2, $zero, 0x12c1   ; +4801   <-- the beqz's DELAY SLOT
+The 4801 load is UNCONDITIONAL (delay slot) and is clobbered by `lbu $2,0x0($5)` @0x11ccc on the
+fall-through, so the net semantics are exactly `if (!debug) return +4801;`.
+
+BOTH divergences are reachable in the NORMAL debug-off state:
+  (1) return code — stock +4801, ours 0.  Stock omcid/ocal read these numbers, so "applied" and
+      "ignored because debug mode is off" were indistinguishable.
+  (2) the six shadows — stock leaves them UNTOUCHED, ours wrote them.
+
+⭐ THE SAME DEFECT WAS ALREADY FIXED ON THE SIBLING VERB 430 LINES ABOVE (cal_mpd_dbg_gain_set,
+drv_optic_cal.c:827) and its own comment at :846 PREDICTED this row: *"the family is wider than
+recorded."*  patch 997 added the +4801 enum member and attributed it only to cal_dbg_cfratio_set /
+cal_dbg_scalefactor_set.  This verb is its second consumer; nothing new had to be built.
+
+The tail also becomes faithful: the oracle's @0x11d48 is `j optic_mpd_tia_offset_set` — a TAIL CALL
+with the sixth store in its delay slot — so the call is unguarded and the callee's return value IS
+this function's.  Our `if (debug_mode == true)` wrapper around it was redundant once the gate exists
+and was never in the oracle.
+
+⚠⚠ OPTIC_GAINBANK_MAX (4) STAYS AS THE SENTINEL, and it is a one-past-the-end index BY DESIGN — it
+is our spelling of the oracle's `addiu $5,$zero,0xff` @0x11cec.  Neither is ever used as an index:
+optic_mpd_tia_offset_set RE-TESTS config.debug_mode (drv_optic_mpd.c:3025) and takes the dbg_* arm,
+which ignores the argument.  The gate proves the flag is set here, so the `dac_offset_tia_c[gainbank]`
+arm at :3029 is unreachable from this call site.
+⛔ DO NOT "fix" the sentinel to a real gainbank, and DO NOT remove the callee's re-test — with the
+outer wrapper gone, that re-test is the ONLY thing standing between this and an OOB read on a
+4-element array.  Same hazard class as #171.
+
+Verified: oracle symbol 0x11cb4/168 B; `re_callees` closure = 1 callee (optic_mpd_tia_offset_set,
+tail call), complete; OPTIC_STATUS_ERR == -1 matches `addiu $2,$zero,-0x1` @0x11d50.
+
+Source: port_scoping/RECONCILE_CAL_MPD_OFFSET_2026-08-13.md §3.3-3.5
+Task: #192
+
+--- a/src/drv_optic_cal.c
++++ b/src/drv_optic_cal.c
+diff -urN a/src/drv_optic_cal.c b/src/drv_optic_cal.c
+--- a/src/drv_optic_cal.c	2026-08-13 14:56:11.094665872 +0100
++++ b/src/drv_optic_cal.c	2026-08-13 14:56:11.094990943 +0100
+@@ -1281,7 +1281,28 @@
+ 	struct optic_calibrate *cal = &(p_ctrl->calibrate);
+ 
+ 	if (param == NULL)
+-		return OPTIC_STATUS_ERR;
++		return OPTIC_STATUS_ERR;		/* -1, oracle @0x11d50 */
++
++	/* 999v — THE DEBUG GATE.  #FAITHFUL-PORT 7.5.1 cal_mpd_dbg_offset_set @0x11cb4 (168 B).
++	   ⚠ IT MUST SIT BEFORE THE SIX STORES.  The oracle exits on !debug having written NOTHING:
++	       11cc0: lw    $4, 0x77c($6)     ; config.debug_mode
++	       11cc4: beqz  $4, 0x11d54       ; -> the shared `jr $ra`
++	       11cc8: addiu $2, $zero, 0x12c1 ; +4801  <-- the beqz's DELAY SLOT
++	     The 4801 load is UNCONDITIONAL (delay slot) and is harmlessly clobbered by the
++	     `lbu $2,0x0($5)` at 0x11ccc on the fall-through, so the net semantics are exactly
++	     `if (!debug) return +4801;`.  Do not "tidy" it into an if/else that skips the load.
++
++	   🔴 TWO USERLAND-VISIBLE DIVERGENCES FIXED, BOTH REACHABLE IN THE NORMAL DEBUG-OFF STATE:
++	     (1) we returned 0 where stock returns +4801, so "applied" and "ignored, debug is off"
++	         were indistinguishable to stock omcid/ocal, which read the numbers;
++	     (2) we wrote all six dbg_* shadows anyway.  The oracle leaves them UNTOUCHED.
++
++	   ⭐ THIS IS THE SAME DEFECT ALREADY FIXED ON THE SIBLING VERB 430 LINES ABOVE
++	     (cal_mpd_dbg_gain_set, :827 — see its comment at :846).  That comment predicted this row:
++	     *"the family is wider than recorded"*.  This verb is the second consumer of the +4801
++	     member patch 997 added; nothing new had to be built. */
++	if (p_ctrl->config.debug_mode == false)
++		return OPTIC_STATUS_CAL_DEBUG_DISABLED;	/* +4801, oracle @0x11cc8 */
+ 
+ 	cal->dbg_dac_offset_tia_c =      param->tia_offset_coarse;
+ 	cal->dbg_dac_offset_tia_f =      param->tia_offset_fine;
+@@ -1290,15 +1311,22 @@
+ 	cal->dbg_dac_offset_delta_p1_c = param->tia_offset_p1_coarse;
+ 	cal->dbg_dac_offset_delta_p1_f = param->tia_offset_p1_fine;
+ 
+-	if (p_ctrl->config.debug_mode == true) {
+-		/* debug mode will be detected -> special tia offset */
+-		ret = optic_mpd_tia_offset_set ( p_ctrl,
+-						       OPTIC_GAINBANK_MAX );
+-		if (ret != OPTIC_STATUS_OK)
+-			return ret;
+-	}
++	/* 999v — UNCONDITIONAL, AND A TAIL CALL.  The oracle's @0x11d48 is `j
++	   optic_mpd_tia_offset_set` with the sixth store (`sh $2,0x53c($6)`) in its DELAY SLOT, so
++	   the call is not guarded by anything and the callee's return value IS this function's.
++	   The `if (debug_mode == true)` wrapper that used to be here was redundant the moment the
++	   gate above existed, and it was never in the oracle.
+ 
+-	return OPTIC_STATUS_OK;
++	   ⚠⚠ OPTIC_GAINBANK_MAX (4) IS A ONE-PAST-THE-END INDEX AND THAT IS DELIBERATE — it is our
++	     spelling of the oracle's `addiu $5,$zero,0xff` @0x11cec.  Neither value is ever used as
++	     an index, because optic_mpd_tia_offset_set RE-TESTS config.debug_mode (drv_optic_mpd.c:3025)
++	     and takes the dbg_* arm, which ignores the argument entirely.  With the gate above, the
++	     flag is provably set here, so the `cal->dac_offset_tia_c[gainbank]` arm at :3029 is
++	     unreachable from this call site.
++	     ⛔ DO NOT "fix" the sentinel to a real gainbank, and DO NOT remove the callee's re-test —
++	       that re-test is now the ONLY thing standing between this and an OOB read.  Same hazard
++	       class as #171, where a verbatim port would have OOB-read a 6-element array. */
++	return optic_mpd_tia_offset_set ( p_ctrl, OPTIC_GAINBANK_MAX );
+ }
+ 
+ /**

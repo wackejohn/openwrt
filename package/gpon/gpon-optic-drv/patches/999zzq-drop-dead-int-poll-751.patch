@@ -1,0 +1,170 @@
+#249 — delete optic_ll_int_poll: the oracle has no poll-based interrupt re-arm, and ours was
+       ALREADY DEAD CODE — 300 bytes and a global symbol that nothing could ever call
+
+🔴 THE FILED PREMISE WAS WRONG, AND SO WAS A CLAIM IN PATCH 999zzo's OWN HEADER. Both said our
+tree "keeps 4.5.0's polling", and 999zzo went further: *"drv_optic_common.c:1355 calls it; GCC
+inlined it, so no relocation names it."* Measured instead of assumed:
+
+  · the ONLY call site is inside `#if ((OPTIC_BOSA_IRQ == ACTIVE) && (OPTIC_BOSA_IRQ_THRESHOLD_CHECK
+    == ACTIVE))`, and drv_optic_common.h:197 defines OPTIC_BOSA_IRQ_THRESHOLD_CHECK as **INACTIVE**.
+    The call is COMPILED OUT, not inlined.
+  · in our built mod_optic.ko, optic_ll_int_poll is a 300-byte GLOBAL FUNC with **zero** callers:
+    `re_callees.py --callers` says no R_MIPS_26 targets it, and `sym_refs.py` says 0 references of
+    ANY kind — so the function-pointer escape the tool warns about is also ruled out.
+
+⇒ Two consequences, and the second one matters more than this patch does:
+  1. THE ORDERING HAZARD ON RECORD IS VOID. The plan said "land #248's re-arm FIRST, then remove
+     the polling, or serviced sources could stay masked forever." Removing a function nobody calls
+     cannot mask anything. #248 still had to come first — but because it was the real work, not
+     because this was risky.
+  2. WE HAD **NO** RE-ARM ON THE ALARM-CLEAR PATH AT ALL, and the dead poll was hiding that in
+     plain sight: reading the source it looks like a compensating mechanism exists. It never ran.
+     That is what made #248 worth doing rather than name parity.
+
+⚠ MY OWN ERROR CLASS, named so it is findable: I asserted a MECHANISM (inlining) that explained
+the observation (0 relocations) without checking the ifdef that also explains it — and the wrong
+explanation went into a patch header as fact. `#if` state is one grep. This is METHOD 5's shape
+with a new mechanism: absence of a relocation is not absence of a call, and presence of a call in
+the source is not presence of a call in the object.
+
+WHAT THE ORACLE HAS, positively stated (not "we found nothing"):
+  readelf -sW on the oracle mod_optic gives exactly three optic_ll_int_* symbols —
+  optic_ll_int_bosa_handle (444 B), optic_ll_int_omu_handle (140 B), optic_ll_int_all_set (96 B).
+  There is no *_poll under any spelling, and mod_optic is NOT built -ffunction-sections (0 `.text.`
+  sections), so for this module the symbol table IS the right instrument — the mod_sfp_i2c trap
+  where 27 functions show 10 FUNC symbols does not apply here. Re-arm happens at three explicit
+  call sites (spec §2.10, and §1.6's writer set is closed).
+
+⭐ THE PROPERTY THIS PATCH ESTABLISHES — our writer set for the two interrupt-ENABLE registers
+(pma_intrx+0x8 = 0xBDD00748, pma_inttx+0x8 = 0xBDD00728) becomes EXACTLY the oracle's three
+functions, with no fourth:
+      oracle (spec §1.6, taint scan) : optic_ll_int_all_set · optic_ll_int_bosa_handle ·
+                                       optic_ll_mpd_rogue_int_set — "nothing else in the module
+                                       writes either +0x8"
+      ours BEFORE                    : those three + optic_ll_int_poll   (4)
+      ours AFTER                     : those three                       (3)
+All of our MMIO to those registers goes through the pma_int*_w32[_mask] macros, so a source grep
+for `irnen` is an exhaustive enumeration of our side, not a sample.
+
+ALSO REMOVED, and it is the part most likely to be questioned: the
+`#define OPTIC_BOSA_IRQ_THRESHOLD_CHECK INACTIVE` knob itself. After this patch it has ZERO
+consumers in the whole tree (grep -rn over src/, including include/, finds only its own
+definition). Leaving a config switch whose mechanism no longer exists is a lure — flipping it to
+ACTIVE would silently do nothing today, and would re-create a non-oracle re-arm the moment
+somebody "restored" the code it used to guard. A comment replaces it saying exactly that.
+
+⚠ WHAT THIS PATCH DOES **NOT** CLAIM: no behaviour changes in the built module. The deleted code
+could not execute, so this is fidelity and dead-code removal — the same honest framing 999zzo
+used for the int200 block. The live change on this path was #248 (999zzp), landed first.
+Its four `#if 0` P1-lane blocks go with it; that P1 omission is tracked separately and is not
+touched here.
+diff -urN a/src/drv_optic_common.c b/src/drv_optic_common.c
+--- a/src/drv_optic_common.c	2026-08-18 14:02:52.039077075 +0100
++++ b/src/drv_optic_common.c	2026-08-18 14:02:52.039409820 +0100
+@@ -1349,18 +1349,6 @@
+ 		optic_ll_rx_dsm_reset (p_ctrl->config.bosa.threshold_lol_set,
+ 				p_ctrl->config.bosa.threshold_lol_clear);
+ #endif
+-#if ((OPTIC_BOSA_IRQ == ACTIVE) && ( OPTIC_BOSA_IRQ_THRESHOLD_CHECK == ACTIVE))
+-		if ((p_ctrl->config.mode == OPTIC_BOSA) ||
+-			(p_ctrl->config.mode == OPTIC_BOSA_2)) {
+-		    	ret = optic_ll_int_poll
+-		    			( &(p_ctrl->state.interrupts) );
+-			if (ret != OPTIC_STATUS_OK) {
+-				OPTIC_DEBUG_ERR("optic_ll_int_set(): %d",
+-						ret);
+-				continue;
+-			}
+-		}
+-#endif
+ 
+ 		check_time = p_ctrl->config.temperature_check_time;
+ 
+diff -urN a/src/drv_optic_common.h b/src/drv_optic_common.h
+--- a/src/drv_optic_common.h	2026-08-18 14:02:52.039165400 +0100
++++ b/src/drv_optic_common.h	2026-08-18 14:02:52.039994312 +0100
+@@ -194,7 +194,8 @@
+ #define OPTIC_EXT_TEMP_REACTION               ACTIVE
+ #define OPTIC_DCDC_APD_UPDATE                 ACTIVE
+ #define OPTIC_BOSA_IRQ                        ACTIVE
+-#define OPTIC_BOSA_IRQ_THRESHOLD_CHECK        INACTIVE
++/* OPTIC_BOSA_IRQ_THRESHOLD_CHECK is GONE (#249): its one consumer was the
++   optic_ll_int_poll call in optic_thread_measure, and the oracle has no poll. */
+ #define OPTIC_BOSA_LOS_DISABLE_RX             INACTIVE
+ #define OPTIC_CAL_RSSI1490_USE_ALL_CHANNELS   ACTIVE
+ #define OPTIC_PERIODIC_RSSI                   ACTIVE
+diff -urN a/src/drv_optic_ll_int.c b/src/drv_optic_ll_int.c
+--- a/src/drv_optic_ll_int.c	2026-08-18 14:02:52.038944847 +0100
++++ b/src/drv_optic_ll_int.c	2026-08-18 14:02:52.039278953 +0100
+@@ -357,51 +357,15 @@
+ }
+ 
+ 
+-enum optic_errorcode optic_ll_int_poll ( struct optic_interrupts *irq )
+-{
+-/*
+-	uint32_t reg;
+-*/
+-	/* int200 polling removed with the block — see the note above. */
+-
+-	/** poll rx irqs */
+-/*
+-	reg = pma_intrx_r32 ( irnicr );
+-*/
+-	if (irq->rx_lock_lost == false) {
+-		pma_intrx_w32_mask ( 0, PMA_INTRX_IRNCR_LOL, irnen);
+-	}
+-
+-	/** poll tx irqs */
+-/*
+-	reg = pma_inttx_r32 ( irnicr );
+-*/
+-
+-	if (irq->tx_overcurrent == false) {
+-		pma_inttx_w32_mask ( 0, PMA_INTTX_IRNCR_OV, irnen);
+-	}
+-#if 0
+-	if (irq->tx_p1_interburst_alarm == false) {
+-		pma_inttx_w32_mask ( 0, PMA_INTTX_IRNCR_BP1IBA, irnen);
+-	}
+-	if (irq->tx_p1_intraburst_alarm == false) {
+-		pma_inttx_w32_mask ( 0, PMA_INTTX_IRNCR_BP1BA, irnen);
+-	}
+-	if (irq->tx_p0_interburst_alarm == false) {
+-		pma_inttx_w32_mask ( 0, PMA_INTTX_IRNCR_BP0IBA, irnen);
+-	}
+-	if (irq->tx_p0_intraburst_alarm == false) {
+-		pma_inttx_w32_mask ( 0, PMA_INTTX_IRNCR_BP0BA, irnen);
+-	}
+-#endif
+-	if (irq->tx_bias_limit == false) {
+-		pma_inttx_w32_mask ( 0, PMA_INTTX_IRNCR_BIASL, irnen);
+-	}
+-	if (irq->tx_mod_limit == false) {
+-		pma_inttx_w32_mask ( 0, PMA_INTTX_IRNCR_MODL, irnen);
+-	}
+-	return OPTIC_STATUS_OK;
+-}
++/* ⬜ THERE IS DELIBERATELY NO optic_ll_int_poll HERE — #249, patch 999zzq.
++   4.5.0 re-armed the pma_rx/pma_tx enable masks by POLLING from the measurement thread:
++   once per mm_interval it re-enabled every source whose latched bool was false. The 7.5.1
++   oracle has no such function (readelf: its only optic_ll_int_* symbols are
++   optic_ll_int_bosa_handle, optic_ll_int_omu_handle and optic_ll_int_all_set) and re-arms
++   at three explicit CALL SITES instead — optic_bosa_tx_enable, optic_bosa_init and
++   bosa_alarm_status_clear, all three now ported. Do not re-add a poll: it would write the
++   enable registers from a kthread that the oracle keeps out of them entirely, and it would
++   silently paper over a missing re-arm at a call site. */
+ 
+ 
+ void optic_ll_int_counter_get (uint32_t **p_int_cnt)
+diff -urN a/src/drv_optic_ll_int.h b/src/drv_optic_ll_int.h
+--- a/src/drv_optic_ll_int.h	2026-08-18 14:02:52.039033574 +0100
++++ b/src/drv_optic_ll_int.h	2026-08-18 14:02:52.039351759 +0100
+@@ -76,7 +76,6 @@
+ 					        const uint16_t thresh_cw_los,
+ 					        const uint16_t thresh_cw_ovl,
+ 					        struct optic_interrupts *irq );
+-enum optic_errorcode optic_ll_int_poll ( struct optic_interrupts *irq );
+ 
+ void optic_ll_int_counter_get (uint32_t **p_int_cnt);
+ 

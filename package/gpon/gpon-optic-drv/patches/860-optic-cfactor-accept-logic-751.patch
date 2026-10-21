@@ -1,0 +1,158 @@
+#183/#188: `optic_cfactor_table_set/_get` — the type-accept logic was EXACTLY INVERTED, and the
+           inversion caused an out-of-bounds write into the next temperature row.
+
+DERIVED ENTIRELY FROM THE ORACLE'S INSTRUCTION STREAM. No bench reading contributed: there is no
+fiber-less way to confirm a calibration-table layout, so the binary has to be sufficient — and it
+is. Full row map with every offset anchored to a store or load, plus both function decodes:
+    port_scoping/TEMP_CORR_ROW_ORACLE_SPEC_2026-08-10.md
+
+WHAT THE ORACLE DOES  (optic_cfactor_table_set @0x1380, 116 B)
+--------------------------------------------------------------
+    13a8  addiu $3, $7, -0xcc      corr_factor - 204
+    13ac  sltiu $3, $3, 0x4f35     valid range 204..20480  <-- ours already matches exactly
+    13cc  bnez  $5, 0x13ec         ⭐ type != 0  ->  -0xfa1 (OPTIC_STATUS_POOR, -4001)
+    13d0  sh    $7, 0x0($3)        DELAY SLOT => the store happens ANYWAY
+    13d8  sb    $3(=2), 0x1f($2)   quality, the row's LAST byte, at a FIXED offset
+    13e0  move  $2, $zero          return 0
+and the getter @0x13f4 repeats the same `bnez $5` gate — but only on the quality path
+(@0x1448, after `beqz $3` for a NULL quality pointer and after *corr_factor is written in a
+delay slot @0x1444).
+
+⇒ **7.5.1 ACCEPTS ONLY type 0 (PTH).**
+
+WHAT WE HAD
+-----------
+A `switch (type)` with cases MPDRESP / RSSI1490 / RSSI1550 / RF1550 and
+`default: return OPTIC_STATUS_POOR`. So PTH(0) — the ONLY type the oracle accepts — fell to
+`default` and was rejected, and 1..4 — which the oracle rejects — were accepted. Exactly inverted.
+
+🔴 AND THE ACCEPTED PATH WROTE OUT OF BOUNDS. It computed
+`t = tabletype - OPTIC_TABLETYPE_TEMP_CORR_MIN(2)` into `quality[4]`:
+
+    accepted type   tabletype   index   in bounds?
+    MPDRESP             8         6       NO
+    RSSI1490            5         3       yes
+    RSSI1550            9         7       NO
+    RF1550             10         8       NO
+
+Our row is 40 B with quality[4] at +35..+38, so index 6 is row+41 and index 8 is row+43 —
+**inside the NEXT temperature row's factor[]**, which is precisely what optic_calc_pth() and
+optic_calc_ibias_imod() read (drv_optic_calc.c:902, :993) to compute the laser threshold.
+A reachable, ioctl-triggered corruption of a laser-drive input.
+⇒ Restoring the oracle's gate fixes the ABI *and* removes the OOB, because every out-of-bounds
+  type is now rejected before the quality store.
+
+TWO THINGS DELIBERATELY LEFT ALONE
+----------------------------------
+1. ⛔ `OPTIC_CFACTOR_MAX` STAYS AT 5 IN THIS PATCH. The oracle's row is 32 B with only TWO factor
+   slots, and setting MAX=2 reproduces it member for member (factor@0, ith@4, se@6, age@8,
+   ibias@0x0C, imod@0x12, vref@0x18, sat@0x1A, quality[4]@0x1C, total 0x20 — every offset in the
+   spec's table). But it CANNOT be done here: `optic_mm_power_get` calls
+   `optic_calc_power(OPTIC_CFACTOR_RSSI1490/RSSI1550/RF1550, …)` (drv_optic_mm.c:1514/1530/1541)
+   and our `optic_calc_power` indexes `factor[factor_index]` with 2/3/4. Shrinking the array first
+   would convert this out-of-bounds WRITE into an out-of-bounds READ on the power path.
+   ⭐ The ordering is now fully determined, because the power path was decoded too: the oracle's
+   `optic_calc_power` @0x6824 is **80 B and takes THREE arguments** — `*out = round(a*b/256)`,
+   no factor index and no table access at all — plus a dedicated
+   `optic_calc_power_rssi1490` @0x6874 (476 B) that we do not have. NOTHING in 7.5.1 indexes
+   `factor[]` above 0. So the sequence is: port calc_power to 3-arg, write calc_power_rssi1490,
+   restructure optic_mm_power_get (incl. its `ctrl+0x688` arm select), THEN set MAX=2.
+2. The `switch` in the getter is replaced by the same gate rather than deleted outright, and the
+   gate stays INSIDE the `quality != NULL` block — see the in-code comment. Hoisting it beside
+   the temperature checks would reject a NULL-quality read that the oracle accepts.
+
+--- a/src/drv_optic_common.c
++++ b/src/drv_optic_common.c
+@@ -943,26 +943,38 @@
+ 	    	return OPTIC_STATUS_POOR;
+ 
+ 	temp = temperature - range->tabletemp_extcorr_min;
++	/* The store is UNCONDITIONAL and stays here, ABOVE the type gate. Oracle @0x13d0:
++	   `sh $7,0x0($3)` sits in the DELAY SLOT of `bnez $5,0x13ec`, so a rejected type still
++	   writes factor[type] before the -4001 return. Moving this inside the accepted branch
++	   would be tidier C and NOT faithful. */
+ 	tcorr[temp].factor[type].corr_factor = corr_factor;
+ 
+-	switch (type) {
+-	case OPTIC_CFACTOR_MPDRESP:
+-		t = OPTIC_TABLETYPE_MPDRESP;
+-		break;
+-	case OPTIC_CFACTOR_RSSI1490:
+-		t = OPTIC_TABLETYPE_RSSI1490;
+-		break;
+-	case OPTIC_CFACTOR_RSSI1550:
+-		t = OPTIC_TABLETYPE_RSSI1550;
+-		break;
+-	case OPTIC_CFACTOR_RF1550:
+-		t = OPTIC_TABLETYPE_RF1550;
+-		break;
+-	default:
++	/* 🔴🔴 #183/#188, patch 860 — THE ACCEPT LOGIC WAS EXACTLY INVERTED, AND IT CAUSED AN
++	   OUT-OF-BOUNDS WRITE. What was here: a `switch (type)` with cases MPDRESP / RSSI1490 /
++	   RSSI1550 / RF1550 and `default: return OPTIC_STATUS_POOR`.
++	     * 7.5.1 accepts ONLY type 0. Oracle @0x13cc is a single `bnez $5, 0x13ec` -> -0xfa1
++	       (= OPTIC_STATUS_POOR, -4001) for every non-zero type. So PTH(0) — the one type the
++	       oracle takes — fell to our `default` and was REJECTED, while 1..4 — which the oracle
++	       rejects — were accepted.
++	     * and the accepted path computed `t = tabletype - TEMP_CORR_MIN(2)` into quality[4]:
++	       MPDRESP(8) -> 6, RSSI1550(9) -> 7, RF1550(10) -> 8. On our 40-byte row quality[4]
++	       ends at +38, so index 6 is row+41 and index 8 is row+43 — INSIDE THE NEXT
++	       TEMPERATURE ROW'S factor[], the very field optic_calc_pth() and
++	       optic_calc_ibias_imod() read (drv_optic_calc.c:902, :993). A reachable,
++	       ioctl-triggered corruption of the laser-threshold input.
++	   ⇒ Restoring the oracle's gate fixes the ABI *and* removes the OOB, because every
++	     out-of-bounds type is now rejected before the quality store is reached.
++	   Full derivation, every offset anchored to an instruction:
++	   port_scoping/TEMP_CORR_ROW_ORACLE_SPEC_2026-08-10.md */
++	if (type != OPTIC_CFACTOR_PTH)
+ 		return OPTIC_STATUS_POOR;
+-	}
+ 
+-	t -= OPTIC_TABLETYPE_TEMP_CORR_MIN;
++	/* Oracle @0x13d8: `sb $3(=2), 0x1f($2)` — the row's LAST quality byte, at a FIXED offset
++	   with no index arithmetic. The oracle's 4-slot quality space is
++	   {IBIASIMOD, LASERREF, VAPD, CFACTOR}; ours is indexed `tabletype - TEMP_CORR_MIN`, so the
++	   last slot is what the conversion factor gets. Expressed as the last index rather than a
++	   literal 3 so it tracks the array if the tabletype range is ever renumbered again (710). */
++	t = OPTIC_TABLETYPE_TEMP_CORR_MAX - OPTIC_TABLETYPE_TEMP_CORR_MIN;
+ 	tcorr[temp].quality[t] = OPTIC_TABLEQUAL_FIXSET;
+ 
+ 	return OPTIC_STATUS_OK;
+@@ -993,26 +1005,20 @@
+ 	temp = temperature - range->tabletemp_extcorr_min;
+ 	*corr_factor = tcorr[temp].factor[type].corr_factor;
+ 
++	/* #183/#188, patch 860 — the getter's gate, and note WHERE it sits. Oracle @0x1440-0x145c:
++	       1440  beqz $3, 0x1468     quality out-ptr NULL -> return 0
++	       1444  sh   $4, 0x0($7)    DELAY SLOT: *corr_factor written UNCONDITIONALLY
++	       1448  bnez $5, 0x1470     type != 0 -> -4001
++	       1450  lbu  $4, 0x1f($2)   the row's last quality byte
++	   ⚠ THE TYPE GATE APPLIES ONLY ON THE QUALITY PATH. With a NULL quality pointer the oracle
++	   returns 0 for ANY type, having already written *corr_factor — so this must stay INSIDE the
++	   `quality != NULL` block, not hoisted next to the temperature checks. Same inverted-accept
++	   defect as the setter; see its comment and the spec for the derivation. */
+ 	if (quality != NULL) {
+-		switch (type) {
+-		case OPTIC_CFACTOR_MPDRESP:
+-			t = OPTIC_TABLETYPE_MPDRESP;
+-			break;
+-		case OPTIC_CFACTOR_RSSI1490:
+-			t = OPTIC_TABLETYPE_RSSI1490;
+-			break;
+-		case OPTIC_CFACTOR_RSSI1550:
+-			t = OPTIC_TABLETYPE_RSSI1550;
+-			break;
+-		case OPTIC_CFACTOR_RF1550:
+-			t = OPTIC_TABLETYPE_RF1550;
+-			break;
+-		default:
++		if (type != OPTIC_CFACTOR_PTH)
+ 			return OPTIC_STATUS_POOR;
+-		}
+-
+-		t -= OPTIC_TABLETYPE_TEMP_CORR_MIN;
+ 
++		t = OPTIC_TABLETYPE_TEMP_CORR_MAX - OPTIC_TABLETYPE_TEMP_CORR_MIN;
+ 		*quality = tcorr[temp].quality[t];
+ 	}
+ 

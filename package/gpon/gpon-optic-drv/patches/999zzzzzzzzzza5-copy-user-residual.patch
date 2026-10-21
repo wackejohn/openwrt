@@ -1,0 +1,227 @@
+Consume the user-copy residual at all 18 ioctl sites, and zero a short read's tail.
+
+The mod_optic half of the same finding as gpon-onu-drv 999zzzzd5. Found by the NINTH axis -- the
+compiler -- which none of the eight measured axes reads, and which two lines of `-Wno-error` were
+suppressing.
+
+ORACLE (W181_COPY_USER_CHECK.md, DATA): 7.5.1 DISCARDS the residual at 28 of 28 sites across both
+modules, and its access_ok-FAILURE arm SKIPS the copy and continues. On optic_ioctl's final header
+copy-out, `0x1b918 bnez $18,0x1b940` lands on `0x1b940 move $2,$zero` = return 0. So ignoring the
+result IS faithful; inventing an error return would be a code stock never emits (FINISH_PLAN §0
+row 3, failure mode = omcid CRASH-LOOP).
+
+Control flow is therefore unchanged. Only two things differ:
+  (a) the result is consumed  -- what -Werror actually requires, and
+  (b) on a PARTIAL copy_from_user the un-copied TAIL of the kernel buffer is zeroed.
+
+(b) is a deliberate deviation of the same family as the six sanctioned bound checks. Every
+fully-successful call -- i.e. every real call -- is byte-identical to stock.
+
+The two sites that ALREADY test their result (the read/write file ops at ~520 and ~565) are left
+untouched: they are not the ioctl boundary and they already consume the value.
+
+The memset bound is `n`, never a buffer-size constant, and `n` is evaluated once into _ucn.
+
+THE MACROS ARE DEFINED RIGHT AFTER THE LAST #include, AND THAT PLACEMENT IS LOAD-BEARING. My first
+attempt anchored on a window grown upward from the optic_ioctl definition; the window's first line
+was the `*/` CLOSING the preceding doc comment, so the block landed between the comment body and
+its terminator (gcc: "expected identifier or '(' before '/'"), and it was also AFTER the first use
+at ~663. A derived line window has no idea where a comment or block ends, and a brace-delta check
+cannot see it because comments contain no braces.
+
+diff -urN a/src/drv_optic_linux.c b/src/drv_optic_linux.c
+--- a/src/drv_optic_linux.c	2026-09-03 23:33:02.001466699 +0100
++++ b/src/drv_optic_linux.c	2026-09-03 23:33:02.006705422 +0100
+@@ -117,6 +117,39 @@
+ #include "drv_optic_ll_dcdc_apd.h"
+ #include "drv_optic_ll_dcdc_core.h"
+ #include "drv_optic_rx.h"		/* optic_rx_pma_rx_data_reset EXPORT_SYMBOL (OD2) */
++/* #FAITHFUL-FIX(user-copy residual) — CONSUME the user-copy result at every site.
++   ⛔ THIS DOES NOT CHANGE CONTROL FLOW, AND THAT IS THE WHOLE POINT.
++   W181 settled the oracle: 7.5.1 DISCARDS the residual at 28 of 28 sites across both modules, and
++   its access_ok-FAILURE arm SKIPS the copy and continues — e.g. optic_ioctl's final header
++   copy-out `0x1b918 bnez $18,0x1b940` lands on `0x1b940 move $2,$zero` = return 0.
++   So ignoring the result IS faithful. Inventing an error return here would be a code stock never
++   emits — FINISH_PLAN §0 row 3, whose failure mode is an omcid CRASH-LOOP.
++   ⇒ These macros keep stock's control flow EXACTLY and change only two things:
++     (a) the result is consumed, which is what -Werror=unused-result actually requires, and
++     (b) on a PARTIAL copy_from_user the un-copied TAIL of the kernel buffer is zeroed, so a short
++         copy cannot leave the caller's own previous payload in bytes a handler then reads.
++   ⚠ (b) is a deliberate deviation, same family as the six sanctioned bound checks: it removes
++   attacker-reachable stale-data reuse without removing functionality. Every fully-successful call
++   — i.e. every real call — is byte-identical to stock.
++   🔴 THE BOUND IS `n`, NEVER a buffer-size constant: a whole-buffer memset here is the documented
++   kernel-stack smash (patches-disabled 580 STACK-SMASH). `n` is evaluated ONCE, into _ucn, so a
++   caller passing an expression cannot double-evaluate it.
++   ⚠ The two sites that ALREADY test their result (the read/write file ops) are deliberately left
++   alone — they are not part of the ioctl boundary and they already consume the value. */
++#define OPTIC_COPY_FROM_USER(dst, src, n)				\
++	do {								\
++		unsigned long _ucn = (unsigned long)(n);			\
++		unsigned long _ucr = copy_from_user((dst), (src), _ucn);	\
++		if (unlikely(_ucr) && _ucr <= _ucn)			\
++			memset((uint8_t *)(dst) + (_ucn - _ucr), 0, _ucr);\
++	} while (0)
++
++#define OPTIC_COPY_TO_USER(dst, src, n)					\
++	do {								\
++		unsigned long _ucr = copy_to_user((dst), (src), (n));	\
++		(void)_ucr;						\
++	} while (0)
++
+ #include "drv_optic_tx.h"		/* optic_tx_status_get EXPORT_SYMBOL (999g) */
+ 
+ 
+@@ -660,7 +693,7 @@
+                             uint32_t nr, uint8_t *buf )
+ {
+ 	if (_IOC_DIR(table[nr].id) & _IOC_WRITE) {
+-		copy_from_user(buf, p_exchange->p_data, table[nr].size_in);
++		OPTIC_COPY_FROM_USER(buf, p_exchange->p_data, table[nr].size_in);
+ 	}
+ 	if (table[nr].p_entry0) {
+ 		p_exchange->error = table[nr].p_entry0(p_dev);
+@@ -670,7 +703,7 @@
+ 		p_exchange->error = table[nr].p_entry2(p_dev, p_dev->io_buf, p_dev->io_buf);
+ 	}
+ 	if (_IOC_DIR(table[nr].id) & _IOC_READ) {
+-		copy_to_user(p_exchange->p_data, buf, table[nr].size_out);
++		OPTIC_COPY_TO_USER(p_exchange->p_data, buf, table[nr].size_out);
+ 		p_exchange->length = table[nr].size_out;
+ 	} else {
+ 		p_exchange->length = 0;
+@@ -728,7 +761,7 @@
+ 		return ret;
+ 	}
+ 
+-	copy_from_user(p_exchange, (void *)arg, sizeof(struct optic_exchange));
++	OPTIC_COPY_FROM_USER(p_exchange, (void *)arg, sizeof(struct optic_exchange));
+ 
+ 	if ((type == OPTIC_MAGIC) && (nr < OPTIC_MAX) &&
+ 	    (nr == _IOC_NR(optic_function_table[nr].id))) {
+@@ -739,7 +772,7 @@
+ 		if (nr == _IOC_NR(FIO_GOI_TABLE_SET)) {
+ 			/* transfer parameters into kernel space */
+ 			if (_IOC_DIR(goi_function_table[nr].id) & _IOC_WRITE)
+-				copy_from_user(buf, p_exchange->p_data,
++				OPTIC_COPY_FROM_USER(buf, p_exchange->p_data,
+ 						goi_function_table[nr].size_in);
+ 
+ 			p_transtable_set = (struct optic_transfer_table_set *)
+@@ -754,7 +787,7 @@
+ 
+ 			p_mem = IFXOS_MemAlloc(width *
+ 			                       p_transtable_set->table_depth);
+-			copy_from_user ( p_mem, p_transtable_set->p_data,
++			OPTIC_COPY_FROM_USER ( p_mem, p_transtable_set->p_data,
+ 					 width * p_transtable_set->table_depth);
+ 			p_transtable_set->p_data = p_mem;
+ 
+@@ -772,7 +805,7 @@
+ 
+ 			/* transfer return parameters back into user space */
+ 			if (_IOC_DIR(goi_function_table[nr].id) & _IOC_READ) {
+-				copy_to_user(p_exchange->p_data, buf,
++				OPTIC_COPY_TO_USER(p_exchange->p_data, buf,
+ 					     goi_function_table[nr].size_out);
+ 				p_exchange->length =
+ 						goi_function_table[nr].size_out;
+@@ -787,7 +820,7 @@
+ 		if (nr == _IOC_NR(FIO_GOI_TABLE_GET)) {
+ 			/* transfer parameters into kernel space */
+ 			if (_IOC_DIR(goi_function_table[nr].id) & _IOC_WRITE)
+-				copy_from_user(buf, p_exchange->p_data,
++				OPTIC_COPY_FROM_USER(buf, p_exchange->p_data,
+ 						goi_function_table[nr].size_in);
+ 
+ 			p_transtable_get_in = (struct
+@@ -822,12 +855,12 @@
+ 						p_dev->io_buf, p_dev->io_buf );
+          		}
+ 
+-			copy_to_user ( p_mem_original, p_mem, width *
++			OPTIC_COPY_TO_USER ( p_mem_original, p_mem, width *
+ 			               p_transtable_get_out->table_depth);
+ 
+ 			/* transfer return parameters back into user space */
+ 			if (_IOC_DIR(goi_function_table[nr].id) & _IOC_READ) {
+-				copy_to_user(p_exchange->p_data, buf,
++				OPTIC_COPY_TO_USER(p_exchange->p_data, buf,
+ 					     goi_function_table[nr].size_out);
+ 				p_exchange->length =
+ 						goi_function_table[nr].size_out;
+@@ -876,7 +909,7 @@
+ 		if (nr == _IOC_NR(FIO_CAL_MEASURE_RSSI_1490_GET)) {
+ 			/* transfer parameters into kernel space */
+ 			if (_IOC_DIR(cal_function_table[nr].id) & _IOC_WRITE)
+-				copy_from_user(buf, p_exchange->p_data,
++				OPTIC_COPY_FROM_USER(buf, p_exchange->p_data,
+ 						cal_function_table[nr].size_in);
+ 
+ 			p_measure_rssi_1490_get_in = (struct
+@@ -908,12 +941,12 @@
+          		}
+ 
+ 			if ((p_mem != NULL) && (p_mem_original != NULL))
+-				copy_to_user ( p_mem_original, p_mem,
++				OPTIC_COPY_TO_USER ( p_mem_original, p_mem,
+ 					       sizeof(uint16_t) * number);
+ 
+ 			/* transfer return parameters back into user space */
+ 			if (_IOC_DIR(cal_function_table[nr].id) & _IOC_READ) {
+-				copy_to_user(p_exchange->p_data, buf,
++				OPTIC_COPY_TO_USER(p_exchange->p_data, buf,
+ 					     cal_function_table[nr].size_out);
+ 				p_exchange->length =
+ 						cal_function_table[nr].size_out;
+@@ -986,12 +1019,12 @@
+ 	if ((type == _IOC_TYPE(FIO_OPTIC_CLI)) &&
+ 	    (nr == _IOC_NR(FIO_OPTIC_CLI))) {
+ 		if (p_exchange->length<(OPTIC_IO_BUF_SIZE-1)) {
+-			copy_from_user(buf, p_exchange->p_data,
++			OPTIC_COPY_FROM_USER(buf, p_exchange->p_data,
+ 							p_exchange->length + 1);
+ 			size = optic_cli ( p_dev, buf );
+ 
+ 			if (size >= 0 && size<(OPTIC_IO_BUF_SIZE-1)) {
+-				copy_to_user(p_exchange->p_data, buf, size + 1);
++				OPTIC_COPY_TO_USER(p_exchange->p_data, buf, size + 1);
+ 				p_exchange->length = size + 1;
+ 				p_exchange->error = 0;
+ 			} else {
+@@ -1009,7 +1042,7 @@
+ 		struct optic_fifo_data *p_data = (struct optic_fifo_data *)
+ 			IFX_Var_Fifo_peekElement (&p_dev->fifo_nfc.data, &len);
+ 		if (p_data) {
+-			copy_to_user ( p_exchange->p_data, p_data, len );
++			OPTIC_COPY_TO_USER ( p_exchange->p_data, p_data, len );
+ 			p_exchange->length = len;
+ 			p_exchange->error = 0;
+ 			optic_fifo_read ( &p_dev->fifo_nfc, NULL, &len );
+@@ -1021,7 +1054,7 @@
+ 	if ((type == _IOC_TYPE(FIO_OPTIC_EVENT_SET)) &&
+ 	    (nr == _IOC_NR(FIO_OPTIC_EVENT_SET))) {
+ 		enum optic_activation *p_data = (enum optic_activation *) &buf[0];
+-		copy_from_user ( buf, p_exchange->p_data,
++		OPTIC_COPY_FROM_USER ( buf, p_exchange->p_data,
+ 		                 sizeof(enum optic_activation) );
+ 		if (p_exchange->length == sizeof(enum optic_activation)) {
+ 			p_dev->fifo_nfc.enable = (*p_data == OPTIC_ENABLE) ?
+@@ -1035,7 +1068,7 @@
+ 		enum optic_activation *p_data = (enum optic_activation *)&buf[0];
+ 		*p_data = (p_dev->fifo_nfc.enable == true) ?
+ 						OPTIC_ENABLE : OPTIC_DISABLE;
+-		copy_to_user ( p_exchange->p_data, p_data,
++		OPTIC_COPY_TO_USER ( p_exchange->p_data, p_data,
+ 		               sizeof(enum optic_activation) );
+ 		p_exchange->length = sizeof(enum optic_activation);
+ 		p_exchange->error = 0;
+@@ -1043,7 +1076,7 @@
+ 		return ret;
+ 	}
+ 
+-	copy_to_user((void *)arg, p_exchange, sizeof(struct optic_exchange));
++	OPTIC_COPY_TO_USER((void *)arg, p_exchange, sizeof(struct optic_exchange));
+ 	return 0;
+ }
+ 

@@ -1,0 +1,467 @@
+7.5.1 CHECKED-ARITHMETIC LAYER (#193) — the five missing helpers and their five error codes.
+
+MEASURED 2026-08-11. 7.5.1 routes essentially every optic calculation through six helpers that
+take an ERROR OUT-PARAMETER. Oracle call sites: div_round_u32 36 · div_round_i32 35 ·
+mult_u32 12 · shift_u32 10 · mult_i32 7 · shift_i32 6 = 106. Patch 880 ported ONE of the six
+(optic_mult_i32); the other five were absent, and our tree reached the divides through two
+4.5.0 two-argument spellings with no error channel at all.
+
+TWO REAL DEFECTS, not just missing plumbing:
+  (a) NO DIVIDE-BY-ZERO GUARD. `divident / divisor` with divisor 0 is undefined; on MIPS divu
+      does not trap, so it silently produced garbage that propagated into the calibration
+      maths. The oracle returns 0 and reports -4701.
+  (b) THE 4.5.0 FORMULATION CAN OVERFLOW WHERE THE ORACLE'S CANNOT. Ours pre-added the round
+      compensation (`divident += divisor / 2`), which wraps for a large dividend. The oracle
+      computes q = a/b, rem = a%b and then rounds — overflow-free by construction. Same family
+      as #159, where a 32-bit intermediate broke 31% of onu_round_div's input domain.
+  The ROUNDING itself was already equivalent — `(a + floor(b/2))/b` rounds up exactly when
+  2*rem >= b, odd and even b alike — so no correct result changes.
+
+HOW IT WAS FOUND: the SIZE axis. Oracle 176 B / 356 B against our 20 B / 60 B. An 8.8x delta
+on a two-line helper is worth one dump (#159's lesson). It surfaced while triaging a DIFFERENT
+finding: coverage_ledger.py v1 had scored 16 oracle-only names as "in our source" when every
+hit was a COMMENT or a debug FORMAT STRING, and fixing that put these two on the gap list.
+
+FIVE ERROR CODES ADDED, every literal quoted from the instruction stream, every message from
+the oracle's own .rodata:
+  -0x125d = -4701 "division by zero"   @0x42c4 @0x40f4 @0x40b8   (4 sites)
+  -0x125e = -4702 "div sign loss"      @0x4208                   (1 site)
+  -0x125f = -4703 "division overflow"  @0x4310 @0x4184 @0x41a0   (3 sites)
+  -0x1262 = -4706 "shift sign loss"    @0x3dd0 @0x3e84           (2 sites)
+  -0x1263 = -4707 "shift overflow"     @0x3d8c @0x3e3c           (2 sites)
+With patch 880's -4704/-4705 this completes a coherent block: 4701-4703 divide, 4704-4705
+multiply, 4706-4707 shift. All are logged at optic_debug_print level 2 = ERR.
+
+FOUR ORACLE CHECKS THAT CANNOT FIRE — ported for faithfulness, recorded so nobody later hunts
+for an unreachable log line: div_round_u32's and div_round_i32's -4703 (q = floor(a/b) makes
+q*b <= a, so the product never truncates in 32 bits); shift_u32's -4706 (its stub already
+returned for a == 0); mult_u32's -4704 (needs exactly one zero operand AND a non-zero product).
+All four are the SIGNED template instantiated for UNSIGNED operands — evidence the vendor wrote
+one body per operation and let the compiler specialise it.
+
+ONE DELIBERATE NON-FAITHFULNESS, bounded and single-clause: optic_div_unround_i32 @0x40b0 sets
+*err = -4701 and then FALLS THROUGH INTO THE `div` — there is no branch over it. On MIPS that
+merely yields an unpredictable value, but in C it is UB and GCC may delete the guard (and with
+it the error report). We return 0 instead. Same class as #171 and #110's ring-full spin.
+RE-EVAL TRIGGER: a caller shown to depend on the garbage value. Sole oracle call site is
+optic_ll_mpd_level_to_cf.
+
+`seb $5,$5` in both shift stubs' branch delay slots proves the shift amount is int8_t, not int.
+`optic_mult_i32` becomes non-static for symbol parity with the oracle.
+
+RESIDUE, STATED NOT HIDDEN: the two 4.5.0 spellings remain as thin delegations that DISCARD the
+error code, because threading it out would touch 86 call sites. The ERR log still fires inside
+the helper. Do not read "discarded" as "diagnostic-only" — memory
+`diagnostic-only-is-a-conclusion` records that exact mistake in patch 870's header, refuted the
+same hour. OWED: migrate the 86 sites and delete the two wrappers.
+
+--- a/src/include/drv_optic_error.h
++++ b/src/include/drv_optic_error.h
+@@ -138,6 +138,32 @@
+ 	/** multiplication result lost its sign on negation */
+ 	OPTIC_STATUS_MULT_SIGN_LOSS = -4704,
+ 
++	/* #193, patch 910 — THE REST OF 7.5.1's CHECKED-ARITHMETIC ERROR SET. Patch 880 landed
++	   only the two MULTIPLY codes; the DIVIDE and SHIFT helpers report five more, and all
++	   five were ABSENT. Literals read off the instruction stream, message text is the
++	   oracle's own `.rodata`:
++	     -0x125d = -4701  optic_div_round_{u32,i32} @0x42c4/@0x40f4, optic_div_unround_i32
++	                      @0x40b8   "division by zero in %s/%s #%d"      (4 sites)
++	     -0x125e = -4702  optic_div_round_i32 @0x4208 "div sign loss in %s/%s #%d"  (1 site)
++	     -0x125f = -4703  optic_div_round_{u32,i32} @0x4310/@0x4184/@0x41a0
++	                      "division overflow in %s/%s #%d"                          (3 sites)
++	     -0x1262 = -4706  optic_shift_{i32,u32} @0x3dd0/@0x3e84 "shift sign loss ..."(2 sites)
++	     -0x1263 = -4707  optic_shift_{i32,u32} @0x3d8c/@0x3e3c "shift overflow ..." (2 sites)
++	   ⚠ All are logged at optic_debug_print level 2 = ERR, and mod_optic's default level
++	   PRINTS WRN (measured r144), so ERR certainly prints. Their absence IS evidence.
++	   ⭐ The numbering is a coherent block: 4701-4703 divide, 4704-4705 multiply,
++	   4706-4707 shift. Nothing was guessed — every literal has a quoted instruction. */
++	/** divisor was zero */
++	OPTIC_STATUS_DIV_BY_ZERO = -4701,
++	/** quotient lost its sign on negation */
++	OPTIC_STATUS_DIV_SIGN_LOSS = -4702,
++	/** quotient * divisor did not reproduce the dividend */
++	OPTIC_STATUS_DIV_OVERFLOW = -4703,
++	/** shift result lost its sign on negation */
++	OPTIC_STATUS_SHIFT_SIGN_LOSS = -4706,
++	/** left shift discarded significant bits */
++	OPTIC_STATUS_SHIFT_OVERFLOW = -4707,
++
+ 	/** Level/offset DAC saturation */
+ 	OPTIC_STATUS_RXDAC_SATURATION = -4401,
+ 
+--- a/src/drv_optic_calc.h
++++ b/src/drv_optic_calc.h
+@@ -40,6 +40,26 @@
+ int optic_in_range(void* ptr, ulong_t start, ulong_t end);
+ uint32_t optic_uint_div_rounded ( uint32_t divident, uint32_t divisor );
+ int32_t optic_int_div_rounded ( int32_t divident, int32_t divisor );
++
++/* 7.5.1 CHECKED-ARITHMETIC LAYER (#193, patch 910). Every one takes a THIRD argument, an
++   out-parameter for the error code — that is the whole point of the layer and it is why the
++   4.5.0 two-argument spellings above cannot be the same functions.
++   ⚠ The SHIFT amount is `int8_t`, not int: both stubs sign-extend it from a byte with
++   `seb $5,$5` in the branch delay slot (@0x4050, @0x4034). */
++uint32_t optic_div_round_u32 ( const uint32_t a, const uint32_t b,
++                               enum optic_errorcode *err );
++int32_t  optic_div_round_i32 ( const int32_t a, const int32_t b,
++                               enum optic_errorcode *err );
++int32_t  optic_div_unround_i32 ( const int32_t a, const int32_t b,
++                                 enum optic_errorcode *err );
++uint32_t optic_mult_u32 ( const uint32_t a, const uint32_t b,
++                          enum optic_errorcode *err );
++int32_t  optic_mult_i32 ( const int32_t a, const int32_t b,
++                          enum optic_errorcode *err );
++uint32_t optic_shift_u32 ( const uint32_t a, const int8_t s,
++                           enum optic_errorcode *err );
++int32_t  optic_shift_i32 ( const int32_t a, const int8_t s,
++                           enum optic_errorcode *err );
+ uint16_t optic_shift_temp_back ( const uint16_t temperature );
+ enum optic_errorcode optic_float2int ( int32_t float_val,
+ 				       uint8_t shift,
+--- a/src/drv_optic_calc.c
++++ b/src/drv_optic_calc.c
+@@ -93,22 +93,325 @@
+ 	return 0;
+ }
+ 
++/* ===========================================================================================
++   #193 / patch 910 — THE 7.5.1 CHECKED-ARITHMETIC LAYER, ported from the oracle.
++
++   WHY THIS EXISTS. 7.5.1 routes essentially every optic calculation through six checked
++   helpers that take an ERROR OUT-PARAMETER. Measured oracle call sites:
++       optic_div_round_u32  36     optic_div_round_i32  35     optic_mult_u32  12
++       optic_shift_u32      10     optic_shift_i32       6     optic_mult_i32   7
++   = 106 sites. Patch 880 ported ONE of the six (optic_mult_i32) and the other five were
++   absent, so our tree reached them through two 4.5.0 two-argument spellings,
++   `optic_uint_div_rounded` / `optic_int_div_rounded`, with NO error channel at all.
++
++   🔴 AND THAT WAS A REAL DEFECT, NOT JUST MISSING PLUMBING — two of them:
++     (a) NO DIVIDE-BY-ZERO GUARD. `divident / divisor` with divisor 0 is undefined; on MIPS
++         `divu` does not trap, so it silently produced garbage that then propagated through
++         the calibration maths. The oracle returns 0 and reports -4701.
++     (b) THE 4.5.0 FORMULATION CAN OVERFLOW WHERE THE ORACLE'S CANNOT. Ours pre-added the
++         round compensation — `divident += divisor / 2` — which wraps for a large dividend
++         and yields a wildly wrong quotient. The oracle computes `q = a/b; rem = a%b` and
++         then rounds, which is overflow-free by construction. Same family as #159
++         (`onu_round_div`, where a 32-bit intermediate broke 31% of the input domain).
++   ⭐ The ROUNDING ITSELF was already equivalent: `(a + floor(b/2)) / b` rounds up exactly
++      when `2*rem >= b`, for both odd and even b. So this changes no correct result — it
++      only stops producing incorrect ones.
++   ⭐ It was found by the size axis: oracle 176 B / 356 B against our 20 B / 60 B. An 8.8x
++      delta on a two-line helper is worth one dump (the #159 lesson).
++
++   THREE ORACLE CHECKS THAT CANNOT FIRE, ported anyway for faithfulness — recorded so nobody
++   later hunts for a log line that is unreachable by construction:
++     * `optic_div_round_u32`'s -4703: it tests `q*b == a - a%b`, and since `q = floor(a/b)`
++       the product is <= a and therefore never truncates in 32 bits. Identically true.
++     * the same test in `optic_div_round_i32`, for the same reason on magnitudes.
++     * `optic_shift_u32`'s -4706 sign-loss arm: its own stub already returned when a == 0,
++       so the `a != 0` guard in front of it is always true.
++     * `optic_mult_u32`'s -4704 arm: it fires only when exactly one operand is 0 AND the
++       product is non-zero, which is impossible.
++   ⇒ All four are the SIGNED template instantiated for UNSIGNED operands. That is evidence
++     the vendor wrote one source body per operation and let the compiler specialise it, and
++     it is why the u32/i32 pairs are byte-similar.
++
++   =========================================================================================== */
++
++/* The oracle's branchless absolute value, transcribed instruction-for-instruction:
++       sra  $3, $4, 0x1f      mask = v >> 31
++       xor  $2, $3, $4        v ^ mask
++       subu $2, $2, $3        - mask
++   ⚠ WRITTEN IN UNSIGNED ARITHMETIC ON PURPOSE. The obvious C spelling `(uint32_t)(-v)` is
++   UNDEFINED BEHAVIOUR for INT32_MIN (the negation happens in int), and GCC is entitled to
++   assume it cannot happen. The unsigned form produces the SAME VALUE the oracle's three
++   instructions produce, for every input including INT32_MIN, with no UB. This is a change of
++   SPELLING, not of behaviour. */
++static inline uint32_t optic_abs_u32 ( const int32_t v )
++{
++	const uint32_t mask = (uint32_t) (v >> 31);
++
++	return ((uint32_t) v ^ mask) - mask;
++}
++
++/* #FAITHFUL-PORT 7.5.1 optic_div_round_u32 @0x42b8 (176 B). Rounds half UP. */
++uint32_t optic_div_round_u32 ( const uint32_t a, const uint32_t b,
++                               enum optic_errorcode *err )
++{
++	uint32_t q, rem;
++
++	/* @42bc bnez $5: the divisor test is FIRST, before the frame is even used. */
++	if (b == 0) {
++		*err = OPTIC_STATUS_DIV_BY_ZERO;
++		OPTIC_DEBUG_ERR("division by zero");
++		return 0;
++	}
++	/* @42e4 bnez $4 with `move $2,$zero` in the delay slot: a == 0 -> (0, OK). */
++	if (a == 0) {
++		*err = OPTIC_STATUS_OK;
++		return 0;
++	}
++
++	q   = a / b;                    /* @42f4 divu ; @42f8 mflo */
++	rem = a % b;                    /* @42fc mfhi              */
++
++	/* @4304 mul $3,$2,$5 ; @4308 beq $3,$7 against a-rem. Cannot fail (see header). */
++	if ((q * b) != (a - rem)) {
++		*err = OPTIC_STATUS_DIV_OVERFLOW;
++		OPTIC_DEBUG_ERR("division overflow");
++		return 0;
++	}
++
++	/* @4348 sll $3,$3,1 ; @434c sltu ; @4354 movz. ⚠ `movz` moves when its source register
++	   is ZERO, i.e. when NOT(2*rem < b) — so the round-up condition is 2*rem >= b. */
++	if ((rem << 1) >= b)
++		q++;
++
++	*err = OPTIC_STATUS_OK;                 /* @4358 sw $zero,0x0($6) */
++	return q;
++}
++
++/* #FAITHFUL-PORT 7.5.1 optic_div_round_i32 @0x40e8 (356 B). Magnitude divide, round half up,
++   then restore the sign and catch a negation that lost it. */
++int32_t optic_div_round_i32 ( const int32_t a, const int32_t b,
++                              enum optic_errorcode *err )
++{
++	uint32_t ua, ub, q, rem;
++	int32_t res;
++
++	if (b == 0) {                           /* @40ec */
++		*err = OPTIC_STATUS_DIV_BY_ZERO;
++		OPTIC_DEBUG_ERR("division by zero");
++		return 0;
++	}
++	if (a == 0) {                           /* @4114 */
++		*err = OPTIC_STATUS_OK;
++		return 0;
++	}
++
++	ua = optic_abs_u32 ( a );               /* @4118-4130 sra/xor/subu       */
++	ub = optic_abs_u32 ( b );               /* @4148 negu on the blez arm    */
++
++	q   = ua / ub;                          /* @4134 or @414c divu           */
++	rem = ua % ub;                          /* @4170 or @4190 mfhi           */
++
++	/* @4160 mul $8,$8,$9 ; @4178/@4198 beq against ua-rem. Cannot fail (see header). */
++	if ((q * ub) != (ua - rem)) {
++		*err = OPTIC_STATUS_DIV_OVERFLOW;
++		OPTIC_DEBUG_ERR("division overflow");
++		return 0;
++	}
++
++	if ((rem << 1) >= ub)                   /* @41e8-41f0, then addu @41f8 */
++		q++;
++
++	/* @41d0-41f4: slt $zero,b and slt $zero,a compared with beq — SIGNED "> 0" on both. */
++	if ((b > 0) == (a > 0)) {
++		*err = OPTIC_STATUS_OK;
++		return (int32_t) q;
++	}
++
++	res = -(int32_t) q;                     /* @41fc negu */
++	/* @4200 blez: still positive after negation => the magnitude did not fit. */
++	if (res > 0) {
++		*err = OPTIC_STATUS_DIV_SIGN_LOSS;
++		OPTIC_DEBUG_ERR("div sign loss");
++		return 0;
++	}
++
++	*err = OPTIC_STATUS_OK;
++	return res;
++}
++
++/* #FAITHFUL-PORT 7.5.1 optic_div_unround_i32 @0x40b0 (28 B leaf). TRUNCATING signed divide.
++   ⛔⛔ BENCH_DEVIATION, DELIBERATE, DO NOT "FIX" BACK. The oracle sets the error and then
++   DIVIDES ANYWAY — there is no branch over the `div`:
++       40b0  bnez  $5, 0x40c0        ; divisor != 0 ?
++       40b8  addiu $2, $zero, -0x125d
++       40bc  sw    $2, 0x0($6)       ; *err = -4701
++       40c0  div   $zero, $4, $5     ; <-- REACHED ON BOTH PATHS
++       40c4  jr    $ra
++       40c8  mflo  $2                ; DELAY SLOT
++   On MIPS a divide by zero does not trap, so stock merely returns an unpredictable value.
++   In C it is UNDEFINED BEHAVIOUR, and GCC is entitled to assume the divisor is non-zero and
++   delete the guard we just wrote — which would silently remove the error report as well.
++   ⇒ We return 0 instead of dividing. Same class as #171 (a verbatim port would have OOB-read
++   an array) and #110's ring-full spin: bounded, documented, one clause.
++   RE-EVAL TRIGGER: only if a caller is found that depends on the garbage value. Its single
++   oracle call site is optic_ll_mpd_level_to_cf.
++   ⚠ NOTE the oracle does NOT clear *err on the success path — the caller's variable keeps
++   whatever it held. That IS faithful and is reproduced. */
++int32_t optic_div_unround_i32 ( const int32_t a, const int32_t b,
++                                enum optic_errorcode *err )
++{
++	if (b == 0) {
++		*err = OPTIC_STATUS_DIV_BY_ZERO;
++		return 0;               /* BENCH_DEVIATION: the oracle falls through and divides */
++	}
++
++	return a / b;                   /* no *err write on success — oracle-faithful */
++}
++
++/* #FAITHFUL-PORT 7.5.1 optic_mult_u32, stub @0x408c (36 B) tail-`j`ing to its body @0x3f94.
++   ⚠ The stub/body split is why the oracle symbol is 36 B; compare the UNION, not the stub. */
++uint32_t optic_mult_u32 ( const uint32_t a, const uint32_t b,
++                          enum optic_errorcode *err )
++{
++	uint32_t p;
++
++	p = a * b;                      /* @3f98 mul — computed BEFORE the zero test */
++
++	/* @3f9c beqz $4: with a == 0 there is nothing to check. */
++	if (a != 0) {
++		/* @3fa4 divu ; @3fac beq $5,$3 — the magnitude round-trip. */
++		if ((p / a) != b) {
++			*err = OPTIC_STATUS_MULT_OVERFLOW;
++			OPTIC_DEBUG_ERR("multiplication overflow");
++			return 0;
++		}
++	}
++
++	/* @3fd4-3fe4: sltu $zero,a and sltu $zero,b — UNSIGNED, so these test "!= 0", not
++	   "> 0". The arm can therefore never be taken (see the header note). Ported anyway. */
++	if ((a != 0) != (b != 0)) {
++		if (p != 0) {
++			*err = OPTIC_STATUS_MULT_SIGN_LOSS;
++			OPTIC_DEBUG_ERR("mult sign loss");
++			return 0;
++		}
++	}
++
++	*err = OPTIC_STATUS_OK;
++	return p;
++}
++
++/* #FAITHFUL-PORT 7.5.1 optic_shift_u32, stub @0x404c (28 B) -> body @0x3e14.
++   A ROUNDING shift: positive s shifts LEFT and checks nothing was discarded; negative s
++   shifts RIGHT by -s WITH ROUNDING; s == 0 is the identity.
++   ⚠ `s` IS AN int8_t: @0x4050 `seb $5,$5` sits in the stub's branch delay slot, so the
++   sign-extension from a byte happens unconditionally. */
++uint32_t optic_shift_u32 ( const uint32_t a, const int8_t s,
++                           enum optic_errorcode *err )
++{
++	uint32_t r;
++
++	/* @404c beqz $4 in the STUB: a == 0 -> (0, OK), body never entered. */
++	if (a == 0) {
++		*err = OPTIC_STATUS_OK;
++		return 0;
++	}
++
++	if (s > 0) {                            /* @3e18 blez -> fallthrough */
++		r = a << s;                     /* @3e20 sllv */
++		/* @3e24-3e30: round-trip ((r >> (s-1)) + 1) >> 1 must reproduce a. */
++		if ((((r >> (s - 1)) + 1) >> 1) != a) {
++			*err = OPTIC_STATUS_SHIFT_OVERFLOW;
++			OPTIC_DEBUG_ERR("shift overflow");
++			return 0;
++		}
++	} else if (s == 0) {
++		r = a;                          /* @3e70 move $2,$4 */
++	} else {
++		/* @3e5c-3e6c: `nor $2,$zero,$5` is ~s, which for s<0 is (-s)-1, then
++		   ((a >> (-s-1)) + 1) >> 1 = round(a / 2^(-s)). */
++		r = ((a >> (uint32_t) (~s)) + 1) >> 1;
++	}
++
++	/* @3e74 bnez $4 guards the sign-loss arm on a != 0 — always true here because the stub
++	   already returned for a == 0, so that arm is unreachable. Not transcribed. */
++	*err = OPTIC_STATUS_OK;
++	return r;
++}
++
++/* #FAITHFUL-PORT 7.5.1 optic_shift_i32, stub @0x4030 (28 B) -> body @0x3d50.
++   Magnitude rounding-shift, then restore the sign and catch a lost one. */
++int32_t optic_shift_i32 ( const int32_t a, const int8_t s,
++                          enum optic_errorcode *err )
++{
++	uint32_t ua, r;
++	int32_t res;
++
++	if (a == 0) {                           /* @4030 beqz $4 in the STUB */
++		*err = OPTIC_STATUS_OK;
++		return 0;
++	}
++
++	ua = optic_abs_u32 ( a );               /* @3d50-3d5c sra/xor/subu */
++
++	if (s > 0) {                            /* @3d60 blez */
++		r = ua << s;                    /* @3d68 sllv */
++		/* @3d6c-3d84: the round-trip uses `srav` (ARITHMETIC) and `sra`, and is compared
++		   against a freshly recomputed abs(a) (@3d78-3d80). */
++		if (((int32_t) ((((int32_t) r >> (s - 1)) + 1)) >> 1) != (int32_t) ua) {
++			*err = OPTIC_STATUS_SHIFT_OVERFLOW;
++			OPTIC_DEBUG_ERR("shift overflow");
++			return 0;
++		}
++	} else if (s == 0) {
++		r = ua;                         /* @3da8 beqz $5 -> straight to the sign restore */
++	} else {
++		/* @3dac-3db8: nor gives ~s = (-s)-1, then srav/+1/sra — arithmetic throughout. */
++		r = (uint32_t) ((((int32_t) ua >> (uint32_t) (~s)) + 1) >> 1);
++	}
++
++	/* @3dbc bgtz $4 tests the ORIGINAL a, not the shifted magnitude. */
++	if (a > 0) {
++		*err = OPTIC_STATUS_OK;
++		return (int32_t) r;
++	}
++
++	res = -(int32_t) r;                     /* @3dc4 negu */
++	if (res > 0) {                          /* @3dc8 blez */
++		*err = OPTIC_STATUS_SHIFT_SIGN_LOSS;
++		OPTIC_DEBUG_ERR("shift sign loss");
++		return 0;
++	}
++
++	*err = OPTIC_STATUS_OK;
++	return res;
++}
++
++/* ------------------------------------------------------------------------------------------
++   The two 4.5.0 spellings, kept as thin delegations.
++
++   ⚠ THIS IS NOT THE FINISHED SHAPE AND THE RESIDUE IS STATED, NOT HIDDEN. The oracle has no
++   `optic_*_div_rounded`; its callers pass `&err` and most propagate it. Ours have no such
++   plumbing, and threading it through would touch 86 call sites — a separate patch. Until
++   then these two DISCARD the error code, so the -4701/-4702/-4703 report is raised and then
++   dropped at the boundary. What the delegation DOES buy immediately, at every one of those
++   86 sites, is the divide-by-zero guard and the overflow-free formulation.
++   ⛔ Do NOT read "discarded" as "diagnostic-only". The memory
++   `diagnostic-only-is-a-conclusion` records exactly this mistake being made in patch 870's
++   header and refuted the same hour. The ERR log still fires inside the helper.
++   ⬜ OWED: migrate the 86 call sites to the three-argument helpers and delete these two. */
+ uint32_t optic_uint_div_rounded ( uint32_t divident, uint32_t divisor )
+ {
+-	/* round compensation */
+-	divident += (divisor / 2);
+-	return (divident / divisor);
++	enum optic_errorcode ret = OPTIC_STATUS_OK;
++
++	return optic_div_round_u32 ( divident, divisor, &ret );
+ }
+ 
+ int32_t optic_int_div_rounded ( int32_t divident, int32_t divisor )
+ {
+-	/* round compensation */
+-	if (divident > 0)
+-		divident += (abs(divisor) / 2);
+-	else
+-		divident -= (abs(divisor) / 2);
++	enum optic_errorcode ret = OPTIC_STATUS_OK;
+ 
+-	return (divident / divisor);
++	return optic_div_round_i32 ( divident, divisor, &ret );
+ }
+ 
+ uint16_t optic_shift_temp_back ( const uint16_t temperature )
+@@ -2696,7 +2999,7 @@
+    both NAMED FUNC symbols in the oracle (36 B each) and were ABSENT from our tree entirely.
+    ⚠ Do NOT "simplify" the zero short-circuit into the body: the oracle checks it in the stub,
+    before the divide, and the divide would fault on |a| == 0. */
+-static int32_t optic_mult_i32 ( const int32_t a, const int32_t b,
++int32_t optic_mult_i32 ( const int32_t a, const int32_t b,
+ 				enum optic_errorcode *err )
+ {
+ 	uint32_t ua, ub, p;

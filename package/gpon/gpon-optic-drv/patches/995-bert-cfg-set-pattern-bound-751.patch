@@ -1,0 +1,90 @@
+# 995-bert-cfg-set-pattern-bound-751
+# 
+# ⛔ SECURITY: BOUND A REACHABLE KERNEL STACK SMASH IN bert_cfg_set. DELIBERATE NON-FAITHFULNESS.
+# 
+# `bert_cfg_set` builds a fixed BERT pattern into `uint32_t fixed_pattern[20]` (80 bytes of stack)
+# using the loop bound `(param->pattern_length[0] + 3) / 4`. `pattern_length[0]` is a **uint8_t
+# taken verbatim from the ioctl payload** — the table entry is
+# `TE1in(FIO_BERT_CFG_SET, sizeof(struct optic_bert_cfg), ...)`, so every byte comes from the
+# caller. At the maximum 255 that is **(255+3)/4 = 64 iterations writing indices 0..63 into a
+# 20-element array** — 44 words, 176 bytes, past the end. The saved return address sits inside
+# that span, in a function with no stack protector. One payload byte redirects execution.
+# 
+# MEASURED, not inferred, from `drv_optic_bert_interface.h:78+`:
+#     uint8_t pattern_mode;  uint8_t pattern_type[4];  uint8_t pattern_length[4];
+#     uint8_t fixed_pattern[78];  uint8_t clock_period;  uint8_t clock_high;
+# 
+# ⚠ THE ORACLE HAS THE SAME UNBOUNDED LOOP AND WE ARE DELIBERATELY NOT REPRODUCING IT.
+# There is direct precedent: the #110 DS-PLOAM drain loop is the same shape — the oracle's
+# ring-full arm SPINS, ours is bounded, and that divergence is recorded rather than "fixed back".
+# Faithfulness is the means to a working ONT, not a reason to ship a reachable stack smash.
+# 
+# ⚠ THE CLAMP CANNOT CHANGE ANY CURRENTLY-CORRECT CALL. 20 words is 80 bytes of pattern, so every
+# `pattern_length[0] <= 80` behaves EXACTLY as before. Only inputs that would have corrupted the
+# stack are affected, and those cannot have been producing a correct result.
+# 
+# ⚠ THE INPUT READ IS ALREADY IN BOUNDS AND IS LEFT ALONE. At the old maximum i=63 the widest
+# source index is `fixed_pattern[i+3]` = 66, inside the 78-byte array — only the WRITE overflowed.
+# The `i+0..i+3` sliding window (stepping by ONE, not four) is the oracle's own shape; changing it
+# would alter the wire semantics of every pattern and is NOT part of this patch.
+# 
+# ⭐ FOUND BY a reconcile agent, then verified here against the struct and the call site. Its
+# sharper observation: the overflow is currently masked only by a 93-vs-102 wire-size mismatch on
+# `optic_bert_cfg`, so **that widening must not land without this bound in the same image.**
+#
+diff -urN a/src/drv_optic_bert.c b/src/drv_optic_bert.c
+--- a/src/drv_optic_bert.c	2026-08-12 02:08:44.790000939 +0100
++++ b/src/drv_optic_bert.c	2026-08-12 02:08:44.790490537 +0100
+@@ -110,7 +110,10 @@
+                                     const struct optic_bert_cfg *param )
+ {
+ 	enum optic_errorcode ret = OPTIC_STATUS_OK;
+-	uint32_t fixed_pattern[20];
++	/* 995: named so the loop bound below and the array cannot drift apart. */
++#define OPTIC_BERT_FIXED_PATTERN_WORDS 20
++	uint32_t fixed_pattern[OPTIC_BERT_FIXED_PATTERN_WORDS];
++	uint32_t words;
+ 	uint8_t i;
+ 	(void) p_dev;
+ 
+@@ -128,7 +131,39 @@
+ 		break;
+ 	case 1:
+ 		ret = optic_ll_bert_analyzer_set ( OPTIC_DISABLE );
+-		for (i=0; i<(param->pattern_length[0]+3)/4; i++) {
++		/* 🔴🔴 995 — DELIBERATE NON-FAITHFULNESS, AND IT FIXES A LIVE KERNEL STACK SMASH.
++		   The loop bound is `(param->pattern_length[0] + 3) / 4` where pattern_length[0] is a
++		   uint8_t taken STRAIGHT FROM THE IOCTL PAYLOAD (the table entry is
++		   `TE1in(FIO_BERT_CFG_SET, sizeof(struct optic_bert_cfg), ...)`, so the caller supplies
++		   all 78+ bytes verbatim). At the maximum 255 that is (255+3)/4 = **64 iterations**
++		   writing `fixed_pattern[0..63]` into an array of **20** words — 44 words, 176 bytes,
++		   past the end. The saved return address sits well inside that span, so ONE payload byte
++		   redirects execution in a function with no stack protector.
++		   ⚠ The oracle has the same unbounded loop. We are NOT reproducing it, and that is a
++		     considered choice with precedent: the #110 DS-PLOAM drain loop is the same shape —
++		     the oracle's ring-full arm SPINS and ours is bounded, recorded as a deliberate
++		     divergence rather than "fixed back". Faithfulness is a means to a working ONT, not
++		     a reason to ship a reachable stack smash.
++		   ⚠ THE CLAMP CANNOT CHANGE ANY CURRENTLY-CORRECT CALL. 20 words is 80 bytes of
++		     pattern, i.e. every pattern_length[0] <= 80 behaves EXACTLY as before; only the
++		     inputs that would have corrupted the stack are affected, and those cannot have been
++		     producing a correct result.
++		   ⚠ THE INPUT READ IS ALREADY IN BOUNDS and is left alone: at the old maximum i=63 the
++		     widest index is fixed_pattern[i+3] = 66, inside the 78-byte source array. Only the
++		     WRITE overflowed. Do not "also fix" the read — the i+0..i+3 sliding window (stepping
++		     by ONE, not by four) is the oracle's own shape and changing it would alter the wire
++		     semantics of every pattern.
++		   ⭐ Found by a reconcile agent and verified here against the struct: fixed_pattern[78],
++		     pattern_length[4], both uint8_t (drv_optic_bert_interface.h:78+). */
++		words = ((uint32_t) param->pattern_length[0] + 3u) / 4u;
++		if (words > OPTIC_BERT_FIXED_PATTERN_WORDS) {
++			OPTIC_DEBUG_ERR("bert_cfg_set: pattern_length %u exceeds the %u-word "
++					"buffer; clamping (995)",
++					(unsigned) param->pattern_length[0],
++					(unsigned) OPTIC_BERT_FIXED_PATTERN_WORDS);
++			words = OPTIC_BERT_FIXED_PATTERN_WORDS;
++		}
++		for (i=0; i<words; i++) {
+ 			fixed_pattern[i] = (param->fixed_pattern[i+0] << 24) |
+ 					   (param->fixed_pattern[i+1] << 16) |
+ 					   (param->fixed_pattern[i+2] << 8) |

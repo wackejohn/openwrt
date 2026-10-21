@@ -1,0 +1,161 @@
+# 999a-optic-runmode-standard-751
+#
+# ⛔ LANDS ALONE, AND BOOTS ALONE. One line of behaviour, and it is the one line that decides
+# whether 34 init-error aborts fire or are swallowed.
+#
+# THE DEFECT, in the user's own framing: *"why do we use ignore_error if errors are what we are
+# looking at?"* There is no good answer. It is inherited 4.5.0 scaffolding, stock does not do it,
+# and it inverts exactly what this port exists to observe.
+#
+# ══════════════════════════════════════════════════════════════════════════════════════════════
+# ONE MACRO WAS DOING TWO UNRELATED JOBS.
+#     #if (OPTIC_DEBUG == ACTIVE)
+#     #define OPTIC_RUNMODE (1<<OPTIC_RUNMODE_ERROR_IGNORE)
+#     #else
+#     #define OPTIC_RUNMODE OPTIC_RUNMODE_STANDARD
+#     #endif
+# `OPTIC_DEBUG ACTIVE` is what gives us the OPTIC_DEBUG_ERR prints — we want those. It silently
+# ALSO selected ERROR_IGNORE. We turned on debug PRINTING and got error HIDING.
+# ⇒ Now `#define OPTIC_RUNMODE OPTIC_RUNMODE_STANDARD` unconditionally, with `OPTIC_DEBUG ACTIVE`
+# untouched. `optic_ctrl_reset` seeds `config.run_mode` from it (drv_optic_common.c:2655), so the
+# 34 `if (! ignore_error)` guards now evaluate FALSE and the aborts become UNCONDITIONAL — the
+# guards BECOME stock's behaviour rather than being deleted.
+#
+# ⛔ THE ORACLE HAS NO SUCH MODE AT ALL. `optic_omu_init` contains no run_mode load, no `andi`,
+# no `ext`; no run_mode/ignore string exists anywhere in mod_optic.ko. Its five −0xfa2 returns are
+# UNCONDITIONAL ABORTS. Ours were all conditional, so `omu_init` returned OK precisely where stock
+# aborts.
+#
+# ══════════════════════════════════════════════════════════════════════════════════════════════
+# ⭐⭐ THE BLAST RADIUS IS BOUNDED BY MEASUREMENT, NOT BY HOPE: 31 OF 34 GUARDS ARE PROVABLY INERT.
+# All 34 live in exactly three init functions — `omu_init` (5), `optic_bosa_init` (20),
+# `goi_init_ctrl` (9) — and at **31** of them the `OPTIC_DEBUG_ERR` print sits OUTSIDE the guard:
+#     if (ret != OPTIC_STATUS_OK) {
+#             OPTIC_DEBUG_ERR("omu_init/optic_ll_pll_laser_set: %d", ret);   <- fires regardless
+#             if (! ignore_error)
+#                     return OPTIC_STATUS_INIT_FAIL;                        <- only this is gated
+#     }
+# So an error at any of those 31 is ALREADY in dmesg today, whatever run_mode says — and r152's
+# dmesg (16 DRIVER-NOVEL, boot-validated) contains NO `omu_init/`, `optic_bosa_init/` or
+# `goi_init/` error line whatsoever. ⇒ Those 31 conditions are FALSE on a normal boot, so changing
+# run_mode cannot change them. **0 guards have the print INSIDE the guard** — the one arrangement
+# that would have made this argument impossible.
+# ⭐ This is §"the oracle must be SUFFICIENT" doing real work: an unknown of 34 was narrowed to 3
+# by reading the source, instead of booting and hoping. It also relies on a documented fact and
+# not a guess — mod_optic PRINTS at WRN level (measured r144), so ERR certainly prints and an
+# ABSENT ERR line IS evidence for this module. (⚠ That does NOT hold for mod_onu, whose default
+# level is ONU_DBG_ERR; do not transfer the inference.)
+#
+# ⚠ THE THREE THAT ARE **NOT** PROVEN, named so nobody re-finds them: in `drv_optic_bosa.c`, the
+# `optic_powersave_set`, `optic_mpd_calibrate_level(…OFFSET…)` and
+# `optic_mpd_codeword_calc(…OFFSET…)` call sites carry NO print, so today's clean dmesg says
+# nothing about them. Internal prints: powersave_set 0, codeword_calc 0, calibrate_level 1.
+# ⭐ AND THAT FAILURE IS SELF-DIAGNOSING AND SAFE. `goi_init_ctrl` checks `optic_bosa_init`'s rc
+# and prints `goi_init/optic_bosa_init: %d` OUTSIDE its own guard (drv_optic_goi.c:992), so the
+# new dmesg line names the culprit. An aborted init means the laser simply does NOT arm, which
+# `./laser_gate.sh` reports directly. Nothing runs away, and `revert_to_stock` recovers.
+#
+# ⇒ BOTH OUTCOMES ARE WINS: no change means the swallow was free to remove; an abort means we have
+# FOUND an error that was being hidden for the whole life of this port.
+#
+# ══════════════════════════════════════════════════════════════════════════════════════════════
+# 🔴 WHY THE ENFORCEMENT IS A COMPILE-TIME ASSERT AND NOT A build_verify GATE.
+# A gate counting the abort sites CANNOT SEE THIS DEFECT. `omu_init` emits FIVE −0xfa2 returns
+# both before and after this patch — exactly matching the oracle — while the BEHAVIOUR was
+# opposite. The emission was right and the runtime VALUE was wrong, which is the inverse of the
+# usual "gates encode accidents" failure and is invisible to any occurrence count.
+# ⇒ The only assertable artefact is the SEED, so it is asserted where it is decidable:
+#     typedef char optic_runmode_must_stay_standard
+#                     [(OPTIC_RUNMODE == OPTIC_RUNMODE_STANDARD) ? 1 : -1];
+# That makes re-coupling the macro a HARD COMPILE ERROR rather than something a gate watches for.
+# ⚠ It must sit AFTER `enum optic_run_mode`, not beside the macro — the macro is defined ~20 lines
+# before the enum exists. (Found by trying it.)
+# ⚠ CONSEQUENCE FOR THE RATCHET, STATED RATHER THAN DISCOVERED: this patch adds NO gate clause and
+# therefore contributes **0** to the ratchet count. That is the documented "a gate that cannot run
+# reports zero exactly like a gate that passes" hazard, and it is accepted HERE only because the
+# compile-time assert is strictly stronger than a gate: the build cannot succeed with the defect
+# present. Do not add a shape-based clause to make the number non-zero.
+diff -urN a/src/drv_optic_common.h b/src/drv_optic_common.h
+--- a/src/drv_optic_common.h	2026-08-12 14:05:37.333220362 +0100
++++ b/src/drv_optic_common.h	2026-08-12 14:05:37.333712121 +0100
+@@ -230,11 +230,53 @@
+ #define OPTIC_DEBUG_PRINTOUT_MPD_OFFSET INACTIVE
+ #define OPTIC_DEBUG_PRINTOUT_RX_OFFSET  INACTIVE
+ 
+-#if (OPTIC_DEBUG == ACTIVE)
+-#define OPTIC_RUNMODE (1<<OPTIC_RUNMODE_ERROR_IGNORE)
+-#else
++/* 🔴🔴 OPTIC_RUNMODE IS NO LONGER DERIVED FROM OPTIC_DEBUG. #197, patch 999a.
++   It used to read:
++       #if (OPTIC_DEBUG == ACTIVE)
++       #define OPTIC_RUNMODE (1<<OPTIC_RUNMODE_ERROR_IGNORE)
++       #else
++       #define OPTIC_RUNMODE OPTIC_RUNMODE_STANDARD
++       #endif
++   ONE MACRO WITH TWO UNRELATED JOBS. `OPTIC_DEBUG ACTIVE` is what gives us the OPTIC_DEBUG_ERR
++   prints, and we want those; it silently ALSO switched on ERROR_IGNORE, which makes every init
++   error be swallowed instead of aborting. We turned on debug PRINTING and got error HIDING.
++
++   ⛔ THE ORACLE HAS NO SUCH MODE AT ALL. `optic_omu_init` contains no run_mode load, no `andi`,
++     no `ext`, and NO run_mode/ignore string exists anywhere in mod_optic.ko. Its five -0xfa2
++     returns are UNCONDITIONAL ABORTS. Ours were all conditional, so `omu_init` returned OK
++     exactly where stock aborts. This is 4.5.0 scaffolding, and it inverts the one thing the port
++     is trying to observe.
++
++   ⚠ WHAT THIS DOES NOT DO: the 34 `if (! ignore_error)` guards STAY. With run_mode == 0 they
++     evaluate FALSE and the aborts become unconditional — i.e. the guards BECOME the oracle's
++     behaviour rather than being deleted. Deleting them would be a bigger diff for no gain and
++     would lose the 4.5.0 provenance.
++
++   ⭐⭐ THE BLAST RADIUS IS BOUNDED BY MEASUREMENT, NOT BY HOPE — 31 of the 34 guards are PROVABLY
++     INERT TODAY. All 34 live in exactly three init functions (`omu_init` 5, `optic_bosa_init` 20,
++     `goi_init_ctrl` 9), and at 31 of them the `OPTIC_DEBUG_ERR` print sits OUTSIDE the guard:
++         if (ret != OPTIC_STATUS_OK) {
++                 OPTIC_DEBUG_ERR("omu_init/optic_ll_pll_laser_set: %d", ret);   <- fires anyway
++                 if (! ignore_error)
++                         return OPTIC_STATUS_INIT_FAIL;                        <- only this is gated
++         }
++     So an error at any of those 31 is ALREADY visible in dmesg, whatever run_mode says — and
++     r152's dmesg contains NO `omu_init/`, `optic_bosa_init/` or `goi_init/` error line at all.
++     ⇒ Those 31 conditions are all FALSE on a normal boot, so switching run_mode cannot change
++       them. Measured, not assumed. (0 guards have the print INSIDE, which is the case that would
++       have made this argument impossible.)
++   ⚠ THE THREE THAT ARE *NOT* PROVEN, named so nobody has to re-find them:
++     `drv_optic_bosa.c` at the `optic_powersave_set`, `optic_mpd_calibrate_level(...OFFSET...)`
++     and `optic_mpd_codeword_calc(...OFFSET...)` call sites carry NO print, so today's clean
++     dmesg says nothing about them. If one of those returns an error, `optic_bosa_init` will now
++     abort where it previously continued.
++   ⭐ AND THAT FAILURE IS SELF-DIAGNOSING AND SAFE: `goi_init_ctrl` checks
++     `optic_bosa_init`'s rc and prints `goi_init/optic_bosa_init: %d` OUTSIDE its own guard
++     (drv_optic_goi.c:992), so the new dmesg line names the culprit; and an aborted init means
++     the laser simply does NOT arm, which `./laser_gate.sh` reports directly. Nothing runs away.
++   ⇒ Both outcomes are informative: no change means the swallow was free to remove, and an abort
++     means we have FOUND an error that was being hidden. */
+ #define OPTIC_RUNMODE OPTIC_RUNMODE_STANDARD
+-#endif
+ 
+ #define OPTIC_INT16_MIN           (-32768)
+ 
+@@ -256,6 +298,22 @@
+ 	OPTIC_RUNMODE_ERROR_IGNORE
+ };
+ 
++/* #197, patch 999a — THE SEED VALUE IS THE PROPERTY, SO ASSERT IT AT COMPILE TIME.
++   ⭐⭐ A GATE COUNTING THE ABORT SITES CANNOT SEE THIS DEFECT, WHICH IS WHY THE ASSERT IS HERE
++     RATHER THAN IN build_verify: the emitted `-0xfa2` returns numbered FIVE in `omu_init` both
++     before and after this patch, exactly matching the oracle, while the BEHAVIOUR was opposite.
++     The emission was right and the runtime value was wrong — the inverse of the usual
++     "gates encode accidents" failure, and no occurrence count can detect it. The only assertable
++     artefact is the SEED, and a compile-time assert makes it unbreakable instead of merely
++     watched.
++   ⚠ It must live AFTER the enum, not beside the macro at the top of this file: the macro is
++     defined ~20 lines before `enum optic_run_mode` exists, so referencing the enum there would
++     not compile. (Found by trying it.)
++   The idiom is this tree's established one — 10 such asserts are live in drv_optic_gpe.c: a
++   negative array size is a hard error with the offending expression in the message. */
++typedef char optic_runmode_must_stay_standard
++		[(OPTIC_RUNMODE == OPTIC_RUNMODE_STANDARD) ? 1 : -1];
++
+ enum optic_measure_type {
+ 	OPTIC_MEASURE_GAIN_GS0,
+ 	OPTIC_MEASURE_GAIN_GS1,

@@ -1,0 +1,414 @@
+--- a/src/drv_onu_lan.c
++++ b/src/drv_onu_lan.c
+@@ -1167,6 +1167,8 @@
+ 			     const bool enable);
+ static uint8_t sgmii_sync_miss[4];	/* oracle poll miss-counter: autoneg_enable(1) on 0xff->0x00 wrap */
+ static uint8_t sgmii_sync_ok[4];	/* oracle poll sync-counter: autoneg_enable(0) + latch at 5 */
++/* #FAITHFUL-520: defined with the patch-500 wire shadows further down. */
++int32_t lan_wire751_mdio_get(const uint8_t port);
+ 
+ /* #FAITHFUL-AUDIT A-invtx/invrx: the 7.5.1 `lanpcs` passes invtx/invrx (SerDes TX/RX
+    polarity) which the 4.5.0 struct lacks; cli_lan_port_cfg_set used to (void)-drop them.
+@@ -1362,19 +1364,15 @@
+ 					       oracle does it HERE, on link-up, @0x46d74 tail).
+ 					   Flow-ctrl set deferred (0x4020 bits7/8=0; mapping
+ 					   unproven — spec §open-questions). */
+-					sys_eth_sgmii_data_rate_set(
+-						ctrl->lan_port_cfg[port_num].mode ==
+-							LAN_MODE_SGMII_SLOW ?
+-							LAN_MODE_SPEED_1000 :
+-							LAN_MODE_SPEED_2500);
+-					eim_duplex_mode_set((uint8_t)(3 - port_num),
+-						LAN_PHY_MODE_DUPLEX_FULL);
+-					eim_speed_mode_set((uint8_t)(3 - port_num),
+-						ctrl->lan_port_cfg[port_num].mode ==
+-							LAN_MODE_SGMII_SLOW ?
+-							LAN_MODE_SPEED_1000 :
+-							LAN_MODE_SPEED_2500);
+-					sys_eth_hw_activate(1u << (3 - port_num));
++					/* #FAITHFUL-520: the rate/duplex/speed re-apply and the
++					   GMAC clock-activate that used to sit HERE belong to the
++					   link-up STATUS COMMIT (oracle sub_46D74 -> sub_46C50 +
++					   ltq_sysctl_activate(1, 1<<(3-p)) @0x46e3c), which runs on
++					   EVERY link 0->1 transition and uses the DETECTED rate.
++					   Pinned here they fired once per session with the CACHED
++					   config rate, so after any port disable/enable the muxed
++					   GMAC was never re-activated: PCS in sync, carrier=1, and
++					   ZERO frames either way (bench-proven r30, 2026-07-28). */
+ 					sgmii_sync_ok[port_num] = 6;		/* pin: fire exactly once per session */
+ 				}
+ 			}
+@@ -1393,8 +1391,32 @@
+ 		   then re-arms on link-up (tail @0x46e64: tmu on -> enqueue on).
+ 		   RE2_LINK_COMMIT_TRACE.md S1; helper = anon@0x433f4. */
+ 		lan_egress_port_enable(ctrl, port_num, false);
+-		if (sts.up)
++		if (sts.up) {
++			/* #FAITHFUL-520 (spec §7): oracle sub_46D74's link-up arm, in order.
++			   sub_46C50 @0x46c50 re-applies the SGMII data rate from the
++			   DETECTED status word (stat[2]) — not from the configured
++			   speed_mode — and, when this port has no MDIO PHY, the EIM MAC
++			   duplex/speed too; it acts only for configured speed AUTO/1000/2500
++			   (`1<<speed & 0x31` @0x46d0c). Then ltq_sysctl_activate(1,
++			   1<<(3-port)) @0x46e3c CLOCK-ACTIVATES the muxed GMAC. */
++			const enum lan_mode_speed cfg_speed =
++				ctrl->lan_port_cfg[port_num].speed_mode;
++
++			if (cfg_speed == LAN_MODE_SPEED_AUTO ||
++			    cfg_speed == LAN_MODE_SPEED_1000 ||
++			    cfg_speed == LAN_MODE_SPEED_2500) {
++				sys_eth_sgmii_data_rate_set(sts.speed);
++				if (lan_wire751_mdio_get(port_num) ==
++						ONU_LAN_MDIO_ADDR_NULL) {
++					eim_duplex_mode_set((uint8_t)(3 - port_num),
++							    sts.duplex);
++					eim_speed_mode_set((uint8_t)(3 - port_num),
++							   sts.speed);
++				}
++			}
++			sys_eth_hw_activate(1u << (3 - port_num));
+ 			lan_egress_port_enable(ctrl, port_num, true);
++		}
+ 	}
+ 	return ONU_STATUS_OK;
+ }
+@@ -1404,6 +1426,13 @@
+ {
+ 	(void)ctrl;
+ 
++	/* #FAITHFUL-520: re-arm the lane-sync state machine on EVERY enable/disable.
++	   Without this the latch/commit sequence is a once-per-session event and a
++	   disable (e.g. stock omcid's LAN_PORT_CFG_SET with uni_port_en=0) leaves the
++	   muxed GMAC deactivated forever. */
++	sgmii_sync_ok[port_num] = 0;
++	sgmii_sync_miss[port_num] = 0;
++
+ 	if (enable) {
+ 		/* SPEC 751-remap Opt-B §5.1: clean lane reset — deactivate the
+ 		   SGMII clock/reset domain *before* (re)activating so the GLP
+@@ -1449,6 +1478,7 @@
+ 					   const struct lan_port_cfg *in)
+ {
+ 	enum gpe_arb_mode arb_mode;
++	const uint8_t lane = (uint8_t)(ONU_GPE_MAX_ETH_UNI - 1 - in->index);
+ 
+ 	/* MA5671A -6006 fix: accept 7.5.1 TBI modes (14/15) as well as the
+ 	   4.5.0 SGMII_SLOW/FAST (3/4). Clause-37 SERDES autoneg is now ENABLED
+@@ -1463,20 +1493,40 @@
+ 	    in->speed_mode != LAN_MODE_SPEED_AUTO)
+ 		return LAN_STATUS_NO_SUPPORT;
+ 
++	/* #FAITHFUL-520 (LAN_PORT_CFG_SET_ORACLE_SPEC.md §4): oracle sub_48D64 order is
++	   DEACTIVATE -> arbiter -> EIM MAC (duplex/flow/speed/fcs) -> SGMII data rate ->
++	   gmii_mode. Ours skipped the whole EIM MAC block and keyed the arbiter off `mode`
++	   instead of `speed_mode`. */
++	sgmii_port_enable(ctrl, in->index, false);			/* oracle @0x48eb0 */
++
++	/* oracle @0x48eb8-0x48ef4: arbiter mode is keyed on SPEED == 2500, and is set with
++	   the plain mode-set (never gpearb_init's block reset), and only when it differs. */
+ 	arb_mode = gpearb_mode_get();
+-	if (in->mode == LAN_MODE_SGMII_SLOW) {
+-		if (arb_mode != ARB_MODE_DEFAULT)
+-			gpearb_init(ARB_MODE_DEFAULT);
+-	} else if (arb_mode != ARB_MODE_GIG2_5) {
+-		/* 2.5G host lane (FAST / TBI): set the arbiter, don't just check */
+-		gpearb_init(ARB_MODE_GIG2_5);
++	if (in->speed_mode == LAN_MODE_SPEED_2500) {
++		if (arb_mode != ARB_MODE_GIG2_5)
++			gpearb_mode_set(ARB_MODE_GIG2_5);
++	} else if (arb_mode != ARB_MODE_DEFAULT) {
++		gpearb_mode_set(ARB_MODE_DEFAULT);
+ 	}
+ 
+-	sgmii_port_enable(ctrl, in->index, false);
+-
+-	sys_eth_sgmii_data_rate_set(in->mode == LAN_MODE_SGMII_SLOW ?
++	/* oracle @0x48f04-0x48f30, all on the PHYSICAL lane (3 - index):
++	   duplex, flow control, speed (a verified no-op for 3/2500), FCS on. */
++	eim_duplex_mode_set(lane, in->duplex_mode);
++	eim_flow_ctrl_set(lane, in->flow_control_mode);
++	eim_speed_mode_set(lane, in->speed_mode);
++	eim_fcs_enable(lane, true);
++
++	/* oracle @0x48f44: the argument is (speed == AUTO ? 1000 : speed) — NOT a
++	   mode-derived 2500. The rate actually used is re-applied from the DETECTED
++	   status at link-up (see the status-commit below / oracle sub_46C50). */
++	sys_eth_sgmii_data_rate_set(in->speed_mode == LAN_MODE_SPEED_AUTO ?
+ 							LAN_MODE_SPEED_1000 :
+-							LAN_MODE_SPEED_2500);
++							in->speed_mode);
++
++	/* oracle @0x48f50: gmii_mode = 3 for the 2.5G lane, 0 otherwise. */
++	eim_gmii_mode_set(lane, in->speed_mode == LAN_MODE_SPEED_2500 ?
++					EIM_GMII_MODE_GMII_2500 :
++					EIM_GMII_MODE_AUTO);
+ 
+ 	/* register port enable handler*/
+ 	ctrl->lan_port_en_fct[in->index] = sgmii_port_enable;
+@@ -1791,8 +1841,13 @@
+ 		if (eim_mac_frame_length_get() < param->max_frame_size)
+ 			eim_mac_frame_length_set(param->max_frame_size);
+ 
+-		ictrll_max_size_pdu_type0_set(param->index,
+-					      param->max_frame_size);
++		/* #FAITHFUL-520 (task #93): oracle @0x44fb4 passes `3 - pport`
++		   (`subu $4,$2,$3` with $2=3), i.e. the PHYSICAL lane. Ours wrote the
++		   logical index, so the SGMII lane (instance 3) kept its reset value
++		   while instance 0 got our limit. */
++		ictrll_max_size_pdu_type0_set(
++			(uint16_t)(ONU_GPE_MAX_ETH_UNI - 1 - param->index),
++			param->max_frame_size);
+ 		ctrl->lan_port_cfg[param->index].max_frame_size =
+ 							param->max_frame_size;
+ 	}
+@@ -1839,6 +1894,16 @@
+ };
+ static uint32_t lan_wire751_inv_shadow[ONU_GPE_MAX_ETH_UNI][2];
+ 
++/* #FAITHFUL-520: the link-up commit needs the per-port MDIO address to decide
++   whether to re-apply the EIM MAC duplex/speed (oracle sub_46C50 tests
++   `(s8)mdio == -1` @0x46d20/0x46d28). */
++int32_t lan_wire751_mdio_get(const uint8_t port)
++{
++	if (port >= ONU_GPE_MAX_ETH_UNI)
++		return ONU_LAN_MDIO_ADDR_NULL;
++	return lan_wire751_mdio_shadow[port];
++}
++
+ enum onu_errorcode lan_port_cfg_set_751(struct onu_device *p_dev,
+ 					const struct lan_port_cfg_751 *param)
+ {
+--- a/src/drv_onu_gpe.c
++++ b/src/drv_onu_gpe.c
+@@ -4772,20 +4772,30 @@
+ 	uint32_t i;
+ 
+ 	UNUSED_PARAM_DEV;
++	/* #FAITHFUL-520 (task #92): `if (param->X && X_is_enabled()) {...} else {X_enable(param->X);}`
++	   short-circuits when the request word is 0 and the else-branch then calls
++	   X_enable(0) = an active DISABLE. Stock omcid really issues this ioctl, so any
++	   module it passes as 0 was being torn down. The oracle (@0x225a8) only ever
++	   ENABLES here and treats an already-enabled module as a soft warning (-3009,
++	   `j` to the loop tail @0x22868 — it does not abort). NOTE STILL OPEN: the oracle
++	   consumes the ICTRLL request words REVERSED (wire +0x0C -> instance 3 ... +0x18 ->
++	   instance 0, with ictrlg at +0x2C), which does not match this struct's field
++	   order; that wire layout needs its own oracle-RE pass before remapping.
++	*/
+ 	/* GPE arbiter is always enabled */
+ 	/* activation sequence, do not change ! */
+ 	if (param->fsqm && fsqm_is_enabled()) {
+ 		ONU_DEBUG_ERR("FSQM enable failed, already enabled!");
+ 		onu_errorcode = GPE_STATUS_VALUE_LL_MODULE_ENABLE_ERR;
+-	} else {
+-		fsqm_enable(param->fsqm);
++	} else if (param->fsqm) {
++		fsqm_enable(1);
+ 	}
+ 
+ 	if (param->iqm && iqm_is_enabled()) {
+ 		ONU_DEBUG_ERR("IQM enable failed, already enabled!");
+ 		onu_errorcode = GPE_STATUS_VALUE_LL_MODULE_ENABLE_ERR;
+-	} else {
+-		iqm_enable(param->iqm);
++	} else if (param->iqm) {
++		iqm_enable(1);
+ 	}
+ 
+ 	if (tbm_is_enabled()) {
+@@ -4798,15 +4808,15 @@
+ 	if (param->tmu && tmu_is_enabled()) {
+ 		ONU_DEBUG_ERR("TMU enable failed, already enabled!");
+ 		onu_errorcode = GPE_STATUS_VALUE_LL_MODULE_ENABLE_ERR;
+-	} else {
+-		tmu_enable(param->tmu);
++	} else if (param->tmu) {
++		tmu_enable(1);
+ 	}
+ 
+ 	if (param->octrlg && octrlg_is_enabled()) {
+ 		ONU_DEBUG_ERR("OCTRLG enable failed, already enabled!");
+ 		onu_errorcode = GPE_STATUS_VALUE_LL_MODULE_ENABLE_ERR;
+-	} else {
+-		octrlg_enable(param->octrlg);
++	} else if (param->octrlg) {
++		octrlg_enable(1);
+ 	}
+ 
+ 	for (i = 0; i < ONU_GPE_MAX_ETH_UNI; i++) {
+@@ -4814,16 +4824,16 @@
+ 			ONU_DEBUG_ERR("OCTRLL%d enable failed, already "
+ 				      "enabled!", i);
+ 			onu_errorcode = GPE_STATUS_VALUE_LL_MODULE_ENABLE_ERR;
+-		} else {
+-			octrll_enable(i, param->octrll[i]);
++		} else if (param->octrll[i]) {
++			octrll_enable(i, 1);
+ 		}
+ 	}
+ 
+ 	if (param->ictrlg && ictrlg_is_enabled()) {
+ 		ONU_DEBUG_ERR("ICTRLG enable failed, already enabled!");
+ 		onu_errorcode = GPE_STATUS_VALUE_LL_MODULE_ENABLE_ERR;
+-	} else {
+-		ictrlg_enable(param->ictrlg);
++	} else if (param->ictrlg) {
++		ictrlg_enable(1);
+ 	}
+ 
+ 	for (i = 0; i < ONU_GPE_MAX_ETH_UNI; i++) {
+@@ -4831,8 +4841,8 @@
+ 			ONU_DEBUG_ERR("ICTRLL%d enable failed, already "
+ 				      "enabled!", i);
+ 			onu_errorcode = GPE_STATUS_VALUE_LL_MODULE_ENABLE_ERR;
+-		} else {
+-			ictrll_enable(i, param->ictrll[i]);
++		} else if (param->ictrll[i]) {
++			ictrll_enable(i, 1);
+ 		}
+ 	}
+ 
+@@ -4865,8 +4875,8 @@
+ 	if (param->fsqm && fsqm_is_enabled()) {
+ 		ONU_DEBUG_ERR("ERR: FSQM enable failed, already enabled!");
+ 		onu_errorcode = GPE_STATUS_VALUE_LL_MODULE_ENABLE_ERR;
+-	} else {
+-		fsqm_enable(param->fsqm);
++	} else if (param->fsqm) {
++		fsqm_enable(1);
+ 	}
+ 
+ 	((struct onu_control*)p_dev->ctrl)->init = true;
+--- a/src/drv_onu_ll_gpearb.c
++++ b/src/drv_onu_ll_gpearb.c
+@@ -20,58 +20,40 @@
+ 	return arbiter_mode;
+ }
+ 
+-void gpearb_init(enum gpe_arb_mode arb_mode)
++/* #FAITHFUL-520 (task #91): the GPE ingress-arbiter slot tables are ORACLE data.
++   mod_onu.ko gpearb_mode_set@0x5496c writes cntr=0x3F then 16 words from
++   .rodata+0x1DAE0 (mode 1 = 2.5G) or .rodata+0x1DAA0 (mode 0 = default), then
++   caches the mode. Our carried 4.5.0 tables DIVERGED from the oracle in 4 words
++   (2.5G) and 6 words (default) — one of them even carried client id 0x0c, outside
++   the oracle's 0..11 range. These words decide which ingress client gets service
++   slots, so a wrong table can starve the LAN lane.
++   ALSO SPLIT: the oracle's LAN path calls the plain mode-set; only gpearb_init
++   (@0x54a0c, callers gpe_arbiter_set+0x4c and @0x2b600) prepends the
++   ltq_sysctl_reboot(2,0x2000) BLOCK RESET. Doing that reset from the LAN config
++   path resets the arbiter under live traffic. */
++void gpearb_mode_set(enum gpe_arb_mode arb_mode)
+ {
+ 	uint8_t i;
++	/* .rodata+0x1DAE0 — oracle mode 1 (2.5G) */
+ 	static const uint32_t data_25g[16] = {
+-		0x05000b0a,
+-		0x07060907,
+-		0x090b0a04,
+-		0x0b060201,
+-		0x0a040900,
+-		0x0904050b,
+-		0x06090b0a,
+-		0x000b0a07,
+-		0x0b0a0905,
+-		0x07040906,
+-		0x0105090b,
+-		0x0509000a,
+-		0x0b090a06,
+-		0x090a0502,
+-		0x0a00070b,
+-		0x05040b09
++		0x05000b0a, 0x070b090a, 0x090b0a04, 0x0a060201,
++		0x0a040900, 0x0904050b, 0x00090b0a, 0x000b0a07,
++		0x0b0a0905, 0x00040906, 0x0105090b, 0x0509000a,
++		0x0b090a06, 0x090a0502, 0x0a00070b, 0x05040b09
+ 	};
++	/* .rodata+0x1DAA0 — oracle mode 0 (default) */
+ 	static const uint32_t data_default[16] = {
+-		0x05000b0a,
+-		0x07060907,
+-		0x090b0a08,
+-		0x07060201,
+-		0x0a040300,
+-		0x0908050b,
+-		0x06080b0a,
+-		0x000b0a07,
+-		0x0b0a0905,
+-		0x0a080506,
+-		0x01050c0b,
+-		0x050b000a,
+-		0x0b070a06,
+-		0x080a0502,
+-		0x0a00090b,
+-		0x05040b03
++		0x05000b0a, 0x000a0b07, 0x090b0a08, 0x0a060201,
++		0x0a040300, 0x090b050b, 0x00080b0a, 0x000b0a07,
++		0x0b0a0905, 0x0a0b0506, 0x01050a0b, 0x050b000a,
++		0x0b070a06, 0x080a0502, 0x0a00090b, 0x05040b03
+ 	};
+ 
+-	/*
+-	  Enable module clock, release reset. This is mandatory before
+-	  accessing module's registers.
+-	*/
+-	if (arb_mode == ARB_MODE_GIG2_5 || arb_mode == ARB_MODE_DEFAULT)
+-		sys_gpe_hw_activate_or_reboot(SYS_GPE_ACT_ARB_SET);
+-
+ 	if (arb_mode == ARB_MODE_GIG2_5) {
+ 		gpearb_w32(63, cntr);
+ 		for (i = 0; i < 16; i++)
+ 			gpearb_w32(data_25g[i], pid[i]);
+-	} else if (arb_mode == ARB_MODE_DEFAULT){  /* DEFAULT */
++	} else if (arb_mode == ARB_MODE_DEFAULT) {
+ 		gpearb_w32(63, cntr);
+ 		for (i = 0; i < 16; i++)
+ 			gpearb_w32(data_default[i], pid[i]);
+@@ -80,6 +62,19 @@
+ 	arbiter_mode = arb_mode;
+ }
+ 
++void gpearb_init(enum gpe_arb_mode arb_mode)
++{
++	/*
++	  Enable module clock, release reset. This is mandatory before
++	  accessing module's registers. Oracle gpearb_init@0x54a0c does this
++	  BEFORE the mode set -- and ONLY from the GPE-init path.
++	*/
++	if (arb_mode == ARB_MODE_GIG2_5 || arb_mode == ARB_MODE_DEFAULT)
++		sys_gpe_hw_activate_or_reboot(SYS_GPE_ACT_ARB_SET);
++
++	gpearb_mode_set(arb_mode);
++}
++
+ #if defined(INCLUDE_DUMP)
+ 
+ void gpearb_dump(struct seq_file *s)
+--- a/src/drv_onu_ll_gpearb.h
++++ b/src/drv_onu_ll_gpearb.h
+@@ -28,6 +28,10 @@
+ */
+ enum gpe_arb_mode gpearb_mode_get(void);
+ 
++/* #FAITHFUL-520: oracle-faithful mode set WITHOUT the block reset that
++   gpearb_init performs (the LAN config path must use this one). */
++void gpearb_mode_set(enum gpe_arb_mode arb_mode);
++
+ /**
+    Initialize the GPEARB block.
+ */
+--- a/src/drv_onu_ll_eim.h
++++ b/src/drv_onu_ll_eim.h
+@@ -34,7 +34,13 @@
+ 	EIM_GMII_MODE_MII  = 1,
+ 	/**
+ 	GMII/RGMII interface mode at 1000 Mbit/s*/
+-	EIM_GMII_MODE_GMII = 2
++	EIM_GMII_MODE_GMII = 2,
++	/**
++	#FAITHFUL-520: 2.5G lane mode. Undocumented in 4.5.0, but oracle
++	sub_48D64 @0x48f50 writes eim_gmii_mode_set(3-pport, 3) whenever the
++	configured speed_mode is 2500 (and 0 otherwise); the register field is
++	bits[1:0] of eim + lane*0x28 + 0x34 (eim_gmii_mode_set @0x51b64). */
++	EIM_GMII_MODE_GMII_2500 = 3
+ };
+ 
+ enum eim_xmii_mode {

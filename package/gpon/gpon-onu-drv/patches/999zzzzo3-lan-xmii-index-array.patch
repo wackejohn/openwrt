@@ -1,0 +1,377 @@
+The per-port xMII/PHY macro-instance index (oracle onu_control+0xFDD5[pport]): its 8 writers and
+its 6 readers, replacing four ours-only "derive it from the port number" expressions (task #366,
+stage-B W275, reconcile W278)
+
+WHAT THE ORACLE HAS AND WE DID NOT.  mod_onu.ko keeps a 4-entry int8_t array at ctrl+0xFDD5,
+STRIDE 1 (not 0x124 -- W152 §4/§6 REFUTED; the array sits immediately below the 12-byte portmap
+blob at 0xFDD9).  Census over the FULL module disassembly (llvm-objdump-18 -d -r, 141,135 lines,
+4 executable sections, empty stderr): every `lb|lbu|sb $r,-0x22b($r)' -> 13 hits, 6 `lb' + 7 `sb',
+plus the initialiser @0x42c9c which builds the address with `ori $fp,$zero,0xfdd5' instead.
+Positive control: the same probe shape on the neighbouring portmap byte (-0x227) returns 12.
+Overlapping wider accesses (-0x225..-0x22f, lw/sw/lh/sh/lwl/lwr/swl/swr) -> 1 hit, `swl
+$4,-0x227($17)' @0x2b698, which writes 0xFDD9..0xFDDC and does not touch this array.
+⇒ 8 writers, 6 readers, nothing else.
+
+  #  site                       host                 condition                     value
+  0  sb $23,0x0($2)   @0x42c9c  lan_cfg_set          i = 0..3, after the mdio       -1
+                                                     clock-rate set succeeded
+  1  sb $3,-0x22b($2) @0x47d24  gphy_config_set      -                              gmux_mode != 0
+  2  sb $zero,..      @0x47f20  fephy_config_set     gmux_mode == 0                 0
+  3  sb $3,..         @0x47f38  fephy_config_set     gmux_mode == 1 or == 2         gmux_mode
+  4  sb $7,..         @0x47f3c  fephy_config_set     otherwise                      3
+  5  sb $zero,..      @0x48e3c  sgmii_config_set     all surviving arms             0
+  6  sb $19,..        @0x49264  rxmii_config_set     -                              gmux_mode != 5
+  7  sb $zero,..      @0x49614  xmii_config_set      all arms converge              0
+
+Every writer derives the byte from `param->gmux_mode' (wire +0x0C, W131).  ⚠ THE VALUE DOMAIN IS
+{-1,0,1,2,3}: W271 §5.1's "{0,1} with -1" is REFUTED -- it had seen only the two booleanising
+writers.  fephy_config_set's three-way branch is min(gmux_mode, 3).
+
+  #  reader                     host                  -1 rejection      consumer
+  1  lb $17,-0x22b($4) @0x4353c fephy_hw_enable       -0x177c @0x43568  base + v*4 table lookup
+  2  lb $4,..          @0x438fc lan_loop_ctrl         -0x177c @0x43c68  eim_mii_loop_enable(v & 1)
+  3  lb $4,..          @0x44820 anon@0x447ec          *** NONE ***      sys_eth_xmii_data_rate_set(v & 1)
+  4  lb $5,..          @0x474c4 lan_link_status_update -0x177c @0x476c4 pure gate, value unused
+  5  lb $16,..         @0x47a04 rxmii_hw_enable       -0x177c @0x47a1c  eim_xmii_reset/enable(v & 0xff)
+  6  lb $16,..         @0x48110 gphy_hw_enable        -0x177c @0x4813c  sys_eth_gphy_reboot(v & 0xff)
+
+🔴 CORRECTS W275 §2.3, which prints reader 6's consumer as `sys_eth_gphy_reboot(v&1)' while citing
+the very instruction that contradicts it: the emission is `andi $4,$16,0xff' @0x4815c, the FULL
+byte.  Only readers 2 and 3 mask with `& 1'.
+
+WHAT OURS DID.  No storage at all, and four different port-derived substitutes:
+  drv_onu_lan.c  lan_loop_cfg_set     eim_mii_loop_enable((~param->index) & 1, ...)
+                 rxmii_port_enable    xmii_idx = port_num & 1  (eim_xmii_reset/enable)
+                 gphy_port_enable     idx = port_num & 1       (gphy_reboot, ACT_GPHY0 << idx)
+                 rxmii_phy_status_update  sys_eth_xmii_data_rate_set(port_num & 1, ...)
+`(~param->index) & 1' is not even the port -- it is its bitwise complement, so on ports 0/1 it
+selects instance 1/0, the opposite of every other site.  These agree with the oracle only when the
+mux maps port n to instance n&1; lan.sh hands this board gmux_mode explicitly (port_mux=4 on the
+SGMII lane), so they do not.
+
+WHY THIS IS FAITHFUL.  PROCESS 17: the offset is a divergent onu_control displacement, so the
+array becomes a file-static.  It is BSS (= 0), not {-1,...}: the oracle's onu_control is zeroed
+and ONLY lan_cfg_set writes the -1s, so a pre-lan_cfg_set reader sees 0 on both sides.  Each
+rejection is the oracle's own -0x177c = LAN_STATUS_NOT_INITIALIZED (-6012, drv_onu_error.h:191),
+placed at the readers that have one and NOT at reader 3, which has none.
+
+TWO PLACEMENT DEVIATIONS, BOTH FORCED BY OUR OWN MERGE, BOTH ZERO-OBSERVABLE:
+ (a) In 7.5.1 readers 1/5/6 live in `+0x14' leaves that run UNDER the shared `+0x18' body's
+     per-port semaphore, and their -0x177c is returned upward for that body to release on.  Ours
+     merged leaf and body into fephy/gphy/rxmii_port_enable, which take the lock themselves, so
+     the rejection is placed BEFORE `_onu_lock_get' -- an early return after the acquire would
+     leak the semaphore.  Nothing between the two points touches hardware.
+ (b) Reader 3's host `anon@0x447ec' is a 100-byte `+0x20' hook; ours is inside
+     rxmii_phy_status_update.  The host mapping is INFERENCE.  What is DATA is that both pass the
+     xMII macro instance as sys_eth_xmii_data_rate_set's first argument.
+
+NOT TOUCHED, DELIBERATELY (each is a different task):
+ * The GMAC-lane operands.  gphy_hw_enable indexes the GPHY bits by this array and the GMAC bits
+   by `1 << (3 - port)' (@0x4816c/@0x481ac); ours uses `SYS_ETH_ACT_GMAC0 << idx' for both.  Only
+   the GPHY half is re-indexed here; the GMAC half is the #490 family.
+ * fephy_hw_enable's four 4-entry tables (@0x43584-0x435b0).  Our clk_en_mask[]/act_mask[] fuse
+   the GPHY and GMAC bits into one port-indexed array, so using the value there needs the arrays
+   SPLIT first.  Only the rejection is ported into fephy_port_enable.
+ * Reader 4 (`lan_link_status_update', a pure "is this port configured" gate).  `grep -n
+   lan_link_status_update' over our whole src returns ZERO hits -- we have no counterpart
+   function, so there is no site to put it at.
+
+GATE CLAUSE PROPOSED (2fn), TWO-BINARY WHERE IT CAN BE:
+ (a) THE LITERAL COUNT.  `-0x177c' (`addiu $r,$zero,-0x177c', encoded ....e884) occurs 22 times in
+     the oracle .text.  Count it on both binaries and require ours to be >= its pre-patch value +
+     the number of rejection sites this patch adds that GCC does not fold (pre-register the number
+     BEFORE running: 4 added sites, so >= pre+4 unless a site is outlined -- if the delta is 0 the
+     clause must report BROKEN PROBE, never a pass).  Assert the PROPERTY (an immediate -0x177c
+     reachable from these bodies), never a particular encoding: `andi'/`ext'/`srl+andi' are all
+     legal for the `& 1' and the rejection may be emitted as `li' + `j' or folded into a delay slot.
+ (b) THE STORE COUNT.  Ours must contain >= 8 stores to `lan_xmii_idx' -- resolve the symbol's
+     address from OUR DWARF/symtab (it is a file-static; `readelf -sW' on the UNSTRIPPED .ko) and
+     count `sb' instructions whose HI16/LO16 pair names it.  ⚠ Do NOT key on the oracle's -0x22b
+     displacement: ours is a separate object with its own address, and a displacement-keyed clause
+     would read 0 on our side and pass vacuously.
+ (c) ABSENCE.  `(~param->index)' must no longer appear in drv_onu_lan.c (source-level, one grep);
+     the emission-level twin is that `nor'/`xori ...,0xffff' feeding eim_mii_loop_enable is gone.
+
+BLAST RADIUS
+ * ret_set (6u): four functions gain a -6012 return.  `lan_loop_cfg_set' already carries the code
+   in the oracle wrapper's own set; `fephy/gphy/rxmii_port_enable' are ours-only STATIC names with
+   no oracle twin (7.5.1's counterparts carry no FUNC symbol), so ret_set has no paired row for
+   them and cannot regress -- but re-run `./ret_set.py --diff --strong --oracle <oracle mod_onu>
+   --ours <ours>' and read the HEALTH line, not the total.  Measured pre-patch on r493: 72 rows
+   with an ours-only const, 5 STRONG (0 OPEN) / 67 WEAK (0 OPEN).
+ * reg_effect (6t): NO new MMIO.  Every changed expression is an ARGUMENT to an existing
+   eim_*/sys_eth_* helper; this patch adds no register write of its own and calls nothing new.
+   The whole-module `--diff --union' multiset is therefore unchanged by construction.  ⚠ What CAN
+   move is the per-function (non-union) view, because a new early return changes what GCC inlines.
+ * ko_audit / static_audit: ONE new file-static object (`lan_xmii_idx', 4 bytes, BSS).  Expect a
+   new static_audit row; it is an allocation, not a declaration, and it is written 8 times.
+ * byte_account, string_diff (6ao): no new string literals.
+ * abi_wire_check: untouched -- no handler signature or table row changes.
+
+RISKS
+ 1. If `lan_cfg_set' has not run, the array is all-zero and reader 2 selects instance 0 where it
+    used to select `(~index)&1'.  That is what stock does in the same state, and every reader is
+    already gated on `lan_mux_mode != LAN_MUX_UNDEFINED', which only lan_cfg_set sets.
+ 2. `in->gmux_mode' must be populated for the writers to mean anything.  It is: patch 490 added it
+    to struct lan_port_cfg and lan_port_cfg_set consumes it (`param->gmux_mode >= 7' reject,
+    sys_eth_gmac_mux_set) before dispatching to these five handlers.
+ 3. Ports 2/3 on a 2-UNI build: guarded by ONU_GPE_MAX_ETH_UNI, same as every neighbouring array.
+
+diff -urN a/src/drv_onu_lan.c b/src/drv_onu_lan.c
+--- a/src/drv_onu_lan.c	2026-09-09 13:11:49.059584320 +0100
++++ b/src/drv_onu_lan.c	2026-09-09 13:11:49.098695133 +0100
+@@ -55,6 +55,26 @@
+    lan_loop_ctrl RMW regions pass $20 as a0. */
+ extern onu_lock_t gpe_cfg_lock;
+ 
++/* #FAITHFUL-999zzzzo3 (task #366, W275/W278): THE xMII/PHY MACRO-INSTANCE INDEX, PER
++   PHYSICAL LAN PORT.  The oracle keeps a 4-entry int8_t array at onu_control+0xFDD5
++   (stride 1 -- W152 6's "stride 0x124" is REFUTED; 0xFDD5..0xFDD8 sits just below the
++   12-byte portmap blob at 0xFDD9).  13 accesses in the whole module, all at displacement
++   -0x22b off ctrl+0x10000: SEVEN `sb' writers plus the initialiser, and SIX `lb' readers.
++   The value is derived from lan_port_cfg's gmux_mode (wire +0x0C) at CONFIG time and says
++   which GPHY / xMII macro instance this LAN port is wired to; -1 means "no interface
++   configured on this port" and five of the six readers reject it with -0x177c
++   (LAN_STATUS_NOT_INITIALIZED = -6012).
++   ⚠ OURS COMPUTED IT FROM THE PORT INDEX AT EVERY USE SITE (`port_num & 1',
++   `(~param->index) & 1'), which is only the same answer when the mux happens to map port
++   n to instance n&1.  On this board lan_port_cfg_set is given gmux_mode explicitly by
++   stock's lan.sh (port_mux=4 for the SGMII lane), so the two disagree.
++   PROCESS 17: this is a divergent onu_control offset, so it becomes a FILE-STATIC.  BSS,
++   i.e. zero, is the FAITHFUL initial state -- the oracle's onu_control is zeroed and only
++   lan_cfg_set writes the -1s (`ori $fp,$zero,0xfdd5' @0x42c80, `addiu $23,$zero,-1'
++   @0x42c84, `sb $23,0x0($2)' @0x42c9c, i=0..3).  Do NOT give it a {-1,...} initialiser:
++   that would change what a reader sees before lan_cfg_set has ever run. */
++STATIC int8_t lan_xmii_idx[ONU_GPE_MAX_ETH_UNI];
++
+ STATIC enum onu_errorcode lan_phy_loop_enable_set(struct onu_control *ctrl,
+ 		const int8_t phy_addr, const bool fe, const bool ne);
+ STATIC enum onu_errorcode lan_phy_mode_control_set(struct onu_control *ctrl,
+@@ -544,6 +564,10 @@
+ 	}
+ 
+ 	for (i = 0; i < ONU_GPE_MAX_ETH_UNI; i++) {
++		/* #FAITHFUL-999zzzzo3 writer 0 -- oracle `sb $23,0x0($2)' @0x42c9c, the
++		   FIRST store in this same four-port loop (0x42c94-0x42d54), before the
++		   eim_short_preamble_enable_set call at its tail. */
++		lan_xmii_idx[i] = -1;
+ 		/* #FAITHFUL-490: GMUXC write DELETED. The 7.5.1 oracle lan_cfg_set
+ 		   (@0x42b18-0x42de0, full span personally disasm-verified) programs NO
+ 		   GMAC mux at all — the mux is per-port, set by lan_port_cfg_set from
+@@ -832,6 +856,22 @@
+ 		SYS_ETH_ACT_GPHY0 | SYS_ETH_ACT_GMAC2,
+ 		SYS_ETH_ACT_GPHY1 | SYS_ETH_ACT_GMAC3};
+ 
++	/* #FAITHFUL-999zzzzo3 reader 1 -- oracle fephy_hw_enable @0x4347c:
++	     4353c  lb   $17,-0x22b($4)
++	     4354c  beq  $17,$2(=-1),0x43564 -> `addiu $2,$zero,-0x177c' @0x43568
++	   Placed before the acquire for the reason spelled out in gphy_port_enable.
++	   ⚠ RESIDUAL, STATED: the oracle ALSO uses the value as an index --
++	     43584  sll  $17,$17,0x2 / 43590 addu $17,$2,$17
++	     4359c  lw   $5,0x20($17) | 43598 lw $2,0x30($18) -> ltq_sysctl_clken
++	     435b0  lw   $5,0x0($17)  | 435ac lw $2,0x10($18) -> ltq_sysctl_activate
++	   i.e. FOUR 4-entry tables, the GPHY halves indexed by this value and the GMAC halves
++	   by $18 = (3 - port).  Our clk_en_mask[]/act_mask[] fuse the GPHY and GMAC bits into
++	   one array indexed by the port, so substituting here needs the arrays SPLIT and the
++	   GMAC half re-indexed -- that is the #490 GMAC-lane question, not this task.  Only
++	   the rejection is ported. */
++	if (lan_xmii_idx[idx] == -1)
++		return LAN_STATUS_NOT_INITIALIZED;
++
+ 	_onu_lock_get(&ctrl->lan_lock[idx], "&ctrl->lan_port[i].lock");
+ 
+ 	if (phy_pwr_down_set(ctrl, phy_addr_get(ctrl, port_num),
+@@ -874,6 +914,19 @@
+ 	if (in->mode != LAN_MODE_EPHY || in->speed_mode > LAN_MODE_SPEED_100)
+ 		return LAN_STATUS_NO_SUPPORT;
+ 
++	/* #FAITHFUL-999zzzzo3 writers 2-4 -- oracle fephy_config_set @0x47e64 stores through a
++	   THREE-WAY branch whose combined effect is min(gmux_mode, 3):
++	     47f14  bnez $3,0x47f24     gmux_mode == 0 ...
++	     47f20  sb   $zero,-0x22b($5)                 ... store 0   (delay slot of `j 0x47f40')
++	     47f24  beq  $3,$6(=1),0x47f34    gmux_mode == 1 ...
++	     47f2c  bne  $3,$4(=2),0x47f3c    ... or == 2 ...
++	     47f38  sb   $3,-0x22b($5)        ... store gmux_mode        (delay slot)
++	     47f3c  sb   $7(=3),-0x22b($5)    otherwise store 3
++	   ⚠ THE VALUE DOMAIN IS {0,1,2,3}, NOT {0,1}: W271 5.1's "boolean" reading is REFUTED
++	   (it had only looked at the two booleanising writers).  gmux_mode >= 7 is already
++	   rejected by lan_port_cfg_set, so the `> 3' arm covers 4,5,6. */
++	lan_xmii_idx[in->index] = (in->gmux_mode > 3) ? 3 : (int8_t)in->gmux_mode;
++
+ 	fephy_port_enable(ctrl, in->index, false);
+ 
+ 	/* set duplex mode*/
+@@ -948,13 +1001,32 @@
+ {
+ 	enum onu_errorcode ret = ONU_STATUS_OK;
+ 	uint8_t idx = port_num & 0x1;
++	int8_t xmii;
++
++	/* #FAITHFUL-999zzzzo3 reader 6 -- oracle gphy_hw_enable @0x480b4:
++	     48110  lb   $16,-0x22b($4)
++	     48120  beq  $16,$3(=-1),0x48138
++	     4813c  addiu $2,$zero,-0x177c        (delay slot) => LAN_STATUS_NOT_INITIALIZED
++	   and the GPHY-instance operands are then the ARRAY value, not the port:
++	     4815c  andi $4,$16,0xff -> sys_eth_gphy_reboot(v)   ⚠ the FULL byte
++	     4819c  sllv $5,$5(=0x100),$16 -> deactivate SYS_ETH_ACT_GPHY0 << v
++	   (the GMAC operands stay `1 << (3 - port)' @0x4816c/@0x481ac and are NOT touched by
++	   this patch -- the GMAC-lane numbering is the separate #490 family question).
++	   ⚠ PLACED BEFORE _onu_lock_get, NOT AFTER: in 7.5.1 this rejection happens inside a
++	   `+0x14' leaf that runs UNDER the shared body's lock and returns the code upward, so
++	   the lock is released by the caller.  Ours merged leaf and body, so an early return
++	   after the acquire would leak the semaphore.  Nothing between the two points touches
++	   hardware, so the observable behaviour is identical. */
++	xmii = lan_xmii_idx[port_num & 0x3];
++	if (xmii == -1)
++		return LAN_STATUS_NOT_INITIALIZED;
+ 
+ 	_onu_lock_get(&ctrl->lan_lock[port_num], "&ctrl->lan_port[i].lock");
+ 
+ 	if (enable) {
+-		if (!sys_eth_hw_is_activated (SYS_ETH_ACT_GPHY0 << idx)) {
++		if (!sys_eth_hw_is_activated (SYS_ETH_ACT_GPHY0 << xmii)) {
+ 			/* MAC and GPHY activation is done only once for A22 */
+-			sys_eth_gphy_reboot(idx);
++			sys_eth_gphy_reboot((uint8_t)xmii);	/* #FAITHFUL-999zzzzo3 @0x4815c */
+ 			/* MAC activation is done once the link is detected for A12 */
+ 			if (is_falcon_chip_a2x()) {
+ 				/* MAC activation is done 
+@@ -972,7 +1044,7 @@
+ 		/* need at least 1.64 ms for clearing sync fifo
+ 			from GPE to EIM, security factor 2 */
+ 		onu_udelay (3300);
+-		sys_eth_hw_deactivate (SYS_ETH_ACT_GPHY0 << idx);
++		sys_eth_hw_deactivate (SYS_ETH_ACT_GPHY0 << xmii);	/* #FAITHFUL-999zzzzo3 @0x4819c */
+ 		sys_eth_hw_deactivate (SYS_ETH_ACT_GMAC0 << idx);
+ 	}
+ 
+@@ -993,6 +1065,14 @@
+ 				      || in->speed_mode == LAN_MODE_SPEED_2500)
+ 		return LAN_STATUS_NO_SUPPORT;
+ 
++	/* #FAITHFUL-999zzzzo3 writer 1 -- oracle gphy_config_set @0x47c78:
++	     47d14  lwr $3,0xf($16)     $3 = param->gmux_mode (wire +0x0C)
++	     47d20  sltu $3,$zero,$3    booleanise
++	     47d24  sb   $3,-0x22b($2)  $2 = ctrl+0x10000+pport
++	   i.e. 0 for gmux GPHY0_GMII, 1 for anything else this handler serves.  It sits
++	   before every eim_* call in the body, which is where it goes here. */
++	lan_xmii_idx[in->index] = (in->gmux_mode != 0);
++
+ 	/* set duplex mode*/
+ 	eim_duplex_mode_set(idx, in->duplex_mode);
+ 	/* set flow control*/
+@@ -1055,7 +1135,21 @@
+ 		if (ctrl->lan_port_cfg[idx].speed_mode == LAN_MODE_SPEED_AUTO) {
+ 			sys_eth_hw_clk_disable(clk_mask[idx]);
+ 			/* set xmii data rate*/
+-			sys_eth_xmii_data_rate_set(port_num & 0x1, sts.speed);
++			/* #FAITHFUL-999zzzzo3 reader 3 -- oracle anon@0x447ec (the `+0x20'
++			   slot rxmii_config_set/xmii_config_set install):
++			     44820  lb   $4,-0x22b($2)
++			     44834  andi $4,$4,0x1     (delay slot)
++			     44830  jal  sys_eth_xmii_data_rate_set(v & 1, *(u32*)(a2+8))
++			   ⚠ THIS IS THE ONE READER WITH NO -1 REJECTION, and none is added here:
++			   the guard is `lw $3,-0x1d0($3)' + `bnez $3,0x44848' @0x44810/@0x4481c
++			   (return 0), i.e. hoisted into a different predicate, and its three
++			   installers all store a defined 0/1 before the slot can be called.
++			   ⚠ HOST MAPPING IS INFERENCE: anon@0x447ec is a 100-byte `+0x20' hook and
++			   ours is a status-update body; what is DATA is that both pass the xMII
++			   macro instance as sys_eth_xmii_data_rate_set's first argument and ours
++			   derived it from the port. */
++			sys_eth_xmii_data_rate_set(
++				(uint8_t)(lan_xmii_idx[idx] & 0x1), sts.speed);
+ 			sys_eth_hw_clk_enable(clk_mask[idx]);
+ 		}
+ 
+@@ -1073,7 +1167,21 @@
+ 			     const uint8_t port_num, const bool enable)
+ {
+ 	enum onu_errorcode ret = ONU_STATUS_OK;
+-	uint8_t xmii_idx = port_num & 0x1, idx = port_num & 0x3;
++	uint8_t xmii_idx, idx = port_num & 0x3;
++	int8_t xmii;
++
++	/* #FAITHFUL-999zzzzo3 reader 5 -- oracle rxmii_hw_enable @0x479a8:
++	     47a04  lb   $16,-0x22b($4)
++	     47a18  beq  $16,$2(=-1),0x47acc, delay `addiu $2,$zero,-0x177c' @0x47a1c
++	     47a64  andi $16,$16,0xff        ⚠ the FULL byte, not `& 1'
++	     47a6c  eim_xmii_reset($16, 0)   47a78 eim_xmii_enable($16, 1)
++	     47ab0  eim_xmii_enable($16 & 0xff, 0)
++	   -- exactly the three calls this body already makes, with `port_num & 1' where the
++	   oracle has the array.  Rejection placed before the acquire (see gphy_port_enable). */
++	xmii = lan_xmii_idx[idx];
++	if (xmii == -1)
++		return LAN_STATUS_NOT_INITIALIZED;
++	xmii_idx = (uint8_t)xmii;
+ 
+ 	_onu_lock_get(&ctrl->lan_lock[idx], "&ctrl->lan_port[i].lock");
+ 
+@@ -1155,6 +1263,15 @@
+ 		return LAN_STATUS_NO_SUPPORT;
+ 	}
+ 
++	/* #FAITHFUL-999zzzzo3 writer 6 -- oracle rxmii_config_set @0x490f8:
++	     49250  lwr  $19,0xf($16)   $19 = param->gmux_mode
++	     4925c  xori $19,$19,0x5
++	     49260  sltu $19,$zero,$19  => (gmux_mode != 5), i.e. 0 for xMII0, 1 for xMII1
++	     49264  sb   $19,-0x22b($2)
++	   and it precedes the `jal 0x48720' port-disable @0x492d4, which is what our two
++	   rxmii_port_enable calls below stand in for. */
++	lan_xmii_idx[in->index] = (in->gmux_mode != 5);
++
+ 	rxmii_port_enable(ctrl, in->index, true);
+ 	rxmii_port_enable(ctrl, in->index, false);
+ 
+@@ -1295,6 +1412,13 @@
+ 	xmii_clk_rate = in->speed_mode == LAN_MODE_SPEED_100  ?
+ 				EIM_XMII_CLK_RATE_25MHZ  : xmii_clk_rate;
+ 
++	/* #FAITHFUL-999zzzzo3 writer 7 -- oracle xmii_config_set @0x49494 stores a CONSTANT 0
++	   (`sb $zero,-0x22b($2)' @0x49614, on the single point where all arms converge),
++	   even though this handler serves gmux 5 AND 6.  Stated as measured and deliberately
++	   NOT explained away: it is why our EIM_GMII_XMII_IDX (= 0) uses in this body were
++	   already right and are left alone.  It precedes the `jal 0x48720' @0x4967c. */
++	lan_xmii_idx[in->index] = 0;
++
+ 	xmii_port_enable(ctrl, in->index, true);
+ 	xmii_port_enable(ctrl, in->index, false);
+ 
+@@ -2073,6 +2197,11 @@
+ 	   DEACTIVATE -> arbiter -> EIM MAC (duplex/flow/speed/fcs) -> SGMII data rate ->
+ 	   gmii_mode. Ours skipped the whole EIM MAC block and keyed the arbiter off `mode`
+ 	   instead of `speed_mode`. */
++	/* #FAITHFUL-999zzzzo3 writer 5 -- oracle sgmii_config_set @0x48d64 stores a constant 0
++	   (`sb $zero,-0x22b($2)' @0x48e3c) on every surviving arm, immediately before the
++	   `move $6,$zero' @0x48e44 that arms the `jal 0x48720' port-disable @0x48eb0. */
++	lan_xmii_idx[in->index] = 0;
++
+ 	sgmii_port_enable(ctrl, in->index, false);			/* oracle @0x48eb0 */
+ 
+ 	/* oracle @0x48eb8-0x48ef4: arbiter mode is keyed on SPEED == 2500, and is set with
+@@ -2997,9 +3126,24 @@
+ 	}
+ 	else
+ 		ctrl->lan_force_link[param->index] = false;
+-	if (mii)
+-		eim_mii_loop_enable((~param->index) & 0x1,
++	if (mii) {
++		/* #FAITHFUL-999zzzzo3 reader 2 -- oracle lan_loop_ctrl @0x436ac:
++		     438fc  lb   $4,-0x22b($2)   $2 = ctrl + (pport & 0xff), `lui $3,0x1' folded
++		     43904  beq  $4,$2(=-1),0x43c64 -> `j 0x43ce8' + `addiu $fp,$zero,-0x177c'
++		     43908  andi $4,$4,0x1       (delay slot) -- HERE it IS `& 1'
++		     43914  jal  eim_mii_loop_enable(v & 1, !!param->[0x8])
++		   Ours passed `(~param->index) & 1' -- the bitwise COMPLEMENT of the logical
++		   port, which is neither the oracle's value nor a macro instance.  The -1 exit
++		   skips the trailing 32-byte config copy (@0x43c20-0x43c60 lies before 0x43ce8),
++		   so a plain `return' is faithful. */
++		const int8_t xmii = lan_xmii_idx[param->index];
++
++		if (xmii == -1)
++			return LAN_STATUS_NOT_INITIALIZED;
++
++		eim_mii_loop_enable((uint8_t)(xmii & 0x1),
+ 				    param->mii_ingress_loop_en);
++	}
+ 
+ 	if (phy) {
+ 		if (lan_phy_loop_enable_set(ctrl,

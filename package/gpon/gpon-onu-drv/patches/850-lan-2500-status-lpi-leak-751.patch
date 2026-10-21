@@ -1,0 +1,97 @@
+#66 A3 + A5: report 2.5G link status, and stop leaking 60 bytes of io_buf from the LPI getter
+
+Both settled from the oracle disassembly — no bench experiment, per CLAUDE.md §DURABLE RULES
+pattern 9. Neither needed one, and neither would have been answerable on the PON side if it had.
+
+A3 — `lan_port_status_get` could not report 2.5G, and 2.5G is what this bench actually runs.
+  Oracle lan_port_status_get@0x450a0 (536 B) maps rate 5 to link_status literal **5**:
+      4520c: beq  $2, $3(=5), 0x45234
+      45234: addiu $2, $zero, 5
+  Our switch had cases for 10/100/1000 and no case for LAN_MODE_SPEED_2500 (=5,
+  drv_onu_types.h:475), so a 2.5G lane fell to `default:` and we emitted
+  LAN_PHY_STATUS_UNKNOWN = **255**.
+  ⚠ NOT cosmetic on this board: the host lane goes through a 2SG-010I-V20 2.5G converter and a
+  1G lane never syncs, so 2.5G is the ONLY speed we run — 255 is what we have been reporting for
+  the link all along.
+  ⚠ The wire value 5 is the SAME code point 4.5.0 names LAN_PHY_STATUS_NONE ("no PHY connected").
+  This patch adds `LAN_PHY_STATUS_2500_UP = 5` as a deliberate **ALIAS**, not a rename: the ABI
+  value must stay exactly 5, and "NONE" may be referenced elsewhere. On this part the oracle's
+  slot-5 semantics are "2.5G up".
+
+A5 — `lan_port_lpi_status_get` leaked 60 bytes of stale `io_buf` on every call.
+  Oracle's FIRST act (lan_port_lpi_status_get@0x45770, 476 B) is `memset(out, 0, 0x3c)`:
+      457a0: addiu $6, $zero, 0x3c
+      457a4: jal   memset
+  Ours did `(void)out;` — never touched the buffer — and the dispatcher copies the output buffer
+  back to userland REGARDLESS of the returned error code (drv_onu_linux.c:728), so whatever the
+  previous ioctl left in `io_buf` went out with it.
+  We still do not implement LPI; this stays a LAN_STATUS_NO_SUPPORT stub, which is the right answer
+  for this board. The zeroing is not optional — it is both the oracle's behaviour and the leak fix.
+
+ACCEPTANCE: standing regression bar (both ping directions, SSH, rx_dropped=0, IRQ-92 delta 0,
+carrier=1, no panic) plus all gates 0 NEW. A3 is directly observable in-band: `onu lanpsg 0`
+should now report link_status=5 rather than 255 on the 2.5G bench lane. ⚠ That readback CONFIRMS
+the change; it is not what established it — the oracle's beq/addiu pair is.
+diff -ur a/src/drv_onu_abi751_stubs.c b/src/drv_onu_abi751_stubs.c
+--- a/src/drv_onu_abi751_stubs.c
++++ b/src/drv_onu_abi751_stubs.c
+@@ -255,9 +255,19 @@
+  * -> -6006 after the range check. Full EEE/LPI readback deferred (PHY_MMD_LED_MAP.md). */
+ enum onu_errorcode lan_port_lpi_status_get(struct onu_device *p_dev, const void *in, void *out)
+ {
+-	(void)p_dev; (void)out;
++	(void)p_dev;
+ 	if (!in || *(const uint32_t *)in >= 4)
+ 		return ONU751_VALUE_RANGE_ERR;
++	/* #FAITHFUL task #66 (A5): the oracle's FIRST act is memset(out, 0, 0x3c) —
++	   `addiu $6,$zero,0x3c` @0x457a0 then `jal memset` @0x457a4, at the head of
++	   lan_port_lpi_status_get@0x45770. We never touched `out` at all, and the dispatcher
++	   copies the output buffer back to userland REGARDLESS of the returned error code
++	   (drv_onu_linux.c:728) — so every call leaked 60 bytes of stale io_buf.
++	   We still do not implement LPI (this remains a NO_SUPPORT stub, which is the correct
++	   answer for this board), but the zeroing is not optional: it is both the oracle's
++	   behaviour and the fix for the leak. */
++	if (out)
++		memset(out, 0, 0x3c);
+ 	return (enum onu_errorcode)LAN_STATUS_NO_SUPPORT;
+ }
+ /* lan_port_mac_cfg_get: FAITHFUL-PORT in drv_onu_gpe.c (task #66) — stub removed. */
+diff -ur a/src/drv_onu_lan.c b/src/drv_onu_lan.c
+--- a/src/drv_onu_lan.c
++++ b/src/drv_onu_lan.c
+@@ -2349,6 +2349,16 @@
+ 		case LAN_MODE_SPEED_1000:
+ 			out->link_status = LAN_PHY_STATUS_1000_UP;
+ 			break;
++		case LAN_MODE_SPEED_2500:
++			/* #FAITHFUL task #66 (A3): this case was MISSING, so a 2.5G lane fell to
++			   `default` and we reported LAN_PHY_STATUS_UNKNOWN (255) where the oracle
++			   reports 5. Oracle lan_port_status_get@0x450a0: `beq $2,$3(=5), 0x45234`
++			   @0x4520c then `addiu $2,$zero,5` @0x45234.
++			   ⚠ This is NOT cosmetic on this board — the bench host lane is 2.5G
++			   (2SG-010I-V20 converter, 1G never syncs), so this is the speed we
++			   actually run and 255 is what we have been reporting for it all along. */
++			out->link_status = LAN_PHY_STATUS_2500_UP;	/* wire value 5 */
++			break;
+ 		default:
+ 			out->link_status = LAN_PHY_STATUS_UNKNOWN;
+ 			break;
+diff -ur a/src/include/drv_onu_types.h b/src/include/drv_onu_types.h
+--- a/src/include/drv_onu_types.h
++++ b/src/include/drv_onu_types.h
+@@ -454,6 +454,15 @@
+ 	LAN_PHY_STATUS_1000_UP = 4,
+ 	/** No PHY connected */
+ 	LAN_PHY_STATUS_NONE = 5,
++	/** 2500BASE-X link up. #FAITHFUL task #66 (A3): the 7.5.1 oracle's
++	    lan_port_status_get@0x450a0 maps rate LAN_MODE_SPEED_2500 (=5) to link_status
++	    literal **5** — `beq $2,$3(=5), 0x45234` @0x4520c, then `addiu $2,$zero,5` @0x45234.
++	    That is the SAME wire value 4.5.0 names LAN_PHY_STATUS_NONE, so this is an ALIAS, not
++	    a new code point: the two names share value 5 deliberately.
++	    ⚠ Deliberately an alias rather than a rename — "NONE" may be referenced elsewhere and
++	    the ABI value is what must stay exact. The oracle's slot-5 semantics on THIS part are
++	    "2.5G up", which is what our bench lane actually runs. */
++	LAN_PHY_STATUS_2500_UP = 5,
+ 	/** Autonegotiation in progress */
+ 	LAN_PHY_STATUS_UNKNOWN = 255
+ };

@@ -1,0 +1,274 @@
+Subject: [999zzzzzzzzzzg8] optic_mpd_stable_get: the zero-previous guard, and the previous-average pair moves from file-statics into optic_control (W317)
+
+THE DEFECT, MEASURED IN OUR OWN TREE AND IN OUR OWN OBJECT (DATA).
+drv_optic_mpd.c:2194 declared `static uint16_t abias_average_old = 0, amod_average_old = 0;` inside
+optic_mpd_stable_get.  In each arm's NOT-RESET branch the function divides by that static:
+    temp = optic_div_round_u32 ( temp * 100, abias_average_old, &ret );
+and optic_div_round_u32 returns 0 with *err = OPTIC_STATUS_DIV_BY_ZERO (-4701, drv_optic_error.h:278)
+when the divisor is 0.  The `if (ret != OPTIC_STATUS_OK) return ret;` that follows sits BEFORE the
+`abias_average_old = abias_average_new;` store at the bottom of the arm, so the static is never
+updated, and every subsequent call divides by zero again.  It is a permanent latch, not a first-call
+hiccup: the bias/mod stability criterion never evaluates once, for the life of the module.
+
+  In r517's object (llvm-objdump-18 -d -r --disassemble-symbols=optic_mpd_stable_get,
+  port_scoping/snapshots/mod_optic.r517.ko, 0xc490..0xc758):
+    MOD arm  else-branch: lui $18,.bss / lhu $5,0x9f8($18) @0xc688 -> jal optic_div_round_u32 @0xc6a0.
+    BIAS arm else-branch: lui $18,.bss / lhu $5,0x9fa($18) @0xc6e4 -> jal optic_div_round_u32 @0xc6fc.
+  In neither window is there ANY test of $5.  The only branch between the load and the jal is
+  `bltz $2` on the DIFFERENCE (average - previous), a sign test that negates and rejoins.
+  The error path leaves at 0xc6b4 WITHOUT reaching the store (0xc714 / 0xc72c), which is the latch.
+  readelf -sW: amod_average_old.13 @.bss+0x9f8, abias_average_old.14 @.bss+0x9fa; a module-wide
+  operand scan finds SIX touch sites for the pair, all six inside optic_mpd_stable_get.
+
+RUNTIME EVIDENCE, AND WHAT IT DOES *NOT* SETTLE (DATA, then the honest caveat).
+wake_logs/bootlog_ram.txt, an r517 fibre boot: 22 DISTINCT-TIMESTAMP "division by zero" lines paired
+1:1 with 22 "bosa_dualloop_ctrl/optic_mpd_stable_get()=-4701" lines across 79 s (`grep -c` says 37 --
+the file holds a dmesg block and a logread block that overlap; the distinct count is
+`grep -oE '\[ *[0-9]+\.[0-9]+\] division by zero' | sort -u | wc -l`).
+⚠ THAT IS CONSISTENT WITH THIS DEFECT AND DOES NOT PROVE IT.  The FIRST division in each arm
+(divisor = ibias / imod from the temperature-correction table) is equally unguarded and would emit
+the identical pair.  The reset arm's own print cannot discriminate: it is OPTIC_DEBUG_MSG = level 0,
+optic_debug_level is OPTIC_DBG_ERR = 2 (drv_optic_linux.c:362; the init-time WRN assignment was
+removed by 999zzzzzzzzzza1) and optic_debug_print filters on `level >= optic_debug_level`, so it is
+SUPPRESSED -- its absence from the log is not evidence that the reset arm never ran.
+⇒ The latch fixed here is proved from the SOURCE and the OBJECT, independently of the log.  If the
+storm survives this patch, the remaining culprit is the ibias/imod table cell -- W314 §1.3 proves the
+oracle does not guard that divisor either, so it is a goi_range_cfg_set / goi_config problem and not a
+port defect in this function.  W314 §7 names the discriminator: BIAS and MOD read different table
+displacements (0x4 vs 0xa), so WHICH ARM prints separates the two explanations.
+
+THE CHANGE.
+ 1. struct optic_calibrate (drv_optic_common.h) gains `uint16_t abias_average_prev, amod_average_prev`
+    immediately before stable[2] -- the oracle's own adjacency (0x592/0x596 sit directly ahead of
+    stable[] at 0x598/0x59c and err_cnt[] at 0x5a0/0x5a4).
+ 2. optic_mm_init (drv_optic_mm.c) clears both, next to the dbias/dmod clears, which is where the
+    oracle's stores sit relative to its own (0x9554/0x9558 then 0x9564/0x956c).
+ 3. optic_mpd_stable_get gains, in BOTH arms, an `else if (prev == 0) { stable[type] = true; }` arm
+    ahead of the dividing arm.  No division, no error, no err_cnt touch; the existing store at the
+    bottom of the arm still runs and arms the next call.  The RESET arm is untouched and still
+    stores.
+ ⛔ optic_mpd_regulation_get's OWN abias_average_old / amod_average_old are NOT touched.  They are a
+    different storage (7.5.1: optic_control+0x91e / +0x920); our .bss scan confirms the two pairs are
+    disjoint -- .9/.11 @0x9f0/0x9f4 are touched only inside optic_mpd_regulation_get [0xc758,0xccdc),
+    .13/.14 @0x9f8/0x9fa only inside optic_mpd_stable_get.  Merging them would couple two servo
+    stages stock keeps independent.
+
+BLAST RADIUS -- 🔴 ONE GATE MUST BE RE-AIMED BEFORE THIS BUILDS CLEAN.
+ sizeof(struct optic_calibrate) 1204 -> 1208 and sizeof(struct optic_control) 2444 -> 2448 (DWARF,
+ struct_offset.py on the r517 snapshot).  `config` is the member immediately after `calibrate`, so
+ optic_control.config moves 0x5dc -> 0x5e0 and gate 2gj/C4's SEVEN pre-registered ctrl-absolute
+ offsets each move +4:
+     tx_level_check_interval 0x5e2 -> 0x5e6 · rogue_onu_threshold_p0 0x5e4 -> 0x5e8
+     rogue_onu_threshold_p1  0x5e5 -> 0x5e9 · delay_tx_enable        0x5e6 -> 0x5ea
+     temp_ref                0x5ec -> 0x5f0 · temp_alarm_yellow_set  0x5fc -> 0x600
+     mode                    0x604 -> 0x608
+ 2gj's own header says to RE-AIM THE NUMBERS rather than widen the clause when a deliberate layout
+ change moves them; that is this case.  2gj/C1-C3 are unaffected -- they resolve their offsets from
+ the DWARF at gate time and only C4 pins absolutes.  No other gate pins an absolute optic_control
+ offset (one `struct_offset.py --expect` call site in build_verify.sh).
+ Everything else is DWARF-resolved at gate time (2dy, 2eb, 2ef, 2fc) and needs no edit.
+ ⚠ Prose drift, not a gate: arg_diff.py and init_diff.py's LEDGER entries say "2948" for
+ sizeof(optic_control); the DWARF says 2444 today, so those strings were ALREADY stale before this
+ patch.  Both ledgers are keyed by (module, caller, callee), not by the number, so no row changes.
+ ko_audit/byte_account move on optic_mpd_stable_get and optic_mm_init (size and .bss object count:
+ two .bss objects disappear, two struct members appear).  No MMIO, so reg_effect is unchanged.  No
+ new return code: the guard REMOVES a -4701 our function could emit and the oracle's cannot.
+
+GATE PROPOSAL (two-binary, and it is the clause that would have caught this -- see W317 §5).
+ Per optic_div_round_u32 / optic_div_round_i32 call site in BOTH binaries, resolve the divisor
+ register from the `jal`'s $5 and look back N instructions from the jal for a `beqz`/`bnez` on that
+ register.  Assert: for every ORACLE call site that HAS such a guard, our same-named function has one
+ too.  It is a property (is the divisor tested?), not an emission (no encoding is pinned), and it is
+ two-binary so it cannot enshrine a misreading of either side.  checked_arith_sweep.py cannot see
+ this class by construction: its row universe is functions that call the two 4.5.0 WRAPPERS, and it
+ verdicts by comparing ORDERED HELPER-NAME SEQUENCES -- `./checked_arith_sweep.py --fn
+ optic_mpd_stable_get` returns rc 4, BROKEN PROBE, because this function calls the helper directly
+ and therefore has no row at all.  ret_set.py is blind for a different reason: -4701 arrives through
+ a PROPAGATED out-param, not as a constant in the body, so optic_mpd_stable_get shows as
+ "ret-points 1/3" with no diff row.
+diff -urN a/src/drv_optic_common.h b/src/drv_optic_common.h
+--- a/src/drv_optic_common.h	2026-09-15 08:59:19.181840775 +0100
++++ b/src/drv_optic_common.h	2026-09-15 08:59:19.182444679 +0100
+@@ -727,6 +727,26 @@
+ 	uint16_t abias_average;
+ 	uint16_t amod_average;
+ 
++	/** Previous PUBLISHED bias / modulation average -- the DIVISOR of
++	    optic_mpd_stable_get's second division.  7.5.1 keeps this pair in
++	    optic_control (+0x592 / +0x596, u16 each), immediately ahead of stable[]
++	    and err_cnt[], and optic_mm_init is the only function that clears it.
++	    #FAITHFUL-999zzzzzzzzzzg8 -- THESE WERE FILE-STATICS INSIDE
++	    optic_mpd_stable_get, WHICH NOTHING COULD CLEAR AND WHICH NOTHING
++	    SEEDED.  A file-static starts at 0 and, because the divide-by-zero
++	    return happens BEFORE the store, stayed 0 for the life of the module.
++	    (Six .bss touch sites, all inside optic_mpd_stable_get, in r517.)
++	    ⚠ DO NOT MERGE WITH optic_mpd_regulation_get's OWN
++	    abias_average_old / amod_average_old.  That is a DIFFERENT storage --
++	    7.5.1 keeps it at optic_control+0x91e / +0x920 -- and sharing one pair
++	    between the averaging stage and the stability stage would couple two
++	    things stock keeps independent.  Two declarations of a similar name is
++	    the faithful arrangement, not state duplication.
++	    ⚠ ZERO IS THE "no previous average yet" SENTINEL and is
++	    load-bearing: optic_mpd_stable_get tests it before dividing. */
++	uint16_t abias_average_prev;
++	uint16_t amod_average_prev;
++
+ 	/** bias/mod value changed? -> false */
+ 	uint32_t stable[2];
+ 	/** Bias/Modulation instability event counter -- optic_control+0x5a0 / +0x5a4.
+diff -urN a/src/drv_optic_mm.c b/src/drv_optic_mm.c
+--- a/src/drv_optic_mm.c	2026-09-15 08:59:19.182068713 +0100
++++ b/src/drv_optic_mm.c	2026-09-15 08:59:19.184922475 +0100
+@@ -1141,13 +1141,31 @@
+ 	   dmod = 0 ⇒ the bare converter offsets) until the next optic_mpd_bias_set, while we
+ 	   reported the PRE-CHANGE value. A stock reading of exactly 653 / 727 is diagnostic
+ 	   of the zeroed shadow and is arithmetically unreachable in our old build.
+-	   ⬜ The oracle also clears a 0x570..0x596 + 0x5ac + 0x8fc cache block here, all of
+-	   which optic_ctrl_reset clears as well. That group needs a field-by-field ours-side
+-	   name map and is NOT in this patch — filed separately. Only the two fields whose
+-	   userland verbs were measured are fixed here. */
++	   ⬜ The oracle also clears a 0x570..0x596 + 0x5ac + 0x8fc cache block here. That
++	   group needs a field-by-field ours-side name map and is only PARTLY closed: the two
++	   fields whose userland verbs were measured (just below), and, since
++	   999zzzzzzzzzzg8, the two previous-average words at 0x592 / 0x596.
++	   ⚠ THE "all of which optic_ctrl_reset clears as well" CLAUSE THAT USED TO END
++	   THIS SENTENCE IS WRONG FOR AT LEAST TWO OF THE GROUP'S MEMBERS.
++	   port_scoping/a4_specs/W79_BOSA_DUALLOOP_BODY.md transcribes optic_ctrl_reset's
++	   zero stores over 0x1ea0..0x1ef4 as 0x77c, 0x558, 0x598, 0x59c, 0x5b0..0x5b6, 0x548,
++	   0x54a, 0x5a8..0x5ac, 0x590, 0x570, 0x572, 0x574, 0x576, 0x578, 0x57a, 0x57c --
++	   0x592 and 0x596 are NOT in that list.  Treat the rest of the group as unverified on
++	   that axis until someone re-reads the span. */
+ 	cal->dbias = 0;
+ 	cal->dmod  = 0;
+ 
++	/* #FAITHFUL-999zzzzzzzzzzg8 -- 7.5.1 optic_mm_init zeroes the two previous-average
++	   words (optic_control+0x592 / +0x596) here, and it is the ONLY function that clears
++	   them; optic_mpd_stable_get is their only other toucher.  Zero is the "no previous
++	   average yet" sentinel that optic_mpd_stable_get now tests before dividing.
++	   ⚠ They were FILE-STATICS until 999zzzzzzzzzzg8, so nothing cleared them at
++	   all: a goi_init_ctrl re-run (TABLE_CALC / MODECHANGE / CALIBRATE / RUN) left the
++	   stability comparison anchored to a pre-change average -- the same class of defect
++	   999zzzl fixed for the measurement ring three lines above. */
++	cal->abias_average_prev = 0;
++	cal->amod_average_prev  = 0;
++
+ 	/* #FAITHFUL 999zzzl: optic_mm_init's tail is optic_mm_prepare and nothing after it.
+ 	   ⛔ THE optic_mm_control CALL THAT USED TO BE HERE WAS OURS-ONLY 4.5.0 SCAFFOLDING.
+ 	   The oracle's counterpart optic_mm_ctrl @0x9848 has exactly TWO callers, both
+diff -urN a/src/drv_optic_mpd.c b/src/drv_optic_mpd.c
+--- a/src/drv_optic_mpd.c	2026-09-15 08:59:19.181972202 +0100
++++ b/src/drv_optic_mpd.c	2026-09-15 08:59:19.184642048 +0100
+@@ -2191,7 +2191,11 @@
+ 					    bool *reset)
+ {
+ 	enum optic_errorcode ret;
+-	static uint16_t abias_average_old = 0, amod_average_old = 0;
++	/* #FAITHFUL-999zzzzzzzzzzg8: the two previous-average file-statics that used to be
++	   declared here now live in struct optic_calibrate as abias_average_prev /
++	   amod_average_prev, because 7.5.1 keeps them in optic_control and clears them from
++	   optic_mm_init.  A file-static has no clear at all, and this function is their only
++	   other toucher on both sides. */
+ 	uint16_t abias_average_new = 0, amod_average_new = 0;
+ 	uint16_t ibias, imod, temp_index;
+ 	uint32_t temp;
+@@ -2249,11 +2253,60 @@
+ 			   literal $LC18.  Ours announced at level 2 — which PRINTS at the
+ 			   module default — and added "regulated" and " -> reset". */
+ 			OPTIC_DEBUG_MSG("bias out of range (%d percentage)", temp);
++		} else if (cal->abias_average_prev == 0) {
++			/* #FAITHFUL-999zzzzzzzzzzg8 -- THE ZERO-PREVIOUS GUARD, AND IT IS
++			   NOT DEFENSIVE CODING.  The previous average starts at zero and
++			   the ONLY store to it sits at the BOTTOM of this arm, AFTER the
++			   `return ret' that a failed division takes.  So the first call
++			   that reaches the dividing branch with a zero previous average
++			   makes optic_div_round_u32 set OPTIC_STATUS_DIV_BY_ZERO (-4701),
++			   returns it, never reaches the store -- and every later call
++			   repeats.  A permanent latch, not a first-call hiccup, and it is
++			   proved from the source and the object, not from a log.
++			   ⚠ WHAT THE BOOT LOG DOES NOT SETTLE.  wake_logs/bootlog_ram.txt
++			   (r517, on fibre) carries 22 distinct-timestamp
++			   "bosa_dualloop_ctrl/optic_mpd_stable_get()=-4701" lines paired
++			   1:1 with 22 "division by zero" lines over 79 s (a plain grep -c
++			   says 37: the file holds a dmesg block and a logread block that
++			   overlap).  That is CONSISTENT with this latch and does not prove
++			   it, because the FIRST division in this arm -- divisor ibias, from
++			   the temperature-correction table -- is also unguarded.
++			   ⭐ AND OUR UNGUARDED FIRST DIVISION IS FAITHFUL: W314 §1.3
++			   decodes the oracle's own first divide (lhu $5,0x4($20) @0xc020,
++			   jal @0xc048, bnez $2,0xc218 @0xc058) and finds NO guard, so a
++			   zero table cell makes STOCK return -4701 too.  ⇒ if the storm
++			   survives this patch it is a goi_range_cfg_set / goi_config
++			   problem, NOT a port defect in this function.  W314 §7 names the
++			   discriminator: the BIAS and MOD arms read different table
++			   displacements (0x4 vs 0xa), so WHICH ARM prints separates them.
++			   ⚠ The reset arm's own print cannot discriminate: it is
++			   OPTIC_DEBUG_MSG, level 0, and optic_debug_level is OPTIC_DBG_ERR
++			   (2) with the filter `level >= optic_debug_level', so it is
++			   SUPPRESSED and its absence is not evidence.
++			   ⚠ THE THREE THINGS THIS ARM MUST NOT DO, all confirmed
++			   against the oracle by W314 §1.4 (zero path = delay slot
++			   `addiu $2,$zero,1' @0xc0a0, `sw $2,0x598($16)' @0xc100,
++			   `sh $19,0x592($16)' @0xc104, `move $2,$zero' @0xc10c):
++			     1. it does NOT write *reset.  The out-parameter keeps the
++			        false written at entry -- the oracle leaves $17 untouched
++			        on this path.  Both callers branch on it to decide whether
++			        optic_mpd_integration runs, so setting it here would invert
++			        that.
++			     2. it does NOT touch err_cnt.  That belongs to the RESET arm
++			        alone.
++			     3. it does NOT back-fill prev and then divide (the shape W87
++			        proposes for optic_mpd_regulation_get).  That computes
++			        100*0/level and decides stable via the THRESHOLD compare
++			        instead of unconditionally; same answer for a non-negative
++			        threshold, but it is not what the oracle emits.
++			   stable[] is set TRUE, and the store at the bottom of the arm
++			   still runs -- that store is what arms the next call. */
++			cal->stable[OPTIC_BIAS] = true;
+ 		} else {
+ 			/* variation new average <-> old average */
+-			temp = abs(abias_average_new - abias_average_old);
++			temp = abs(abias_average_new - cal->abias_average_prev);
+ 			temp = optic_div_round_u32 ( temp * 100,
+-						     abias_average_old, &ret );
++						     cal->abias_average_prev, &ret );
+ 			if (ret != OPTIC_STATUS_OK)
+ 				return ret;
+ 
+@@ -2272,7 +2325,7 @@
+ 			}
+ 		}
+ 
+-		abias_average_old = abias_average_new;
++		cal->abias_average_prev = abias_average_new;
+ 		break;
+ 	case OPTIC_MOD:
+ 		/* get current average value */
+@@ -2302,11 +2355,17 @@
+ 			/* #FAITHFUL-999zzzzzzzzzzc5 oracle @0xc184 ($LC19), the mirror of the
+ 			   bias arm above. */
+ 			OPTIC_DEBUG_MSG("mod out of range (%d percentage)", temp);
++		} else if (cal->amod_average_prev == 0) {
++			/* #FAITHFUL-999zzzzzzzzzzg8 -- the mirror of the bias arm above;
++			   read its comment.  Same first-call divide-by-zero, same -4701,
++			   same permanent latch.  Oracle: `beqz $22,0xc200' @0xc19c, flag
++			   ctrl+0x59c := 1 @0xc200, store ctrl+0x596 @0xc204 (W314 §1.4). */
++			cal->stable[OPTIC_MOD] = true;
+ 		} else {
+ 			/* variation new average <-> old average */
+-			temp = abs(amod_average_new - amod_average_old);
++			temp = abs(amod_average_new - cal->amod_average_prev);
+ 			temp = optic_div_round_u32 ( temp * 100,
+-						     amod_average_old, &ret );
++						     cal->amod_average_prev, &ret );
+ 			if (ret != OPTIC_STATUS_OK)
+ 				return ret;
+ 
+@@ -2325,7 +2384,7 @@
+ 			}
+ 		}
+ 
+-		amod_average_old = amod_average_new;
++		cal->amod_average_prev = amod_average_new;
+ 		break;
+ 	}
+ 

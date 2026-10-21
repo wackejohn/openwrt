@@ -1,0 +1,163 @@
+# #152 BUNDLE A -- the fsm_o2 / fsm_o3 decode fixes. Three defects, all found by decoding the
+# oracle's O2 (0x6ae7c, 964 B) and O3 (0x6aab0, 972 B) handlers end to end. Both are ONE function
+# each in the oracle -- no helpers, no per-message dispatch table (O3 uses a plain bne chain).
+#
+# 1. 🔴 PON-CRITICAL -- fsm_o3 Extended_Burst_Length used max(t3_pre_ranged, t3_ranged) as the
+#    4th summand of the upstream START OFFSET. The oracle uses t3_pre_ranged ALONE:
+#      0x6abf8 lhu $5,0x20 / 0x6abfc lhu $4,0x22 / 0x6ac00 lhu $3,0x24 / 0x6ac04 lhu $2,0x26
+#      0x6ac08+0c+10 addu  / 0x6ac14 addiu $4,$4,0x30 / 0x6ac20 srl $4,$4,0x3
+#    There is NO sltu/slt/movn/movz anywhere in the oracle's fsm_o3, so there is no max() to
+#    transcribe. The split is deliberate and holds across four handlers: PRE-ranged before ranging
+#    (O2 @0x6b108, O3 both sites, O6 @0x6a32c), RANGED only after (fsm_o4 @0x6a914 loads +0x28).
+#    EFFECT: whenever the OLT sends t3_ranged > t3_pre_ranged we computed a LARGER offset, placing
+#    our upstream burst late -- potentially inside the next ONU's slot. Unobservable fiber-less.
+#    ⭐ OUR PORT WAS ALREADY SELF-CONTRADICTORY: the Assign_ONU-ID site in the same function sums
+#    t3_pre_ranged_bits faithfully. That internal disagreement is what corroborates the finding.
+#
+# 2. fsm_o3 Extended_Burst_Length returned -1 when gtc_upstream_header_create failed. The oracle
+#    returns 0: fsm_o3 has exactly ONE exit (`jr $ra` @0x6ae74, value `move $2,$zero` @0x6ae70)
+#    and every internal escape jumps to it. BEHAVIOURAL, not cosmetic -- `ploam_fsm` @0x69c24
+#    turns a non-zero handler result into PLOAM_FSM_ERROR, so a failed header build aborted the
+#    entire FSM pass instead of just leaving upstream TX disabled (which is what stock does
+#    deliberately: it skips the offset/delay programming AND the re-enable).
+#
+# 3. fsm_o2 returned -1 from its tail and logged its default case at ERR. The oracle returns 0
+#    from every path except a failed header create (@0x6b0f8), and prints the "message id %x not
+#    handled" line at LEVEL 0 (@0x6b218 `move $4,$zero`, verified directly). Ours returned -1 for
+#    BOTH the msg==NULL case and the default case (measured in r92 at 0x59ce4 and 0x59d20), so
+#    every O2 entry without a message -- which fiber-less is all of them -- raised PLOAM_FSM_ERROR.
+#
+# ⚠ WHAT I DID **NOT** CHANGE, AND WHY -- the "FSM O2 state handle failed" print. It looked
+# ours-only, and it is not: `strings` finds the format string TWICE in the oracle. It simply does
+# not appear in fsm_o2's body (whose 8 onu_debug_print sites are all accounted for). Removing it
+# needs the owning handler identified first. Checked rather than assumed.
+#
+# ⚠ DO NOT "FIX" THE SHIFT FORM. `(S + 0x30) >> 3` (oracle) and `(S >> 3) + 6` (ours, elsewhere)
+# are identical for every S >= 0 because 0x30 == 6*8, and all four summands are uint16 so `sra`
+# and `srl` agree. Both spellings exist in our tree and both are correct.
+#
+# ⬜ DEFERRED from the same decode, deliberately, each needing its own patch:
+#   · fsm_o2: 3 missing callees in the Upstream_Overhead path -- gtc_bip_interval_set(0) @0x6b09c,
+#     gtc_bip_value_reset() @0x6b0a4, gtc_ploam_flush() @0x6b13c (the last drains the PLOAM FIFO
+#     BEFORE upstream TX comes back on; ours re-enables with a possibly stale FIFO).
+#   · fsm_o2: optic_powerlevel_set is called UNCONDITIONALLY in ours; the oracle calls it only for
+#     power-level ∈ {1,2} (@0x6b048/@0x6b058). LASER-ADJACENT -- sequencing rule says laser last,
+#     and the fix removes a call rather than adding one, so it is safe but not urgent.
+#   · fsm_o2: `sw $zero,0x72c` @0x6afec -- the Serial_Number_ONU send counter reset (its consumer
+#     is gtc_us_handle @0x3f3a8, reached via a BIASED BASE, which is why a naive grep says the
+#     field is never read).
+#   · fsm_o2/fsm_o3: the DACT clear (@0x6b18c) and DIS latch (@0x6b1e8 / @0x6ae28, both guarded by
+#     msg[2]==0xFF) -- part of finishing the alarm layer patch 994 started.
+#   · fsm_o3: the ONU-ID range check is `< 0xFE` (@0x6acb0 `sltiu $2,$6,0xfe`), not `< 0xFF`.
+#   · fsm_o3: the Assign_ONU-ID path has NO upstream-TX bracket in ours; the oracle wraps
+#     gtc_random_delay_set(0) in gtc_tx_control(0,1)/(1,1) (@0x6acf4/@0x6ad08).
+#
+--- a/src/drv_onu_ploam.c
++++ b/src/drv_onu_ploam.c
+@@ -454,17 +454,13 @@
+ STATIC INLINE int fsm_o3_ext_burst_len_handle(struct ploam_context *ploam_ctx,
+ 					      union ploam_dn_msg *msg)
+ {
+-	uint16_t val_max;
+-
+ 	if (ploam_ctx->ds_repeat_count)
+ 		return 0;
+ 
+-	val_max = ploam_ctx->t3_pre_ranged_bits =
++	ploam_ctx->t3_pre_ranged_bits =
+ 	    msg->extended_burst_len.num_t3_pb_preranged * 8;
+ 	ploam_ctx->t3_ranged_bits =
+ 	    msg->extended_burst_len.num_t3_pb_ranged * 8;
+-	if (ploam_ctx->t3_ranged_bits > val_max)
+-		val_max = ploam_ctx->t3_ranged_bits;
+ 
+ 	ONU_DEBUG_MSG("FSM O3 - t3_pre_ranged_bits %d / t3_ranged_bits %d",
+ 		      ploam_ctx->t3_pre_ranged_bits, ploam_ctx->t3_ranged_bits);
+@@ -479,15 +475,44 @@
+ 				       ploam_ctx->t3_pattern,
+ 				       ploam_ctx->delimiter) != 0) {
+ 
++		/* #FAITHFUL-PORT (#152 A3, patch 995): the oracle returns 0 here.
++		   @0x6abd8 `beqz $2,0x6abf8`; on failure it prints at level 2
++		   ($LC89, so ONU_DEBUG_ERR is right) and takes `j 0x6ae68`, which
++		   falls into the single epilogue whose value is `move $2,$zero`
++		   @0x6ae70 — fsm_o3 has exactly one exit and it ALWAYS returns 0.
++		   ⚠ The non-zero return was behavioural, not cosmetic: `ploam_fsm`
++		   @0x69c24 tests the handler's result and on non-zero sets its own
++		   result to -1 and logs a PLOAM_FSM_ERROR. So a failed header build
++		   aborted the whole FSM pass instead of just leaving upstream TX
++		   disabled, which is what stock does deliberately (it skips the
++		   offset/delay programming AND the gtc_tx_enable(true) below). */
+ 		ONU_DEBUG_ERR("FSM O3 - creation of Upstream Header failed");
+-		return -1;
++		return 0;
+ 	}
+ 
+-	/* ORACLE fsm_o3 @0x6ABF8-0x6AC1C, then the adjust at 0x6AC30. */
++	/* #FAITHFUL-PORT (#152 A3, patch 995) 🔴 PON-CRITICAL. The 4th summand is
++	   `t3_pre_ranged_bits`, NOT max(pre, ranged). ORACLE fsm_o3 @0x6abf8-0x6ac20:
++	     0x6abf8 lhu $5,0x20  0x6abfc lhu $4,0x22  0x6ac00 lhu $3,0x24
++	     0x6ac04 lhu $2,0x26   <<< +0x26 == t3_PRE_ranged, never +0x28
++	     0x6ac08/0c/10 addu · 0x6ac14 addiu $4,$4,0x30 · 0x6ac20 srl $4,$4,0x3
++	   The oracle contains NO sltu/slt/movn/movz anywhere in fsm_o3, so there is
++	   no max() to transcribe. The design is a clean split, confirmed across four
++	   handlers: the PRE-ranged value before ranging (O2 @0x6b108, O3 both sites,
++	   O6 @0x6a32c) and the RANGED value only after (fsm_o4 @0x6a914 loads +0x28).
++	   ⚠ WHY THIS MATTERED: whenever the OLT sends t3_ranged > t3_pre_ranged, the
++	   max() produced a LARGER start offset ⇒ our upstream burst is positioned late
++	   and can walk into the next ONU's slot. Invisible fiber-less, and invisible to
++	   a size check.
++	   ⭐ OUR OWN PORT WAS ALREADY SELF-CONTRADICTORY: the Assign_ONU-ID site below
++	   sums t3_pre_ranged_bits faithfully, this one did not. That disagreement is
++	   independent corroboration that this site was the defect.
++	   ⚠ DO NOT "FIX" the shift form. `(S + 0x30) >> 3` (oracle) and `(S >> 3) + 6`
++	   are identical for every S >= 0 because 0x30 == 6*8, and all four summands are
++	   uint16 so sra == srl. Both spellings appear in our tree; both are correct. */
+ 	gtc_offset_set((ploam_ctx->guard_bits +
+ 			ploam_ctx->t1_bits +
+ 			ploam_ctx->t2_bits +
+-			val_max + 0x30) >> 3,
++			ploam_ctx->t3_pre_ranged_bits + 0x30) >> 3,
+ 		       &ploam_ctx->offset_curr);
+ 
+ 	/* ORACLE @0x6AC30: pre-ranging state, ranged_delay is 0 here. */
+@@ -1920,16 +1945,37 @@
+ 			return 0;
+ 
+ 		default:
+-			ONU_DEBUG_ERR("FSM O2: message id %x not handled",
++			/* #FAITHFUL-PORT (#152 A2, patch 995): LEVEL 0, not 2.
++			   ORACLE @0x6b218 `move $4,$zero` (a0 = level) then
++			   @0x6b21c `jal onu_debug_print` with $LC104. An
++			   unrecognised message id in O2 is informational in
++			   stock; we were escalating it to ERR. */
++			ONU_DEBUG_MSG("FSM O2: message id %x not handled",
+ 				      msg->message.msg_id);
+ 		}
+ 	}
+ 
++	/* #FAITHFUL-PORT (#152 A2, patch 995): RETURN 0, not -1. ⚠ BEHAVIOURAL.
++	   The oracle's fsm_o2 has ONE exit (`jr $ra` @0x6b238, value `$17`) and the
++	   only path that sets $17 non-zero is a failed gtc_upstream_header_create
++	   (@0x6b0f8 `addiu $17,$zero,-0x1`). Every other path — msg == NULL
++	   (@0x6aed4 `beqz $5,0x6b224`), msg 5, msg 11, and every unrecognised id —
++	   reaches `move $17,$zero` @0x6b224 and returns 0.
++	   ⚠ Ours returned -1 for BOTH the NULL-message case and the default case
++	   (measured in the r92 build at 0x59ce4 and 0x59d20), and `ploam_fsm`
++	   @0x69c24 turns any non-zero handler result into PLOAM_FSM_ERROR. So every
++	   O2 entry without a message — which fiber-less is ALL of them — aborted the
++	   FSM pass.
++	   ⚠ The "FSM O2 state handle failed" print is LEFT IN PLACE deliberately:
++	   that string does exist in the oracle (2 occurrences), just not inside
++	   fsm_o2's body (0x6ae7c-0x6b23f, whose 8 onu_debug_print sites are all
++	   accounted for). Establish which handler owns it before removing it here —
++	   I checked, rather than assuming it was ours-only, and it is not. */
+ 	if (ploam_ctx->event)
+ 		ONU_DEBUG_ERR("FSM O2 state handle failed %x",
+ 			      ploam_ctx->event);
+ 
+-	return -1;
++	return 0;
+ }
+ 
+ /**

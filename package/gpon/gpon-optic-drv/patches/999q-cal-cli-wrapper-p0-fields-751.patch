@@ -1,0 +1,139 @@
+Repair the four cal CLI wrappers that 999o's struct widening broke — one wrote UNINITIALISED STACK
+
+🔴 A DEFECT 999o INTRODUCED, FOUND BY ASKING FOR AN IN-BAND PROBE RATHER THAN BY A GATE.
+999o inserted the P0 delta pair into three payload structs.  The CLI wrappers were not updated with
+them, and their `param` locals are UNINITIALISED stack:
+
+    struct optic_tia_offset_set param;                        /* 7 fields after 999o */
+    ret = optic_cli_sscanf(p_cmd, "%u %hd %hd %hd %hd", ...); /* fills FIVE of them  */
+    fct_ret = cal_mpd_tia_offset_set(p_dev, &param);          /* writes all seven    */
+
+⇒ `optic calmtos …` would have written two uninitialised stack halfwords straight into
+calibrate.dac_offset_delta_p0_c/f.  Same exposure in cli_cal_mpd_dbg_tia_offset_set.  The two
+GETTERS were merely incomplete — they printed four of six fields.
+
+Fixed all four, plus a `memset` on both setter paths.  ⚠ THE MEMSET IS NOT DEFENSIVE PADDING: it is
+the thing that makes a future field addition fail SAFE instead of silently, because the next person
+to widen this struct will hit the same trap.
+
+⛔⛔ AND THE REAL LESSON IS THE GATE GAP, NOT THE TYPO.  All of build_verify's gates ran GREEN on
+999o — 0 NEW on both modules — because nothing we have compares a CLI wrapper's sscanf/sprintf
+conversion COUNT against its payload struct's flattened scalar count.  The tools each check a
+neighbouring axis and the seam between them is exactly where this fell:
+  · `cli_usage_check` (6k) compares the usage[] block's Long/Short Form against what the
+    RELOCATIONS say is registered — it is about the verb's NAME, not its fields.
+  · `dump_fmt_check` compares the ORACLE's dump_* format against our struct — but that only covers
+    verbs the oracle has a dump_* for, and it reads the oracle's side, not our CLI wrapper's.
+  · `wire_layout_check` / `abi_struct_size` check SIZES, and the size was correct — the struct
+    really is 16 bytes now.  A short sscanf does not change sizeof.
+This is the documented shape "the implementation was right and its SELF-DESCRIPTION was wrong"
+(#96's hollow wrapper, and 999t's renamed short forms that gate 2bj proved registered while
+`onu gpelfa -h` still printed the removed name).  Filed as #207.
+
+⭐ HOW IT WAS ACTUALLY CAUGHT, because the method generalises: I was looking for an in-band boot
+probe for 999o and reasoned "a SET/GET round-trip through the new wire fields would prove them" —
+which meant reading the CLI wrapper, which is where the bug was.  Asking "how would I OBSERVE this
+from the bench?" audited the code better than the gates did.
+
+Task #204 (the 999o follow-through), gate gap #207.
+
+🔴 AMENDED AFTER THE BENCH CAUGHT A SECOND MISS: EACH WRAPPER ALSO COMPARES sscanf's RETURN AGAINST
+A HARDCODED LITERAL (`if (ret != 5)`), so the format string, the struct AND that number are THREE
+things that must agree — not two.  The first draft of this patch widened the format and left the
+count at 5, so `optic calmtos 3 111 222 333 444 555 666` printed the usage text and wrote NOTHING.
+⭐ THAT FAIL-CLOSED BEHAVIOUR ALSO SHARPENS WHAT 999o's DEFECT ACTUALLY WAS: the old count check
+matched the old format exactly, so only a FIVE-argument invocation passed the gate — and then the
+handler consumed seven fields.  So the uninitialised-stack write was real but reachable only via a
+well-formed 5-arg call, not via any malformed one.  Both counts are corrected here (5->7, 4->6).
+⇒ #207's checker must compare THREE things, not two.  A format-vs-struct check alone would have
+passed this patch's broken intermediate state.
+diff -urN a/src/drv_optic_cli.c b/src/drv_optic_cli.c
+--- a/src/drv_optic_cli.c	2026-08-13 12:09:48.927937754 +0100
++++ b/src/drv_optic_cli.c	2026-08-13 12:09:48.964164656 +0100
+@@ -4931,6 +4931,8 @@
+ 		"Input Parameter" OPTIC_CRLF
+ 		"- enum optic_gainbank gainbank" OPTIC_CRLF
+ 		"- int16_t tia_offset_coarse" OPTIC_CRLF
++		"- int16_t tia_offset_p0_coarse (999q)" OPTIC_CRLF
++		"- int16_t tia_offset_p0_fine (999q)" OPTIC_CRLF
+ 		"- int16_t tia_offset_fine" OPTIC_CRLF
+ 		"- int16_t tia_offset_p1_coarse" OPTIC_CRLF
+ 		"- int16_t tia_offset_p1_fine" OPTIC_CRLF
+@@ -4946,8 +4948,14 @@
+ 	if ((ret = optic_cli_check_help(p_cmd, usage, bufsize_max, p_out)) >= 0) {
+ 		return ret;
+ 	}
+-	ret = optic_cli_sscanf(p_cmd, "%u %hd %hd %hd %hd", &param.gainbank, &param.tia_offset_coarse, &param.tia_offset_fine, &param.tia_offset_p1_coarse, &param.tia_offset_p1_fine);
+-	if (ret != 5) {
++	/* 🔴 999q — MEMSET FIRST, AND IT IS NOT DEFENSIVE PADDING.  `param` is an
++	   UNINITIALISED stack local, and until this patch the sscanf below filled only
++	   FIVE of the struct's SEVEN fields, so cal_mpd_tia_offset_set wrote two
++	   uninitialised stack halfwords straight into calibrate.dac_offset_delta_p0_c/f.
++	   999o widened the struct; this wrapper was not updated with it. */
++	memset ( &param, 0, sizeof(param) );
++	ret = optic_cli_sscanf(p_cmd, "%u %hd %hd %hd %hd %hd %hd", &param.gainbank, &param.tia_offset_coarse, &param.tia_offset_fine, &param.tia_offset_p0_coarse, &param.tia_offset_p0_fine, &param.tia_offset_p1_coarse, &param.tia_offset_p1_fine);
++	if (ret != 7) {
+ 		return optic_cli_check_help("-h", usage, bufsize_max, p_out);
+ 	}
+ 	fct_ret = cal_mpd_tia_offset_set(p_dev, &param);
+@@ -4982,6 +4990,8 @@
+ 		"Output Parameter" OPTIC_CRLF
+ 		"- enum optic_errorcode errorcode" OPTIC_CRLF
+ 		"- int16_t tia_offset_coarse" OPTIC_CRLF
++		"- int16_t tia_offset_p0_coarse (999q)" OPTIC_CRLF
++		"- int16_t tia_offset_p0_fine (999q)" OPTIC_CRLF
+ 		"- int16_t tia_offset_fine" OPTIC_CRLF
+ 		"- int16_t tia_offset_p1_coarse" OPTIC_CRLF
+ 		"- int16_t tia_offset_p1_fine" OPTIC_CRLF
+@@ -4999,7 +5009,8 @@
+ 		return optic_cli_check_help("-h", usage, bufsize_max, p_out);
+ 	}
+ 	fct_ret = cal_mpd_tia_offset_get(p_dev, &param_in, &param_out);
+-	return sprintf(p_out, "errorcode=%d tia_offset_coarse=%hd tia_offset_fine=%hd tia_offset_p1_coarse=%hd tia_offset_p1_fine=%hd " OPTIC_CRLF, (int)fct_ret, param_out.tia_offset_coarse, param_out.tia_offset_fine, param_out.tia_offset_p1_coarse, param_out.tia_offset_p1_fine);
++	/* 999q — print all SIX fields; 999o added the P0 pair and this printed four. */
++	return sprintf(p_out, "errorcode=%d tia_offset_coarse=%hd tia_offset_fine=%hd tia_offset_p0_coarse=%hd tia_offset_p0_fine=%hd tia_offset_p1_coarse=%hd tia_offset_p1_fine=%hd " OPTIC_CRLF, (int)fct_ret, param_out.tia_offset_coarse, param_out.tia_offset_fine, param_out.tia_offset_p0_coarse, param_out.tia_offset_p0_fine, param_out.tia_offset_p1_coarse, param_out.tia_offset_p1_fine);
+ }
+ 
+ /** Handle command
+@@ -5025,6 +5036,8 @@
+ 		OPTIC_CRLF
+ 		"Input Parameter" OPTIC_CRLF
+ 		"- int16_t tia_offset_coarse" OPTIC_CRLF
++		"- int16_t tia_offset_p0_coarse (999q)" OPTIC_CRLF
++		"- int16_t tia_offset_p0_fine (999q)" OPTIC_CRLF
+ 		"- int16_t tia_offset_fine" OPTIC_CRLF
+ 		"- int16_t tia_offset_p1_coarse" OPTIC_CRLF
+ 		"- int16_t tia_offset_p1_fine" OPTIC_CRLF
+@@ -5040,8 +5053,11 @@
+ 	if ((ret = optic_cli_check_help(p_cmd, usage, bufsize_max, p_out)) >= 0) {
+ 		return ret;
+ 	}
+-	ret = optic_cli_sscanf(p_cmd, "%hd %hd %hd %hd", &param.tia_offset_coarse, &param.tia_offset_fine, &param.tia_offset_p1_coarse, &param.tia_offset_p1_fine);
+-	if (ret != 4) {
++	/* 999q — see the note on cli_cal_mpd_tia_offset_set: same uninitialised-stack
++	   exposure, same cause (999o widened struct optic_dbg_tia_offset). */
++	memset ( &param, 0, sizeof(param) );
++	ret = optic_cli_sscanf(p_cmd, "%hd %hd %hd %hd %hd %hd", &param.tia_offset_coarse, &param.tia_offset_fine, &param.tia_offset_p0_coarse, &param.tia_offset_p0_fine, &param.tia_offset_p1_coarse, &param.tia_offset_p1_fine);
++	if (ret != 6) {
+ 		return optic_cli_check_help("-h", usage, bufsize_max, p_out);
+ 	}
+ 	fct_ret = cal_mpd_dbg_tia_offset_set(p_dev, &param);
+@@ -5072,6 +5088,8 @@
+ 		"Output Parameter" OPTIC_CRLF
+ 		"- enum optic_errorcode errorcode" OPTIC_CRLF
+ 		"- int16_t tia_offset_coarse" OPTIC_CRLF
++		"- int16_t tia_offset_p0_coarse (999q)" OPTIC_CRLF
++		"- int16_t tia_offset_p0_fine (999q)" OPTIC_CRLF
+ 		"- int16_t tia_offset_fine" OPTIC_CRLF
+ 		"- int16_t tia_offset_p1_coarse" OPTIC_CRLF
+ 		"- int16_t tia_offset_p1_fine" OPTIC_CRLF
+@@ -5085,7 +5103,8 @@
+ 		return ret;
+ 	}
+ 	fct_ret = cal_mpd_dbg_tia_offset_get(p_dev, &param);
+-	return sprintf(p_out, "errorcode=%d tia_offset_coarse=%hd tia_offset_fine=%hd tia_offset_p1_coarse=%hd tia_offset_p1_fine=%hd " OPTIC_CRLF, (int)fct_ret, param.tia_offset_coarse, param.tia_offset_fine, param.tia_offset_p1_coarse, param.tia_offset_p1_fine);
++	/* 999q — print all SIX fields; see the sibling getter. */
++	return sprintf(p_out, "errorcode=%d tia_offset_coarse=%hd tia_offset_fine=%hd tia_offset_p0_coarse=%hd tia_offset_p0_fine=%hd tia_offset_p1_coarse=%hd tia_offset_p1_fine=%hd " OPTIC_CRLF, (int)fct_ret, param.tia_offset_coarse, param.tia_offset_fine, param.tia_offset_p0_coarse, param.tia_offset_p0_fine, param.tia_offset_p1_coarse, param.tia_offset_p1_fine);
+ }
+ 
+ /** Handle command

@@ -1,0 +1,396 @@
+# #158 -- gtc_tx_control replaces gtc_tx_enable at all 15 call sites.
+#
+# 🔴🔴 READ THIS FIRST: #158 AS RECORDED WAS WRONG IN BOTH OF ITS CLAIMS, AND ACTING ON IT
+# WOULD HAVE INSERTED A REDUNDANT REGISTER WRITE AND DELETED A CORRECT ONE.
+#
+# The task said our gtc_tx_enable(false) is not a faithful stand-in for gtc_tx_control(0,.)
+# because (a) we MISS the `rtime_1 &= ~GTC_RTIME_1_O5` clear that the oracle's anon @0x54E64
+# performs, and (b) we ADD a `gtc_ploam_request_only_enable(true)` the oracle performs only on
+# the ENABLE arm. The binary says otherwise:
+#
+#     gtc_ploam_request_only_enable @0x56DF4, 72 B:
+#         56df4  beqz $4, 0x56E04       ; a0 == 0 ?
+#         56dfc  j    0x54E64           ; a0 != 0 -> TAIL CALL to the anon
+#         56e04  ...  rtime_1 |= 0x20000000
+#     anon @0x54E64, 60 B:
+#         54e98  rtime_1 &= 0xDFFFFFFF  ; == ~GTC_RTIME_1_O5
+#
+# ⇒ `gtc_ploam_request_only_enable(TRUE)` **IS** the anon. The oracle's disable arm calls it
+# directly (@0x56EB0); ours reached the identical store through the named wrapper. Same
+# register, same value, same position in the sequence. Claim (a) is the write we already had,
+# and claim (b) is that same write mistaken for a spurious extra.
+#
+# ⭐ THIS IS CLAUDE.md's DOCUMENTED TRAP RUNNING IN THE OPPOSITE DIRECTION. Patch 1000 once
+# DELETED a call because "the oracle's callee set here doesn't have it" -- when the oracle's
+# own callee made it. Here a call was nearly ADDED for the mirror-image reason. The rule is
+# not "compare transitively when deleting"; it is "compare transitively", full stop.
+# ⭐ What made it decidable in ONE step: gtc_ploam_request_only_enable has EXACTLY ONE
+# R_MIPS_26 caller in the whole module -- gtc_tx_control's enable arm. So any site of ours
+# that calls it is standing in for this function's internals and never for an oracle call of
+# its own. One grep over the relocations settled a question three paragraphs of prose had got
+# backwards.
+# ⭐ The in-tree comment at the O7 Emergency-Stop site already said the disable arm was
+# equivalent, and #158 later contradicted it. The comment was right; it is restored with the
+# evidence attached, because a correct note that gets overruled by a wrong task is worse than
+# no note.
+#
+# ✅ SO WHAT WAS ACTUALLY BROKEN? Two defects, NEITHER of them in #158's text, and both made
+# possible by the two-call idiom this patch removes:
+#
+#   1. ORDER, in fsm_o2. We wrote gtc_ploam_request_only_enable(true) BEFORE
+#      gtc_tx_enable(true). The oracle sets USCON.USEN first (@0x56E84) and forwards a1
+#      second (@0x56E8C). Two different registers, opposite order.
+#      ORACLE @0x6B148: a0 = 1 (@0x6B14C, delay slot), a1 = 1 (@0x6B144).
+#
+#   2. OMISSION, in fsm_o3. We wrote a bare gtc_tx_enable(true) with NO request-only forward
+#      at all, while the oracle does gtc_tx_control(1, **1**). That path therefore allowed
+#      FULL upstream where stock allows PLOAM requests only -- wire-visible, and precisely the
+#      defect class patch 998 fixed at the POPUP site four patches ago.
+#      ORACLE @0x6AC3C: a0 = 1 (`addiu $4,$zero,0x1` @0x6AC38), a1 = 1 (@0x6AC40, delay slot).
+#
+# Both are the kind of omission a two-call idiom invites and a two-ARGUMENT function makes
+# structurally impossible. That is why all 15 sites are converted rather than the two patched:
+# the fix is to remove the way of writing it wrongly, not to correct two instances of it.
+#
+# ---- the mapping, every site against its oracle counterpart -------------------------------
+#   ENABLE   drv_onu_gtc.c   gtc_power_saving_mode_set  (1, 0)  @0x3E6A8
+#            drv_onu_ploam.c fsm_o2                     (1, 1)  @0x6B148   <- ORDER FIXED
+#            drv_onu_ploam.c fsm_o3                     (1, 1)  @0x6AC3C   <- OMISSION FIXED
+#            drv_onu_ploam.c fsm_o4                     (1, 0)
+#            drv_onu_ploam.c POPUP broadcast -> O4      (1, 1)  @0x6A388
+#            drv_onu_ploam.c POPUP directed  -> O5      (1, 0)  @0x6A3E4
+#            drv_onu_ploam.c Swift_POPUP     -> O5      (1, 0)  @0x6A4D4
+#   DISABLE  drv_onu_common.c onu_line_enable_set       (0, 1)  @0x1F1B0
+#            drv_onu_ploam.c fsm_o2 / header rebuild / O4->O5 / LOS-LOF / forceO0 / O7 stop
+#                                                       (0, 1)  @0x6B0B0, @0x6A048, ...
+# Every oracle DISABLE site passes a1 = 1 even though the disable arm discards it
+# (`beqz $4,0x56E9C` @0x56E48). Ours pass 1 too: matching the call shape costs nothing and
+# keeps each site diffable against the binary.
+#
+# ⚠ THE USEN CLEAR IS ~0x1, NOT ~0x2. `addiu $5,$zero,-0x2` @0x56ED4 is 0xFFFFFFFE. Reading
+# that immediate off the neighbouring GTC_USCON_IND0 label (bit 1) inverts the finding. The
+# immediate is what matters, not the field name printed next to it.
+# ⚠ gtc_tx_control returns literal 0 on both arms (`move $2,$zero` @0x56EF0). No error path.
+#
+# ⚠ EXPECTED RATCHET EFFECT, stated before running: gtc_tx_enable disappears from our symbol
+# table and gtc_tx_control appears. ko_audit gains a name it can now match against the oracle
+# (previously gtc_tx_enable had NO oracle counterpart at all and was invisible to the callee
+# and arity axes), so a NEW row here would be a real finding, not noise.
+--- a/src/drv_onu_ll_gtc.c
++++ b/src/drv_onu_ll_gtc.c
+@@ -1120,13 +1120,73 @@
+ 	*offset_curr = val;
+ }
+ 
+-int gtc_tx_enable(const uint32_t enable)
++/* #FAITHFUL-PORT (patch 999n, #158): ORACLE gtc_tx_control @0x56E3C, 192 B. REPLACES our
++   4.5.0 gtc_tx_enable, which had no second parameter. The rename is not cosmetic — read on.
++
++   🔴🔴 #158 AS RECORDED WAS WRONG IN BOTH OF ITS CLAIMS, AND THE TRANSITIVE-COMPARISON RULE
++   IS WHY. The task said our disable arm (a) MISSES `rtime_1 &= ~GTC_RTIME_1_O5` and (b) ADDS
++   a `gtc_ploam_request_only_enable(true)` the oracle only performs on the ENABLE arm. Acting
++   on that would have inserted a redundant register write AND deleted a correct one. What the
++   binary actually says:
++
++       gtc_ploam_request_only_enable @0x56DF4, 72 B:
++           beqz $4, 0x56E04            ; a0 == 0 ?
++           j    0x54E64                ; a0 != 0 -> TAIL CALL to the anon
++           ...0x56E04: rtime_1 |= 0x20000000
++       anon @0x54E64, 60 B:
++           rtime_1 &= 0xDFFFFFFF       ; == ~GTC_RTIME_1_O5
++
++   ⇒ `gtc_ploam_request_only_enable(TRUE)` **IS** the `rtime_1 &= ~O5` clear. The oracle's
++   disable arm calls the anon DIRECTLY (@0x56EB0) and ours reached the identical register
++   write through the named wrapper. Same store, same register, same value. Claim (a) is the
++   write we already had; claim (b) is that same write mistaken for an extra.
++   ⭐ This is CLAUDE.md's documented trap running in the opposite direction: patch 1000 once
++   deleted a call because the oracle's callee set "didn't have it" when the oracle's callee
++   made it itself. Here a call was nearly ADDED for the mirror-image reason. A callee set has
++   to be compared TRANSITIVELY in BOTH directions.
++   ⭐ What made it decidable in one step: gtc_ploam_request_only_enable has EXACTLY ONE
++   R_MIPS_26 caller in the entire module — gtc_tx_control's enable arm. Any other site of
++   ours that calls it is therefore standing in for this function's internals, never for an
++   oracle call of its own.
++
++   ✅ SO WHAT WAS THE REAL DEFECT? Two, neither of them in #158's text, and both created by
++   the two-call spelling this patch removes:
++     1. fsm_o2 called gtc_ploam_request_only_enable(true) BEFORE gtc_tx_enable(true). The
++        oracle sets USEN FIRST and forwards a1 SECOND (@0x56E84 then @0x56E8C). Two different
++        registers in the opposite order.
++     2. fsm_o3 (drv_onu_ploam.c, the gtc_delay_adjust/@0x6AC30 site) called gtc_tx_enable(true)
++        and NOTHING ELSE, while the oracle does gtc_tx_control(1, **1**) @0x6AC3C. The
++        request-only forward was simply absent, so that path allowed FULL upstream where stock
++        allows PLOAM requests only — wire-visible, and the same class of defect patch 998
++        fixed at the POPUP site.
++   Both are omissions a two-call idiom invites and a two-ARGUMENT function makes impossible.
++   That is the reason for converting all 15 call sites rather than patching the two.
++
++   THE BODY, from the instruction stream:
++       enable != 0:  @0x56E64 debug "TxEnable - on"
++                     @0x56E84 uscon |= 0x1                 (`ori $5,$2,0x1`)
++                     @0x56E8C gtc_ploam_request_only_enable(ploam_request_only)
++       enable == 0:  @0x56EA8 debug "TxEnable - off"
++                     @0x56EB0 anon() == rtime_1 &= ~O5
++                     @0x56EB8 onu_udelay(1000)             (`addiu $4,$zero,0x3e8`)
++                     @0x56EDC uscon &= ~0x1
++   ⚠ THE USEN CLEAR IS ~0x1, NOT ~0x2. `addiu $5,$zero,-0x2` @0x56ED4 is 0xFFFFFFFE. Reading
++   that immediate off the neighbouring GTC_USCON_IND0 label (bit 1) inverts the finding — it
++   is the literal that matters, not the field name next to it.
++   ⚠ Returns literal 0 on both arms (`move $2,$zero` @0x56EF0); there is no error path.
++   ⚠ The disable arm IGNORES ploam_request_only (`beqz $4,0x56E9C` @0x56E48 skips the
++   forward). Every oracle disable site nevertheless passes 1, and so do ours — matching the
++   call shape costs nothing and keeps the sites diffable against the binary. */
++int gtc_tx_control(const uint32_t enable, const uint32_t ploam_request_only)
+ {
+ 	ONU_DEBUG_MSG("TxEnable - %s", enable ? "on" : "off");
+ 
+-	if (enable)
++	if (enable) {
+ 		gtc_w32_mask(0, GTC_USCON_USEN_RUN, upstr_gtc_uscon);
+-	else {
++		gtc_ploam_request_only_enable(ploam_request_only);
++	} else {
++		/* the oracle's anon @0x54E64, reached here through the wrapper whose
++		   enable arm tail-calls it -- see the transitive note above */
+ 		gtc_ploam_request_only_enable(true);
+ 		onu_udelay(1000);
+ 		gtc_w32_mask(GTC_USCON_USEN_RUN, 0, upstr_gtc_uscon);
+--- a/src/drv_onu_ll_gtc.h
++++ b/src/drv_onu_ll_gtc.h
+@@ -275,7 +275,18 @@
+ 
+    \return 0
+ */
+-int gtc_tx_enable(const uint32_t enable);
++/** Enable or disable the upstream transmitter.
++
++    #FAITHFUL-PORT (patch 999n, #158): oracle gtc_tx_control@0x56E3C (192 B). This REPLACED
++    the 4.5.0 gtc_tx_enable(), which lacked the second parameter and so forced every caller
++    to spell out the request-only forward by hand -- which two of them got wrong.
++
++    \param enable              Non-zero enables upstream (USCON.USEN).
++    \param ploam_request_only  Forwarded to gtc_ploam_request_only_enable() on the ENABLE arm
++                               only; DEAD on the disable arm, where the oracle nevertheless
++                               always passes 1. Pass 1 there too.
++    \return literal 0, always -- the oracle has no error path. */
++int gtc_tx_control(const uint32_t enable, const uint32_t ploam_request_only);
+ 
+ /** Request upstream mode
+ 
+--- a/src/drv_onu_common.c
++++ b/src/drv_onu_common.c
+@@ -1026,7 +1026,7 @@
+ 			       IRQ_SCE_FLAG);	/* #FAITHFUL-AUDIT: register oracle irq-92 (dormant unless istat2 b28 unmasked) */
+ 	} else {
+ 		onu_irq_enable(ctrl, IRQ_TMU_FLAG | IRQ_LINK_FLAG);
+-		gtc_tx_enable(false);
++		gtc_tx_control(false, 1);	/* oracle onu_line_enable_set @0x1F1B0 */
+ 		onu_timer_stop(ONU_TIMER_TO0);
+ 		onu_timer_stop(ONU_TIMER_TO1);
+ 		onu_timer_stop(ONU_TIMER_TO2);
+--- a/src/drv_onu_gtc.c
++++ b/src/drv_onu_gtc.c
+@@ -803,23 +803,26 @@
+ 	   from this function — only (0), on the OFF path. Enabling dozing is not this setter's job in
+ 	   7.5.1.
+ 	   ⚠ TWO CALL-SET DIVERGENCES REMAIN, both deliberate and both narrower than what they replace:
+-	    · the oracle calls **gtc_tx_control(1, 0)** — a 192-B function (@0x56e3c) that DOES NOT
+-	      EXIST in our tree (we have only the 220-B gtc_tx_enable). Porting it is its own task; we
+-	      keep gtc_tx_enable(true) here, which is the same intent through the function we have.
++	    · ✅ BOTH OF THESE ARE NOW CLOSED by patch 999n (#158): gtc_tx_control(1, 0) EXISTS in
++	      our tree and is called directly below. The two notes are kept because the reasoning
++	      is what stopped a second mistake later.
++	    · the oracle calls **gtc_tx_control(1, 0)** — a 192-B function (@0x56e3c) that did not
++	      exist in our tree when this was written (we had only the 220-B gtc_tx_enable), so we
++	      called gtc_tx_enable(true) plus a hand-written request-only forward.
+ 	    · 🔴 CORRECTION, caught by ko_audit and NOT by my reading: I first REMOVED our direct
+ 	      gtc_ploam_request_only_enable(false) call on the grounds that the oracle's callee set here
+ 	      is just {gtc_dozing_enable, gtc_tx_control}. That was WRONG — the oracle's gtc_tx_control
+ 	      ITSELF calls gtc_ploam_request_only_enable (1 R_MIPS_26 in its body), and OUR
+-	      gtc_tx_enable does NOT. So our direct call was standing in for gtc_tx_control's
++	      gtc_tx_enable did NOT. So our direct call was standing in for gtc_tx_control's
+ 	      internals, and deleting it removed the only path by which we reached that function at
+-	      all. It is restored. ⇒ A callee set must be compared TRANSITIVELY when the two sides
+-	      wrap differently; ko_audit's explain() does exactly that and is why this surfaced. */
++	      all. It was restored, and 999n folds it back inside gtc_tx_control where it belongs.
++	      ⇒ A callee set must be compared TRANSITIVELY when the two sides wrap differently;
++	      ko_audit's explain() does exactly that and is why this surfaced. ⭐ THE SAME RULE, RUN
++	      THE OTHER WAY, IS WHAT REFUTED #158's OWN TEXT — see gtc_tx_control's body comment. */
+ 	switch (param->gpon_op_mode) {
+ 	case GPON_POWER_SAVING_MODE_OFF:
+ 		gtc_dozing_enable(false);
+-		gtc_tx_enable(true);		/* oracle: gtc_tx_control(1, 0) — see above */
+-		/* Stands in for gtc_tx_control's own internal call; our gtc_tx_enable lacks it. */
+-		gtc_ploam_request_only_enable(false);
++		gtc_tx_control(true, 0);	/* ORACLE @0x3E6A8: a0=1 @0x3E6A4, a1=0 @0x3E6AC */
+ 		gpon_op_mode = param->gpon_op_mode;
+ 		break;
+ 
+--- a/src/drv_onu_ploam.c
++++ b/src/drv_onu_ploam.c
+@@ -375,7 +375,7 @@
+ 	ploam_ctx->offset_curr = 0;
+ 	ploam_ctx->offset_corr = 0;
+ 
+-	gtc_tx_enable(false);
++	gtc_tx_control(false, 1);		/* ORACLE fsm_o2 @0x6B0B0 */
+ 
+ 	if (gtc_upstream_header_create(ploam_ctx->guard_bits,
+ 				       ploam_ctx->t1_bits,
+@@ -404,8 +404,12 @@
+ 	   so a message queued under the OLD offset would be transmitted at the wrong moment. */
+ 	gtc_ploam_flush();
+ 
+-	gtc_ploam_request_only_enable(true);
+-	gtc_tx_enable(true);
++	/* 🔴 #158 DEFECT 1, FIXED (patch 999n): these used to be two calls IN THE WRONG ORDER —
++	   gtc_ploam_request_only_enable(true) came FIRST. The oracle's gtc_tx_control sets
++	   USCON.USEN (@0x56E84) and THEN forwards a1 to gtc_ploam_request_only_enable
++	   (@0x56E8C); two different registers, opposite sequence. ORACLE @0x6B148:
++	   a0 = 1 (`addiu $4,$zero,0x1` @0x6B14C, the delay slot), a1 = 1 (@0x6B144). */
++	gtc_tx_control(true, 1);
+ 
+ 	onu_serial_number_send(ploam_ctx, 1);
+ 
+@@ -585,7 +589,7 @@
+ 	ONU_DEBUG_MSG("FSM O3 - t3_pre_ranged_bits %d / t3_ranged_bits %d",
+ 		      ploam_ctx->t3_pre_ranged_bits, ploam_ctx->t3_ranged_bits);
+ 
+-	gtc_tx_enable(false);
++	gtc_tx_control(false, 1);
+ 
+ 	/* Recalculate upstream header pattern */
+ 	if (gtc_upstream_header_create(ploam_ctx->guard_bits,
+@@ -605,7 +609,7 @@
+ 		   result to -1 and logs a PLOAM_FSM_ERROR. So a failed header build
+ 		   aborted the whole FSM pass instead of just leaving upstream TX
+ 		   disabled, which is what stock does deliberately (it skips the
+-		   offset/delay programming AND the gtc_tx_enable(true) below). */
++		   offset/delay programming AND the gtc_tx_control(true, 1) below). */
+ 		ONU_DEBUG_ERR("FSM O3 - creation of Upstream Header failed");
+ 		return 0;
+ 	}
+@@ -637,7 +641,12 @@
+ 
+ 	/* ORACLE @0x6AC30: pre-ranging state, ranged_delay is 0 here. */
+ 	gtc_delay_adjust(false, 0, (uint32_t)ploam_ctx->offset_curr << 3);
+-	gtc_tx_enable(true);
++	/* 🔴 #158 DEFECT 2, FIXED (patch 999n): this was a bare gtc_tx_enable(true) with NO
++	   request-only forward at all, so this path allowed FULL upstream where stock allows
++	   PLOAM requests only — wire-visible, and the same defect class patch 998 fixed at the
++	   POPUP site. ORACLE @0x6AC3C: a0 = 1 (`addiu $4,$zero,0x1` @0x6AC38), a1 = **1**
++	   (`addiu $5,$zero,0x1` @0x6AC40, the delay slot). */
++	gtc_tx_control(true, 1);
+ 
+ 	return 0;
+ }
+@@ -670,7 +679,7 @@
+ 
+ 	ONU_DEBUG_MSG("FSM O4->O5 enable upstream transmission");
+ 
+-	gtc_tx_enable(false);
++	gtc_tx_control(false, 1);
+ 	if (ploam_ctx->t3_pre_ranged_bits != ploam_ctx->t3_ranged_bits) {
+ 
+ 		/* Recalculate upstream header pattern */
+@@ -739,8 +748,7 @@
+ 	ploam_ctx->bwm_early_prev = 0;
+ 	ploam_ctx->bwm_late_prev = 0;
+ 
+-	gtc_tx_enable(true);
+-	gtc_ploam_request_only_enable(false);
++	gtc_tx_control(true, 0);		/* ORACLE fsm_o4: gtc_tx_control(1, 0) */
+ 
+ 
+ 	/* #FAITHFUL-PORT (#152 BUNDLE A, patch 999a) 🔴 INIT ORDER — the transition is the
+@@ -1761,10 +1769,14 @@
+ 		   @0x6a38c, the delay slot of `jal gtc_tx_control` @0x6a388. Ours
+ 		   passed 0, i.e. we allowed FULL upstream in O4 where stock allows
+ 		   PLOAM-requests only. Wire-visible on fiber.
+-		   ⚠ `gtc_tx_control(a0,a1)` = our gtc_tx_enable(a0) followed by
+-		   gtc_ploam_request_only_enable(a1) — that is the oracle's own
+-		   internal order (@0x56e78-0x56e8c sets the GTC bit, THEN forwards
+-		   a1), so the two-call spelling is faithful here. */
++		   ⚠ This note read: "`gtc_tx_control(a0,a1)` = our gtc_tx_enable(a0)
++		   followed by gtc_ploam_request_only_enable(a1) — that is the oracle's
++		   own internal order (@0x56e78-0x56e8c sets the GTC bit, THEN forwards
++		   a1), so the two-call spelling is faithful here." Correct, and this
++		   site did spell it in the right order — but two OTHER sites did not
++		   (one inverted, one omitted a1 entirely). Patch 999n (#158) ported the
++		   real two-argument gtc_tx_control, so the spelling no longer has a
++		   wrong way to be written. */
+ 		ploam_ctx->offset_curr = 0;
+ 		gtc_offset_set((ploam_ctx->guard_bits +
+ 				ploam_ctx->t1_bits +
+@@ -1777,8 +1789,7 @@
+ 				 (uint32_t)ploam_ctx->offset_curr << 3);
+ 		onu_serial_number_send(ploam_ctx, 1);
+ 		gtc_ranged_delay_enable(false);
+-		gtc_tx_enable(true);
+-		gtc_ploam_request_only_enable(true);
++		gtc_tx_control(true, 1);	/* ORACLE @0x6A388, a1 = 1 @0x6A38C */
+ 		ONU_DEBUG_MSG("FSM O6->O4 received broadcast POPUP message");
+ 		ploam_fsm_state_set(ploam_ctx, PLOAM_STATE_O4);
+ 		return 0;
+@@ -1802,8 +1813,7 @@
+ 		gtc_ranged_delay_set(ploam_ctx->ranged_delay);
+ 		gtc_delay_adjust(false, ploam_ctx->ranged_delay,
+ 				 (uint32_t)ploam_ctx->offset_curr << 3);
+-		gtc_tx_enable(true);
+-		gtc_ploam_request_only_enable(false);
++		gtc_tx_control(true, 0);	/* ORACLE @0x6A3E4, a1 = 0 @0x6A3E8 */
+ 		ONU_DEBUG_MSG("FSM O5 enable upstream transmission");
+ 		ONU_DEBUG_MSG("FSM O6->O5 received directed POPUP message");
+ 		ploam_fsm_state_set(ploam_ctx, PLOAM_STATE_O5);
+@@ -1853,8 +1863,7 @@
+ 	gtc_ranged_delay_set(ploam_ctx->ranged_delay);
+ 	gtc_delay_adjust(false, ploam_ctx->ranged_delay,
+ 			 (uint32_t)ploam_ctx->offset_curr << 3);
+-	gtc_tx_enable(true);
+-	gtc_ploam_request_only_enable(false);
++	gtc_tx_control(true, 0);		/* ORACLE @0x6A4D4, a1 = 0 @0x6A4D8 */
+ 	ONU_DEBUG_MSG("FSM O6->O5 received Swift_POPUP message");
+ 	ploam_fsm_state_set(ploam_ctx, PLOAM_STATE_O5);
+ 
+@@ -2619,7 +2628,7 @@
+ 
+ 	/* ONU detects LOS or LOF */
+ 	if (ploam_ctx->event & PLOAM_LOS || ploam_ctx->event & PLOAM_LOF) {
+-		gtc_tx_enable(false);
++		gtc_tx_control(false, 1);
+ 		onu_timer_start(ONU_TIMER_TO2, ploam_ctx->ploam_timeout_2);
+ 		/* #FAITHFUL-PORT (#152 BUNDLE A, patch 999b): the SECOND timer.
+ 		   ORACLE @0x6a55c `jal onu_timer_start`, a0 = `move $4,$zero` @0x6a558,
+@@ -3102,7 +3111,7 @@
+ 
+ 	if (forceO0 == false) {
+ 		/* don't disable the framer to keep the trace data valid */
+-		gtc_tx_enable(false);
++		gtc_tx_control(false, 1);
+ 	}
+ 
+ 	if (ploam_ctx->curr_state == PLOAM_STATE_O1 ||
+@@ -3207,14 +3216,16 @@
+ 		   then tail-jumps to gtc_ploam_flush (@0x6a060). O7 is Emergency
+ 		   Stop: the requirement is to stop transmitting immediately, and we
+ 		   were leaving the laser powered across gtc_ploam_flush().
+-		   ⚠ gtc_tx_enable(false) is a faithful stand-in for the oracle's
+-		   gtc_tx_control(0, 1): its second argument is DEAD on the disable
+-		   arm (`beqz $4,0x56e9c` @0x56e48 skips the
+-		   gtc_ploam_request_only_enable forward), so the two are equivalent
+-		   here. Checked, because this is the one place where "ours omits
+-		   request_only" would look like a defect and is not. */
++		   ⚠ This note read: "gtc_tx_enable(false) is a faithful stand-in for
++		   gtc_tx_control(0, 1); its second argument is DEAD on the disable arm
++		   (`beqz $4,0x56e9c` @0x56e48 skips the gtc_ploam_request_only_enable
++		   forward), so the two are equivalent here." ✅ THAT WAS RIGHT, and
++		   task #158 later claimed it was wrong. Patch 999n settled it from the
++		   binary and the note stands — see gtc_tx_control's body comment for
++		   why the disable arm was equivalent all along. The call is now the
++		   real two-argument function, so the question cannot recur. */
+ 		optic_tx_enable(false);
+-		gtc_tx_enable(false);
++		gtc_tx_control(false, 1);
+ 		ploam_ctx->sn_mode = false;
+ 		gtc_ploam_flush();
+ 		break;

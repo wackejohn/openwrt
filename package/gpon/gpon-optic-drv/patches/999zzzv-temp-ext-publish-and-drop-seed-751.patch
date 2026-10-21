@@ -1,0 +1,188 @@
+Faithful 7.5.1: optic_mm_temp_ext_get must PUBLISH on the range-error path, and our 300 K
+seed goes away
+
+⭐ THE DEFECT IN ONE LINE: our external temperature read a constant 300 not because the sensor
+was absent and not because the oracle also seeds — but because the ACQUISITION RAN AND THREW ITS
+RESULT AWAY, leaving our own goi_init seed in place forever.
+
+⭐⭐ WHY IT SURVIVED SO LONG, and this is the part worth remembering: ctrl+0x574/0x578 are
+KELVIN x 16 while the proc ring is WHOLE KELVIN, so the pair rendered as 68 C / 27 C. Both are
+physically plausible. **THE SEED READ LIKE A WORKING SENSOR.** A value being in range is not
+evidence that it was measured. (Chain: optic_temperature_store @0x2368 applies
+optic_shift_temp_back = div_round_i32(v,0x10); optic_temperature_nom2corr @0x548c writes
+table_entry << 4.)
+
+THE ORACLE HAS NO SEED — settled by a COMPLETE writer census of ctrl+0x578 over the whole .text,
+in BOTH the store form and the address-of form (a pointer store is invisible to the first, which
+is ctx_access's documented blind spot):
+    optic_ctrl_reset @0x1ee4  -> 0
+    optic_mm_init    @0x9578  -> 0        (and it zeroes the whole 0x570..0x587 block, LATER in
+                                          goi_init_ctrl than our seed line sat; our optic_mm_init
+                                          omits that zeroing entirely)
+    + the two measurement writers
+The ONLY literal 300 in the module is @0x1f38 into ctrl+0x5e2 = config.temp_ref itself, on the
+`arg2 != 0' path that goi_init_ctrl does not take.
+
+⛔ AND A CONSTANT IS NOT FAITHFUL EITHER. `sh $3, 0x578($16)' @0x9ff8 sits in the DELAY SLOT of the
+once-latch `bnez' @0x9ff4, so the uncorrected nominal is published on EVERY correction-lookup
+failure. The only path that skips publication is optic_mm_calculate's `lw 0x688 / sltiu $2,2 /
+beqz' gate (= config.measurement.t_src < 2), and under THAT the oracle parks at 0 — never 300.
+There is NO sensor-presence test anywhere on this path: no I2C, no FCSI probe, no table check.
+The single conditional is a config word mm_cfg_set wrote.
+
+FOUR EDITS, and the order inside this one patch IS the ordering constraint:
+  (0) the EMA accumulator moves into struct optic_calibrate (oracle: ctrl+0x572, `sh' @0x9fd0).
+      Ours was a function-local `static' -- invisible to ctrl-offset tooling, and it survives a
+      re-init the oracle's memset would clear.
+  (a) delete the ours-only optic_rangecheck_etemp_nom pre-check. It was an EARLY RETURN.
+  (b) fix the averaging polarity. Ours averaged when the previous sample was ZERO; the oracle
+      averages when one EXISTS (`bnez $4, 0x9f70' @0x9f60). Under the old polarity the first
+      reading was blended against 0 and scaled to 6 %, and every later reading skipped the filter.
+  (c) add the delay-slot fallback store. ⭐ THIS ONE ALONE MAKES A FREEZE IMPOSSIBLE, which is why
+      the verdict is INVARIANT under which range check fires on a given unit — and therefore why
+      this was settled with no hardware read at all.
+  (d) delete the seed. LAST, because drv_optic_common.c:1608 and :1931 both branch on
+      `calibrate.temperature_ext == 0'; dropping it before (b)+(c) restore publication would have
+      changed which arm those take. One atomic patch satisfies that.
+
+⚠ OBSERVABLE TO USERLAND, in a way that is worse than a wrong number: mm ioctl slot 3 returns the
+field, every temperature-table index uses it, and optic_mm_calculate's `lhu 0x578; beqz' @0xa470
+keeps the BIAS/MOD SERVO ENABLED with a wrong temperature, where the oracle's 0 would disable it.
+
+⛔ THREE THINGS DELIBERATELY NOT IN THIS PATCH — each needs its own attributable change, and each
+  changes the VALUE, whereas (a)-(d) change whether a value is PUBLISHED AT ALL:
+  · D4 — arg 2 of optic_calc_voltage should be `(config.measurement.t_src == 1)', not
+    OPTIC_VREF_0MV.
+  · D6 — the arity-5 optic_calc_temperature_ext with v0k_tref = ctrl+0x68e replacing our
+    hardcoded 1200. That also closes #200's explicitly open half.
+  · the latched WRN print (oracle 0x9fe8-0xa05c, cleared at 0xa05c). Optional for correctness. It
+    is once-per-episode so it cannot reproduce the 16 lines/s flood #FAITHFUL-740 fixed, but it
+    WOULD change the driver-novel dmesg count that dmesg_check ratchets, so it lands on its own.
+  ⚠ D4 and D6 both depend on the ctrl+0x688 = t_src / ctrl+0x68e = v0k_tref identification;
+    (a)-(d) do not depend on it at all.
+
+⚠ REFUTED BY MEASUREMENT, so nobody re-files them: "the external channel may never be measured at
+  all" — it IS measured. And #FAITHFUL-790 (the averaging-window theory) is confirmed as NOT the
+  mechanism; it was already refuted on hardware when temp_int read 341 at depth 20.
+diff -urN a/src/drv_optic_common.h b/src/drv_optic_common.h
+--- a/src/drv_optic_common.h	2026-08-21 10:16:48.089955884 +0100
++++ b/src/drv_optic_common.h	2026-08-21 10:16:48.090512231 +0100
+@@ -627,6 +627,13 @@
+ 	uint16_t temperature_int;
+ 	/** corrected external temperature << OPTIC_FLOAT2INTSHIFT_TEMPERATURE */
+ 	uint16_t temperature_ext;
++	/** NOMINAL external temperature, the EMA accumulator.
++	    #FAITHFUL (W40 D3): 7.5.1 keeps this in the CONTROL STRUCT at ctrl+0x572, right beside
++	    temperature_ext at ctrl+0x578, and stores it with `sh $6, 0x572($16)' @0x9fd0. Ours was a
++	    function-local `static uint16_t' inside optic_mm_temp_ext_get, which is not merely untidy:
++	    a file-static accumulator is invisible to ctrl-offset tooling and survives a re-init that
++	    the oracle's memset of 0x570..0x587 would clear. */
++	uint16_t temperature_ext_nom;
+ 
+ 	/** measured RSSI 1490 voltage -> for receive power calculation [V]
+ 	    << OPTIC_FLOAT2INTSHIFT_VOLTAGE_FINE */
+diff -urN a/src/drv_optic_goi.c b/src/drv_optic_goi.c
+--- a/src/drv_optic_goi.c	2026-08-21 10:16:48.090174718 +0100
++++ b/src/drv_optic_goi.c	2026-08-21 10:16:48.093622004 +0100
+@@ -1111,9 +1111,18 @@
+ 	optic_timer_stop (OPTIC_TIMER_ID_MEASURE);
+ #endif
+ 
+-	/* init ext. temperature for DC DC APD update */
+-	p_ctrl->calibrate.temperature_ext = p_ctrl->config.temp_ref <<
+-					    OPTIC_FLOAT2INTSHIFT_TEMPERATURE;
++	/* #FAITHFUL (W40): THE 300 K SEED IS DELETED. It was `config.temp_ref << 4' = 300 << 4 =
++	   4800, which optic_shift_temp_back divided back to 300 on its way into the proc ring --
++	   and because optic_mm_temp_ext_get could not publish, nothing ever overwrote it.
++	   ⛔ The oracle has NO such seed: a complete writer census of ctrl+0x578 over the whole
++	   .text, in BOTH the store form and the address-of form, finds only optic_ctrl_reset
++	   @0x1ee4 = 0 and optic_mm_init @0x9578 = 0 plus the two measurement writers. The only
++	   literal 300 in the module is @0x1f38 into ctrl+0x5e2 (= config.temp_ref itself) on a
++	   path goi_init_ctrl does not take.
++	   ⚠ ORDERING, and it is why this deletion is LAST in the patch and not a patch of its own:
++	   drv_optic_common.c:1608 and :1931 both branch on `calibrate.temperature_ext == 0', so
++	   removing the seed while the acquisition still could not write the field would have
++	   changed which arm those take. Edits (b) and (c) above restore publication first. */
+ 
+ 	/* config FCSI bfd (init FCSI already done) */
+ 	ret = optic_ll_fcsi_bfd_cfg ( &(p_ctrl->config.fcsi) );
+diff -urN a/src/drv_optic_mm.c b/src/drv_optic_mm.c
+--- a/src/drv_optic_mm.c	2026-08-21 10:16:48.090103857 +0100
++++ b/src/drv_optic_mm.c	2026-08-21 10:16:48.093518433 +0100
+@@ -1504,8 +1504,7 @@
+ 	uint16_t t_nom;
+ 	uint16_t *temp_ext = &(cal->temperature_ext);
+ #if (OPTIC_AVERAGE_NOM_TEMP_EXT == ACTIVE)
+-	int32_t temp;
+-	static uint16_t t_nom_average = 0;
++	uint32_t ema_a, ema_b;
+ #endif
+ 
+ 	/**
+@@ -1551,28 +1550,55 @@
+ OPTIC_DEBUG_ERR( "ext t_nom =%d", (t_nom+8)/16);
+ */
+ 
+-	ret = optic_rangecheck_etemp_nom ( &(p_ctrl->config.range),
+-	                                         t_nom, NULL );
+-	if (ret != OPTIC_STATUS_OK)
+-		return ret;
++	/* #FAITHFUL (W40 D1): the optic_rangecheck_etemp_nom pre-check that used to sit here has
++	   NO oracle counterpart -- a callee-set diff of this function shows it ours-only, against
++	   oracle-only optic_mult_u32 x2 and optic_div_round_u32 -- and it was AN EARLY RETURN, so on
++	   a nominal outside the configured range it abandoned the function without publishing
++	   anything. Combined with the missing fallback store below, that is what froze
++	   calibrate.temperature_ext at our goi_init seed forever. */
+ 
+ #if (OPTIC_AVERAGE_NOM_TEMP_EXT == ACTIVE)
+-	/* measured nominal external temperature + old average value */
+-	if (t_nom_average == 0) {
+-		temp = t_nom_average * (100 - OPTIC_MM_FILTER_FACTOR_TEMP_EXT)
+-		       + (t_nom * OPTIC_MM_FILTER_FACTOR_TEMP_EXT);
+-		t_nom = optic_uint_div_rounded ( temp, 100 );
++	/* measured nominal external temperature + old average value.
++	   🔴 #FAITHFUL (W40 D3): THE CONDITION WAS INVERTED. Ours averaged only when the previous
++	   sample was ZERO, i.e. exactly once and then never again; the oracle averages only when a
++	   previous sample EXISTS -- `bnez $4, 0x9f70' @0x9f60. With the old polarity the very first
++	   reading was blended against 0 and scaled to 6 %, and every later reading bypassed the
++	   filter entirely. Both halves were wrong in the same line.
++	   ⚠ optic_mult_u32/optic_div_round_u32, NOT optic_uint_div_rounded: the oracle PROPAGATES an
++	   arithmetic error out of this function, and gate 6u (ret_set.py) is the instrument that
++	   cares about which return codes we can hand userland. */
++	if (cal->temperature_ext_nom != 0) {
++		ema_a = optic_mult_u32 ( cal->temperature_ext_nom,
++					 100 - OPTIC_MM_FILTER_FACTOR_TEMP_EXT, &ret );
++		ema_b = optic_mult_u32 ( t_nom,
++					 OPTIC_MM_FILTER_FACTOR_TEMP_EXT, &ret );
++		if (ret != OPTIC_STATUS_OK)
++			return ret;
++		t_nom = (uint16_t)(optic_div_round_u32 ( ema_a + ema_b, 100, &ret )
++				   & 0xFFFF);
++		if (ret != OPTIC_STATUS_OK)
++			return ret;
+ 	}
+ 
+-	t_nom_average = t_nom;
++	cal->temperature_ext_nom = t_nom;   /* oracle: sh $6, 0x572($16) @0x9fd0 */
+ #endif
+ 
+ 	/* temp_nom -> temp_corr */
+ 	ret = optic_temperature_nom2corr ( &(p_ctrl->config.range),
+ 						 p_ctrl->table_temperature_nom,
+ 						 t_nom, temp_ext );
+-	if (ret != OPTIC_STATUS_OK)
++	if (ret != OPTIC_STATUS_OK) {
++		/* #FAITHFUL (W40 D2), and this ONE store is what makes a freeze impossible:
++		   the oracle's `sh $3, 0x578($16)' @0x9ff8 sits in the DELAY SLOT of the
++		   once-latch `bnez' @0x9ff4, so it executes on BOTH sides of that branch --
++		   the UNCORRECTED nominal is published whenever the correction-table lookup
++		   fails. We returned without writing anything.
++		   ⭐ Because this store is unconditional in the oracle, the verdict is
++		   INVARIANT under which range check actually fires on a given unit -- which
++		   is why W40 could settle this without reading any hardware. */
++		*temp_ext = t_nom;
+ 		return ret;
++	}
+ 
+ 	ret = optic_rangecheck_itemp_nom ( &(p_ctrl->config.range),
+ 	                                         *temp_ext );

@@ -1,0 +1,95 @@
+Faithful 7.5.1: optic_calc_current_offset — the ONE cluster row where a CALL IS ADDED, not a report
+re-wired (W51 SEQ-DIFFERS, oracle @0x6634)
+
+⭐ WHY THIS ROW IS DIFFERENT FROM 999zzzza2/a3. Those were CONVERT-SAFE: `checked_arith_sweep.py`
+had verified our EFFECTIVE helper sequence already equalled the oracle's, so only the error report
+was missing. This one is SEQ-DIFFERS — our effective sequence was `div_round_u32, div_round_u32`
+against the oracle's `mult_u32, div_round_u32, div_round_u32`. The multiply was RAW in our tree.
+
+⭐ THE FORMULA WAS ALREADY EXACT, AND THAT IS A MEASUREMENT, NOT AN ASSUMPTION. The oracle divides
+by the literal 64 (`0x66dc`); ours divides by `(1 << shift)` with
+shift = CORRFACTOR(11) + VOLTAGE(9) - CURRENT_FINE(14) = 6, and 1 << 6 == 64. Checking this first
+mattered: had shift been anything else, converting the divides would have locked a wrong constant
+in behind three fresh error checks — the exact shape of the `<<20`/`+64`/`<<5` incident, where two
+chains with the same total shift were NOT interchangeable.
+
+🔴 THE REACHABLE ARM — this is what the patch buys. `diff = r_diff[0] + r_diff[1] +
+rssi_1490_shunt_res` is entirely fuse/config derived, so an unprogrammed or zeroed calibration
+makes it ZERO. The oracle then returns **-4701** to its caller. `optic_uint_div_rounded` swallowed
+that into a function-local `ret` and returned 0, so we reported OPTIC_STATUS_OK with a garbage
+current offset and the caller had no way to know. Same class as 999zzzza4's -4707, and the second
+userland-visible one in this cluster.
+
+⚠ TWO CONVERSIONS DELIBERATELY NOT MADE, both because they would ADD a call 7.5.1 does not make:
+· **The `* 1000` stays a plain multiply.** The oracle computes it as `((x<<7) - (x<<2) + x) << 3`
+  — three inline shifts, no helper call. The assertable property is that NO `jal` appears between
+  the two divides, which is what gate 2eb checks; the exact encoding GCC picks for `*1000` is not
+  assertable (METHOD 9).
+· **The shifts stay raw.** Consistent with W51's finding for `optic_calc_current_1490`, where every
+  shift is an inline `sll`/`srl` and `optic_shift_u32` is never called.
+
+⚠ AND ONE THE ORACLE ITSELF CANNOT REACH, ported anyway for faithfulness: the new `optic_mult_u32`
+can only report -4705 on a genuine u32 overflow, and both operands here are u16, so the product is
+at most 0xFFFE0001 and the arm is DEAD BY WIDTH. W51 §0.4 reaches the same conclusion from the
+binary. It is one `jal` and it makes the sequence 3/3; a future width change would then be caught
+rather than silently truncating.
+
+⚠ `optic_calc_current_offset` had no `ret` local; one is added. FOURTH occurrence in this cluster
+(optic_mm_calibrate, optic_calc_thresh_current, optic_calc_current_1490) — a property of the
+family, since a function that never reported an error never needed the variable.
+
+diff -urN a/src/drv_optic_calc.c b/src/drv_optic_calc.c
+--- a/src/drv_optic_calc.c	2026-08-22 09:15:43.683621133 +0100
++++ b/src/drv_optic_calc.c	2026-08-22 09:15:43.686309291 +0100
+@@ -3107,6 +3107,7 @@
+ 						 rssi_1490_shunt_res,
+ 						 uint16_t *current_offset )
+ {
++	enum optic_errorcode ret = OPTIC_STATUS_OK;
+ 	uint32_t temp, diff;
+ 	int8_t shift = OPTIC_FLOAT2INTSHIFT_CORRFACTOR +
+ 		       OPTIC_FLOAT2INTSHIFT_VOLTAGE -
+@@ -3136,13 +3137,39 @@
+ 		  (R_diff_low + R_diff_high + rssi_1490_shunt_res) << shift
+ 	*/
+ 
+-	temp = rssi_1490_dark_corr * vapd_target;
++	/* #FAITHFUL (W51 SEQ-DIFFERS, oracle @0x6634 size 0xe8, 3 jal / 0 jalr):
++	   the oracle's chain is mult_u32 -> div_round_u32 -> div_round_u32 and ours was
++	   raw-mult -> wrapper -> wrapper, so this is the one row in the cluster where a
++	   CALL IS ADDED rather than a report re-wired. Ordered sequence now matches 3/3.
++	   ⭐ THE FORMULA WAS ALREADY EXACT and that was verified, not assumed: the oracle
++	   divides by the literal 64 at 0x66dc, and ours divides by (1 << shift) with
++	   shift = CORRFACTOR(11) + VOLTAGE(9) - CURRENT_FINE(14) = 6, so 1 << 6 == 64.
++	   W51 §1.2 step 3 also confirms ZERO additive terms in this chain -- all the
++	   rounding lives inside optic_div_round_u32 -- so there is no term to misplace
++	   here, unlike optic_calc_current_1490 mode 0 (+256) next door. */
++	temp = optic_mult_u32 ( rssi_1490_dark_corr, vapd_target, &ret );
++	if (ret != OPTIC_STATUS_OK)
++		return ret;
+ 
+ 	diff = r_diff[0] + r_diff[1] + rssi_1490_shunt_res;
+ 
+-	temp = optic_uint_div_rounded ( temp, diff );
+-
+-	temp = optic_uint_div_rounded ( temp * 1000, (1 << shift) );
++	/* ⭐ THIS is the reachable arm and the reason the patch is worth writing.
++	   diff = r_diff[0] + r_diff[1] + rssi_1490_shunt_res is entirely fuse/config
++	   derived, so an unprogrammed or zeroed calibration makes it 0. The oracle then
++	   returns -4701 to its caller; optic_uint_div_rounded swallowed that into a local
++	   and returned 0, so we reported OPTIC_STATUS_OK with a garbage current offset. */
++	temp = optic_div_round_u32 ( temp, diff, &ret );
++	if (ret != OPTIC_STATUS_OK)
++		return ret;
++
++	/* ⚠ THE `* 1000` STAYS A MULTIPLY, NOT optic_mult_u32. The oracle computes it as
++	   ((x<<7) - (x<<2) + x) << 3 -- three inline shifts and no helper call -- so
++	   converting it would ADD a call 7.5.1 does not make (same trap W51 flagged for
++	   every shift in optic_calc_current_1490). GCC picks its own encoding for *1000;
++	   the assertable property is that no jal appears between the two divides. */
++	temp = optic_div_round_u32 ( temp * 1000, (1 << shift), &ret );
++	if (ret != OPTIC_STATUS_OK)
++		return ret;
+ 
+ 	*current_offset = (uint16_t) (temp);
+ 

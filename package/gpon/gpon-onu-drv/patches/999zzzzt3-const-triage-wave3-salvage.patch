@@ -1,0 +1,205 @@
+W325 salvage wave — five oracle divergences from the wave-3 (fibre-reachable) and wave-2 remainder claims,
+each re-derived by an Opus verifier told to refute it (the spec's "S-§" sections carry the offsets).
+
+  1. gtc_no_message_set / gtc_dying_gasp_message_set  The MTX_CTRL read-modify-write clears REPEAT_MASK
+     (bits 2:0) + NM_WR/DG_WR and KEEPS FLUSH (bit 3): `addiu $3,$zero,-0x1008' @0x55500 and `-0x108'
+     @0x555ac are 0xFFFFEFF8 / 0xFFFFFEF8. Patch 999zzzi read each negative immediate as ~imm and did the
+     opposite (cleared FLUSH, preserved REPEAT), so a dying-gasp or no-message PLOAMu was armed with the
+     last programmed repeat factor instead of 0. Upstream PLOAM — fibre-only, and the path the OLT reads.
+  2. octrll_counter_get  tx_bytes += 4 * tx_frames (the FCS the TX byte counter excludes): `addiu $3,$zero,4'
+     @0x5bbf0, `maddu $2,$3' @0x5bc0c into the 64-bit accumulator. Every LAN TX byte count we reported was
+     4 bytes per frame low. ictrll has no such correction (@0x5934c, no maddu) — TX only.
+  3. fsqm_segment_free  body_seg_len is clamped to 0x4800 before it indexes omq[] (@0x53d6c/@0x53d78);
+     unclamped, a length >= 0x8000 wrote past omq[] into rcnt[] (fsqm+0x80000). hdr_seg_len and seg_len
+     stay unclamped (@0x53dac/@0x53dcc). Plus the default arm's level-2 line "fsqm_segment_free: invalid
+     header length %d" (@0x53cfc-0x53d08), which ours lacked.
+  4. general_delete (gpe_fid_delete, gpe_vlan_fid_delete)  the oracle's shared delete body probes the
+     assignment table's descriptor word — cop_read of {id 0, instance table_id>>3 (0xff if >= 0x40),
+     index (table_id&7)*4+2} @0x35bd8-0x35c10 — before the delete command, rc discarded, data overwritten;
+     the same probe our general_add carries. Only the COP transaction differs; ported for parity.
+  5. onu_gtc_ds_handle  (a) the line-enable test is the FIRST thing the handler does — `lbu ctrl+0xFD79'
+     @0x21568, return 0 without the ack when clear — before the dsimask/dsstat reads; ours had it under
+     `#ifdef ONU_LIBRARY'. (b) In the BER arm the SD post (alarm 0) and the SF post (alarm 1) come FIRST and
+     each aborts the handler on a non-zero event_add (`bnez $2,0x218d8' @0x217b8/@0x217d4, the 0x218d8 tail
+     is the ack + `move $2,$18'); PLOAM_BER_EXPIRED (@0x217e4) and gtc_total_berr_update (@0x217e8) come
+     after. Ours did event+berr first and discarded both posts' codes, so a full event FIFO never stopped
+     the handler. Both halves verified from the disassembly in this session, not only from the verifier.
+
+Refuted in the same wave and NOT changed: sys_eth_gmac_mux_set (both callers bound gmux_mode < 7).
+Deferred with tasks: gpe_device_capability_get (#405), gpe_bridge_port_cnt_get family (#406).
+Five wave-3 claims were our own sanctioned bounds (A12 drain cap, TMU_POLL_MAX, A6) — no action.
+
+Generator: port_scoping/patch_scripts/gen_999zzzzt3_const_triage_salvage.py (patch_gen.py; anchors from
+build_dir with 999zzzzt2 applied; dry-run --fuzz=0 clean).
+
+diff -urN a/src/drv_onu_common.c b/src/drv_onu_common.c
+--- a/src/drv_onu_common.c	2026-09-15 23:55:11.748995378 +0100
++++ b/src/drv_onu_common.c	2026-09-15 23:55:11.784492736 +0100
+@@ -840,10 +840,13 @@
+ #endif
+ 	struct ploam_context *ploam_ctx = &ctrl->ploam_ctx;
+ 	vuint32_t downstr_gtc_dsistat_1, downstr_gtc_dsstat_1;
+-#ifdef ONU_LIBRARY
++	/* #FAITHFUL-999zzzzt3 (W325 salvage wave): ORACLE onu_gtc_ds_handle @0x21544 tests the line-enable
++	   flag FIRST -- `lbu $2,-0x287($18)' (ctrl+0xFD79) @0x21568, `bnez' @0x2156c, else
++	   `j 0x218fc' with `move $2,$zero' @0x21578: return 0 BEFORE the two register reads
++	   (@0x21588 dsimask_1, @0x21598 dsstat_1) and WITHOUT the ack. Ours compiled the gate
++	   out (`#ifdef ONU_LIBRARY'), so a disabled line still ran the whole handler. */
+ 	if (!ctrl->ploam_fsm_enable)
+ 		return ret;
+-#endif
+ 	downstr_gtc_dsistat_1 = gtc_r32(downstr_gtc_dsistat_1);
+ 	downstr_gtc_dsstat_1 = gtc_r32(downstr_gtc_dsstat_1);
+ 
+@@ -1009,9 +1012,6 @@
+ 		old_jiffies = jiffies;
+ 		ONU_DEBUG_ERR("IRQ REI %u", tmp / HZ);
+ #endif
+-		ploam_ctx->event |= PLOAM_BER_EXPIRED;
+-		gtc_total_berr_update(ctrl);
+-
+ 		/* #FAITHFUL-999zzzzhv The oracle posts the SF/SD alarms from THIS gate — its two
+ 		   calls to anon@0x213fc are @0x217b0 and @0x217cc, both inside the
+ 		   `dsistat & dsimask & GTC_DSISTAT_1_BERINTV(0x8000)` arm this block is:
+@@ -1025,10 +1025,22 @@
+ 		   @0x21598/@0x215a0 (its sibling @0x21588 reads gtc+0x70 = dsimask_1 into sp+0x14).
+ 		   ⚠ SD IS ALARM 0 AND SF IS ALARM 1, not the other way round — the ids follow the
+ 		   BIT ORDER, and getting them backwards would report a degrade as a failure. */
+-		(void)onu_gtc_alarm_set(ctrl, 0,
++		/* #FAITHFUL-999zzzzt3 (W325 salvage wave): THE ORDER, AND THE TWO ABORTS. ORACLE @0x217a4-0x217ec:
++		   alarm 0 (SD) is posted first and `bnez $2,0x218d8' @0x217b8 leaves the handler with
++		   event_add's code in $18 (the 0x218d8 tail is the ack + `move $2,$18'); alarm 1 (SF)
++		   likewise @0x217d4; ONLY THEN `ori $2,$2,0x400' (PLOAM_BER_EXPIRED) @0x217e4 and
++		   `jal gtc_total_berr_update' @0x217e8. Ours set the event and updated BERR first and
++		   discarded both posts' return codes, so a full event FIFO never stopped the handler. */
++		ret = onu_gtc_alarm_set(ctrl, 0,
+ 			(downstr_gtc_dsstat_1 & GTC_DSSTAT_1_SD) ? 1u : 0u);
+-		(void)onu_gtc_alarm_set(ctrl, 1,
++		if (ret != ONU_STATUS_OK)
++			goto err;				/* @0x217b8 */
++		ret = onu_gtc_alarm_set(ctrl, 1,
+ 			(downstr_gtc_dsstat_1 & GTC_DSSTAT_1_SF) ? 1u : 0u);
++		if (ret != ONU_STATUS_OK)
++			goto err;				/* @0x217d4 */
++		ploam_ctx->event |= PLOAM_BER_EXPIRED;		/* @0x217e4 ori 0x400 */
++		gtc_total_berr_update(ctrl);			/* @0x217e8 */
+ 	}
+ 	switch (timer_no) {
+ 	case ONU_TIMER_TO1:
+diff -urN a/src/drv_onu_gpe_tables.c b/src/drv_onu_gpe_tables.c
+--- a/src/drv_onu_gpe_tables.c	2026-09-15 23:55:11.748840037 +0100
++++ b/src/drv_onu_gpe_tables.c	2026-09-15 23:55:11.771354971 +0100
+@@ -678,6 +678,20 @@
+ 	delete_fields = entry.data.message.data[pos];
+ #endif
+ 
++	/* #FAITHFUL-999zzzzt3 (W325 salvage wave, gpe_fid_delete): ORACLE anon@0x359e4 (the shared delete
++	   body) issues ONE COP READ of the assignment table's own descriptor word before the
++	   delete command -- `andi $3,$17,0x7; sll $3,$3,2; ori $3,$3,2' = index (table_id & 7)
++	   * 4 + 2 (@0x35bd8/0x35bf0/0x35bfc), instance = table_id >> 3 or 0xff when table_id
++	   >= 0x40 (`sltiu; srl; addiu 0xff; movn' @0x35bdc-0x35bf8), id 0 (@0x35c10, delay
++	   slot), `jal cop_read' @0x35c0c. Its rc is never tested and every field it fills is
++	   overwritten at 0x35c14-0x35c68 -- the only effect is the COP transaction itself, the
++	   same free-list-head probe our general_add already carries (@0x35390-0x353b4). We
++	   skipped it, so our COP traffic around every FID/VLAN-FID delete differed from stock. */
++	entry.id = 0;
++	entry.instance = (table_id < 0x40) ? GPE_TABLE_COP(table_id) : 0xff;
++	entry.index = (table_id & 0x7) * 4 + 2;
++	(void)cop_table_entry_read(&entry, ONU_GPE_COP_TABLE0R);	/* @0x35c0c, rc discarded */
++
+ 	/* 5.) delete table entry */
+ 	entry.id = table_id;
+ 	entry.index = tbl_idx;
+diff -urN a/src/drv_onu_ll_fsqm.c b/src/drv_onu_ll_fsqm.c
+--- a/src/drv_onu_ll_fsqm.c	2026-09-15 23:55:11.748785044 +0100
++++ b/src/drv_onu_ll_fsqm.c	2026-09-15 23:55:11.771218385 +0100
+@@ -554,6 +554,9 @@
+ 		header_tlsa = fsqm_llt_read(hlsa);
+ 		break;
+ 		default:
++		/* #FAITHFUL-999zzzzt3: ORACLE default arm @0x53cfc-0x53d08 -- onu_debug_print(2, $LC16, hdr_seg_len)
++		   with the literal below; ours fell through silently. */
++		ONU_DEBUG_ERR("fsqm_segment_free: invalid header length %d", hdr_seg_len);
+ 		break;
+ 	}
+ 
+@@ -562,6 +565,15 @@
+ 		if (body_hlsa != ONU_GPE_LLT_NIL) {
+ 			cnt = fsqm_r32(rcnt_incdec[body_hlsa]) & 0x7;
+ 			if(cnt == 1) {
++				/* #FAITHFUL-999zzzzt3 (W325 salvage wave): ORACLE @0x53d6c `sltiu $2,$21,0x4801' /
++				   @0x53d78 `addiu $21,$zero,0x4800' -- the body length is CLAMPED to the
++				   FSQM pool size (18432 segments, lsarng MAXLSA 0x47ff) before it indexes
++				   omq[]. omq[] has 0x8000 entries at fsqm+0x60000; an unclamped
++				   body_seg_len >= 0x8000 wrote past it into rcnt[] (fsqm+0x80000) -- a
++				   repeat-counter write instead of a segment FREE. hdr_seg_len and
++				   seg_len below are NOT clamped by the oracle (@0x53dac, @0x53dcc). */
++				if (body_seg_len > 0x4800)
++					body_seg_len = 0x4800;
+ 				fsqm_w32((tlsa << FSQM_OMQ_TLSA_OFFSET) | body_hlsa, omq[body_seg_len]);
+ 			}
+ 		}
+diff -urN a/src/drv_onu_ll_gtc.c b/src/drv_onu_ll_gtc.c
+--- a/src/drv_onu_ll_gtc.c	2026-09-15 23:55:11.748575230 +0100
++++ b/src/drv_onu_ll_gtc.c	2026-09-15 23:55:11.770133470 +0100
+@@ -603,13 +603,16 @@
+ 	gtc_w32(msg->data[2], upstr_gtc_mtx_3);
+ 	gtc_w32(msg->data[1], upstr_gtc_mtx_2);
+ 	gtc_w32(msg->data[0], upstr_gtc_mtx_1);
+-	/* #FAITHFUL 999zzzi: the oracle clears GTC_MTX_CTRL_FLUSH (0x8), NOT the
+-	   REPEAT field (0x7). gtc_no_message_set@0x554f0..0x55510 reads mtx_ctrl,
+-	   `and $2,$2,-0x1008` then `ori $5,$2,0x1000` -> clear {0x1000|0x8}, set
+-	   0x1000. Clearing REPEAT_MASK instead DESTROYS the configured PLOAMu
+-	   message repeat factor and LEAVES a pending FLUSH set. */
+-	gtc_w32_mask(GTC_MTX_CTRL_FLUSH | GTC_MTX_CTRL_NM_WR, GTC_MTX_CTRL_NM_WR,
+-		     upstr_gtc_mtx_ctrl);
++	/* #FAITHFUL-999zzzzt3 (W325 salvage wave), CORRECTING 999zzzi's reading of the same instructions:
++	   gtc_no_message_set @0x554f0..0x55510 does `addiu $3,$zero,-0x1008; and $2,$2,$3;
++	   ori $5,$2,0x1000'. -0x1008 is 0xFFFFEFF8, which CLEARS bits 0..2 (REPEAT_MASK 0x7)
++	   and bit 12 (NM_WR 0x1000) and KEEPS bit 3 (FLUSH 0x8). 999zzzi read the negative
++	   immediate as ~0x1008 and cleared FLUSH while preserving REPEAT -- the opposite bit
++	   set: stock arms a no-message PLOAMu with repeat factor 0 and leaves FLUSH as found;
++	   ours kept whatever gtc_ploam_wr/gtc_ploam_repeat_set last programmed and cleared a
++	   pending FLUSH. Verified by arithmetic on both immediates and by re-disassembly. */
++	gtc_w32_mask(GTC_MTX_CTRL_REPEAT_MASK | GTC_MTX_CTRL_NM_WR, GTC_MTX_CTRL_NM_WR,
++		     upstr_gtc_mtx_ctrl);		/* @0x55500 -0x1008, @0x55510 ori 0x1000 */
+ 	gtc_w32_mask(GTC_MTX_CTRL_NM_WR, 0, upstr_gtc_mtx_ctrl);
+ 
+ 	return 0;
+@@ -634,13 +637,15 @@
+ 	       proves the decode: same offsets, different load width. A `uint8_t`
+ 	       array element promotes exactly like the oracle's zero-extending
+ 	       `lbu`, so the C below IS the property.
+-	   (c) mtx_ctrl clears GTC_MTX_CTRL_FLUSH (0x8), not REPEAT_MASK (0x7):
+-	       0x555ac `addiu $3,$zero,-0x108` / `and` / `ori $5,$2,0x100`. */
++	   (c) mtx_ctrl: 0x555ac `addiu $3,$zero,-0x108` / `and` / `ori $5,$2,0x100`.
++	       #FAITHFUL-999zzzzt3: -0x108 is 0xFFFFFEF8 -- it CLEARS REPEAT_MASK (bits 0..2) and DG_WR (bit 8)
++	       and KEEPS FLUSH (bit 3). 999zzzi stated the opposite here ("clears FLUSH, not
++	       REPEAT_MASK") and the code followed the statement; W325 salvage wave, 2026-09-15. */
+ 	gtc_w32(msg->dying_gasp_msg[8], upstr_gtc_mtx_3);
+ 	gtc_w32(msg->dying_gasp_msg[4], upstr_gtc_mtx_2);
+ 	gtc_w32(msg->dying_gasp_msg[0], upstr_gtc_mtx_1);
+-	gtc_w32_mask(GTC_MTX_CTRL_FLUSH | GTC_MTX_CTRL_DG_WR, GTC_MTX_CTRL_DG_WR,
+-		     upstr_gtc_mtx_ctrl);
++	gtc_w32_mask(GTC_MTX_CTRL_REPEAT_MASK | GTC_MTX_CTRL_DG_WR, GTC_MTX_CTRL_DG_WR,
++		     upstr_gtc_mtx_ctrl);		/* @0x555ac -0x108, @0x555bc ori 0x100 */
+ 	gtc_w32_mask(GTC_MTX_CTRL_DG_WR, 0, upstr_gtc_mtx_ctrl);
+ 
+ 	/* D65c rename: was dying_gasp_auto. GTC_USCON.EN_DG_EN is the oracle's
+diff -urN a/src/drv_onu_ll_octrll.c b/src/drv_onu_ll_octrll.c
+--- a/src/drv_onu_ll_octrll.c	2026-09-15 23:55:11.748729079 +0100
++++ b/src/drv_onu_ll_octrll.c	2026-09-15 23:55:11.770406462 +0100
+@@ -193,6 +193,13 @@
+ 	counter->tx_frames =
+ 			(uint64_t) octrll_r32_table(txpcnt,
+ 						    port_offset[uni_port_id]);
++	/* #FAITHFUL-999zzzzt3 (W325 salvage wave): ORACLE octrll_counter_get adds FOUR BYTES PER TRANSMITTED
++	   FRAME to the byte count -- `addiu $3,$zero,4' @0x5bbf0, HI:LO preloaded from the
++	   tx_bytes just stored (@0x5bbe8/@0x5bbec), `maddu $2,$3' @0x5bc0c with $2 = txpcnt
++	   still live, written back @0x5bc14/@0x5bc1c. The TX byte counters exclude the FCS and
++	   stock adds it back; ours reported every LAN TX byte count 4 bytes per frame low.
++	   ictrll_counter_get @0x5934c has no maddu -- the correction is TX-only. */
++	counter->tx_bytes += counter->tx_frames * 4u;
+ 
+ 	counter->tx64   = (uint64_t) octrll_r32_table(txp64cnt,
+ 						      port_offset[uni_port_id]);

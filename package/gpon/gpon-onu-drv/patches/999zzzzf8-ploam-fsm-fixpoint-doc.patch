@@ -1,0 +1,100 @@
+Document the ploam_fsm fixpoint: the absent iteration cap is FAITHFUL, and so is the hang
+
+⛔ THIS PATCH ADDS NO CODE. It records a measured oracle property at the one place a future reader
+would otherwise "fix" it, and it exists because the opposite mistake has already been made here once:
+an ours-only 11-iteration cap was added to ploam_fsm, and removing it left an uncapped `for(;;)` with
+no written termination argument. Task #256 was filed on that gap.
+
+WHAT W204 MEASURED (port_scoping/a4_specs/W204_PLOAM_FSM_TERMINATION.md), all DATA:
+· `ploam_fsm` @0x69ae8, 584 B, LOCAL, span [0x69ae8,0x69d30), no .part/.isra/.constprop clone;
+  146 instructions = 584/4 exactly, so the census is complete by construction.
+· 30 control transfers, 4 back edges, closing two loops (the ring drain and the no-message cycle).
+· ⭐ EXACTLY ONE compare of any kind in the whole function — `sltiu $2,$2,0x17` @0x69bcc. It tests
+  msg_id-1, guards a FORWARD branch, and only sets a bit in ctx+0x734. Positive control in the same
+  scan: 6 `andi`, so the scan was live. ⇒ THE ORACLE HAS NO ITERATION CAP. Ours must not either.
+· The no-message cycle contains ZERO stores by ploam_fsm itself (verified against its full 11-store
+  census, then re-verified block by block), so all three of its exits are decided by the HANDLER.
+· The state-7 handler anon@0x6a0ac clears only 0x60 and 0x400, re-reads the mask @0x6a180, prints
+  'FSM O7 state handle failed %x' @0x6a194 and returns 0; with a1 == NULL it jumps @0x6a100 past its
+  only `jal ploam_fsm_state_set` @0x6a154. ⇒ state 7 + empty ring + an event bit outside {5,6,10}
+  spins forever, one KERN_ERR per pass. STOCK DOES THIS TOO.
+· The give-up valve (`event = 0`) sits only on the state-CHANGED arm — oracle @0x69c74 -> @0x69ccc
+  print -> @0x69cd4 `sw $zero,0x10($16)`. There is no valve on the state-UNCHANGED arm.
+
+WHY NO CODE CHANGES — three properties checked against ours and all three MATCH:
+1. No iteration cap: ours has none, matching.
+2. The valve asymmetry: ours puts `event = 0` on the state-CHANGED arm only, matching.
+3. ⭐ THE ONE THAT LOOKED LIKE A DIVERGENCE AND IS NOT. The oracle loads its handler pointer ONCE
+   (`$19 = .rodata+0x1E558 + 4*state` @0x69b3c-0x69b48, proven loop-invariant), so it dispatches
+   `table[state_at_ENTRY]` for the whole loop, while ours re-reads `ploam_ctx->curr_state` at both
+   dispatch sites. That is observably different ONLY if the state can change on a path that
+   continues WITHOUT the state comparison. The single such path is the PON-ID early-continue — and
+   (a) `fsm_pon_id_handle` does not touch curr_state, and (b) the oracle's PON-ID arm is
+   `j 0x69c94` @0x69bc4, which lands PAST the compare @0x69c58, i.e. the oracle skips it there too.
+   ⇒ UNREACHABLE. Ours is faithful. ⛔ Do not "fix" the dispatch to cache the entry state: it would
+   be a no-op today and would silently diverge if a future PON-ID handler ever set the state.
+
+⬜ WHAT IS STILL OPEN, stated rather than hidden: whether the fixpoint's trigger is REACHABLE. Event
+bit 0x1 provably cannot fire in state 7 (ploam_ds_insert @0x21a0c gates on state == 1), but bits
+0x8/0x10 are set @0x21818/@0x2182c inside onu_gtc_ds_handle (0x21544, 984 B), whose guards W204 did
+not decode. Until that lands this is a POSSIBLE fibre hang, not a demonstrated one.
+⇒ It is now OBSERVABLE either way: ./pon_probe.sh captures `ploamsg curr_state` on every boot, so a
+box wedged in state 7 shows up in the capture instead of looking like a silent ranging failure.
+
+⚠ INSTRUMENT DEFECT FOUND EN ROUTE, recorded so nobody trusts it here: `oracle_reach.py --list
+ploam_fsm` returns `23 named callee(s) [SATURATED]` at rc 0 and is MISSING ploam_fsm_state_set,
+gtc_tx_control, onu_timer_start, gtc_ploam_flush and ~40 more, because it does not follow
+`jalr`-through-a-.rodata-table dispatch and its [SATURATED] marker is about DEPTH, not edge kinds.
+A hand-built closure seeded with the 8 handlers gives 63. Its output must not be used as an absence
+claim around ploam_fsm. (re_callees.py was correct throughout.)
+
+diff -urN a/src/drv_onu_ploam.c b/src/drv_onu_ploam.c
+--- a/src/drv_onu_ploam.c	2026-09-05 00:30:01.780248548 +0100
++++ b/src/drv_onu_ploam.c	2026-09-05 00:30:01.780681522 +0100
+@@ -3111,7 +3111,45 @@
+ 		}
+ 
+ 		/* oracle @0x69c84-0x69cbc: keep going only while something is
+-		   still pending; no iteration cap. */
++		   still pending; no iteration cap.
++
++		   ⛔⛔ #W204-FIXPOINT — THE ABSENT CAP IS FAITHFUL, AND SO IS THE
++		   HANG IT ALLOWS. DO NOT ADD A BOUND HERE.
++		   W204 censused all 146 instructions of the oracle's ploam_fsm
++		   @0x69ae8 (584 B, bounded by st_value+st_size) and found
++		   EXACTLY ONE compare of any kind — `sltiu $2,$2,0x17` @0x69bcc,
++		   which tests msg_id-1, guards a FORWARD branch, and only sets a
++		   bit in ctx+0x734. There is no counter and no cap. An earlier
++		   ours-only 11-iteration cap was removed for exactly that reason;
++		   re-adding one would re-introduce the divergence.
++
++		   🔴 BUT THE ORACLE HAS A REAL FIXPOINT AND WE REPRODUCE IT.
++		   The no-message cycle (oracle 0x69cf8 -> 0x69ce0 -> 0x69cf0 ->
++		   0x69c24 -> 0x69c54 -> 0x69c84 -> 0x69cf8) contains ZERO stores
++		   by ploam_fsm itself, so its only three exits are decided by the
++		   HANDLER: ret != 0, a state change, or event becoming 0. The
++		   state-7 handler (anon@0x6a0ac) clears only bits 0x60 and 0x400,
++		   re-reads the mask @0x6a180, prints 'FSM O7 state handle failed
++		   %x' @0x6a194 and returns 0 — and with msg == NULL it jumps
++		   @0x6a100 straight past its only ploam_fsm_state_set call.
++		   ⇒ state 7 + empty ring + any event bit outside {5,6,10} spins
++		   forever, one KERN_ERR per pass. Stock does this too.
++
++		   ⚠ AND THE ASYMMETRY THAT CAUSES IT IS DELIBERATE, ABOVE: the
++		   give-up valve (`event = 0`) sits ONLY on the state-CHANGED arm,
++		   mirroring the oracle's @0x69c74 -> @0x69ccc print -> @0x69cd4
++		   `sw $zero,0x10($16)`. There is no valve on the state-UNCHANGED
++		   arm on either side. Moving it here would diverge.
++
++		   ⬜ REACHABILITY IS UNPROVEN, and W204 says so explicitly: event
++		   bit 0x1 provably cannot fire in state 7 (ploam_ds_insert
++		   @0x21a0c gates on state == 1), but bits 0x8/0x10 are set
++		   @0x21818/@0x2182c inside onu_gtc_ds_handle whose guards are NOT
++		   decoded. Until that is closed this is a POSSIBLE fibre hang, not
++		   a demonstrated one.
++		   ⇒ IT IS NOW OBSERVABLE: ./pon_probe.sh captures `ploamsg
++		   curr_state`, so a box wedged in state 7 is visible in every boot
++		   capture instead of looking like a silent ranging failure. */
+ 		if (ploam_ctx->ds_ring_prod == ploam_ctx->ds_ring_cons &&
+ 		    ploam_ctx->event == 0)
+ 			return 0;

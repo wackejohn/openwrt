@@ -1,0 +1,78 @@
+mod_onu_netdev: xmit frees with dev_kfree_skb_any AFTER the IRQ re-enable, as the oracle does
+
+WHAT THE ORACLE DOES.  onu_netdev_xmit @.text+0x18c (316 B) ends:
+  294 sw $2,0x8c($17)   (tx_bytes) | 298 ei | 29c ehb | 2a0 jal dev_kfree_skb_any | 2bc move $2,$zero
+The free is AFTER `ei` and uses dev_kfree_skb_any().  It is the shared epilogue that the runt-pad
+alloc-failure arm also jumps to, which is why the oracle's xmit has exactly one dev_kfree_skb_any
+and one consume_skb (relocation multiset over .text 0x18c..0x2c8, jal-vs-j discriminated on the
+opcode field -- W162 SS1 warns every unconditional jump in this module is `j` + R_MIPS_26 .text,
+so a raw R_MIPS_26 count over-reports callees).
+
+WHAT OURS DID.  `dev_kfree_skb(skb); spin_unlock_irq(&tx_lock);` -- the wrong primitive, in the
+wrong place.  On 6.12 dev_kfree_skb is `#define dev_kfree_skb(a) consume_skb(a)`
+(include/linux/skbuff.h:1451) and, with CONFIG_TRACEPOINTS unset in our kernel .config, consume_skb
+is a static inline calling kfree_skb() -> sk_skb_reason_drop().  So ours did an immediate full
+release with interrupts disabled.  (This also explains our r492 import set: sk_skb_reason_drop x2
+where the oracle has consume_skb + dev_kfree_skb_any -- the pad-path consume_skb is the same KAPI
+collapse and is CORRECT; only this tail site was substantively wrong.)
+
+WHY THIS IS FAITHFUL.  Both changes are read directly off the oracle's emitted order.  No new
+import: dev_kfree_skb_any is already called from the alloc-failure arm 40 lines above and from
+onu_netdev_buf_free, whose comment already states the reason ("the punt path can run in hard-IRQ
+context").  Moving the free out of the lock is safe -- skb is a local, published to nothing.
+
+GATE (proposed, read-only, two-binary).  Clause 2fi, a callee MULTISET on both binaries:
+  ORACLE: .text 0x18c..0x2c8 (anonymous body, no FUNC symbol -> explicit --start-address=/
+          --stop-address= range, with the `=`), counting only R_MIPS_26 whose instruction word
+          has opcode 3 (jal): must be {consume_skb:1, dev_kfree_skb_any:1, memset:1, net_pdu_write:1,
+          skb_copy_expand:1, skb_put:1, skb_tstamp_tx:1}.
+  OURS:   onu_netdev_if_hard_start_xmit (bounded by readelf -sW): must be
+          {dev_kfree_skb_any_reason:2, memset:1, net_pdu_write:1, sk_skb_reason_drop:1,
+          skb_copy_expand:1, skb_put:1, skb_tstamp_tx:1}.
+i.e. the two free classes swap one member: 2 _any (tail + alloc-fail) and 1 reason_drop (pad path).
+Assert the PROPERTY (which free class at how many sites), not the instruction sequence -- GCC merges
+the two _any call sites into one whenever the register allocation lets it, so accept _any in {1,2}
+and reason_drop == 1.  Ratchet the count with build_verify --ratchet ... --expect, pre-registered.
+
+BLAST RADIUS.  mod_onu_netdev only.  Import-set change on OUR side: sk_skb_reason_drop drops from 2
+call sites to 1 (the symbol stays -- the pad path still uses it), dev_kfree_skb_any_reason goes 1->2.
+Function size grows a few instructions.  No MMIO (this module makes none, W273 SS2.4), no ops-table
+slot moves, no lock-ORDER change (only the free leaves the critical section; tx_lock scope over
+net_pdu_write is unchanged).  ko_audit/byte_account refuse this module, so no baseline row moves.
+diff -urN a/netdev/drv_onu_netdev.c b/netdev/drv_onu_netdev.c
+--- a/netdev/drv_onu_netdev.c	2026-09-09 07:59:57.343852534 +0100
++++ b/netdev/drv_onu_netdev.c	2026-09-09 07:59:57.344097183 +0100
+@@ -588,8 +588,32 @@
+ 		dev->stats.tx_packets++;
+ 		dev->stats.tx_bytes += skb->len;
+ 	}
+-	dev_kfree_skb(skb);
++	/* #FAITHFUL-999zzzzn0: FREE AFTER THE IRQ RE-ENABLE, AND WITH dev_kfree_skb_any().
++	   ORACLE onu_netdev_xmit epilogue, verbatim and in this order:
++	     294  sw    $2, 0x8c($17)        ; the last stats store (tx_bytes)
++	     298  ei                         ; interrupts BACK ON
++	     29c  ehb
++	     2a0  jal   dev_kfree_skb_any    ; ($4 = $16 = skb, delay slot 0x2a4)
++	     2bc  move  $2, $zero            ; return 0
++	   Two things ours got wrong at this one site:
++	   (1) THE PRIMITIVE.  Stock frees with dev_kfree_skb_any() here; this is the SHARED
++	       epilogue the runt-pad alloc-failure arm also jumps to, which is why the oracle's
++	       whole xmit has exactly one dev_kfree_skb_any and one consume_skb.  We used
++	       dev_kfree_skb(), which on 6.12 is `#define dev_kfree_skb(a) consume_skb(a)`
++	       (include/linux/skbuff.h:1451) and, with CONFIG_TRACEPOINTS unset in our kernel
++	       config, becomes kfree_skb() -> sk_skb_reason_drop().  That is an immediate free,
++	       not the deferred-when-atomic one stock asks for.
++	   (2) THE POSITION.  The oracle frees AFTER `ei`; we freed with interrupts disabled,
++	       inside spin_lock_irq(&tx_lock).  Combined with (1) that is a full skb release
++	       under IRQ-off -- exactly what dev_kfree_skb_any() exists to avoid, and the
++	       reason onu_netdev_buf_free already carries the same note for the punt path.
++	   Moving the free out of the lock is safe: skb is a local, published to nothing.
++	   ⚠ NOT changed here, and still a stated residual: the oracle brackets only its STATS
++	     update in di/ei while we hold tx_lock across net_pdu_write too.  That is strictly
++	     stronger, is already flagged in the comment above, and restructuring it is a
++	     separate change. */
+ 	spin_unlock_irq(&tx_lock);
++	dev_kfree_skb_any(skb);
+ 
+ 	return 0;
+ }

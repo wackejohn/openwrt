@@ -1,0 +1,158 @@
+#386 follow-up — PORT eim_mac_jumbo_enable and DELETE the raw GMAC3 block outright.
+
+r516 narrowed `sgmii_serdes_init`'s hard-wired `*(0xBD8000AC) |= 0x183` to `|= PADEN|FCS`. That
+stopped the #386 defect but left an ours-only absolute-address write standing. This removes it
+entirely and gives every bit it set back to the function the oracle gives it to.
+
+MEASURED ON STOCK 2026-09-13 (all four lanes, `onu onurg 32 eim+i*0x28+off`):
+  +0x34  lane0/1/2 = 0x180   lane3 = 0x183      -> PADEN|FCS are the RESET DEFAULT; only the
+                                                    configured lane differs, and only in GMII.
+  +0x3c  lane0/1/2 = 0x5     lane3 = 0xd        -> bit 3 (MLEN_JUMBO) is the only bit anything sets.
+So the `| PADEN | FCS` was writing bits that were already set, and the `| 0xd` was really just bit 3.
+
+ORACLE: eim_sgmii_init @0x5260c (1208 B, 13 stores) writes NOTHING at GMAC+0x34 or +0x3c, and 0x183
+occurs ZERO times as an immediate in the module. The owners are
+  eim_gmii_mode_set    @0x51b64  (GMAC+0x34 = (rd & ~3) | mode)   <- already ours, from *_config_set
+  eim_mac_jumbo_enable @0x523a4  (GMAC+0x3c = (rd & ~8) | (en?8)) <- PORTED HERE
+and the oracle calls the latter from lan_port_cfg_set @0x44f98 with `((3 - index) & 0xff, 1)` — the
+enable is an unconditional literal 1 in the jal's delay slot, and $fp is the physical lane
+(`addiu $fp,$zero,3` / `subu` / `andi 0xff` @0x44c94-0x44c9c). Placed between the frame-length block
+and ictrll_max_size_pdu_type0_set, matching the oracle's emitted order.
+
+⛔ eim_mac_jumbo_enable takes NO range check on purpose: the oracle masks (`andi $4,$4,3` @0x523ac)
+rather than rejecting, exactly like eim_mac_lpi_status_get. Masking cannot leave the 4-element
+mac_pdi[], so this is not a §A bounds site.
+
+NET: one ours-only raw write deleted, one oracle function ported, zero behaviour change expected
+(2.5G settles at 0x183/0xd exactly as before).
+
+diff -urN a/src/drv_onu_lan.c b/src/drv_onu_lan.c
+--- a/src/drv_onu_lan.c	2026-09-13 02:23:45.929878785 +0100
++++ b/src/drv_onu_lan.c	2026-09-13 02:23:45.935955101 +0100
+@@ -1694,36 +1694,28 @@
+ 	tbi_w32(tbi_r32(0x10) | 0x08, 0x10);
+ 	onu_udelay(1);
+ 	tbi_w32(tbi_r32(0x10) & ~0x08, 0x10);
+-	/* GMAC3 (=eim GMAC[3], stride 0x28: +0x34 op-mode, +0x3c jumbo). #FAITHFUL-AUDIT A-GMAC3,
+-	   🔴 #FAITHFUL-999zzzzs4 — THE MASK CORRECTED 2026-09-13 (#386, the second half).
+-	   This block used to OR a hard-wired 0x183 into GMAC+0x34. 0x183 is
+-	   PADEN(0x100) | FCS(0x80) | GMII_MASK(0x3)=GMII_2G — so it did not merely set the pad and
+-	   FCS bits this block is about, it also FORCED THE MAC BUS MODE TO 2.5G on every single
+-	   SerDes init, silently overwriting whatever eim_gmii_mode_set had just resolved.
+-	   ⇒ At speed 2500 that was invisible (the value agreed). At speed 1000, sgmii_config_set
+-	     correctly wrote GMII=AUTO(0) and this line put it straight back to GMII_2G — and because
+-	     the LAN poll re-runs the SerDes init on every sync-miss re-kick, it did so again every
+-	     few seconds. MEASURED on the bench 2026-09-13: poking MAC_CTRL_0 to 0x180 while the lane
+-	     was configured for 1G snapped back to 0x183 within ~4 s on OUR build, while the identical
+-	     poke on STOCK held at 0x180 indefinitely (poke3/poke4, GMUXC identical 0x4210 on both).
+-	   ⭐ THE ORACLE NEVER DOES THIS: `0x183` occurs ZERO times as an immediate in the whole of
+-	     mod_onu.ko 7.5.1, and eim_sgmii_init @0x5260c (1208 B, 13 stores) writes NOTHING at
+-	     GMAC+0x34. The oracle owns that field in exactly one place, eim_gmii_mode_set @0x51b64
+-	     (`GMAC+0x34 = (rd & ~3) | mode`), called only from the *_config_set functions.
+-	   ⇒ So OR only the bits this block is actually about, and never the GMII field. The bus mode
+-	     is then whatever eim_gmii_mode_set resolved: GMII_2G at 2500, AUTO at 1000 — which is
+-	     what stock reads in both cases.
+-	   ⚠ 2.5G behaviour is UNCHANGED: sgmii_config_set writes GMII_2G there, so MAC_CTRL_0 still
+-	     settles at 0x183.
+-	   ⚠ The jumbo/lenchk 0xd on +0x3c is untouched — it is the oracle's eim_mac_jumbo_enable
+-	     @0x523a4 territory and carries no bus-mode bits. Decomposing both into the named
+-	     per-field helpers remains the deferred nicety the old text described. */
+-	{
+-		unsigned long *g34 = (unsigned long *)((unsigned long)(KSEG1 | 0x1D8000AC));
+-		unsigned long *g3c = (unsigned long *)((unsigned long)(KSEG1 | 0x1D8000B4));
+-		reg_w32(reg_r32(g34) | EIM_MAC_CTRL_0_PADEN | EIM_MAC_CTRL_0_FCS, g34);
+-		reg_w32(reg_r32(g3c) | 0xd, g3c);
+-	}
++	/* #FAITHFUL-999zzzzs5 — THE RAW GMAC3 BLOCK THAT USED TO SIT HERE IS GONE. It did
++	   `*(0xBD8000AC) |= 0x183` and `*(0xBD8000B4) |= 0xd` — two absolute-address writes that the
++	   oracle's eim_sgmii_init @0x5260c (1208 B, 13 stores) does not make AT ALL, and `0x183`
++	   occurs ZERO times as an immediate anywhere in mod_onu.ko 7.5.1. Every bit it set is now
++	   accounted for, each by the function the oracle gives it to:
++	     · GMII bus mode (0x3)  -> eim_gmii_mode_set @0x51b64, from sgmii_config_set. Forcing it
++	       here was the #386 defect: it pinned the MAC to 2.5G on every SerDes init and the LAN
++	       poll re-runs that init on every sync-miss re-kick.
++	     · PADEN (0x100) and FCS (0x80) -> NOTHING NEEDS TO WRITE THEM. Measured on stock
++	       2026-09-13: the three UNCONFIGURED lanes read 0x180 at +0x34, so both bits are the
++	       register's RESET DEFAULT; only the configured lane differs, and only in the GMII field.
++	       The OR was writing bits that were already set. (FCS is additionally set by
++	       eim_fcs_enable from sgmii_config_set, so it is covered twice over.)
++	     · jumbo (0x8 at +0x3c) -> eim_mac_jumbo_enable @0x523a4, which the oracle calls from
++	       lan_port_cfg_set @0x44f98 and which this bundle ports. Stock's unconfigured lanes read
++	       0x5 there and the configured one reads 0xd, so bit 3 is the only bit in play; the old
++	       `| 0xd` also re-set 0x5, which was already the default.
++	   ⛔ DO NOT REINTRODUCE A RAW WRITE HERE. It is invisible to every caller-set instrument we
++	     have — `already_done`/`re_callees` list callers of the eim_* accessors, and a
++	     `onu_register_write` to an absolute address appears in none of them. That is precisely
++	     why this defect survived so long, and why it took a register poke on two firmwares to
++	     find (LESSONS F.18). */
+ }
+ 
+ /** #FAITHFUL-PORT eim_sgmii_rxaneg_get — oracle @0x5254c, 192 B (W107 §1).
+@@ -2774,6 +2766,16 @@
+ 		if (eim_mac_frame_length_get() < param->max_frame_size)
+ 			eim_mac_frame_length_set(param->max_frame_size);
+ 
++		/* #FAITHFUL-PORT(999zzzzs5): oracle @0x44f94-0x44f9c calls
++		   `eim_mac_jumbo_enable((3 - index) & 0xff, 1)` HERE — between the
++		   frame-length block (@0x44f78/@0x44f8c) and ictrll_max_size_pdu_type0_set
++		   — with the enable argument an UNCONDITIONAL literal 1 in the jal's own
++		   delay slot. $fp is `(3 - param->index) & 0xff` (`addiu $fp,$zero,3` /
++		   `subu $fp,$fp,$5` / `andi $fp,$fp,0xff` @0x44c94-0x44c9c), i.e. the
++		   PHYSICAL lane, the same inversion the ictrll call below already uses. */
++		eim_mac_jumbo_enable((uint8_t)(ONU_GPE_MAX_ETH_UNI - 1 - param->index),
++				     true);
++
+ 		/* #FAITHFUL-520 (task #93): oracle @0x44fb4 passes `3 - pport`
+ 		   (`subu $4,$2,$3` with $2=3), i.e. the PHYSICAL lane. Ours wrote the
+ 		   logical index, so the SGMII lane (instance 3) kept its reset value
+diff -urN a/src/drv_onu_ll_eim.c b/src/drv_onu_ll_eim.c
+--- a/src/drv_onu_ll_eim.c	2026-09-13 02:23:45.929720808 +0100
++++ b/src/drv_onu_ll_eim.c	2026-09-13 02:23:45.930139184 +0100
+@@ -561,6 +561,36 @@
+ 	return 0;
+ }
+ 
++/** #FAITHFUL-PORT(999zzzzs5) eim_mac_jumbo_enable — oracle @0x523a4, 104 B.
++ *
++ * `GMAC[idx]+0x3c = (rd & ~8) | (enable ? 8 : 0)` — bit 3 is EIM_MAC_CTRL_2_MLEN_JUMBO.
++ * Address arithmetic verified against the oracle: `andi $4,$4,3` @0x523ac then
++ * `sll $2,$4,3` + `sll $4,$4,5` + `addu` @0x523b8-0x523c0 == idx*0x28, `addiu $16,$16,0x3c`
++ * @0x523c8 — i.e. `mac_pdi[idx].ctrl_2` in our register map.
++ *
++ * ⛔ NO RANGE CHECK, AND THAT IS DELIBERATE. The oracle MASKS the index (`idx & 3`) instead of
++ *   rejecting it, exactly as eim_mac_lpi_status_get does. Masking is memory-safe here — mac_pdi[]
++ *   has four elements, so `& 3` cannot leave the array — so this is NOT a §A bounds site and must
++ *   not grow a `>= ONU_GPE_MAX_ETH_UNI` guard "for consistency" with its neighbours above.
++ *
++ * ⛔ AND IT RETURNS void, NOT `int 0`. The oracle ENDS IN A TAIL CALL — `j onu_register_write`
++ *   @0x52404 — so it never materialises a return value of its own, and the caller ignores it.
++ *   An `int` returning 0 here is a return code 7.5.1 cannot produce: gate 6u-c (ret_set) caught
++ *   exactly that on the first attempt at this patch, WEAK 0 -> 1.
++ *
++ * ⭐ WHY IT EXISTS NOW (#386 follow-up): the jumbo bit was previously set by a raw
++ *   `reg_w32(reg_r32(0xBD8000B4) | 0xd, ...)` buried in sgmii_serdes_init — the wrong value, the
++ *   wrong mechanism and the wrong place. The oracle sets it from lan_port_cfg_set, once, through
++ *   this helper. Measured on stock: the three unconfigured lanes read 0x5 at +0x3c and the
++ *   configured lane reads 0xd, i.e. bit 3 is the only bit anything sets.
++ */
++void eim_mac_jumbo_enable(const uint8_t port_id, const bool enable)
++{
++	eim_w32_mask(EIM_MAC_CTRL_2_MLEN_JUMBO,
++		     enable ? EIM_MAC_CTRL_2_MLEN_JUMBO : 0,
++		     mac_pdi[port_id & 0x3].ctrl_2);
++}
++
+ int eim_gmii_mode_set(const uint8_t port_id, const enum eim_gmii_mode mode)
+ {
+ 	uint32_t val = 0;
+diff -urN a/src/drv_onu_ll_eim.h b/src/drv_onu_ll_eim.h
+--- a/src/drv_onu_ll_eim.h	2026-09-13 02:23:45.929815776 +0100
++++ b/src/drv_onu_ll_eim.h	2026-09-13 02:23:45.930218954 +0100
+@@ -219,6 +219,7 @@
+    \param enable enable/disable
+ */
+ int eim_fcs_enable(const uint8_t port_id, const bool enable);
++void eim_mac_jumbo_enable(const uint8_t port_id, const bool enable);
+ 
+ /**
+    Set GMII mode

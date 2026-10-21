@@ -1,0 +1,207 @@
+Port optic_mpd_biaslowsat_update (7.5.1 @0xca70, 224 B) — we were programming ZERO
+
+Our `dualloop()` did this on every temperature step:
+
+    temp_index = (temp_int >> SHIFT) - config.range.tabletemp_extnom_min;   /* never read */
+    ret = optic_mpd_biaslowsat_set ( p_ctrl, 0 );                           /* "init to 0" */
+
+and then fell straight through to the dualloop_control switch — NOTHING restored a real
+value.  So the laser bias LOW SATURATION was held at 0 where stock programs 90% of the reset
+threshold for the current temperature row.  The `temp_index` above is computed and then never
+read again (verified: its only other appearance in the file is its declaration).
+
+THE ORACLE CALLS A FUNCTION HERE, and that function owns everything the inline code lacked:
+  · its own row lookup via `optic_rangecheck_etemp_corr(&config.range, temperature_ext, &row)`
+  · its own `.bss` last-temperature cache with an equality early-return
+  · checked arithmetic (`optic_div_round_u32(..., &err)` twice)
+Callee closure is exactly three, all already in our tree: optic_rangecheck_etemp_corr,
+optic_div_round_u32 (x2), optic_mpd_biaslowsat_set.
+
+⚠ THE DELETED `temp_index` USED THE WRONG BOUND, so this is not merely a refactor.  It
+subtracted `tabletemp_extNOM_min`, while the oracle indexes with extCORR (ctrl+0x610 ->
+optic_rangecheck_etemp_corr).  Those pick DIFFERENT table rows whenever the two ranges do not
+coincide; passing the old index into the new function would have preserved the defect.
+
+TWO ORACLE BEHAVIOURS THAT LOOK LIKE BUGS AND ARE REPRODUCED ON PURPOSE:
+ 1. THE CACHE UPDATE SITS IN A DELAY SLOT (`sh $7,0x964($3)` @0xcae8, the delay slot of the
+    first `jal optic_div_round_u32`), so it is UNCONDITIONAL — the cache advances even when
+    that division then reports an error.  A failed programming attempt is therefore never
+    retried at that temperature.  Reproduced; "fixing" it would make us retry where stock
+    does not.
+ 2. THE RANGECHECK'S RETURN IS DISCARDED.  It is stored at sp+0x10 @0xcaac and then
+    OVERWRITTEN by the first division's `err` out-param, which is given the SAME slot
+    (a2 = sp+0x10 @0xcadc).  The `bnez` @0xcaf4 tests the DIVISION, not the range check.
+    Only the `row` out-parameter is consumed.  The assignment in the port looks redundant
+    for precisely that reason.
+
+⚠ KNOWN DIVERGENCE, DEFERRED DELIBERATELY: the `is_falcon_chip_a2x()` guard around the call
+is KEPT even though the oracle's 224-byte span contains no chip-version test at all (all four
+transfers in it are accounted for).  Removing it would newly ENABLE laser bias-saturation
+programming on any part where the guard is currently false — a hardware-behaviour change this
+patch neither measures nor needs.  Recorded rather than silently taken.
+
+⚠ 90*r is emitted as `r*8 - r*2` then `(r*6)*16 - r*6` — strength reduction, not semantics.
+No gate asserts that shape.
+
+REFUTED WHILE PREPARING THIS, recorded so it is not "found" again: a report claimed the
+oracle keeps the biaslowsat shadow (ctrl+0x5a8) separate from the bias shadow, making our
+shared `calibrate.dbias` a defect.  `ctx_access 0x5a8` shows the ORACLE'S OWN
+`optic_mpd_bias_set` @0xca10 AND `optic_mpd_biaslowsat_set` @0xca5c both writing 0x5a8.  Ours
+matches stock; splitting the field would have been the divergence.
+
+Loop-free and udelay-free, so it is safe from a locked context — unlike its neighbours.
+
+diff -urN a/src/drv_optic_common.c b/src/drv_optic_common.c
+🔴 ONE DELIBERATE DEVIATION FROM A VERBATIM PORT, AND IT IS A SAFETY ONE.
+`optic_rangecheck_etemp_corr` returns EXTTEMP_UNDERRUN / EXTTEMP_OVERFLOW *WITHOUT WRITING*
+its out-parameter (drv_optic_calc.c:589 and :592 return before the store).  This function
+DISCARDS that return — see (2) above — and the oracle's frame leaves its `row` slot
+(sp+0x14) UNINITIALISED.  So on an out-of-range temperature 7.5.1 indexes
+`table_temperature_corr` with whatever was on the stack and programs the resulting word as a
+LASER BIAS SATURATION.
+
+⚠ THIS IS NOT HYPOTHETICAL HERE: r162 logged `temp_ext_corr=424 outside extcorr range
+[223..423]` during startup, so the temperature genuinely is out of range while this path
+runs.  Our port initialises `temp_index = 0`, making that case a bounded, deterministic
+row-0 read instead of an OOB one.  Same class as #171, where a verbatim port would have
+OOB-read a 6-element array and jumped through garbage.  Recorded as a divergence rather
+than smuggled in as a coding habit.
+
+diff -urN a/src/drv_optic_common.c b/src/drv_optic_common.c
+--- a/src/drv_optic_common.c	2026-08-13 01:26:56.402828010 +0100
++++ b/src/drv_optic_common.c	2026-08-13 01:26:56.403518045 +0100
+@@ -1878,11 +1878,27 @@
+ 
+ 		/* update the bias low saturation value */
+ 		if (is_falcon_chip_a2x()) {
+-			/* GPONSW-927: get the index based on the actual temperature */
+-			temp_index = (temp_int >> OPTIC_FLOAT2INTSHIFT_TEMPERATURE) -
+-								p_ctrl->config.range.tabletemp_extnom_min;
+-			/* init to 0 */
+-			ret = optic_mpd_biaslowsat_set ( p_ctrl, 0 );
++			/* 999k / #192 -- WAS: a temp_index computed off the extNOM bound and
++			   then NEVER READ, followed by optic_mpd_biaslowsat_set(p_ctrl, 0).
++			   That programmed the bias low saturation to ZERO on every temperature
++			   step, where the oracle programs 90% of the reset threshold for the
++			   current temperature row.  Nothing restored it afterwards -- the block
++			   fell straight through to the dualloop_control switch.
++			   The whole computation belongs INSIDE the function the oracle calls
++			   here, optic_mpd_biaslowsat_update, which owns its own row lookup, its
++			   own .bss temperature cache, and the checked arithmetic.
++			   ⚠ THE DELETED temp_index USED THE WRONG BOUND ANYWAY: it subtracted
++			     tabletemp_extNOM_min while the oracle indexes with extCORR
++			     (ctrl+0x610 -> optic_rangecheck_etemp_corr).  Those select DIFFERENT
++			     table rows whenever the two ranges do not coincide, so carrying the
++			     old value into the new function would have preserved the bug.
++			   ⚠ THE `is_falcon_chip_a2x()` GUARD IS KEPT, AND IT IS A KNOWN
++			     DIVERGENCE: the oracle's 224-byte span contains no chip-version test
++			     at all.  Removing it would newly ENABLE laser bias-saturation
++			     programming on any part where the guard is currently false, which is
++			     a hardware-behaviour change this patch is not measuring.  Deferred
++			     deliberately and recorded, not overlooked. */
++			ret = optic_mpd_biaslowsat_update ( p_ctrl );
+ 			if (ret != OPTIC_STATUS_OK) {
+ 				OPTIC_DEBUG_ERR("dualloop: %d",
+ 						ret);
+diff -urN a/src/drv_optic_mpd.c b/src/drv_optic_mpd.c
+--- a/src/drv_optic_mpd.c	2026-08-13 01:26:56.402592912 +0100
++++ b/src/drv_optic_mpd.c	2026-08-13 01:26:56.403168314 +0100
+@@ -2069,6 +2069,87 @@
+ 
+ 	return OPTIC_STATUS_OK;
+ }
++/**
++   Reprogram the bias LOW SATURATION for the current temperature row.
++   #FAITHFUL-PORT 7.5.1 optic_mpd_biaslowsat_update @0xca70 (224 B).
++
++   THE SEQUENCE, instruction for instruction:
++     @0xca90  a0 = ctrl+0x610 (= &config.range) ; a1 = ctrl+0x578 (temperature_ext) ;
++              a2 = &row  -> optic_rangecheck_etemp_corr
++     @0xcaa4  RE-READS temperature_ext after the call
++     @0xcab0  beq  cache, temp  -> RETURN 0 when the temperature has not moved
++     @0xcad0  lhu  table[row].ibias[powerlevel]   (row*32 + (ctrl+0x558)*2 stride)
++     @0xcae0  mul  by ctrl+0x764 = config.bosa.resetthreshold[OPTIC_BIAS]
++     @0xcae4  optic_div_round_u32(..., 100, &err)
++     @0xcae8  sh   temperature_ext -> the .bss cache   <-- DELAY SLOT
++     @0xcb00-0xcb10  r*8 - r*2 = r*6 ; (r*6)*16 - r*6 = r*90   <-- 90*r, strength-reduced
++     @0xcb14  optic_div_round_u32(90*r, 100, &err)
++     @0xcb30  optic_mpd_biaslowsat_set(ctrl, r & 0xffff)
++
++   ⚠⚠ THE CACHE UPDATE IS IN A DELAY SLOT, SO IT IS UNCONDITIONAL — it happens even when
++     the division that follows fails.  A failed programming attempt is therefore NEVER
++     RETRIED for that temperature.  That is the oracle's behaviour and it is reproduced
++     here deliberately; "fixing" it would make us retry where stock does not.
++   ⚠⚠ THE RANGECHECK'S RETURN IS DISCARDED.  Its status is stored at sp+0x10 @0xcaac and
++     then OVERWRITTEN by the first optic_div_round_u32's err out-param, which uses the SAME
++     stack slot (a2 = sp+0x10 @0xcadc).  The `bnez` @0xcaf4 therefore tests the DIVISION,
++     never the range check.  Only the `row` out-parameter is consumed.  The assignment
++     below looks redundant for exactly that reason and is faithful.
++   ⚠ 90*r is emitted as shifts and subtracts, not a multiply — that is codegen, not
++     semantics.  Do not assert the instruction shape anywhere.
++
++   Loop-free and udelay-free (unlike its neighbours in this file), so it is safe to call
++   from a locked context.
++*/
++enum optic_errorcode optic_mpd_biaslowsat_update ( struct optic_control *p_ctrl )
++{
++	/* oracle .bss+0x964 -- the last temperature this ran for. */
++	static uint16_t biaslowsat_temp_old;
++	/* 🔴 THE `= 0` IS A DELIBERATE, SAFETY-MOTIVATED DEVIATION FROM A VERBATIM PORT.
++	   optic_rangecheck_etemp_corr returns EXTTEMP_UNDERRUN / EXTTEMP_OVERFLOW *WITHOUT
++	   WRITING* its out-parameter (drv_optic_calc.c:589/592 return before the store), and
++	   this function DISCARDS that return (see the note above -- the oracle overwrites it
++	   with the division's err in the same stack slot).  The oracle's caller frame leaves
++	   its `row` slot (sp+0x14) UNINITIALISED, so on an out-of-range temperature 7.5.1
++	   indexes table_temperature_corr with WHATEVER WAS ON THE STACK and programs the
++	   resulting word as a laser bias saturation.
++	   ⚠ THIS IS NOT HYPOTHETICAL ON OUR BENCH: r162 logged `temp_ext_corr=424 outside
++	     extcorr range [223..423]` during startup, i.e. the temperature IS out of range
++	     while this path runs.
++	   ⇒ Initialising to 0 makes the out-of-range case read row 0 -- bounded and
++	     deterministic -- instead of an OOB read.  Same class as #171, where a verbatim
++	     port would have OOB-read a 6-element array.  Recorded as a divergence, not
++	     smuggled in as a coding habit. */
++	uint16_t temp_index = 0;
++	uint16_t temp_ext;
++	uint32_t ibias;
++	enum optic_errorcode ret;
++
++	ret = optic_rangecheck_etemp_corr ( &(p_ctrl->config.range),
++	                                    p_ctrl->calibrate.temperature_ext,
++	                                    &temp_index );
++
++	temp_ext = p_ctrl->calibrate.temperature_ext;
++	if (biaslowsat_temp_old == temp_ext)
++		return OPTIC_STATUS_OK;
++
++	ibias = p_ctrl->table_temperature_corr[temp_index].ibiasimod.ibias
++						[p_ctrl->calibrate.powerlevel];
++
++	ibias = optic_div_round_u32 ( ibias *
++			p_ctrl->config.bosa.resetthreshold[OPTIC_BIAS], 100, &ret );
++	biaslowsat_temp_old = temp_ext;
++	if (ret != OPTIC_STATUS_OK)
++		return ret;
++
++	ibias = optic_div_round_u32 ( ibias * 90, 100, &ret );
++	if (ret != OPTIC_STATUS_OK)
++		return ret;
++
++	return optic_mpd_biaslowsat_set ( p_ctrl, (uint16_t) ibias );
++}
++
++
+ enum optic_errorcode optic_mpd_biaslowsat_set ( struct optic_control *p_ctrl,
+ 				          const uint16_t ibias )
+ {
+diff -urN a/src/drv_optic_mpd.h b/src/drv_optic_mpd.h
+--- a/src/drv_optic_mpd.h	2026-08-13 01:26:56.402703789 +0100
++++ b/src/drv_optic_mpd.h	2026-08-13 01:26:56.403287135 +0100
+@@ -78,6 +78,7 @@
+ 					  const uint16_t ibias );
+ enum optic_errorcode optic_mpd_biaslowsat_set ( struct optic_control *p_ctrl,
+ 					  const uint16_t ibias );
++enum optic_errorcode optic_mpd_biaslowsat_update ( struct optic_control *p_ctrl );
+ enum optic_errorcode optic_mpd_bias_get ( struct optic_control *p_ctrl,
+ 					  const bool init,
+ 					  uint16_t *bias );

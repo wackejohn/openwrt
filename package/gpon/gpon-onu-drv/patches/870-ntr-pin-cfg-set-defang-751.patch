@@ -1,0 +1,176 @@
+#68: de-fang and implement gpe_ntr_pin_cfg_set — landmine 1 of 6, unblocked by optic patch 650
+
+`gpe_ntr_pin_cfg_set` was one of the SEVEN `stub_p1`/`stub_p2` landmines. `onu_abi751_stub_p1`
+memsets `ONU_IO_BUF_SIZE` = 8192 bytes into whatever pointer it is handed: correct on the ioctl
+path (where `buf` IS `p_dev->io_buf`, 8192 B) and an **8184-byte kernel-stack overrun** the moment
+a CLI wrapper passes `&param`. That is precisely how patch 580 panicked the box
+(`epc=0, ra=0`, all-zero stack). Landmine count 7 -> 6 after patch 810 (`onu_ssb_check`), and
+6 -> 5 with this one.
+
+WHY THIS ONE FIRST, of the six that remained:
+  - It is the ONLY one the optic exports actually unblocked. Its body is three calls into
+    mod_optic — `optic_ntr_enable`, `optic_ntr_freq_set`, `optic_dll_enable` — and until optic
+    patch 650 (r74) none of those symbols existed, so modpost would have rejected the module.
+    The `drv_onu_gpe.c` comment above the TOD/NTR file-statics said exactly this: *"The paired SET
+    halves for tod_pin/ntr_pin/synce are BLOCKED on mod_optic (optic_*)"*. They are not any more.
+  - It is the smallest (oracle 204 B) and it was already fully decoded in
+    PORT_SPEC_68_TOD_SYNCE.md §4.7 — which I re-derived from the .ko rather than taking on trust,
+    per the durable rule. The spec's account is correct in every particular.
+  - **Nothing calls it.** `lan.sh` drives `lan_synce_pin_cfg_set` and `lan_synce_cfg_set` every
+    boot (lines 495/500, gated on `/etc/config/synce`, which we ship) but never touches the NTR
+    verb, and no ioctl caller exists either. So this body cannot execute on this boot — zero risk,
+    which is the right property for the first of a landmine series.
+
+ORACLE `gpe_ntr_pin_cfg_set` @0x28f64 (204 B), disassembled in full:
+    28f74/28f7c  lwl/lwr $3, in+4       ; ntr_frequency — UNALIGNED loads, packed wire struct
+    28f80        sltiu $3, $3, 0x7      ; >= 7 -> onu_debug_print(line 0x1490) + -5 @0x28fb8
+    28fc0        jal optic_ntr_enable   ; a0 = in[0], completed in the DELAY SLOT at 28fc4
+    28fcc        jal optic_ntr_freq_set ; a0 = in[1], completed in the DELAY SLOT at 28fd0
+    28fdc        beqz in[0] -> skip
+    28fe4        jal optic_dll_enable   ; a0 = 1, set in the DELAY SLOT at 28fe8
+    29008-29014  swl/swr the 8-byte payload to ctrl+0x12f0c  (lui 0x1 + addiu 0x2f0c + addu $17)
+    29018        move $2, $zero
+
+THREE FAITHFUL DETAILS THAT ARE EASY TO GET WRONG, all reproduced deliberately:
+  1. **Both optic return values are DISCARDED** — nothing tests `$2` at 0x28fc8 or 0x28fd4. A
+     "tidier" port that propagated them would diverge from stock on any optic failure.
+  2. **`optic_dll_enable` is called ONLY when enabling, and never with 0.** The DLL is left running
+     on disable. The disable path lives in `gpe_tod_pin_cfg_set` (@0x25c50), the only other caller
+     of this family.
+  3. **`optic_ntr8k_enable` is NOT called here** — it is called only from `gpe_tod_pin_cfg_set`
+     @0x25c38. All four optic NTR/DLL exports arrived in the same patch, which makes wiring the
+     wrong one here an easy slip.
+
+The `< 7` bound is the seven defined `SYS_GPON_VCC_NTRFS_*` values (8k … 8192k); the oracle bounds
+it on both sides of the module boundary and so do we (`optic_ntr_freq_set` re-checks and returns
+OPTIC_STATUS_INVAL). `ctrl+0x12f0c` is a divergent onu_control offset, so per the durable rule it
+lives as the FILE-STATIC `ntr_pin_store[8]` that `gpe_ntr_pin_cfg_get` already reads — the getter
+was ported long ago and has been returning power-on defaults ever since.
+
+VERIFIED AFTER COMPILING. Our body is 184 B against the oracle's 204 B, and the whole 20-byte
+difference is accounted for — I checked rather than shrugged:
+  - the oracle's debug call passes FIVE args (a0=2, a1=$LC1, a2=.rodata+…, a3=line 0x1490, plus a
+    fifth spilled with `sw $2,0x10($sp)`) because its macro carries file+line; ours passes three.
+  - we add a NULL guard the oracle does not have (returns ONU_STATUS_ERR), matching the convention
+    of this file and the precedent set by patch 640, which made the same call and said so.
+Everything else matches instruction for instruction: `sltiu $2,$17,0x7`; `jal optic_ntr_enable`
+with `move $4,$18` in the DELAY SLOT; `jal optic_ntr_freq_set` with `move $4,$17` in the DELAY
+SLOT; `bnez $18` -> `jal optic_dll_enable` with `addiu $4,$zero,1` in the DELAY SLOT; the 8-byte
+store; `move $2,$zero`; and `addiu $2,$zero,-0x5` on the range path.
+
+⚠ ONE REAL DIVERGENCE, benign here but write it down rather than rediscover it: the oracle loads
+the payload with `lwl`/`lwr` (its wire struct is `__PACKED__`, so it must assume the fields may be
+unaligned); ours are plain `lw`, because `in` is a `const uint32_t *` and GCC may assume 4-byte
+alignment. Safe on every path that exists — the ioctl hands us `p_dev->io_buf`, which is kmalloc'd
+and 4-byte aligned, and both fields sit at offsets 0 and 4. It would only bite if some future
+caller passed the payload at an odd address, where ours takes an alignment fault and stock would
+not. Same shape applies to any other handler ported this way.
+
+⛔ NO CLI VERB IS WIRED HERE. **BODY FIRST, VERB SECOND** is the whole lesson of patch 580: wiring
+a wrapper to a handler that funnels into `stub_p1` smashes the stack. That is now false for this
+handler, so a verb *could* be added — but it goes in a separate patch so that if anything does go
+wrong, the bisect is one variable wide. Note that our `lanscs`/`lanspcs` wrappers are registered
+but deliberately HOLLOW (`(void)param; (void)p_dev;` then print `errorcode=0`) — that hollowness is
+load-bearing today and must not be "fixed" before the corresponding bodies are ported.
+
+STILL LANDMINED (5), in the order I would take them: `lan_synce_cfg_set` (oracle 380 B) and
+`lan_synce_pin_cfg_set` (352 B) — both called by `lan.sh` every boot, so they matter most and are
+also the riskiest; `gpe_tod_pin_cfg_set` (840 B, decoded in spec §4.6, and note its GPIO5 gate
+means it can only ever return −1 on this bench); `lan_port_common_led_cfg_set` (664 B);
+`gpe_tod_sync_status_get` (116 B, HOLD — it needs `tod_hilo2nsec`, absent from our tree, and the
+existing draft had an argument-order bug: the oracle passes (hi, lo), not (lo, hi)).
+
+ACCEPTANCE: static, and honestly so — since nothing calls this handler, there is no runtime
+behaviour to observe on this boot. New gate **2n** asserts BY RELOCATION that
+`gpe_ntr_pin_cfg_set` no longer references `onu_abi751_stub_p1` AND does reference all three optic
+imports; a half-applied patch fails in both directions. Plus the standing bench bar: both ping
+directions, SSH, rx_dropped=0, IRQ-92 delta 0, carrier=1, no panic. Functional round-trip
+(`set` then `gpe_ntr_pin_cfg_get` echoing it back) needs either the verb or a raw-ioctl probe in
+the style of `port_scoping/guard_probe_130.c`, and belongs with the verb patch.
+
+--- a/src/drv_onu_abi751_stubs.c	2026-08-01 13:25:16.311574364 +0100
++++ b/src/drv_onu_abi751_stubs.c	2026-08-01 13:25:51.079877744 +0100
+@@ -77,8 +77,11 @@
+ /* gpe_long_fwd_ipv6_mc_port_modify: FAITHFUL-PORT in drv_onu_gpe.c (task #65, multicast engine) — stub removed. */
+ /* gpe_mac_filter_set: FAITHFUL-PORT in drv_onu_gpe.c (task #65) — stub removed. */
+ /* gpe_ntr_pin_cfg_get: FAITHFUL-PORT in drv_onu_gpe.c (task #68/#66) — stub removed. */
+-enum onu_errorcode gpe_ntr_pin_cfg_set(struct onu_device *p_dev, void *buf)
+-{ return onu_abi751_stub_p1(p_dev, buf); }
++/* gpe_ntr_pin_cfg_set: FAITHFUL-PORT in drv_onu_gpe.c (task #68, patch 870) — stub removed.
++ * It was one of the SEVEN stub_p1/_p2 landmines. Unblocked by optic patch 650, which added the
++ * optic_ntr_enable / optic_ntr_freq_set / optic_dll_enable exports it needs. LANDMINE COUNT: 6 -> 5.
++ * ⚠ Its CLI verb is still NOT wired (BODY FIRST, VERB SECOND) — wiring one is only safe once the
++ * handler no longer funnels into stub_p1, which is now true for this one. */
+ /* gpe_omci_mt_enable_set: FAITHFUL-PORT in drv_onu_gpe.c (task #70) — stub removed. */
+ /* gpe_omci_window_set: FAITHFUL-PORT in drv_onu_gpe.c (task #70) — stub removed. */
+ /* gpe_short_fwd_ipv4_mc_filter_add: FAITHFUL-PORT in drv_onu_gpe.c (task #65, multicast engine) — stub removed. */
+--- a/src/drv_onu_gpe.c	2026-08-01 13:25:16.309278628 +0100
++++ b/src/drv_onu_gpe.c	2026-08-01 13:25:51.078936963 +0100
+@@ -4252,6 +4252,67 @@
+ 	return ONU_STATUS_OK;
+ }
+ 
++/* 7.5.1 cross-module imports, exported by mod_optic (optic patch 650). Declared here in the
++   file-local style this tree already uses for optic imports (cf. drv_onu_ll_gtc.c:30
++   optic_ll_gtc_dsdly_get, drv_onu_ploam.c:31 optic_powerlevel_set). */
++enum onu_errorcode optic_ntr_enable ( const uint32_t enable );
++enum onu_errorcode optic_ntr_freq_set ( const uint32_t freq );
++enum onu_errorcode optic_dll_enable ( const uint32_t enable );
++
++/**
++   Configure the NTR (Network Timing Reference) output pin.
++
++   #FAITHFUL-PORT (task #68, spec §4.7). Was a landmine stub: it funnelled into
++   onu_abi751_stub_p1, which memsets ONU_IO_BUF_SIZE = 8192 bytes into whatever pointer it is
++   handed. Harmless on the ioctl path (buf IS p_dev->io_buf, 8192 B) but an 8184-byte kernel-stack
++   overrun the moment a CLI wrapper passes &param — which is exactly how patch 580 panicked the
++   box. BODY FIRST, VERB SECOND: this replaces the body only; no CLI wrapper is wired to it here.
++
++   7.5.1 ORACLE gpe_ntr_pin_cfg_set @0x28f64 (204 B), personally disassembled:
++      28f74/28f7c  lwl/lwr $3, in+4      ; ntr_frequency (UNALIGNED loads - packed wire struct)
++      28f80        sltiu $3, $3, 0x7     ; >= 7 -> debug print (line 0x1490) + -5 @0x28fb8
++      28fc0        jal optic_ntr_enable  ; a0 = in[0], completed in the DELAY SLOT (28fc4)
++      28fcc        jal optic_ntr_freq_set; a0 = in[1], completed in the DELAY SLOT (28fd0)
++      28fdc        beqz in[0] -> skip
++      28fe4        jal optic_dll_enable  ; a0 = 1, set in the DELAY SLOT (28fe8)
++      29008-29014  swl/swr the 8-byte payload to ctrl+0x12f0c
++      29018        move $2, $zero
++   ⚠ Both optic return values are DISCARDED — nothing tests $2 at 0x28fc8 or 0x28fd4. Reproduced.
++   ⚠ optic_dll_enable is called ONLY when enabling, and is never called with 0 here; the DLL is
++     left running on disable. Faithful, and deliberate: the disable path belongs to
++     gpe_tod_pin_cfg_set, which is the only other caller of the DLL/NTR family.
++   ⚠ optic_ntr8k_enable is NOT called here (only from gpe_tod_pin_cfg_set @0x25c38) — an easy
++     mistake to make, since the four optic NTR/DLL exports arrived together.
++   The <7 bound matches the seven defined SYS_GPON_VCC_NTRFS_* values, and optic_ntr_freq_set
++   re-checks it on the far side; the oracle bounds it on both sides too.
++*/
++enum onu_errorcode gpe_ntr_pin_cfg_set(struct onu_device *p_dev, void *buf)
++{
++	const uint32_t *in = (const uint32_t *)buf;
++	uint32_t ntr_enable, ntr_frequency;
++
++	(void)p_dev;
++	if (!in)
++		return ONU_STATUS_ERR;
++
++	ntr_enable    = in[0];
++	ntr_frequency = in[1];
++
++	if (ntr_frequency >= 7) {			/* oracle @0x28f80 sltiu <7 */
++		ONU_DEBUG_ERR("gpe_ntr_pin_cfg_set: ntr_frequency %u out of range",
++			      ntr_frequency);
++		return ONU751_VALUE_RANGE_ERR;		/* oracle @0x28fb8 addiu $2,$zero,-5 */
++	}
++
++	(void)optic_ntr_enable(ntr_enable);		/* oracle @0x28fc0, retval discarded */
++	(void)optic_ntr_freq_set(ntr_frequency);	/* oracle @0x28fcc, retval discarded */
++	if (ntr_enable)					/* oracle @0x28fdc */
++		(void)optic_dll_enable(1);		/* oracle @0x28fe4, a0=1 in delay slot */
++
++	memcpy(ntr_pin_store, in, sizeof(ntr_pin_store));	/* oracle @0x29008: 8B -> ctrl+0x12f0c */
++	return ONU_STATUS_OK;
++}
++
+ enum onu_errorcode lan_synce_status_get(struct onu_device *p_dev, void *buf)
+ {
+ 	(void)p_dev;

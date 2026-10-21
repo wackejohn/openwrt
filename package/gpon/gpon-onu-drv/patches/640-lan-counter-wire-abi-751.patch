@@ -1,0 +1,367 @@
+Fix struct lan_cnt_val to the 7.5.1 wire ABI (46 counters / 368 B)
+
+Five LIVE ioctls marshal through struct lan_cnt_val — lan_counter_get
+(lan_function_table[10], out 0x180 = 384), lan_total_counter_get
+(the most-referenced LAN ioctl, and never in the debt ledger),
+lan_counter_threshold_set/get and lan_tca_get. Ours was 4.5.0's 44 u64 = 352 B
+against a 46 u64 = 368 B wire, so EVERY field from wire position 19 onward was
+shifted by three slots: omcid read tx_frames where tx_egruni_mc belongs, and so
+on to the end of the block. One struct, five ioctls.
+
+Layout recovered from the ORACLE'S OWN CLI HELP TEXT, which enumerates all 46
+counters in wire order — the same technique that cracked struct optic_mpd_config
+in optic patch 630:
+
+    strings -n 3 mod_onu.ko | grep -A60 'Long Form: lan_counter_get'
+
+lan_counter_get and lan_total_counter_get list the identical 46 counters in the
+identical order, and the totals reconcile exactly with the ioctl sizes:
+in  = lport(4) + reset_mask(8) + curr(4)            = 16
+out = that same 16-byte header + 46*8 = 368         = 384 = 0x180  ✓
+
+The four block boundaries are then confirmed by our OWN oracle-derived call-site
+offsets already present in lan_total_counter_get() — they were right all along;
+only the C structs disagreed with them:
+
+    ictrll_counter   14 u64  112 B   ob+0x04 .. ob+0x74
+    sce_lan_counter   7 u64   56 B   ob+0x74 .. ob+0xac   == octrll call site
+    octrll_counter    9 u64   72 B   ob+0xac .. ob+0xf4   == mac call site
+    mac_counter      15 u64  120 B   ob+0xf4 .. ob+0x16c  == discard call site
+    tx_drop_events    1 u64    8 B   ob+0x16c
+                     -- 46 u64 = 368 B
+
+CHANGES
+ 1. sce_lan_counter 4 -> 7 u64: adds tx_egruni_mc/bc/uc (wire positions 19-21,
+    between the SCE ingress block and the OCTRLL block). 4.5.0 has no
+    equivalent. ⚠ octrll_counter and ictrll_counter are HARDWARE counter structs
+    and are deliberately NOT touched — the three new counters are SCE egress, so
+    the fix lands entirely in the software block.
+ 2. mac_counter 17 -> 15 u64: drops rx_buff_overflow_events (not on the 7.5.1
+    wire at all) and moves tx_drop_events out (see 3). The remaining 15 were
+    ALREADY in the oracle's order, so no reordering was needed.
+    ⭐ This also fixes a live 16-byte OVERRUN: eim_mac_cnt_get() does
+    memset(cnt, 0, sizeof(struct mac_counter)) and is handed ob+0xf4, whose slot
+    is 120 B — it was writing 136. (It still populates only 8 of the 15 fields;
+    that is pre-existing and tracked separately.)
+ 3. tx_drop_events becomes the 46th field of lan_cnt_val itself, NOT a member of
+    mac_counter: it is not a MAC counter and eim_mac_cnt_get never reads it. Our
+    own lan_egress_discard_total(ctrl, uni, ob + 0x16c) already fills that exact
+    slot, which is the proof of the boundary.
+ 4. sce_lan_cnt_get() gains memset(cnt, 0, sizeof(...)). It sources only the four
+    ingress counters from the COP, so without this the three new fields are
+    uninitialised STACK in lan_counters_get() — whose copy loop is sizeof()-driven
+    and therefore now iterates 7 — and stale p_dev->io_buf bytes on the ioctl
+    path. eim_mac_cnt_get already had this memset; this restores the symmetry.
+ 5. Five compile-time size asserts (whole struct + all four blocks) so the
+    hard-coded ob+0x.. offsets become self-checking and a future resize fails the
+    build instead of silently overrunning the next block.
+ 6. The four affected CLI verbs (help text, sscanf and sprintf format strings and
+    argument lists, in drv_onu_cli.c and drv_onu_cli_dump.c) regenerated
+    mechanically from the canonical 46-field order rather than hand-edited —
+    45-argument format strings are exactly where hand-counting goes wrong.
+
+⚠ NOT DONE HERE: sce_lan_cnt_get still does not SOURCE tx_egruni_mc/bc/uc from
+the COP (they read 0). Wiring those three SCE counter IDs needs the oracle's COP
+counter-base constants and is a separate step. The LAYOUT being right is what
+stops the three-slot shift corrupting all 28 fields after it; three zero counters
+is a strictly smaller defect than 28 wrong ones.
+
+--- a/src/include/drv_onu_types.h	2026-07-30 01:54:47.175113259 +0100
++++ b/src/include/drv_onu_types.h	2026-07-30 01:55:38.882015477 +0100
+@@ -238,6 +238,22 @@
+ 	uint64_t rx_uc_frames;
+ 	/** Discarded non-PPPoE frames/packets */
+ 	uint64_t rx_non_pppoe_frames;
++	/** Transmitted (egress UNI) multicast frames/packets.
++	    ⚠ 7.5.1-ONLY. These three egress counters sit between the SCE ingress
++	    block and the OCTRLL block on the wire (positions 19-21 of 46) — see
++	    the oracle's own `lan_counter_get` / `lan_total_counter_get` CLI help.
++	    4.5.0 has no equivalent, which is why our sce block was 32 B where the
++	    wire slot is 56 B (ob+0x74 .. ob+0xac in lan_total_counter_get, i.e.
++	    exactly up to the octrll_counter_get call site at drv_onu_gpe.c:7247).
++	    ⚠ NOT YET POPULATED: sce_lan_cnt_get still fills only the 4 ingress
++	    counters, so these read 0. The LAYOUT is now right, which is what stops
++	    every field after position 18 from being shifted by three slots; wiring
++	    the SCE counter IDs is a separate step (task #109). */
++	uint64_t tx_egruni_mc;
++	/** Transmitted (egress UNI) broadcast frames/packets. 7.5.1-only. */
++	uint64_t tx_egruni_bc;
++	/** Transmitted (egress UNI) unicast frames/packets. 7.5.1-only. */
++	uint64_t tx_egruni_uc;
+ };
+ 
+ /** LAN port related receive counters.
+@@ -312,14 +328,19 @@
+ 	uint64_t algn_err;
+ 	/** Received fragment counter */
+ 	uint64_t rx_frag;
+-	/** Receive buffer overflows counter */
+-	uint64_t rx_buff_overflow_events;
++	/* ⚠ 4.5.0's `rx_buff_overflow_events` was HERE and is NOT on the 7.5.1
++	   wire at all (the oracle's lan_counter_get help lists no such field), and
++	   `tx_drop_events` was between tx_jabber_frames and tx_buff_overflow_events
++	   — on the wire it is the LAST field of all 46 and it is not a MAC counter:
++	   `lan_egress_discard_total()` writes it at ob+0x16c (drv_onu_gpe.c:7261).
++	   Both removals are what brings this struct to the oracle's 15 u64 = 120 B,
++	   which is exactly the ob+0xf4 .. ob+0x16c slot that eim_mac_cnt_get fills.
++	   Before this fix eim_mac_cnt_get memset 17*8 = 136 B into that 120-B slot,
++	   a 16-byte overrun into the egress-discard field. */
+ 	/** Transmitted fragment counter */
+ 	uint64_t tx_frag;
+ 	/** Transmitted jabber (oversized) frame counter */
+ 	uint64_t tx_jabber_frames;
+-	/** Transmit drop event counter */
+-	uint64_t tx_drop_events;
+ 	/** Transmit buffer overflows counter */
+ 	uint64_t tx_buff_overflow_events;
+ 	/** Internal MAC transmit error counter */
+@@ -346,6 +367,23 @@
+    There are three hardware modules involved in performance counting. Each of
+    these modules delivers a set of data in a separate data structure.
+ */
++/* ⚠ 7.5.1 WIRE LAYOUT — exactly 368 bytes = 46 u64, pinned by a compile-time
++   assert in drv_onu_gpe.c. Field names and ORDER come from the oracle's own
++   `lan_counter_get` and `lan_total_counter_get` CLI help text (both list the
++   same 46 counters in the same order), and the four block boundaries are
++   confirmed by our own oracle-derived call-site offsets in lan_total_counter_get:
++
++     ictrll_counter   14 u64  112 B   ob+0x04 .. ob+0x74
++     sce_lan_counter   7 u64   56 B   ob+0x74 .. ob+0xac   <- octrll call site
++     octrll_counter    9 u64   72 B   ob+0xac .. ob+0xf4   <- mac call site
++     mac_counter      15 u64  120 B   ob+0xf4 .. ob+0x16c  <- discard call site
++     tx_drop_events    1 u64    8 B   ob+0x16c
++                      -- 46 u64 = 368 B
++
++   4.5.0 had 44 u64 = 352 B, so EVERY field from position 19 onward was shifted
++   by three slots and omcid read tx_frames where tx_egruni_mc belongs. Five live
++   ioctls share this struct (lan_counter_get, lan_total_counter_get,
++   lan_counter_threshold_set/get, lan_tca_get) — one struct, five fixes. */
+ struct lan_cnt_val {
+ 	/** Receive/ingress direction (upstream) counters. */
+ 	struct ictrll_counter rx;
+@@ -355,6 +393,13 @@
+ 	struct octrll_counter tx;
+ 	/** Transmit and receive Ethernet MAC counters. */
+ 	struct mac_counter mac;
++	/** Total egress discarded frames — the 46th and LAST wire counter.
++	    Deliberately a bare field and NOT part of struct mac_counter: it is not
++	    a MAC counter and it is not read by eim_mac_cnt_get. The oracle fills it
++	    from the GPE egress-discard totals, which is what our own
++	    lan_egress_discard_total(ctrl, uni, ob + 0x16c) already does
++	    (drv_onu_gpe.c:7261) — that call site is the proof of this boundary. */
++	uint64_t tx_drop_events;
+ };
+ 
+ /** Ethernet interface operation modes
+--- a/src/drv_onu_cli.c	2026-07-30 01:54:47.176680461 +0100
++++ b/src/drv_onu_cli.c	2026-07-30 01:56:54.299904815 +0100
+@@ -9019,6 +9019,9 @@
+ 		"- uint64_t rx_mc_frames" ONU_CRLF
+ 		"- uint64_t rx_uc_frames" ONU_CRLF
+ 		"- uint64_t rx_non_pppoe_frames" ONU_CRLF
++		"- uint64_t tx_egruni_mc" ONU_CRLF
++		"- uint64_t tx_egruni_bc" ONU_CRLF
++		"- uint64_t tx_egruni_uc" ONU_CRLF
+ 		"- uint64_t tx_frames" ONU_CRLF
+ 		"- uint64_t tx_bytes" ONU_CRLF
+ 		"- uint64_t tx64" ONU_CRLF
+@@ -9031,10 +9034,8 @@
+ 		"- uint64_t rx_fcs_err" ONU_CRLF
+ 		"- uint64_t algn_err" ONU_CRLF
+ 		"- uint64_t rx_frag" ONU_CRLF
+-		"- uint64_t rx_buff_overflow_events" ONU_CRLF
+ 		"- uint64_t tx_frag" ONU_CRLF
+ 		"- uint64_t tx_jabber_frames" ONU_CRLF
+-		"- uint64_t tx_drop_events" ONU_CRLF
+ 		"- uint64_t tx_buff_overflow_events" ONU_CRLF
+ 		"- uint64_t tx_mac_err" ONU_CRLF
+ 		"- uint64_t delay_exceeded" ONU_CRLF
+@@ -9045,6 +9046,7 @@
+ 		"- uint64_t def_trans" ONU_CRLF
+ 		"- uint64_t carrier_sense_err" ONU_CRLF
+ 		"- uint64_t sqe_test" ONU_CRLF
++		"- uint64_t tx_drop_events" ONU_CRLF
+ 		ONU_CRLF;
+ #else
+ #undef usage
+@@ -9059,7 +9061,7 @@
+ 		return onu_cli_check_help("-h", usage, bufsize_max, p_out);
+ 	}
+ 	fct_ret = lan_counter_get(p_dev, &in, &out);
+-	return sprintf(p_out, "errorcode=%d index=%u reset_mask=%llu curr=%u rx_frames=%llu rx_bytes=%llu rx_undersized_frames=%llu rx_oversized_frames=%llu rx64=%llu rx65=%llu rx128=%llu rx256=%llu rx512=%llu rx1024=%llu rx1519=%llu buffer_overflow=%llu dma_write_error=%llu mac_error=%llu rx_bc_frames=%llu rx_mc_frames=%llu rx_uc_frames=%llu rx_non_pppoe_frames=%llu tx_frames=%llu tx_bytes=%llu tx64=%llu tx65=%llu tx128=%llu tx256=%llu tx512=%llu tx1024=%llu tx1519=%llu rx_fcs_err=%llu algn_err=%llu rx_frag=%llu rx_buff_overflow_events=%llu tx_frag=%llu tx_jabber_frames=%llu tx_drop_events=%llu tx_buff_overflow_events=%llu tx_mac_err=%llu delay_exceeded=%llu exc_col=%llu late_col=%llu sgl_col=%llu mul_col=%llu def_trans=%llu carrier_sense_err=%llu sqe_test=%llu " ONU_CRLF, (int)fct_ret, out.interval.index, out.interval.reset_mask, out.interval.curr, out.val.rx.rx_frames, out.val.rx.rx_bytes, out.val.rx.rx_undersized_frames, out.val.rx.rx_oversized_frames, out.val.rx.rx64, out.val.rx.rx65, out.val.rx.rx128, out.val.rx.rx256, out.val.rx.rx512, out.val.rx.rx1024, out.val.rx.rx1519, out.val.rx.buffer_overflow, out.val.rx.dma_write_error, out.val.rx.mac_error, out.val.sce.rx_bc_frames, out.val.sce.rx_mc_frames, out.val.sce.rx_uc_frames, out.val.sce.rx_non_pppoe_frames, out.val.tx.tx_frames, out.val.tx.tx_bytes, out.val.tx.tx64, out.val.tx.tx65, out.val.tx.tx128, out.val.tx.tx256, out.val.tx.tx512, out.val.tx.tx1024, out.val.tx.tx1519, out.val.mac.rx_fcs_err, out.val.mac.algn_err, out.val.mac.rx_frag, out.val.mac.rx_buff_overflow_events, out.val.mac.tx_frag, out.val.mac.tx_jabber_frames, out.val.mac.tx_drop_events, out.val.mac.tx_buff_overflow_events, out.val.mac.tx_mac_err, out.val.mac.delay_exceeded, out.val.mac.exc_col, out.val.mac.late_col, out.val.mac.sgl_col, out.val.mac.mul_col, out.val.mac.def_trans, out.val.mac.carrier_sense_err, out.val.mac.sqe_test);
++	return sprintf(p_out, "errorcode=%d index=%u reset_mask=%llu curr=%u rx_frames=%llu rx_bytes=%llu rx_undersized_frames=%llu rx_oversized_frames=%llu rx64=%llu rx65=%llu rx128=%llu rx256=%llu rx512=%llu rx1024=%llu rx1519=%llu buffer_overflow=%llu dma_write_error=%llu mac_error=%llu rx_bc_frames=%llu rx_mc_frames=%llu rx_uc_frames=%llu rx_non_pppoe_frames=%llu tx_egruni_mc=%llu tx_egruni_bc=%llu tx_egruni_uc=%llu tx_frames=%llu tx_bytes=%llu tx64=%llu tx65=%llu tx128=%llu tx256=%llu tx512=%llu tx1024=%llu tx1519=%llu rx_fcs_err=%llu algn_err=%llu rx_frag=%llu tx_frag=%llu tx_jabber_frames=%llu tx_buff_overflow_events=%llu tx_mac_err=%llu delay_exceeded=%llu exc_col=%llu late_col=%llu sgl_col=%llu mul_col=%llu def_trans=%llu carrier_sense_err=%llu sqe_test=%llu tx_drop_events=%llu " ONU_CRLF, (int)fct_ret, out.interval.index, out.interval.reset_mask, out.interval.curr, out.val.rx.rx_frames, out.val.rx.rx_bytes, out.val.rx.rx_undersized_frames, out.val.rx.rx_oversized_frames, out.val.rx.rx64, out.val.rx.rx65, out.val.rx.rx128, out.val.rx.rx256, out.val.rx.rx512, out.val.rx.rx1024, out.val.rx.rx1519, out.val.rx.buffer_overflow, out.val.rx.dma_write_error, out.val.rx.mac_error, out.val.sce.rx_bc_frames, out.val.sce.rx_mc_frames, out.val.sce.rx_uc_frames, out.val.sce.rx_non_pppoe_frames, out.val.sce.tx_egruni_mc, out.val.sce.tx_egruni_bc, out.val.sce.tx_egruni_uc, out.val.tx.tx_frames, out.val.tx.tx_bytes, out.val.tx.tx64, out.val.tx.tx65, out.val.tx.tx128, out.val.tx.tx256, out.val.tx.tx512, out.val.tx.tx1024, out.val.tx.tx1519, out.val.mac.rx_fcs_err, out.val.mac.algn_err, out.val.mac.rx_frag, out.val.mac.tx_frag, out.val.mac.tx_jabber_frames, out.val.mac.tx_buff_overflow_events, out.val.mac.tx_mac_err, out.val.mac.delay_exceeded, out.val.mac.exc_col, out.val.mac.late_col, out.val.mac.sgl_col, out.val.mac.mul_col, out.val.mac.def_trans, out.val.mac.carrier_sense_err, out.val.mac.sqe_test, out.val.tx_drop_events);
+ }
+ 
+ /** Handle command
+@@ -9148,6 +9150,9 @@
+ 		"- uint64_t rx_mc_frames" ONU_CRLF
+ 		"- uint64_t rx_uc_frames" ONU_CRLF
+ 		"- uint64_t rx_non_pppoe_frames" ONU_CRLF
++		"- uint64_t tx_egruni_mc" ONU_CRLF
++		"- uint64_t tx_egruni_bc" ONU_CRLF
++		"- uint64_t tx_egruni_uc" ONU_CRLF
+ 		"- uint64_t tx_frames" ONU_CRLF
+ 		"- uint64_t tx_bytes" ONU_CRLF
+ 		"- uint64_t tx64" ONU_CRLF
+@@ -9160,10 +9165,8 @@
+ 		"- uint64_t rx_fcs_err" ONU_CRLF
+ 		"- uint64_t algn_err" ONU_CRLF
+ 		"- uint64_t rx_frag" ONU_CRLF
+-		"- uint64_t rx_buff_overflow_events" ONU_CRLF
+ 		"- uint64_t tx_frag" ONU_CRLF
+ 		"- uint64_t tx_jabber_frames" ONU_CRLF
+-		"- uint64_t tx_drop_events" ONU_CRLF
+ 		"- uint64_t tx_buff_overflow_events" ONU_CRLF
+ 		"- uint64_t tx_mac_err" ONU_CRLF
+ 		"- uint64_t delay_exceeded" ONU_CRLF
+@@ -9174,6 +9177,7 @@
+ 		"- uint64_t def_trans" ONU_CRLF
+ 		"- uint64_t carrier_sense_err" ONU_CRLF
+ 		"- uint64_t sqe_test" ONU_CRLF
++		"- uint64_t tx_drop_events" ONU_CRLF
+ 		ONU_CRLF
+ 		"Output Parameter" ONU_CRLF
+ 		"- enum onu_errorcode errorcode" ONU_CRLF
+@@ -9186,7 +9190,7 @@
+ 	if ((ret = onu_cli_check_help(p_cmd, usage, bufsize_max, p_out)) >= 0) {
+ 		return ret;
+ 	}
+-	ret = onu_cli_sscanf(p_cmd, "%u %llu %llu %llu %llu %llu %llu %llu %llu %llu %llu %llu %llu %llu %llu %llu %llu %llu %llu %llu %llu %llu %llu %llu %llu %llu %llu %llu %llu %llu %llu %llu %llu %llu %llu %llu %llu %llu %llu %llu %llu %llu %llu %llu %llu", &param.index, &param.threshold.rx.rx_frames, &param.threshold.rx.rx_bytes, &param.threshold.rx.rx_undersized_frames, &param.threshold.rx.rx_oversized_frames, &param.threshold.rx.rx64, &param.threshold.rx.rx65, &param.threshold.rx.rx128, &param.threshold.rx.rx256, &param.threshold.rx.rx512, &param.threshold.rx.rx1024, &param.threshold.rx.rx1519, &param.threshold.rx.buffer_overflow, &param.threshold.rx.dma_write_error, &param.threshold.rx.mac_error, &param.threshold.sce.rx_bc_frames, &param.threshold.sce.rx_mc_frames, &param.threshold.sce.rx_uc_frames, &param.threshold.sce.rx_non_pppoe_frames, &param.threshold.tx.tx_frames, &param.threshold.tx.tx_bytes, &param.threshold.tx.tx64, &param.threshold.tx.tx65, &param.threshold.tx.tx128, &param.threshold.tx.tx256, &param.threshold.tx.tx512, &param.threshold.tx.tx1024, &param.threshold.tx.tx1519, &param.threshold.mac.rx_fcs_err, &param.threshold.mac.algn_err, &param.threshold.mac.rx_frag, &param.threshold.mac.rx_buff_overflow_events, &param.threshold.mac.tx_frag, &param.threshold.mac.tx_jabber_frames, &param.threshold.mac.tx_drop_events, &param.threshold.mac.tx_buff_overflow_events, &param.threshold.mac.tx_mac_err, &param.threshold.mac.delay_exceeded, &param.threshold.mac.exc_col, &param.threshold.mac.late_col, &param.threshold.mac.sgl_col, &param.threshold.mac.mul_col, &param.threshold.mac.def_trans, &param.threshold.mac.carrier_sense_err, &param.threshold.mac.sqe_test);
++	ret = onu_cli_sscanf(p_cmd, "%u %llu %llu %llu %llu %llu %llu %llu %llu %llu %llu %llu %llu %llu %llu %llu %llu %llu %llu %llu %llu %llu %llu %llu %llu %llu %llu %llu %llu %llu %llu %llu %llu %llu %llu %llu %llu %llu %llu %llu %llu %llu %llu %llu %llu %llu %llu", &param.index, &param.threshold.rx.rx_frames, &param.threshold.rx.rx_bytes, &param.threshold.rx.rx_undersized_frames, &param.threshold.rx.rx_oversized_frames, &param.threshold.rx.rx64, &param.threshold.rx.rx65, &param.threshold.rx.rx128, &param.threshold.rx.rx256, &param.threshold.rx.rx512, &param.threshold.rx.rx1024, &param.threshold.rx.rx1519, &param.threshold.rx.buffer_overflow, &param.threshold.rx.dma_write_error, &param.threshold.rx.mac_error, &param.threshold.sce.rx_bc_frames, &param.threshold.sce.rx_mc_frames, &param.threshold.sce.rx_uc_frames, &param.threshold.sce.rx_non_pppoe_frames, &param.threshold.sce.tx_egruni_mc, &param.threshold.sce.tx_egruni_bc, &param.threshold.sce.tx_egruni_uc, &param.threshold.tx.tx_frames, &param.threshold.tx.tx_bytes, &param.threshold.tx.tx64, &param.threshold.tx.tx65, &param.threshold.tx.tx128, &param.threshold.tx.tx256, &param.threshold.tx.tx512, &param.threshold.tx.tx1024, &param.threshold.tx.tx1519, &param.threshold.mac.rx_fcs_err, &param.threshold.mac.algn_err, &param.threshold.mac.rx_frag, &param.threshold.mac.tx_frag, &param.threshold.mac.tx_jabber_frames, &param.threshold.mac.tx_buff_overflow_events, &param.threshold.mac.tx_mac_err, &param.threshold.mac.delay_exceeded, &param.threshold.mac.exc_col, &param.threshold.mac.late_col, &param.threshold.mac.sgl_col, &param.threshold.mac.mul_col, &param.threshold.mac.def_trans, &param.threshold.mac.carrier_sense_err, &param.threshold.mac.sqe_test, &param.threshold.tx_drop_events);
+ 	if (ret != 45) {
+ 		return onu_cli_check_help("-h", usage, bufsize_max, p_out);
+ 	}
+@@ -9240,6 +9244,9 @@
+ 		"- uint64_t rx_mc_frames" ONU_CRLF
+ 		"- uint64_t rx_uc_frames" ONU_CRLF
+ 		"- uint64_t rx_non_pppoe_frames" ONU_CRLF
++		"- uint64_t tx_egruni_mc" ONU_CRLF
++		"- uint64_t tx_egruni_bc" ONU_CRLF
++		"- uint64_t tx_egruni_uc" ONU_CRLF
+ 		"- uint64_t tx_frames" ONU_CRLF
+ 		"- uint64_t tx_bytes" ONU_CRLF
+ 		"- uint64_t tx64" ONU_CRLF
+@@ -9252,10 +9259,8 @@
+ 		"- uint64_t rx_fcs_err" ONU_CRLF
+ 		"- uint64_t algn_err" ONU_CRLF
+ 		"- uint64_t rx_frag" ONU_CRLF
+-		"- uint64_t rx_buff_overflow_events" ONU_CRLF
+ 		"- uint64_t tx_frag" ONU_CRLF
+ 		"- uint64_t tx_jabber_frames" ONU_CRLF
+-		"- uint64_t tx_drop_events" ONU_CRLF
+ 		"- uint64_t tx_buff_overflow_events" ONU_CRLF
+ 		"- uint64_t tx_mac_err" ONU_CRLF
+ 		"- uint64_t delay_exceeded" ONU_CRLF
+@@ -9266,6 +9271,7 @@
+ 		"- uint64_t def_trans" ONU_CRLF
+ 		"- uint64_t carrier_sense_err" ONU_CRLF
+ 		"- uint64_t sqe_test" ONU_CRLF
++		"- uint64_t tx_drop_events" ONU_CRLF
+ 		ONU_CRLF;
+ #else
+ #undef usage
+@@ -9280,7 +9286,7 @@
+ 		return onu_cli_check_help("-h", usage, bufsize_max, p_out);
+ 	}
+ 	fct_ret = lan_counter_threshold_get(p_dev, &in, &out);
+-	return sprintf(p_out, "errorcode=%d index=%u rx_frames=%llu rx_bytes=%llu rx_undersized_frames=%llu rx_oversized_frames=%llu rx64=%llu rx65=%llu rx128=%llu rx256=%llu rx512=%llu rx1024=%llu rx1519=%llu buffer_overflow=%llu dma_write_error=%llu mac_error=%llu rx_bc_frames=%llu rx_mc_frames=%llu rx_uc_frames=%llu rx_non_pppoe_frames=%llu tx_frames=%llu tx_bytes=%llu tx64=%llu tx65=%llu tx128=%llu tx256=%llu tx512=%llu tx1024=%llu tx1519=%llu rx_fcs_err=%llu algn_err=%llu rx_frag=%llu rx_buff_overflow_events=%llu tx_frag=%llu tx_jabber_frames=%llu tx_drop_events=%llu tx_buff_overflow_events=%llu tx_mac_err=%llu delay_exceeded=%llu exc_col=%llu late_col=%llu sgl_col=%llu mul_col=%llu def_trans=%llu carrier_sense_err=%llu sqe_test=%llu " ONU_CRLF, (int)fct_ret, out.index, out.threshold.rx.rx_frames, out.threshold.rx.rx_bytes, out.threshold.rx.rx_undersized_frames, out.threshold.rx.rx_oversized_frames, out.threshold.rx.rx64, out.threshold.rx.rx65, out.threshold.rx.rx128, out.threshold.rx.rx256, out.threshold.rx.rx512, out.threshold.rx.rx1024, out.threshold.rx.rx1519, out.threshold.rx.buffer_overflow, out.threshold.rx.dma_write_error, out.threshold.rx.mac_error, out.threshold.sce.rx_bc_frames, out.threshold.sce.rx_mc_frames, out.threshold.sce.rx_uc_frames, out.threshold.sce.rx_non_pppoe_frames, out.threshold.tx.tx_frames, out.threshold.tx.tx_bytes, out.threshold.tx.tx64, out.threshold.tx.tx65, out.threshold.tx.tx128, out.threshold.tx.tx256, out.threshold.tx.tx512, out.threshold.tx.tx1024, out.threshold.tx.tx1519, out.threshold.mac.rx_fcs_err, out.threshold.mac.algn_err, out.threshold.mac.rx_frag, out.threshold.mac.rx_buff_overflow_events, out.threshold.mac.tx_frag, out.threshold.mac.tx_jabber_frames, out.threshold.mac.tx_drop_events, out.threshold.mac.tx_buff_overflow_events, out.threshold.mac.tx_mac_err, out.threshold.mac.delay_exceeded, out.threshold.mac.exc_col, out.threshold.mac.late_col, out.threshold.mac.sgl_col, out.threshold.mac.mul_col, out.threshold.mac.def_trans, out.threshold.mac.carrier_sense_err, out.threshold.mac.sqe_test);
++	return sprintf(p_out, "errorcode=%d index=%u rx_frames=%llu rx_bytes=%llu rx_undersized_frames=%llu rx_oversized_frames=%llu rx64=%llu rx65=%llu rx128=%llu rx256=%llu rx512=%llu rx1024=%llu rx1519=%llu buffer_overflow=%llu dma_write_error=%llu mac_error=%llu rx_bc_frames=%llu rx_mc_frames=%llu rx_uc_frames=%llu rx_non_pppoe_frames=%llu tx_egruni_mc=%llu tx_egruni_bc=%llu tx_egruni_uc=%llu tx_frames=%llu tx_bytes=%llu tx64=%llu tx65=%llu tx128=%llu tx256=%llu tx512=%llu tx1024=%llu tx1519=%llu rx_fcs_err=%llu algn_err=%llu rx_frag=%llu tx_frag=%llu tx_jabber_frames=%llu tx_buff_overflow_events=%llu tx_mac_err=%llu delay_exceeded=%llu exc_col=%llu late_col=%llu sgl_col=%llu mul_col=%llu def_trans=%llu carrier_sense_err=%llu sqe_test=%llu tx_drop_events=%llu " ONU_CRLF, (int)fct_ret, out.index, out.threshold.rx.rx_frames, out.threshold.rx.rx_bytes, out.threshold.rx.rx_undersized_frames, out.threshold.rx.rx_oversized_frames, out.threshold.rx.rx64, out.threshold.rx.rx65, out.threshold.rx.rx128, out.threshold.rx.rx256, out.threshold.rx.rx512, out.threshold.rx.rx1024, out.threshold.rx.rx1519, out.threshold.rx.buffer_overflow, out.threshold.rx.dma_write_error, out.threshold.rx.mac_error, out.threshold.sce.rx_bc_frames, out.threshold.sce.rx_mc_frames, out.threshold.sce.rx_uc_frames, out.threshold.sce.rx_non_pppoe_frames, out.threshold.sce.tx_egruni_mc, out.threshold.sce.tx_egruni_bc, out.threshold.sce.tx_egruni_uc, out.threshold.tx.tx_frames, out.threshold.tx.tx_bytes, out.threshold.tx.tx64, out.threshold.tx.tx65, out.threshold.tx.tx128, out.threshold.tx.tx256, out.threshold.tx.tx512, out.threshold.tx.tx1024, out.threshold.tx.tx1519, out.threshold.mac.rx_fcs_err, out.threshold.mac.algn_err, out.threshold.mac.rx_frag, out.threshold.mac.tx_frag, out.threshold.mac.tx_jabber_frames, out.threshold.mac.tx_buff_overflow_events, out.threshold.mac.tx_mac_err, out.threshold.mac.delay_exceeded, out.threshold.mac.exc_col, out.threshold.mac.late_col, out.threshold.mac.sgl_col, out.threshold.mac.mul_col, out.threshold.mac.def_trans, out.threshold.mac.carrier_sense_err, out.threshold.mac.sqe_test, out.threshold.tx_drop_events);
+ }
+ 
+ /** Handle command
+@@ -9328,6 +9334,9 @@
+ 		"- uint64_t rx_mc_frames" ONU_CRLF
+ 		"- uint64_t rx_uc_frames" ONU_CRLF
+ 		"- uint64_t rx_non_pppoe_frames" ONU_CRLF
++		"- uint64_t tx_egruni_mc" ONU_CRLF
++		"- uint64_t tx_egruni_bc" ONU_CRLF
++		"- uint64_t tx_egruni_uc" ONU_CRLF
+ 		"- uint64_t tx_frames" ONU_CRLF
+ 		"- uint64_t tx_bytes" ONU_CRLF
+ 		"- uint64_t tx64" ONU_CRLF
+@@ -9340,10 +9349,8 @@
+ 		"- uint64_t rx_fcs_err" ONU_CRLF
+ 		"- uint64_t algn_err" ONU_CRLF
+ 		"- uint64_t rx_frag" ONU_CRLF
+-		"- uint64_t rx_buff_overflow_events" ONU_CRLF
+ 		"- uint64_t tx_frag" ONU_CRLF
+ 		"- uint64_t tx_jabber_frames" ONU_CRLF
+-		"- uint64_t tx_drop_events" ONU_CRLF
+ 		"- uint64_t tx_buff_overflow_events" ONU_CRLF
+ 		"- uint64_t tx_mac_err" ONU_CRLF
+ 		"- uint64_t delay_exceeded" ONU_CRLF
+@@ -9354,6 +9361,7 @@
+ 		"- uint64_t def_trans" ONU_CRLF
+ 		"- uint64_t carrier_sense_err" ONU_CRLF
+ 		"- uint64_t sqe_test" ONU_CRLF
++		"- uint64_t tx_drop_events" ONU_CRLF
+ 		ONU_CRLF;
+ #else
+ #undef usage
+@@ -9368,7 +9376,7 @@
+ 		return onu_cli_check_help("-h", usage, bufsize_max, p_out);
+ 	}
+ 	fct_ret = lan_tca_get(p_dev, &in, &out);
+-	return sprintf(p_out, "errorcode=%d rx_frames=%llu rx_bytes=%llu rx_undersized_frames=%llu rx_oversized_frames=%llu rx64=%llu rx65=%llu rx128=%llu rx256=%llu rx512=%llu rx1024=%llu rx1519=%llu buffer_overflow=%llu dma_write_error=%llu mac_error=%llu rx_bc_frames=%llu rx_mc_frames=%llu rx_uc_frames=%llu rx_non_pppoe_frames=%llu tx_frames=%llu tx_bytes=%llu tx64=%llu tx65=%llu tx128=%llu tx256=%llu tx512=%llu tx1024=%llu tx1519=%llu rx_fcs_err=%llu algn_err=%llu rx_frag=%llu rx_buff_overflow_events=%llu tx_frag=%llu tx_jabber_frames=%llu tx_drop_events=%llu tx_buff_overflow_events=%llu tx_mac_err=%llu delay_exceeded=%llu exc_col=%llu late_col=%llu sgl_col=%llu mul_col=%llu def_trans=%llu carrier_sense_err=%llu sqe_test=%llu " ONU_CRLF, (int)fct_ret, out.rx.rx_frames, out.rx.rx_bytes, out.rx.rx_undersized_frames, out.rx.rx_oversized_frames, out.rx.rx64, out.rx.rx65, out.rx.rx128, out.rx.rx256, out.rx.rx512, out.rx.rx1024, out.rx.rx1519, out.rx.buffer_overflow, out.rx.dma_write_error, out.rx.mac_error, out.sce.rx_bc_frames, out.sce.rx_mc_frames, out.sce.rx_uc_frames, out.sce.rx_non_pppoe_frames, out.tx.tx_frames, out.tx.tx_bytes, out.tx.tx64, out.tx.tx65, out.tx.tx128, out.tx.tx256, out.tx.tx512, out.tx.tx1024, out.tx.tx1519, out.mac.rx_fcs_err, out.mac.algn_err, out.mac.rx_frag, out.mac.rx_buff_overflow_events, out.mac.tx_frag, out.mac.tx_jabber_frames, out.mac.tx_drop_events, out.mac.tx_buff_overflow_events, out.mac.tx_mac_err, out.mac.delay_exceeded, out.mac.exc_col, out.mac.late_col, out.mac.sgl_col, out.mac.mul_col, out.mac.def_trans, out.mac.carrier_sense_err, out.mac.sqe_test);
++	return sprintf(p_out, "errorcode=%d rx_frames=%llu rx_bytes=%llu rx_undersized_frames=%llu rx_oversized_frames=%llu rx64=%llu rx65=%llu rx128=%llu rx256=%llu rx512=%llu rx1024=%llu rx1519=%llu buffer_overflow=%llu dma_write_error=%llu mac_error=%llu rx_bc_frames=%llu rx_mc_frames=%llu rx_uc_frames=%llu rx_non_pppoe_frames=%llu tx_egruni_mc=%llu tx_egruni_bc=%llu tx_egruni_uc=%llu tx_frames=%llu tx_bytes=%llu tx64=%llu tx65=%llu tx128=%llu tx256=%llu tx512=%llu tx1024=%llu tx1519=%llu rx_fcs_err=%llu algn_err=%llu rx_frag=%llu tx_frag=%llu tx_jabber_frames=%llu tx_buff_overflow_events=%llu tx_mac_err=%llu delay_exceeded=%llu exc_col=%llu late_col=%llu sgl_col=%llu mul_col=%llu def_trans=%llu carrier_sense_err=%llu sqe_test=%llu tx_drop_events=%llu " ONU_CRLF, (int)fct_ret, out.rx.rx_frames, out.rx.rx_bytes, out.rx.rx_undersized_frames, out.rx.rx_oversized_frames, out.rx.rx64, out.rx.rx65, out.rx.rx128, out.rx.rx256, out.rx.rx512, out.rx.rx1024, out.rx.rx1519, out.rx.buffer_overflow, out.rx.dma_write_error, out.rx.mac_error, out.sce.rx_bc_frames, out.sce.rx_mc_frames, out.sce.rx_uc_frames, out.sce.rx_non_pppoe_frames, out.sce.tx_egruni_mc, out.sce.tx_egruni_bc, out.sce.tx_egruni_uc, out.tx.tx_frames, out.tx.tx_bytes, out.tx.tx64, out.tx.tx65, out.tx.tx128, out.tx.tx256, out.tx.tx512, out.tx.tx1024, out.tx.tx1519, out.mac.rx_fcs_err, out.mac.algn_err, out.mac.rx_frag, out.mac.tx_frag, out.mac.tx_jabber_frames, out.mac.tx_buff_overflow_events, out.mac.tx_mac_err, out.mac.delay_exceeded, out.mac.exc_col, out.mac.late_col, out.mac.sgl_col, out.mac.mul_col, out.mac.def_trans, out.mac.carrier_sense_err, out.mac.sqe_test, out.tx_drop_events);
+ }
+ 
+ /** Handle command
+--- a/src/drv_onu_cli_dump.c	2026-07-30 01:54:47.178220142 +0100
++++ b/src/drv_onu_cli_dump.c	2026-07-30 01:56:54.310336548 +0100
+@@ -1420,7 +1420,7 @@
+ 	struct lan_cnt_threshold *param;
+ 
+ 	param = (struct lan_cnt_threshold *)p_data_in;
+-	return sprintf(p_out, "lan_counter_threshold_set %u %llu %llu %llu %llu %llu %llu %llu %llu %llu %llu %llu %llu %llu %llu %llu %llu %llu %llu %llu %llu %llu %llu %llu %llu %llu %llu %llu %llu %llu %llu %llu %llu %llu %llu %llu %llu %llu %llu %llu %llu %llu %llu %llu %llu" ONU_CRLF, param->index, param->threshold.rx.rx_frames, param->threshold.rx.rx_bytes, param->threshold.rx.rx_undersized_frames, param->threshold.rx.rx_oversized_frames, param->threshold.rx.rx64, param->threshold.rx.rx65, param->threshold.rx.rx128, param->threshold.rx.rx256, param->threshold.rx.rx512, param->threshold.rx.rx1024, param->threshold.rx.rx1519, param->threshold.rx.buffer_overflow, param->threshold.rx.dma_write_error, param->threshold.rx.mac_error, param->threshold.sce.rx_bc_frames, param->threshold.sce.rx_mc_frames, param->threshold.sce.rx_uc_frames, param->threshold.sce.rx_non_pppoe_frames, param->threshold.tx.tx_frames, param->threshold.tx.tx_bytes, param->threshold.tx.tx64, param->threshold.tx.tx65, param->threshold.tx.tx128, param->threshold.tx.tx256, param->threshold.tx.tx512, param->threshold.tx.tx1024, param->threshold.tx.tx1519, param->threshold.mac.rx_fcs_err, param->threshold.mac.algn_err, param->threshold.mac.rx_frag, param->threshold.mac.rx_buff_overflow_events, param->threshold.mac.tx_frag, param->threshold.mac.tx_jabber_frames, param->threshold.mac.tx_drop_events, param->threshold.mac.tx_buff_overflow_events, param->threshold.mac.tx_mac_err, param->threshold.mac.delay_exceeded, param->threshold.mac.exc_col, param->threshold.mac.late_col, param->threshold.mac.sgl_col, param->threshold.mac.mul_col, param->threshold.mac.def_trans, param->threshold.mac.carrier_sense_err, param->threshold.mac.sqe_test);
++	return sprintf(p_out, "lan_counter_threshold_set %u %llu %llu %llu %llu %llu %llu %llu %llu %llu %llu %llu %llu %llu %llu %llu %llu %llu %llu %llu %llu %llu %llu %llu %llu %llu %llu %llu %llu %llu %llu %llu %llu %llu %llu %llu %llu %llu %llu %llu %llu %llu %llu %llu %llu %llu %llu" ONU_CRLF, param->index, param->threshold.rx.rx_frames, param->threshold.rx.rx_bytes, param->threshold.rx.rx_undersized_frames, param->threshold.rx.rx_oversized_frames, param->threshold.rx.rx64, param->threshold.rx.rx65, param->threshold.rx.rx128, param->threshold.rx.rx256, param->threshold.rx.rx512, param->threshold.rx.rx1024, param->threshold.rx.rx1519, param->threshold.rx.buffer_overflow, param->threshold.rx.dma_write_error, param->threshold.rx.mac_error, param->threshold.sce.rx_bc_frames, param->threshold.sce.rx_mc_frames, param->threshold.sce.rx_uc_frames, param->threshold.sce.rx_non_pppoe_frames, param->threshold.sce.tx_egruni_mc, param->threshold.sce.tx_egruni_bc, param->threshold.sce.tx_egruni_uc, param->threshold.tx.tx_frames, param->threshold.tx.tx_bytes, param->threshold.tx.tx64, param->threshold.tx.tx65, param->threshold.tx.tx128, param->threshold.tx.tx256, param->threshold.tx.tx512, param->threshold.tx.tx1024, param->threshold.tx.tx1519, param->threshold.mac.rx_fcs_err, param->threshold.mac.algn_err, param->threshold.mac.rx_frag, param->threshold.mac.tx_frag, param->threshold.mac.tx_jabber_frames, param->threshold.mac.tx_buff_overflow_events, param->threshold.mac.tx_mac_err, param->threshold.mac.delay_exceeded, param->threshold.mac.exc_col, param->threshold.mac.late_col, param->threshold.mac.sgl_col, param->threshold.mac.mul_col, param->threshold.mac.def_trans, param->threshold.mac.carrier_sense_err, param->threshold.mac.sqe_test, param->threshold.tx_drop_events);
+ }
+ 
+ int dump_lan_counter_threshold_get(char *p_out, const void *p_data_in)
+--- a/src/drv_onu_gpe_tables.c	2026-07-30 01:58:04.293822615 +0100
++++ b/src/drv_onu_gpe_tables.c	2026-07-30 01:58:04.303907215 +0100
+@@ -1606,6 +1606,16 @@
+ 	if (uni_idx >= ONU_GPE_MAX_ETH_UNI)
+ 		return ONU_STATUS_ERR;
+ 
++	/* Zero the whole struct first. 7.5.1's sce block is SEVEN u64 (the three
++	   tx_egruni_* egress counters follow the four ingress ones), but this
++	   function only sources the four ingress counters from the COP. Without the
++	   memset the tail is uninitialised STACK in lan_counters_get()'s
++	   `struct sce_lan_counter sce_cnt` (drv_onu_lan.c:2502, whose copy loop is
++	   sizeof()-driven and so now iterates 7), and stale p_dev->io_buf bytes on
++	   the ioctl path (drv_onu_gpe.c:7255 writes straight into ob+0x74).
++	   eim_mac_cnt_get() already does exactly this for its own struct. */
++	memset(cnt, 0, sizeof(struct sce_lan_counter));
++
+ 	/* read cnt_uc */
+ 	ret = sce_cnt_get(ctrl, &entry, COP_COUNT_BASE_UC + uni_idx);
+ 	if (ret)
+--- a/src/drv_onu_gpe.c	2026-07-30 01:58:04.295307978 +0100
++++ b/src/drv_onu_gpe.c	2026-07-30 01:58:42.581902812 +0100
+@@ -33,6 +33,25 @@
+ #include "drv_onu_ll_octrll.h"
+ #include "drv_onu_ll_octrlg.h"
+ #include "drv_onu_ll_eim.h"	/* eim_mac_cnt_get + struct mac_counter (lan_total_counter_get) */
++
++/* 7.5.1 wire-ABI size locks for the LAN counter block. Five LIVE ioctls marshal
++   through struct lan_cnt_val (lan_counter_get, lan_total_counter_get,
++   lan_counter_threshold_set/get, lan_tca_get); 4.5.0's 352-byte shape shifted
++   every field from wire position 19 onward by three slots. The per-block asserts
++   are what make the hard-coded ob+0x74 / ob+0xac / ob+0xf4 / ob+0x16c offsets in
++   lan_total_counter_get() below self-checking: if any block is resized, the build
++   fails here instead of silently overrunning into the next block (which is what
++   eim_mac_cnt_get's 136-byte memset into the 120-byte slot used to do). */
++typedef char onu_lan_cnt_val_is_368[
++	(sizeof(struct lan_cnt_val) == 368) ? 1 : -1];
++typedef char onu_ictrll_counter_is_112[
++	(sizeof(struct ictrll_counter) == 112) ? 1 : -1];
++typedef char onu_sce_lan_counter_is_56[
++	(sizeof(struct sce_lan_counter) == 56) ? 1 : -1];
++typedef char onu_octrll_counter_is_72[
++	(sizeof(struct octrll_counter) == 72) ? 1 : -1];
++typedef char onu_mac_counter_is_120[
++	(sizeof(struct mac_counter) == 120) ? 1 : -1];
+ #include "drv_onu_ll_ssb.h"
+ #include "drv_onu_gpe_interface.h"
+ #include "drv_onu_gtc_interface.h"

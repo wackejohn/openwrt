@@ -1,0 +1,92 @@
+diff -urN a/src/drv_onu_lan.c b/src/drv_onu_lan.c
+--- a/src/drv_onu_lan.c	2026-08-27 08:49:27.206157699 +0100
++++ b/src/drv_onu_lan.c	2026-08-27 08:49:27.228642149 +0100
+@@ -1446,6 +1446,48 @@
+ 	}
+ }
+ 
++/** #FAITHFUL-PORT eim_sgmii_rxaneg_get — oracle @0x5254c, 192 B (W107 §1).
++ *
++ * ⭐ WHY THIS EXISTS: it was the single largest `reg_effect --diff --union` finding on mod_onu.
++ * FOUR of the six registers 7.5.1 touches and our port touched NOWHERE were in this one function:
++ * sxgmii `+0x08` / `+0x0c` reads, and the `+0x2c` read AND write. (`+0x24` we already read.)
++ *
++ * ⛔⛔ THE `+0x2c` WRITE IS A WRITE-1-TO-CLEAR ACKNOWLEDGE, and every part of how it is written
++ * here is load-bearing. Write back EXACTLY the value just read, to the SAME address,
++ * UNCONDITIONALLY, and BEFORE the zero test. It is a mask of the bits just read, not a constant.
++ * Do NOT write 0, ~istat or 0xffffffff, and do NOT move it inside the `istat != 0` branch —
++ * each of those either drops a latch stock keeps or clears one stock does not.
++ * (W107 established W1C as the only semantics under which the instruction does anything: a plain
++ * write-back of the value just read is otherwise a no-op. `a0` is set in the write's own delay
++ * slot @0x52598 and the `beqz` is at @0x5259c, i.e. AFTER — that ordering is DATA.)
++ *
++ * ⚠ BOTH sources are masked to 8 bits. A prior spec claimed the `andi 0xffff` discards nothing;
++ * W107 refuted that — the high source is truncated to 8 bits, so the word is
++ * `((h & 0xFF) << 8) | (l & 0xFF)`, not `(h << 8) | l`.
++ * ⚠ The output is the RAW link-partner base page. Do not decode it in here; the oracle does not.
++ * ⚠ The debug print is oracle level 1, which is SILENT at our init level (ONU_DBG_ERR), matching
++ *   stock — and it fires only when `istat != 0`. Its format string has no trailing newline.
++ */
++STATIC enum onu_errorcode eim_sgmii_rxaneg_get(uint16_t *out)
++{
++	uint32_t tbistat, istat, h, l;
++
++	tbistat = tbi_r32(0x24);		/* [1] unconditional; used ONLY by the print */
++	istat   = tbi_r32(0x2c);		/* [2] unconditional */
++	tbi_w32(istat, 0x2c);			/* [3] W1C ack — see the block comment */
++
++	if (istat == 0)
++		return ONU_STATUS_ERR;		/* *out UNTOUCHED on this path (oracle -1) */
++
++	ONU_DEBUG_MSG("tbi_pdi_istat %2X tbistat %02X", istat, tbistat);
++
++	h = tbi_r32(0x08);			/* [4] rxanegh, only when istat != 0 */
++	l = tbi_r32(0x0c);			/* [5] rxanegl */
++	if (out)
++		*out = (uint16_t)(((h & 0xFF) << 8) | (l & 0xFF));
++	return ONU_STATUS_OK;
++}
++
+ STATIC enum onu_errorcode sgmii_phy_status_update(struct onu_control *ctrl,
+ 						  const uint8_t port_num)
+ {
+@@ -1475,8 +1517,11 @@
+ 		     accidentally faithful; the wrap-only version was the deviation.
+ 		   SYNCED -> zero the miss counter; count stable syncs, at 5 DISABLE autoneg
+ 		     (@0x47024, a0=0) to latch the link, pin at 6. (Known 1-tick skew vs the
+-		     oracle's >=5 block + the latch-1..4 eim_sgmii_rxaneg_get reads are deferred —
+-		     post-sync refinements, not lock-gating.) */
++		     oracle's >=5 block is ported below. ✅ The latch-1..4
++		     eim_sgmii_rxaneg_get reads are NO LONGER DEFERRED — they land in
++		     the else-arm below, which is where the oracle makes them
++		     (@0x46fe0, between `sltiu $2,$6,0x5` @0x46fb8 and the latch==5
++		     arm @0x47010).) */
+ 		if (!sts.up && !ctrl->lan_force_link[port_num]) {
+ 			uint8_t miss = (uint8_t)(sgmii_sync_miss[port_num] + 1);
+ 
+@@ -1519,6 +1564,25 @@
+ 		} else {
+ 			sgmii_sync_miss[port_num] = 0;
+ 			if (sts.up && sgmii_sync_ok[port_num] < 6) {
++				/* #FAITHFUL-PORT eim_sgmii_rxaneg_get call site 1 of 2
++				   (oracle @0x46fe0, the LAN poll's sync arm for latch
++				   values 1..4). The load-bearing part is the W1C
++				   acknowledge of sxgmii+0x2c on every one of those ticks:
++				   stock clears that aneg latch each poll and we never
++				   touched the register at all, so ours stayed set forever.
++				   ⚠ RESIDUAL, STATED NOT HIDDEN: the oracle's SECOND call
++				   site (@0x471e8) feeds the word into a comparison against
++				   0x4001 inside UNNAMED .text, and that consumer is not
++				   ported — so we perform the register touches faithfully
++				   and do not yet act on the decoded base page. Our poll
++				   still takes speed from `sgmii_rate_sel` and duplex from
++				   the latch-5 CL37 injection below, which is why nothing
++				   here depends on `lp_base_page` yet. */
++				if (sgmii_sync_ok[port_num] < 4) {
++					uint16_t lp_base_page = 0;
++
++					(void)eim_sgmii_rxaneg_get(&lp_base_page);
++				}
+ 				if (++sgmii_sync_ok[port_num] == 5) {
+ 					tbi_w32(tbi_r32(0x10) & ~0x4, 0x10);	/* autoneg_enable(0): latch link */
+ 					/* #FAITHFUL-PORT latch-5 FRAME-LAYER RECONFIG (task #86;

@@ -1,0 +1,79 @@
+--- a/src/drv_onu_lan.c
++++ b/src/drv_onu_lan.c
+@@ -1143,6 +1143,14 @@
+ #define tbi_w32(v, o) reg_w32((v), (unsigned long *)(ONU_TBI_PCS + (o)))
+ #define tbi_r32(o)    reg_r32((unsigned long *)(ONU_TBI_PCS + (o)))
+ 
++/* #52 SGMII carrier robustness: forward decl so the 500ms LAN poll can re-kick the lane
++   (sgmii_port_enable is defined below), + a per-port not-synced miss counter (mirrors the
++   oracle lan-state +0x330; the oracle poll handler @0x46e84 re-inits after 9 misses). */
++STATIC int sgmii_port_enable(struct onu_control *ctrl, const uint8_t port_num,
++			     const bool enable);
++static uint8_t sgmii_sync_miss[4];	/* ONU_GPE_MAX_ETH_UNI; SGMII uses port 0 */
++#define SGMII_SYNC_RETRY 9
++
+ STATIC void sgmii_serdes_init(void)
+ {
+ 	/* PLL configuration */
+@@ -1172,7 +1180,17 @@
+ 	glp_w32(0xff, 0xb4);
+ 	glp_w32(0x6800, 0xb8);
+ 	/* PMA startup: BYPASS+SKIP_CAL, clocks on, resets released */
+-	glp_w32(0x65b, 0x2c);
++	/* #52: PMA STARTUP_CTRL 8-step RAMP (oracle eim_sgmii_init GLP+0x2c @0x527a8-0x5281c;
++	   terminal 0x65b unchanged). Was a single terminal write -> marginal one-shot RX
++	   comma-align lock -> flaky carrier. */
++	glp_w32(0x425, 0x2c); glp_w32(0x421, 0x2c); glp_w32(0x423, 0x2c); glp_w32(0x403, 0x2c);
++	glp_w32(0x443, 0x2c); glp_w32(0x453, 0x2c); glp_w32(0x45b, 0x2c); glp_w32(0x65b, 0x2c);
++	/* #52: RX-lane RESET PULSE, oracle-ordered AFTER the ramp (@0x52828-0x52870): assert
++	   bit1 -> onu_udelay(1) -> release to our terminal 0xf01. MUST follow the ramp (else the
++	   ramp overwrites the comma-align). Last GLP op before the TBI writes. */
++	glp_w32(0xf03, 0xa4);
++	onu_udelay(1);
++	glp_w32(0xf01, 0xa4);
+ 	/* TBI TX config word: advertise Full Duplex (all-zero word never
+ 	   completes autoneg -> no link_ok -> MAC eats TX) */
+ 	tbi_w32(0x20, 0x04);
+@@ -1207,6 +1225,19 @@
+ 		sts.speed = ctrl->lan_port_cfg[port_num].mode ==
+ 			    LAN_MODE_SGMII_FAST ? LAN_MODE_SPEED_2500 :
+ 						  LAN_MODE_SPEED_1000;
++		/* #52: bounded-retry re-init on absent/lost 8b/10b sync (oracle poll handler
++		   @0x46e84, threshold 9 = ~4.5s @500ms tick). A synced lane never re-inits (the
++		   counter is cleared below) -> zero disturbance to a working TX path. */
++		if (!sts.up && !ctrl->lan_force_link[port_num]) {
++			if (++sgmii_sync_miss[port_num] >= SGMII_SYNC_RETRY) {
++				sgmii_sync_miss[port_num] = 0;
++				printk(KERN_ERR "[onu] sgmii port%u: no sync,"
++				       " re-init\n", port_num);
++				sgmii_port_enable(ctrl, port_num, true);
++			}
++		} else {
++			sgmii_sync_miss[port_num] = 0;
++		}
+ 	}
+ 	if (!sts.up && ctrl->lan_force_link[port_num]) {
+ 		sts.up = true;
+@@ -3303,6 +3334,22 @@
+ 	else
+ 		net_rx_enable_mask[idx] &= ~(1u << netdev_port);
+ 
++	/* #53 instrumentation (onu onurg is broken, errorcode=-4): net_rx_enable is the sole
++	   IRNEN=0x400 arm; surface idx + both gate results + the arm bit for the first few calls
++	   (lct0 + exc). The arm at the tail runs iff init && tmu_act && mask!=0. */
++	{
++		static int rxen_log;
++		if (rxen_log < 6) {
++			rxen_log++;
++			printk(KERN_ERR "[onu] net_rx_enable#%d port=%u idx=%d en=%d "
++			       "init=%d tmu_act=%d mask=0x%x armbit=0x%x\n", rxen_log,
++			       netdev_port, idx, enable, onu_is_initialized(),
++			       sys_gpe_hw_is_activated(SYS_GPE_ACT_TMU_SET),
++			       net_rx_enable_mask[idx],
++			       (unsigned int)(TMU_IRNEN_EPFC0 << idx));
++		}
++	}
++
+ 	if (!onu_is_initialized())
+ 		return -1;
+ 

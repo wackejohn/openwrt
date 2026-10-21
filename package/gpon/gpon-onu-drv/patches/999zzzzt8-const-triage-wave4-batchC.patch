@@ -1,0 +1,204 @@
+W325 wave-4 batch C — the last three wave-4 claims, all Opus-CONFIRMED (run wf_1cb6fc67-cb7, 2026-09-16;
+a4_specs/W325_CONST_TRIAGE_WAVE1.md W4-§24..§26), on the SCE firmware-debug paths.
+
+  1. sce_restart_vm (W4-§24): the oracle prints "param->pid >= ctrl->num_pe && param->pid != 0xFF" at ONU_DBG_ERR
+     (@0x28afc-0x28b24, $LC118 @.rodata.str1.4+0xc900) before returning -5; ours returned -5 silently. The 999zzzr /
+     999zzzzm6 shape: only the message is ported, the "%s [%d] : %s" wrapper is the adjudicated non-deviation.
+  2. sce_fw_breakpoint_set / _remove / _get (W4-§25/§26; _get decoded by the orchestrator @0x5d86c, 160 B): the
+     oracle's breakpoint table IS the debug-session block (.bss-0x353c, MemAlloc 0x900 = 6 x 32 x 12 B by
+     sce_fw_debug_session_start, freed + NULLed by _stop). All three gate on the pointer -- "SCE debug session not
+     started" at level 2, -1 (@0x5d6f4 / @0x5d870 / @0x5d958) -- and index INTO it (pe*384 + i*12, in_use byte at +8,
+     addr at +0, vm at +4 untouched). Ours kept a second always-present static table the session functions never
+     touched: a breakpoint could be set with NO session open (bit 17 patched into the program word of a RUNNING
+     packet engine, rc 0 where stock says -1), survived stop/start, and _stop's cleanup walk never saw it. The static
+     table, its struct and the firmware-download clear loop (no oracle counterpart: exactly 10 references to -0x353c
+     module-wide, all in the five session functions) are removed; _get also reproduces the oracle's order (session
+     gate WITHOUT touching *addr, then pe < 6 / idx < 32 / in_use -> *addr = 0, -1).
+
+Fibre relevance: the SCE CLI/ioctl surface is live on an OLT; stock refuses a breakpoint without a session, ours
+patched a forwarding PE. Diagnostic-path otherwise.
+
+Generator: port_scoping/patch_scripts/gen_999zzzzt8_const_triage_wave4_batchC.py (patch_gen.py; anchors from build_dir
+with 999zzzzt7 applied; dry-run --fuzz=0 clean, 7 hunks in 2 files).
+
+diff -urN a/src/drv_onu_gpe.c b/src/drv_onu_gpe.c
+--- a/src/drv_onu_gpe.c	2026-09-16 10:48:04.292328398 +0100
++++ b/src/drv_onu_gpe.c	2026-09-16 10:48:04.294980995 +0100
+@@ -17217,8 +17217,13 @@
+ 	struct sce_download_cfg download_cfg;
+ 	uint8_t pe_idx;
+ 
+-	if (param->pid >= ctrl->num_pe && param->pid != 0xFF)
++	if (param->pid >= ctrl->num_pe && param->pid != 0xFF) {
++		/* #FAITHFUL-999zzzzt8 (W325 W4-§24): ORACLE @0x28afc-0x28b24 prints the assertion text through
++		   onu_debug_print(ONU_DBG_ERR, ...) ($LC118 @.rodata.str1.4+0xc900) before the -5 in the
++		   `j` delay slot. Same shape as 999zzzr's gpe_exception_profile_cfg_set below. */
++		ONU_DEBUG_ERR("param->pid >= ctrl->num_pe && param->pid != 0xFF");
+ 		return ONU751_VALUE_RANGE_ERR;
++	}
+ 
+ 	pe_idx = param->pid != 0xFF ? param->pid : 0;
+ 
+diff -urN a/src/drv_onu_ll_sce.c b/src/drv_onu_ll_sce.c
+--- a/src/drv_onu_ll_sce.c	2026-09-16 10:48:04.292860978 +0100
++++ b/src/drv_onu_ll_sce.c	2026-09-16 10:48:04.297893516 +0100
+@@ -36,14 +36,17 @@
+ static const uint32_t sce_offset = ONU_PE0_SIZE/4;
+ 
+ #if defined(INCLUDE_SCE_DEBUG)
+-struct sce_break_point_info {
+-	uint32_t addr;
+-	uint32_t vm;
+-	bool valid;
+-};
+-
+-static struct sce_break_point_info breakpoints[ONU_GPE_NUMBER_OF_PE_MAX]
+-							[SCE_MAX_BREAKPOINTS];
++/* #FAITHFUL-999zzzzt8 (W325 W4-§25/§26): THE BREAKPOINT TABLE IS THE DEBUG-SESSION BLOCK. ORACLE .bss-0x353c is
++   the single session pointer: MemAlloc'd (0x900 = 6 x 32 x 12 B) by sce_fw_debug_session_start,
++   freed + NULLed by _stop, and sce_fw_breakpoint_set/_get/_remove each test it (`lw -0x353c; bnez`
++   @0x5d6f4 / @0x5d870 / @0x5d958 -> "SCE debug session not started" at level 2, -1) and index
++   INTO it (pe*384 + i*12). Ours kept a second, always-present static table here that the session
++   functions never touched: a breakpoint could be set with no session open (bit 17 patched into the
++   program word of a RUNNING packet engine, rc 0 where stock says -1), survived stop/start, and
++   _stop's cleanup walk -- which reads the session block -- never saw it. Exactly 10 references to
++   -0x353c module-wide, all inside the five session functions; the firmware-download path has none,
++   so its per-PE clear loop had no oracle counterpart either and is gone. */
++static struct sce_dbg_session *sce_dbg_session;
+ #endif /* INCLUDE_SCE_DEBUG */
+ 
+ enum operation {
+@@ -721,12 +724,8 @@
+ 
+ 		/* enable hardware for breakpoints */
+ 		vm_break(~group_empty, ON);
+-#if defined(INCLUDE_SCE_DEBUG)
+-		for (i = 0; i < SCE_MAX_BREAKPOINTS; i++) {
+-			breakpoints[idx][i].addr = 0;
+-			breakpoints[idx][i].valid = false;
+-		}
+-#endif
++		/* #FAITHFUL-999zzzzt8: 4.5.0 cleared a per-PE breakpoint table here; the oracle's download path
++		   touches no breakpoint state (see the session-block note at the top of this file). */
+ 	}
+ 	/* #FAITHFUL-610: DO NOT re-add vm_thread_inten(ON) HERE.
+ 	 *
+@@ -1057,30 +1056,47 @@
+ 	uint8_t pe_idx = vm_to_pe(vm);
+ 
+ 	if (vm_is_member(group_serviced, vm) == false)
++		return -1;				/* @0x5d6e4 -> @0x5d838: -1, silent */
++
++	/* #FAITHFUL-999zzzzt8 (W325 W4-§25): ORACLE @0x5d6f4-0x5d714 -- no session, no breakpoint: level-2 print of
++	   $LC2 (.rodata.str1.4+0x16740) and -1, before any PE access. */
++	if (sce_dbg_session == NULL) {
++		ONU_DEBUG_ERR("SCE debug session not started");
+ 		return -1;
++	}
+ 
+-	for (i = 0; i < SCE_MAX_BREAKPOINTS; i++) {
+-		if (breakpoints[pe_idx][i].valid &&
+-		    breakpoints[pe_idx][i].addr != addr)
++	for (i = 0; i < SCE_DBG_SESSION_BP; i++) {
++		if (sce_dbg_session->bp[pe_idx][i].in_use &&
++		    sce_dbg_session->bp[pe_idx][i].addr != addr)
+ 			continue;
+ 		data = pe_prog_read(pe_idx, addr);
+ 		pe_prog_write(pe_idx, addr, data | (1<<17));
+-		breakpoints[pe_idx][i].addr = addr;
+-		breakpoints[pe_idx][i].valid = true;
++		/* @0x5d82c / @0x5d828: addr and in_use only -- +0x4 (vm) keeps the session memset's 0 */
++		sce_dbg_session->bp[pe_idx][i].addr = addr;
++		sce_dbg_session->bp[pe_idx][i].in_use = 1;
+ 		return 0;
+ 	}
+-	return -1;
++	return -1;					/* @0x5d758: no free slot, silent */
+ }
+ 
+ int sce_fw_breakpoint_get(const enum vm vm, const uint32_t idx, uint32_t *addr)
+ {
+ 	uint8_t pe_idx = vm_to_pe(vm);
+-	if (pe_idx >= ONU_GPE_NUMBER_OF_PE_MAX || idx >= SCE_MAX_BREAKPOINTS ||
+-	    breakpoints[pe_idx][idx].valid == false) {
++
++	/* #FAITHFUL-999zzzzt8: ORACLE sce_fw_breakpoint_get @0x5d86c (160 B, decoded 2026-09-16): session NULL ->
++	   level-2 $LC2 print and -1 WITHOUT touching *addr (@0x5d880-0x5d8a4); then `sltiu 0x6` on pe,
++	   `sltiu 0x20` on idx, `lbu +0x8` on the entry -> *addr = 0 and -1 (@0x5d8f0); else the
++	   entry's addr and 0 (@0x5d8fc-0x5d908). No group_serviced test in this one. */
++	if (sce_dbg_session == NULL) {
++		ONU_DEBUG_ERR("SCE debug session not started");
++		return -1;
++	}
++	if (pe_idx >= SCE_DBG_SESSION_PE || idx >= SCE_DBG_SESSION_BP ||
++	    sce_dbg_session->bp[pe_idx][idx].in_use == 0) {
+ 		*addr = 0;
+ 		return -1;
+ 	}
+-	*addr = breakpoints[pe_idx][idx].addr;
++	*addr = sce_dbg_session->bp[pe_idx][idx].addr;
+ 	return 0;
+ }
+ 
+@@ -1089,10 +1105,12 @@
+  * @0x5d628 (124 B) and sce_fw_debug_session_stop @0x5dab4 (224 B). Decoded personally 2026-08-27
+  * from the disassembly; the coverage-ledger rows carried the control flow and the callee sets.
+  *
+- * ⭐ WHY THIS PAIR AND WHY NOW: it is a SMALL HOLE IN AN OTHERWISE COMPLETE SUBSYSTEM. Every other
+- * member is already ours and byte-comparable — sce_fw_breakpoint_set/get/remove, sce_fw_pe_break,
+- * sce_fw_pe_single_step, sce_fw_pe_reg_get/set, sce_fw_pe_memget/memset and the whole sce_break*
+- * family. Only start+stop were missing, and `_stop` is what FREES what `_start` allocates.
++ * ⭐ WHY THIS PAIR AND WHY NOW: it is a SMALL HOLE IN AN OTHERWISE COMPLETE SUBSYSTEM -- sce_fw_pe_break,
++ * sce_fw_pe_single_step, sce_fw_pe_reg_get/set, sce_fw_pe_memget/memset and the sce_break* family were
++ * already ours. ⚠ This banner used to call sce_fw_breakpoint_set/get/remove "byte-comparable" too; W325
++ * W4-§25/§26 (999zzzzt8) refuted that -- they lacked the session gate and indexed a table of their own
++ * instead of this block (see the note at the top of the file). `_stop` is what FREES what `_start`
++ * allocates, and since 999zzzzt8 its cleanup walk reads the same entries `_set` writes.
+  *
+  * ⭐⭐ THE SIZE IS SELF-CHECKING, WHICH IS HOW I KNOW THE SHAPE IS RIGHT. `_start` allocates
+  * **0x900 = 2304 B** (`addiu $4,$zero,0x900` in the jal's delay slot @0x5d65c). `_stop` walks the
+@@ -1114,8 +1132,8 @@
+  * ⚠ `_stop` always returns 0 — including the "no session" path.
+  * ═══════════════════════════════════════════════════════════════════════════════════════════ */
+ 
+-/* oracle .bss-0x353c — the single debug-session context pointer. */
+-static struct sce_dbg_session *sce_dbg_session;
++/* oracle .bss-0x353c — the single debug-session context pointer: `sce_dbg_session`, declared at the
++   top of this file since 999zzzzt8 so that sce_fw_breakpoint_set/_get/_remove index it. */
+ 
+ int sce_fw_debug_session_start(void)
+ {
+@@ -1170,17 +1188,28 @@
+ 	uint8_t pe_idx = vm_to_pe(vm);
+ 
+ 	if (vm_is_member(group_serviced, vm) == false)
++		return -1;				/* @0x5d94c -> @0x5da80: -1, silent */
++
++	/* #FAITHFUL-999zzzzt8 (W325 W4-§26): ORACLE @0x5d954-0x5d978 -- no session: level-2 $LC2 print and -1,
++	   before any table walk or PE access. With no session, or after _stop freed and NULLed the
++	   block, ours still found a matching entry in its own table, cleared bit 17 in PE program
++	   memory and returned 0 where stock returns -1 and writes nothing. */
++	if (sce_dbg_session == NULL) {
++		ONU_DEBUG_ERR("SCE debug session not started");
+ 		return -1;
++	}
+ 
+-	for (i = 0; i < SCE_MAX_BREAKPOINTS; i++) {
+-		if (breakpoints[pe_idx][i].valid == false)
++	for (i = 0; i < SCE_DBG_SESSION_BP; i++) {
++		if (sce_dbg_session->bp[pe_idx][i].in_use == 0)
+ 			continue;
+-		if (breakpoints[pe_idx][i].addr != addr)
++		if (sce_dbg_session->bp[pe_idx][i].addr != addr)
+ 			continue;
+ 		data = pe_prog_read(pe_idx, addr);
+ 		pe_prog_write(pe_idx, addr, data & ~(1<<17));
+-		breakpoints[pe_idx][i].addr = 0;
+-		breakpoints[pe_idx][i].valid = false;
++		/* @0x5da48 reloads the session pointer after the two register writes; @0x5da64 /
++		   @0x5da68 clear addr and in_use only -- +0x4 (vm) is left alone. */
++		sce_dbg_session->bp[pe_idx][i].addr = 0;
++		sce_dbg_session->bp[pe_idx][i].in_use = 0;
+ 		return 0;
+ 	}
+ 	return -1;

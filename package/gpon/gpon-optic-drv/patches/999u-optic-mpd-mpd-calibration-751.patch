@@ -1,0 +1,232 @@
+Port optic_mpd_mpd_calibration (7.5.1 @0xad64, 480 B) — the MPD OTA offset calibration
+
+Zeroes both level DACs, measures the MPD level (optionally averaged with a second reading through the
+OPEN TIA input), converts it to a coarse/fine pair, stores it, and programs it into the TIA-offset
+DAC.  TWO arguments.
+
+⚠⚠ IT WRITES `dac_offset_tia_c/f[]` — AND SO DOES OUR `optic_mpd_offset_cancel`.  That is a SECOND
+WRITER of the same state, the same architectural hazard as the `bosa_*_ctrl` family.
+⇒ WHY THIS PATCH IS NEVERTHELESS SAFE: the only oracle caller, `optic_mpd_ota_calibration`, is still
+ABSENT, so nothing reaches this function and nothing can double-write.  It lands INERT.
+🔴 **BEFORE ota_calibration LANDS, DECIDE WHICH FUNCTION OWNS dac_offset_tia_c/f.**  Ours writes it
+by an iterative DAC search; the oracle by this level-find conversion.  They are different algorithms
+and must not both run.  Recorded in the body comment and in the header declaration so the decision
+cannot be skipped by accident.
+
+FIVE SHAPES REPRODUCED LITERALLY, each of which a "tidy" transcription changes:
+ · THE AVERAGE ROUNDS TOWARD ZERO: `(sum + ((uint32_t)sum >> 31)) >> 1` (`srl 31`/`addu`/`sra 1`
+   @0xae54-0xae5c).  A bare `>> 1` differs for a negative sum.
+ · ⚠⚠ THE AVERAGE IS STORED EVEN WHEN THE SECOND MEASUREMENT FAILED — the `sh` @0xae68 is the
+   `bnez`'s DELAY SLOT.  So a failed second read leaves `level` holding the average of one good and
+   one garbage reading, and the failure path THEN overwrites coarse/fine from the bank anyway.
+ · ON ANY MEASUREMENT FAILURE IT STILL PROGRAMS THE DAC.  It prints, RESTORES coarse/fine FROM the
+   bank, and falls through to `dac_set` — it does not bail out.  An early return there leaves the
+   DAC holding the zeros written at the top.
+ · `st` IS LATCHED IN A DELAY SLOT (`move $20,$2` @0xae0c), so it is set unconditionally, and the
+   return is `st == 0 ? 0 : -4315` via `movz $2,$zero,$20` — `movz` moves when the source is ZERO.
+   Inverting it reports success as failure.
+ · THE STORE TEST IS `== 1`, NOT `!= 0` (`bne $3,1` @0xae8c), while the cfr SEED above uses `!= 0`.
+   The same asymmetry cfr_calibration has; collapsing the two is the obvious cleanup and it is wrong.
+
+⚠ THE TWO CHANNEL NUMBERINGS COLLIDE HERE MORE SHARPLY THAN ANYWHERE ELSE, so this patch also names
+the last two: `dac_set` takes `enum optic_dac_type` (TIA_OFFSET=0, P0_LEVEL=1, P1_LEVEL=2) while
+`level_find` takes the oracle's raw id (0/1 = the two TIA-offset status halves, 2 = P0, 3 = P1).  The
+oracle zeroes the LEVEL DACs with `dac_set(2)`/`dac_set(3)` and measures with `level_find(0)` /
+`level_find(1)` — so the SAME digits 0,1,2 mean different registers depending on the callee.  New
+macros OPTIC_LL_LEVEL_FIND_CH_TIA_MPD/_TIA_OPEN complete the set started in 999p.
+
+⚠ AND A CONTAINER MISTAKE I MADE FOR THE SECOND TIME IN TWO PATCHES: `old_cal_offset_subst` lives in
+`config.monitor` (`struct optic_config_measurement`), not `config.mpd`.  In 999s it was
+`coarse_fine_ratio_mpd[]` being a DIRECT `optic_control` member rather than a `.calibrate` one.
+⇒ Grepping a field NAME finds it and tells you NOTHING about which struct owns it.  Both times the
+only thing that caught it was the compiler; the second time I checked before generating instead.
+
+⇒ Lands UNREACHED, so its one ERR string ("MPD OTA's offset not found!") is the boot's negative
+control.
+
+Spec: port_scoping/OPTIC_MPD_CALIBRATION_ORACLE_SPEC_2026-08-11.md §4
+Task #192.
+diff -urN a/src/drv_optic_ll_mpd.h b/src/drv_optic_ll_mpd.h
+--- a/src/drv_optic_ll_mpd.h	2026-08-13 14:29:16.682347250 +0100
++++ b/src/drv_optic_ll_mpd.h	2026-08-13 14:29:16.682550302 +0100
+@@ -205,6 +205,14 @@
+       never a bare literal for either. */
+ #define OPTIC_LL_LEVEL_FIND_CH_P0 2
+ #define OPTIC_LL_LEVEL_FIND_CH_P1 3
++/** 999u — channels 0 and 1, the two halves of the TIA-OFFSET DAC's status word.  Both use code
++    register pma+0x1a8; 0 reads the LOW comparator/sequence half and 1 the HIGH half.
++    The spec names them after the TIA input they measure: 0 = MPD, 1 = OPEN.
++    ⚠ These are the SAME two numbers `enum optic_dac_type` uses for TIA_OFFSET(0) and P0_LEVEL(1),
++      and they mean different things.  That collision is exactly why every one of these call sites
++      goes through a macro. */
++#define OPTIC_LL_LEVEL_FIND_CH_TIA_MPD  0
++#define OPTIC_LL_LEVEL_FIND_CH_TIA_OPEN 1
+ 
+ /** 999n — the bisection iteration cap.  See the SAFETY DEVIATION note on
+     optic_ll_mpd_level_find: the oracle's boundary re-check blocks can spin forever, so the
+diff -urN a/src/drv_optic_mpd.c b/src/drv_optic_mpd.c
+--- a/src/drv_optic_mpd.c	2026-08-13 14:29:16.682139629 +0100
++++ b/src/drv_optic_mpd.c	2026-08-13 14:29:16.682948953 +0100
+@@ -1534,6 +1534,144 @@
+ }
+ 
+ /**
++   Calibrate the MPD OTA offset: zero both level DACs, measure the MPD level (optionally averaged
++   with a second reading through the OPEN TIA input), convert it to a coarse/fine pair, store it,
++   and program it into the TIA-offset DAC.
++   #FAITHFUL-PORT 7.5.1 optic_mpd_mpd_calibration @0xad64 (480 B).
++   Spec: port_scoping/OPTIC_MPD_CALIBRATION_ORACLE_SPEC_2026-08-11.md §4
++
++   ⛔ NEVER FROM ATOMIC CONTEXT — one or two `optic_ll_mpd_level_find` calls, each the multi-second
++     busy-wait engine.  Takes no lock; its caller `optic_mpd_ota_calibration` holds the IFXOS mutex.
++
++   ⚠⚠ IT WRITES `dac_offset_tia_c/f[]`, AND SO DOES OUR `optic_mpd_offset_cancel`.  That is a
++     SECOND WRITER of the same state — the same architectural hazard as the `bosa_*_ctrl` family,
++     where adding the oracle's function without removing our inline equivalent would run one job
++     from two places.
++     ⇒ IT IS INERT TODAY, and that is why this patch is safe: the only oracle caller,
++       `optic_mpd_ota_calibration`, is still ABSENT, so nothing reaches this function and nothing
++       can double-write.  🔴 **BEFORE ota_calibration LANDS, DECIDE WHICH FUNCTION OWNS
++       dac_offset_tia_c/f** — ours writes it by an iterative DAC search (offset_cancel), the oracle
++       by this level-find conversion.  They are not the same algorithm and must not both run.
++
++   THE SHAPE:
++     · cfr comes from the DEBUG bank (ctrl+0x53e) when debug_mode != 0, else the per-powerlevel
++       table (ctrl+0x514 + 2*pl)
++     · both LEVEL DACs are zeroed first (channels 2 and 3 in `enum optic_dac_type` terms)
++     · measurement 1 uses TIA input MPD; measurement 2 (TIA OPEN) runs ONLY when the
++       `old_cal_offset_subst` trimming at ctrl+0x5c8 is set, and the two are AVERAGED
++     · the level converts to (coarse, fine), which is stored in the debug or per-level bank
++     · on ANY measurement failure it prints, RESTORES coarse/fine FROM the bank, and still programs
++       the DAC — it does not bail out
++
++   ⚠ THE AVERAGE ROUNDS TOWARD ZERO, not down: `(sum + ((uint32_t)sum >> 31)) >> 1`
++     (`srl 31` / `addu` / `sra 1` @0xae54-0xae5c).  A bare `>> 1` differs for a negative sum.
++   ⚠⚠ THE AVERAGE IS STORED EVEN WHEN THE SECOND MEASUREMENT FAILED — the `sh` @0xae68 is the
++     `bnez`'s DELAY SLOT.  So a failed second read still leaves `level` holding the average of a
++     good first reading and a garbage second one, and THEN the failure path overwrites coarse/fine
++     from the bank anyway.  Reproduced literally; "fixing" it changes which value the restore path
++     starts from.
++   ⚠ `st` IS LATCHED IN A DELAY SLOT (`move $20,$2` @0xae0c) so it is set unconditionally, and the
++     return is `st == 0 ? 0 : -4315` via `movz $2,$zero,$20` — `movz` moves when the source is ZERO.
++     Inverting that reports success as failure.
++   ⚠ THE STORE TEST IS `== 1`, NOT `!= 0` (`bne $3,1` @0xae8c), while the cfr SEED above uses
++     `!= 0`.  Same asymmetry as cfr_calibration; do not collapse them.
++   ⚠ `old_cal_offset_subst` LIVES IN `config.monitor`, NOT `config.mpd` — it is a member of
++     `struct optic_config_measurement`.  I wrote `.mpd` first; the container is the thing a
++     name-grep does not tell you, and this is the second time in two patches.
++   ⚠ THE TWO CHANNEL NUMBERINGS COLLIDE HERE MORE THAN ANYWHERE: `dac_set` takes
++     `enum optic_dac_type` (TIA_OFFSET=0, P0_LEVEL=1, P1_LEVEL=2) while `level_find` takes the
++     oracle's raw id (0/1 = TIA halves, 2 = P0, 3 = P1).  The oracle zeroes level DACs with
++     `dac_set(2)`/`dac_set(3)` — those are P0/P1 LEVEL — and measures with `level_find(0)` and
++     `level_find(1)`, which are the TIA-offset halves.  Every call below uses the right vocabulary
++     for its callee.
++*/
++enum optic_errorcode optic_mpd_mpd_calibration ( struct optic_control *p_ctrl,
++                                                 const uint32_t offs_canc )
++{
++	int16_t level = 0, coarse = 0, fine = 0;
++	uint8_t pl = p_ctrl->calibrate.powerlevel;
++	uint16_t cfr;
++	enum optic_errorcode st = OPTIC_STATUS_OK;
++	enum optic_errorcode ret;
++
++	/* ⚠ `!= 0` for the SEED; the STORE below tests `== 1`. */
++	if (p_ctrl->config.debug_mode != false)
++		cfr = p_ctrl->dbg_coarse_fine_ratio_mpd;
++	else
++		cfr = p_ctrl->coarse_fine_ratio_mpd[pl];
++
++	/* zero BOTH level DACs — `enum optic_dac_type` vocabulary */
++	ret = optic_ll_mpd_dac_set ( OPTIC_DAC_P0_LEVEL, 0, 0 );
++	if (ret != OPTIC_STATUS_OK)
++		return ret;
++	ret = optic_ll_mpd_dac_set ( OPTIC_DAC_P1_LEVEL, 0, 0 );
++	if (ret != OPTIC_STATUS_OK)
++		return ret;
++
++	/* measurement 1 — TIA input MPD.  `level_find` vocabulary. */
++	st = optic_ll_mpd_level_find ( offs_canc, OPTIC_LL_LEVEL_FIND_CH_TIA_MPD, cfr, 21,
++	                               p_ctrl->calibrate.mpd_settle,
++	                               p_ctrl->config.debug_mode, &level );
++	if (st != OPTIC_STATUS_OK)
++		goto restore_and_program;
++
++	/* measurement 2 — only when the p1_delta_offset trimming is set. */
++	if (p_ctrl->config.monitor.old_cal_offset_subst != 0) {
++		int16_t first = level;
++		int32_t sum;
++
++		ret = optic_ll_mpd_level_find ( offs_canc,
++		                                OPTIC_LL_LEVEL_FIND_CH_TIA_OPEN, cfr, 21,
++		                                p_ctrl->calibrate.mpd_settle,
++		                                p_ctrl->config.debug_mode, &level );
++
++		sum = (int32_t) level + (int32_t) first;
++		/* rounds TOWARD ZERO — not >>1 — and is stored even when ret != 0 (delay slot). */
++		level = (int16_t) ((sum + (int32_t) ((uint32_t) sum >> 31)) >> 1);
++
++		if (ret != OPTIC_STATUS_OK) {
++			st = ret;
++			goto restore_and_program;
++		}
++	}
++
++	ret = optic_ll_mpd_level_to_cf ( level, cfr, &coarse, &fine );
++	if (ret != OPTIC_STATUS_OK)
++		return ret;
++
++	/* ⚠ `== 1` here, deliberately. */
++	if (p_ctrl->config.debug_mode == 1) {
++		p_ctrl->calibrate.dbg_dac_offset_tia_c = coarse;
++		p_ctrl->calibrate.dbg_dac_offset_tia_f = fine;
++	} else {
++		p_ctrl->calibrate.dac_offset_tia_c[pl] = coarse;
++		p_ctrl->calibrate.dac_offset_tia_f[pl] = fine;
++	}
++	goto program;
++
++restore_and_program:
++	OPTIC_DEBUG_ERR("%s: MPD OTA's offset not found! (%d)", __func__, (int) st);
++	if (p_ctrl->config.debug_mode == 1) {
++		coarse = p_ctrl->calibrate.dbg_dac_offset_tia_c;
++		fine   = p_ctrl->calibrate.dbg_dac_offset_tia_f;
++	} else {
++		coarse = p_ctrl->calibrate.dac_offset_tia_c[pl];
++		fine   = p_ctrl->calibrate.dac_offset_tia_f[pl];
++	}
++	/* fall through — the DAC IS still programmed on the failure path */
++
++program:
++	ret = optic_ll_mpd_dac_set ( OPTIC_DAC_TIA_OFFSET, coarse, fine );
++	if (ret != OPTIC_STATUS_OK)
++		return ret;
++
++	if (st != OPTIC_STATUS_OK)
++		return OPTIC_STATUS_MPD_OFFSET_NOT_FOUND;   /* -4315 */
++
++	return OPTIC_STATUS_OK;
++}
++
++/**
+    Measure and store the three coarse/fine ratios (P0 level, P1 level, MPD offset), averaging
+    FIVE samples per level channel and FOUR for the MPD channel.
+    #FAITHFUL-PORT 7.5.1 optic_mpd_cfr_calibration @0xa81c (1352 B, frame 0x70).
+diff -urN a/src/drv_optic_mpd.h b/src/drv_optic_mpd.h
+--- a/src/drv_optic_mpd.h	2026-08-13 14:29:16.682296785 +0100
++++ b/src/drv_optic_mpd.h	2026-08-13 14:29:16.683059200 +0100
+@@ -71,6 +71,14 @@
+ 					       type,
+ 					       bool *learn );
+ void optic_mpd_biasmod_max_set ( uint8_t *bias_max, uint8_t *mod_max );
++/** 999u — calibrate the MPD OTA offset (oracle @0xad64, 480 B).  TWO arguments.
++    ⛔ NEVER from atomic context (one or two level_find calls).
++    ⚠⚠ IT WRITES dac_offset_tia_c/f[] AND SO DOES optic_mpd_offset_cancel — a second writer of the
++    same state.  Inert today because its only caller (optic_mpd_ota_calibration) is absent; DECIDE
++    WHICH ONE OWNS THAT STATE before ota_calibration lands. */
++enum optic_errorcode optic_mpd_mpd_calibration ( struct optic_control *p_ctrl,
++                                                 const uint32_t offs_canc );
++
+ /** 999t — measure and store the three coarse/fine ratios, averaging 5 level samples and 4 MPD
+     samples (oracle @0xa81c, 1352 B).  TWO arguments.
+     ⛔ THE LONGEST-RUNNING FUNCTION IN THE DRIVER: ten cfratio finds, each itself minutes of

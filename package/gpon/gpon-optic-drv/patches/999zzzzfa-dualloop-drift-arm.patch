@@ -1,0 +1,213 @@
+# #FAITHFUL-PORT — D3+D4: `dualloop()`'s DRIFT TRIGGER AND ITS ARM, replaced as ONE piece.
+# Decode: port_scoping/a4_specs/W79_BOSA_DUALLOOP_BODY.md §3 (the arm, both directions, confirmed
+# instruction-for-instruction) and §10 (the C reconstruction). This is the last of the RECONCILE_BOSA
+# D-rows and the change the coverage ledger has been holding open pending "a full decode of
+# 0xfe58..0x10120 as one piece".
+# 
+# BOTH HALVES OF ONE CONDITIONAL WERE WRONG, WHICH IS WHY THEY LAND TOGETHER:
+#   TRIGGER  ours compared `temp_int` against a FILE-STATIC `temp_int_old`, ORed with
+#            `dualloop_control == 0`. The oracle compares `ctrl+0x574` against the STRUCT MEMBER
+#            `ctrl+0x576` and has NO second term.
+#   ARM      ours used the drift to **ENTER** a block (a P0/P1 toggle plus our 4.5.0 two-call
+#            decomposition) and fell out of it. The oracle uses it to **LEAVE**: the entire taken side
+#            is THREE INSTRUCTIONS — `jal optic_mpd_ota_calibration` and `j` to the epilogue
+#            (`0xff68`..`0xff74`). It does **not** read `ctrl+0x578`, **not** call
+#            `biaslowsat_update`, **not** enter the loop, and takes **no lock**. The two sides never
+#            rejoin.
+# Half-applying those is precisely CLAUDE.md's r194→r198 shape — a laser servo driven by a trigger
+# whose two halves disagree — which is why nothing was written until W79 decoded the function whole.
+# 
+# ⭐ THE GATE IS COPIED FROM OUR OWN `bosa_singleloop_ctrl`, NOT RE-DERIVED. W78 §16.5 proves the
+# predicate is byte-for-byte identical in the two servos (differing only in register allocation and
+# operand order), and `999zzzze2` already ported it there — **including the `& 0xFF`**, which matters
+# because the oracle loads the threshold with `lbu` (u8 at `ctrl+0x5d2`) while our
+# `config.temperature_thres_mpdcorr` is a `uint32_t`. Masking at the use site rather than narrowing the
+# member is deliberate: the member sits inside our largest sub-struct and narrowing it would move every
+# following field — the 820/830 defect class.
+# ⛔ **WHAT IS NOT COPIED FROM `singleloop` IS ITS OTHER ARM.** W78 §16.5 warns the two servos share the
+# gate and DIFFER on the non-drift path — singleloop does `biasmod_update(BIAS)` then the `temp_ext`
+# check; dualloop does the `temp_ext` check then `biaslowsat_update`. That is exactly where a
+# copy-paste port goes wrong, so only the predicate was taken.
+# 
+# FIELD IDENTITY WAS ESTABLISHED BY READER/WRITER SET, NOT BY OFFSET — our `optic_control` is not a
+# uniform shift of the oracle's, so an absolute offset proves nothing:
+#   `ctrl+0x5d2` ↔ `config.temperature_thres_mpdcorr` — **both written by `goi_cfg_set`, both read by
+#   `goi_cfg_get` and by BOTH servo workers.** Identical sets.
+#   `ctrl+0x574` ↔ `calibrate.temperature_int` (delta +0x1e4) · `ctrl+0x576` ↔
+#   `calibrate.temperature_int_ota` (delta +0x1e4, consistent).
+# 
+# 🔴 THE GATE SELF-CLEARS THROUGH THE CALLEE, AND THAT IS LOAD-BEARING. `ctrl+0x576`'s only non-zero
+# writer in the entire module is `optic_mpd_ota_calibration+0xb4/+0xbc` (`lhu 0x574` → `sh 0x576`).
+# Ours does it as `cal->temperature_int_ota = cal->temperature_int`, and gate 2dy guards it. **Drop or
+# reorder that write and this one-shot becomes a LEVEL trigger: calibration every tick, and the servo
+# loop — 44% of the function — never runs again. No crash. Just a dead servo.**
+# 
+# ⚠ `dualloop_control` AND THE P0/P1 TOGGLE ARE DELETED, AND NOTHING CONSUMED THEM. A whole-tree grep
+# finds the field used ONLY inside the block this patch replaces (four sites), plus one initialiser and
+# its declaration. **In particular `cal_mpd_level_find` does NOT read it** — the coverage ledger's "the
+# handshake `cal_mpd_level_find` uses" is stale, and `999zzzzf6` gave that function the oracle's own
+# DIRECT call to the calibration, which is what the toggle had been standing in for. The member and its
+# initialiser are LEFT IN PLACE: removing a struct member shifts every following field for no
+# behavioural gain, and it is now simply inert.
+# ⚠ The file-static `temp_int_old` is deleted outright, including its `= 0` in the reset block — the
+# oracle's B0/B1 handshake sets the re-arm latch and returns, zeroing no temperature reference.
+# 
+# ⬜ TWO RESIDUALS FROM W79 §12, recorded because they belong with this code and neither blocks it:
+# (2) `optic_thread_worker`'s outer `$2 == 3` gate is **UNTRACED**, so which FSM state actually runs
+# this worker is not established; (8) the self-clearing conclusion above rests on a **single delay
+# slot** (`0x139ac`).
+# 
+# PRE-REGISTERED EFFECT: `re_callees --callers optic_mpd_ota_calibration` goes **9 → 10**, leaving only
+# the two timer-coupled sites. `optic_mpd_calibrate_level`/`codeword_calc` should drop to **2 callers
+# each** (from 3). Expect `ko_audit` movement on `bosa_dualloop_ctrl` — ours has been ~1140 B against
+# the oracle's 712 and this removes a block, so the SIZE-OVERSIZE row should shrink.
+
+diff -urN a/src/drv_optic_common.c b/src/drv_optic_common.c
+--- a/src/drv_optic_common.c	2026-08-25 10:07:12.421718258 +0100
++++ b/src/drv_optic_common.c	2026-08-25 10:07:12.425574849 +0100
+@@ -1944,20 +1944,23 @@
+ 	static bool reset_bias_low = false;
+ 	uint8_t i;
+ 	enum optic_current_type type;
+-	uint16_t temp_thresh = p_ctrl->config.temperature_thres_mpdcorr <<
+-			       OPTIC_FLOAT2INTSHIFT_TEMPERATURE;
+-	uint16_t temp_int = p_ctrl->calibrate.temperature_int;
+ 	struct optic_config_bosa *bosa = &(p_ctrl->config.bosa);
+-	static uint16_t temp_int_old = 0;
+ 	static uint16_t average[2] = {0, 0};
+-	int16_t dac_coarse[2], dac_fine[2];
+-	bool calibrate[2];
++	/* #FAITHFUL-999zzzzfa (D3+D4) -- the drift gate's two locals, same shape and same
++	   types as the ALREADY-PORTED one in bosa_singleloop_ctrl.  The old
++	   `temp_thresh'/`temp_int'/`temp_int_old' trio is GONE: `temp_int_old' was a
++	   FILE-STATIC where 7.5.1 keeps the reference in the STRUCT (ctrl+0x576), which is the
++	   whole D3 defect -- see the arm below. */
++	int32_t drift, thresh;
+ 	uint16_t temp_index = p_ctrl->config.temp_ref -
+ 			      p_ctrl->config.range.tabletemp_extnom_min;
+ 
+ 	if (reset_states == true) {
+ 		first_entry = true;
+-		temp_int_old = 0;
++		/* #FAITHFUL-999zzzzfa: `temp_int_old = 0' is GONE with the static itself.  The
++		   oracle's B0/B1 reset handshake sets the re-arm latch and returns -- it zeroes NO
++		   temperature reference, because its reference lives in optic_control and is
++		   re-latched by optic_mpd_ota_calibration instead (W79 SS3.2). */
+ 		average[0] = 0;
+ 		average[1] = 0;
+ 		return;
+@@ -2076,49 +2079,71 @@
+ 		}
+ 	}
+ 
+-	/** Tbosa > dTcal -> MPD calibration */
+-	/** \todo move to measurement_thread to avoid fifo overload */
+-	if ((abs(temp_int - temp_int_old) >= temp_thresh) ||
+-	    (p_ctrl->calibrate.dualloop_control == 0)) {
+-		temp_int_old = temp_int;
+-
+-
+-		/* either toggling between P0/P1 control or both in parallel */
+-		switch(p_ctrl->calibrate.dualloop_control) {
+-		case 0:
+-			/* for optic calibration (used by cal_mpd_level_find) */
+-			p_ctrl->calibrate.dualloop_control = 1;
+-			calibrate[0] = false;
+-			calibrate[1] = true;
+-			break;
+-		case 1:
+-			/* for optic calibration (used by cal_mpd_level_find) */
+-			p_ctrl->calibrate.dualloop_control = 0;
+-			calibrate[0] = true;
+-			calibrate[1] = false;
+-			break;
+-		default:
+-			/* standard flow: MPD calibration for P0 and P1 */
+-			calibrate[0] = OPTIC_MPD_CALIBRATE_P0;
+-			calibrate[1] = OPTIC_MPD_CALIBRATE_P1;
+-			break;
+-		}
+-
+-		/* gain correction with offset cancellation */
+-		ret = optic_mpd_calibrate_level ( p_ctrl, 
+-			OPTIC_MPD_CALIBRATE_OFFSET, calibrate,
+-			dac_coarse, dac_fine);
+-
+-		if (ret != OPTIC_STATUS_OK)
+-			return;
+-
+-		ret = optic_mpd_codeword_calc ( p_ctrl, calibrate,
+-						OPTIC_MPD_CALIBRATE_OFFSET,
+-						dac_coarse, dac_fine );
+-		if (ret != OPTIC_STATUS_OK)
+-			return;
+-
+-		return;
++	/* #FAITHFUL-999zzzzfa (D3+D4) -- THE DRIFT TRIGGER AND ITS ARM, REPLACED AS ONE PIECE.
++	   Decode: port_scoping/a4_specs/W79_BOSA_DUALLOOP_BODY.md SS3 (the arm, both directions,
++	   confirmed instruction-for-instruction) and SS10 (the C reconstruction).
++
++	   WHAT WAS WRONG, and it was wrong on BOTH halves of the same conditional:
++	     TRIGGER: ours compared `temp_int' against a FILE-STATIC `temp_int_old' and ORed in
++	              `dualloop_control == 0'.  The oracle compares ctrl+0x574 against the STRUCT
++	              MEMBER ctrl+0x576 and has NO second term.
++	     ARM:     ours used the drift to ENTER a block (P0/P1 toggle + our 4.5.0 two-call
++	              decomposition) and fell out; the oracle uses it to LEAVE -- the whole taken
++	              side is THREE INSTRUCTIONS: `jal optic_mpd_ota_calibration' and `j' to the
++	              epilogue (0xff68..0xff74).  It does NOT read ctrl+0x578, NOT call
++	              biaslowsat_update, NOT enter the loop, and takes NO lock.  The two sides never
++	              rejoin.
++	   Half-applying those two is what CLAUDE.md calls the r194->r198 shape: a servo driven by a
++	   trigger whose halves disagree.  That is why they land together.
++
++	   ⭐ THE GATE IS COPIED FROM OUR OWN bosa_singleloop_ctrl, NOT RE-DERIVED.  W78 SS16.5 proves
++	   the predicate is byte-for-byte identical in the two servos (differing only in register
++	   allocation), and e2 already ported it there -- including the `& 0xFF', which matters because
++	   the oracle loads the threshold with `lbu' (u8 at ctrl+0x5d2) while our
++	   config.temperature_thres_mpdcorr is a uint32_t.  Masking at the use site rather than
++	   narrowing the member is deliberate: the member sits inside our largest sub-struct and
++	   narrowing it would move every following field (the 820/830 defect class).
++	   ⛔ WHAT IS **NOT** COPIED FROM singleloop IS ITS OTHER ARM.  W78 SS16.5 warns that the two
++	   servos share the gate and DIFFER in the non-drift path -- singleloop does
++	   `biasmod_update(BIAS)' then the temp_ext check, dualloop does the temp_ext check then
++	   `biaslowsat_update'.  That is exactly where a copy-paste port goes wrong, so only the
++	   predicate was taken.
++
++	   FIELD IDENTITY, established by READER/WRITER SET rather than by offset (our optic_control
++	   is not a uniform shift of the oracle's, so an absolute offset proves nothing):
++	     ctrl+0x5d2 <-> config.temperature_thres_mpdcorr : both written by goi_cfg_set, both read
++	                    by goi_cfg_get and by BOTH servo workers.  Identical sets.
++	     ctrl+0x574 <-> calibrate.temperature_int      (delta +0x1e4)
++	     ctrl+0x576 <-> calibrate.temperature_int_ota  (delta +0x1e4, consistent)
++
++	   🔴 THE GATE SELF-CLEARS THROUGH THE CALLEE, AND THAT IS LOAD-BEARING.  ctrl+0x576's only
++	   non-zero writer in the whole module is optic_mpd_ota_calibration+0xb4/+0xbc
++	   (`lhu 0x574' -> `sh 0x576').  Ours does it as
++	   `cal->temperature_int_ota = cal->temperature_int' and gate 2dy guards it.  Drop or reorder
++	   that write and this one-shot becomes a LEVEL trigger: calibration every tick and the servo
++	   loop below never runs again -- no crash, just a dead servo (W79 SS3.2).
++
++	   ⚠ `dualloop_control' AND THE P0/P1 TOGGLE ARE GONE, and nothing consumed them.  A
++	   whole-tree grep finds the field used ONLY here (four sites, all inside the block this patch
++	   replaces) plus one initialiser and its declaration.  In particular cal_mpd_level_find does
++	   NOT read it -- the ledger's "the handshake cal_mpd_level_find uses" was stale, and 999zzzzf6
++	   gave that function the oracle's own DIRECT call to the calibration, which is what the
++	   toggle had been standing in for.  The member and its initialiser are left in place: removing
++	   a struct member shifts every following field for no behavioural gain.
++
++	   ⬜ TWO RESIDUALS FROM W79 SS12, recorded because they belong with this code and neither
++	   blocks it: (2) optic_thread_worker's outer `$2 == 3' gate is UNTRACED, so which FSM state
++	   actually runs this worker is not established; (8) the "self-clearing" conclusion above rests
++	   on a single delay slot (0x139ac). */
++	drift  = (int32_t) p_ctrl->calibrate.temperature_int
++		 - (int32_t) p_ctrl->calibrate.temperature_int_ota;
++	if (drift < 0)
++		drift = -drift;
++	thresh = (int32_t) ((p_ctrl->config.temperature_thres_mpdcorr & 0xFF)
++			    << OPTIC_FLOAT2INTSHIFT_TEMPERATURE);
++	if (drift >= thresh) {
++		(void) optic_mpd_ota_calibration ( p_ctrl );
++		return;				/* AND NOTHING ELSE -- never fall through */
+ 	}
+ 
+ 	if (p_ctrl->calibrate.temperature_ext == 0)

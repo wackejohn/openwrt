@@ -1,0 +1,113 @@
+#250 / A4 — an UNBOUNDED IOCTL INDEX read past the end of two arrays; the oracle rejects it with -4001
+
+`cal_mpd_cal_current_get` and `cal_mpd_gain_get` both took `gainbank` straight out of the ioctl
+payload and used it to index a 4-element array with **no test at all**. Every value from 4 upward
+read past the end. This is the READ-side mirror of the write primitive already documented in
+`cal_cfratio_set` ("`pl` is a full 32-bit wire value, so ctrl + 2*pl reaches anywhere in the 4 GB
+space — an arbitrary kernel WRITE primitive from an ioctl. We reject instead.").
+
+⭐ THREE WITNESSES ON THE CONSTANT — which is why it is `OPTIC_MPD_WIRE_GAINBANKS` (3) and NOT
+`OPTIC_GAINBANK_MAX` (4):
+  1. the oracle's own guard, read from the bytes in BOTH functions **independently** (symmetry was
+     not assumed — each was disassembled):
+        cal_mpd_cal_current_get  11034 lwl $2,0x0($5) / 11038 lwr $2,0x3($5)
+                                 1103c `2c 44 00 03  sltiu $4,$2,0x3` / 11040 beqz $4,0x11088
+        cal_mpd_gain_get         10fa0 lwl / 10fa4 lwr
+                                 10fa8 `2c 44 00 03  sltiu $4,$2,0x3` / 10fac beqz $4,0x10ff8
+     and each `beqz` target holds the `-0xfa1` = -4001 return.
+  2. `OPTIC_MPD_WIRE_GAINBANKS == 3` — the ioctl payload carries only three gainbanks, one per
+     transmit power level.
+  3. the comment already sitting on that constant, which says exactly that AND warns that shrinking
+     `OPTIC_GAINBANK_MAX` instead would silently resize unrelated internal arrays.
+
+⚠ SO THE FAITHFUL BOUND IS 3, NOT 4 — AND IT IS STRICTER THAN MEMORY SAFETY NEEDS. Stock also
+refuses `OPTIC_GAINBANK_GLOBAL` (index 3) through these two verbs even though our internal arrays
+have a slot there. Bounding at 4 would be safe and UNFAITHFUL; bounding at 3 is both. If some future
+caller genuinely needs the GLOBAL bank read back, it needs a different verb — not a wider bound here.
+
+⚠ THE TEST GOES BEFORE THE `memset`, AND THAT ORDER IS LOAD-BEARING. The generic dispatcher is
+`optic_ll_copy` @0x1aa34 (the name lies — it is not `optic_ioctl`) and it calls handlers as
+`handler(base, base+8)` — `0x1aac4 addiu $5,$3,0x8` in the `jalr` delay slot — so **`param_in` and
+`param_out` ALIAS THE SAME BUFFER**. The oracle reads the index (0x11034 / 0x10fa0) *before* its four
+`sb $zero` stores zero the reply (0x1104c.., 0x10fb4..). Ours already had the right order; the patch
+adds a note so it stays that way, because hoisting the memset would turn every request into
+gainbank 0 — silently, with no error.
+⚠ That same aliasing fact makes the `beqz $5`/`beqz $6` NULL checks at 0x11024/0x10f98 UNREACHABLE in
+both builds. They are kept, on both sides, and are not what this patch is about.
+
+EVIDENCE: row found by A4 (`./ret_set.py`, ORACLE-ONLY `const:-4001`, 3 return points vs our 2),
+mechanism decoded by a starved oracle-RE agent, and both `sltiu` immediates then re-read personally
+from the disassembly rather than taken from the report. Spec:
+port_scoping/a4_specs/W2_CAL_MPD_RETURNS.md · adjudication:
+port_scoping/A4_RETURN_SET_RESULTS_2026-08-18.md §6.2
+
+VERIFICATION, stated before the build: `./ret_set.py --diff --fn cal_mpd_cal_current_get` and
+`--fn cal_mpd_gain_get` must both stop reporting an ORACLE-ONLY `const:-4001`. No boot is owed for a
+return code — but this patch is NOT in the boot-validated r182, so it awaits the next one.
+diff -urN a/src/drv_optic_cal.c b/src/drv_optic_cal.c
+--- a/src/drv_optic_cal.c	2026-08-18 16:43:22.763029864 +0100
++++ b/src/drv_optic_cal.c	2026-08-18 16:43:22.784281531 +0100
+@@ -852,6 +852,31 @@
+ 
+ 	gainbank = param_in->gainbank;
+ 
++	/* ⭐ THE BOUND WE WERE MISSING, AND IT IS AN OUT-OF-BOUNDS READ FROM AN IOCTL.
++	   `gainbank` arrives as a RAW 32-bit wire value — the oracle reads it unaligned
++	   (`lwl $2,0x0($5)` / `lwr $2,0x3($5)`) straight out of the payload — and we then used it to
++	   index a 4-element array with no test at all. Every value from 4 upwards read past the end.
++	   THREE WITNESSES ON THE CONSTANT, which is why it is `OPTIC_MPD_WIRE_GAINBANKS` and not
++	   `OPTIC_GAINBANK_MAX`:
++	     1. the oracle's own guard, read from the bytes in BOTH functions independently —
++	        `1103c: 2c 44 00 03  sltiu $4,$2,0x3` in cal_mpd_cal_current_get and
++	        `10fa8: 2c 44 00 03  sltiu $4,$2,0x3` in cal_mpd_gain_get, each with
++	        `beqz $4` to the -0xfa1 (-4001) return;
++	     2. `OPTIC_MPD_WIRE_GAINBANKS == 3` — the ioctl payload carries only three gainbanks,
++	        one per power level;
++	     3. the header comment already on that constant, which says exactly that and warns that
++	        shrinking OPTIC_GAINBANK_MAX instead would silently resize unrelated internal arrays.
++	   ⚠ SO THE FAITHFUL BOUND IS 3, NOT 4, and it is STRICTER than memory safety needs: stock also
++	     refuses OPTIC_GAINBANK_GLOBAL (index 3) through these two verbs, even though our internal
++	     arrays have a slot there. Bounding at 4 would be safe and UNFAITHFUL; 3 is both.
++	   ⚠ AND THE TEST MUST STAY BEFORE THE memset. `optic_ll_copy` calls handlers as
++	     `handler(base, base+8)`, so `param_in` and `param_out` ALIAS THE SAME BUFFER; the oracle
++	     reads the index (0x11034/0x10fa0) before its four `sb $zero` stores zero the reply
++	     (0x1104c.., 0x10fb4..). Hoisting the memset above the read would turn every request into
++	     gainbank 0. Ours already had the right order — this note is here so it stays that way. */
++	if (gainbank >= OPTIC_MPD_WIRE_GAINBANKS)
++		return OPTIC_STATUS_POOR;		/* -4001, oracle @0x11088 / @0x10ff8 */
++
+ 	memset ( param_out, 0, sizeof(struct optic_gain_get_out) );
+ 
+ 	param_out->tia_gain_selector = monitor->tia_gain_selector[gainbank];
+@@ -999,6 +1024,31 @@
+ 
+ 	gainbank = param_in->gainbank;
+ 
++	/* ⭐ THE BOUND WE WERE MISSING, AND IT IS AN OUT-OF-BOUNDS READ FROM AN IOCTL.
++	   `gainbank` arrives as a RAW 32-bit wire value — the oracle reads it unaligned
++	   (`lwl $2,0x0($5)` / `lwr $2,0x3($5)`) straight out of the payload — and we then used it to
++	   index a 4-element array with no test at all. Every value from 4 upwards read past the end.
++	   THREE WITNESSES ON THE CONSTANT, which is why it is `OPTIC_MPD_WIRE_GAINBANKS` and not
++	   `OPTIC_GAINBANK_MAX`:
++	     1. the oracle's own guard, read from the bytes in BOTH functions independently —
++	        `1103c: 2c 44 00 03  sltiu $4,$2,0x3` in cal_mpd_cal_current_get and
++	        `10fa8: 2c 44 00 03  sltiu $4,$2,0x3` in cal_mpd_gain_get, each with
++	        `beqz $4` to the -0xfa1 (-4001) return;
++	     2. `OPTIC_MPD_WIRE_GAINBANKS == 3` — the ioctl payload carries only three gainbanks,
++	        one per power level;
++	     3. the header comment already on that constant, which says exactly that and warns that
++	        shrinking OPTIC_GAINBANK_MAX instead would silently resize unrelated internal arrays.
++	   ⚠ SO THE FAITHFUL BOUND IS 3, NOT 4, and it is STRICTER than memory safety needs: stock also
++	     refuses OPTIC_GAINBANK_GLOBAL (index 3) through these two verbs, even though our internal
++	     arrays have a slot there. Bounding at 4 would be safe and UNFAITHFUL; 3 is both.
++	   ⚠ AND THE TEST MUST STAY BEFORE THE memset. `optic_ll_copy` calls handlers as
++	     `handler(base, base+8)`, so `param_in` and `param_out` ALIAS THE SAME BUFFER; the oracle
++	     reads the index (0x11034/0x10fa0) before its four `sb $zero` stores zero the reply
++	     (0x1104c.., 0x10fb4..). Hoisting the memset above the read would turn every request into
++	     gainbank 0. Ours already had the right order — this note is here so it stays that way. */
++	if (gainbank >= OPTIC_MPD_WIRE_GAINBANKS)
++		return OPTIC_STATUS_POOR;		/* -4001, oracle @0x11088 / @0x10ff8 */
++
+ 	memset ( param_out, 0, sizeof(struct optic_cal_get_out) );
+ 
+ 	param_out->cal_current = p_ctrl->config.monitor.cal_current[gainbank];

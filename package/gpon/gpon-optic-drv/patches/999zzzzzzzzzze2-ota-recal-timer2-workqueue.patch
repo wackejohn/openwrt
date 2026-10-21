@@ -1,0 +1,356 @@
+Port the oracle's post-power-level OTA re-calibration (timer id 2) — deferred to a workqueue
+
+Task #336. Closes DEVIATIONS B19, the last caller-set difference on optic_mpd_ota_calibration.
+Stage-B spec: port_scoping/a4_specs/W251_OTA_RECAL_TIMER2_ARM.md. Reconcile spec (this patch):
+port_scoping/a4_specs/W256_RECONCILE_OTA_RECAL_WORKQUEUE.md. Drafted against the frozen snapshot
+port_scoping/snapshots/src_r487/gpon_optic_drv-4.5.0/src.
+
+WHAT THE ORACLE DOES — every address below re-disassembled from port_scoping/oracle_751/ko/mod_optic.ko
+for this patch, not carried from the spec:
+  · struct timer_list optic_timer[3] — `readelf -sW`: .bss+0x9f0, 84 B = 3 x 0x1c. optic_init's
+    registration loop is bounded by `addiu $18,$zero,0x3` (.init.text+0x260), writes .data = i
+    (`sw $17,0x14($16)` @+0x294) and .function (`sw $19,0x10($16)` @+0x29c), stride 0x1c (@+0x2a4).
+  · optic_timer_handler @0x1a70c (64 B, whole span read) — 3-way tail dispatch on a0:
+    0 -> optic_timer_measure @0x1a718, 1 -> optic_timer_dcdc_apd_adapt @0x1a72c,
+    2 -> optic_mpd_ota_calibration @0x1a73c, id >= 3 -> `jr $ra` no-op. EVERY arm passes
+    a0 = &optic_ctrl (HI16 @0x1a738 / LO16 @0x1a740 for arm 2), NOT the timer's .data.
+  · The ARM: optic_bosa_powerlevel_set @0xfc74 (280 B, whole span read) ends
+    `addiu $4,$zero,0x2` @0xfd54 / `jal optic_timer_start` @0xfd58 / `addiu $5,$zero,0x3e8` in the
+    DELAY SLOT @0xfd5c. Reached ONLY after: powerlevel < 3 (`sltiu $2,$5,0x3` @0xfc78, else -4014
+    @0xfd68) · the debug arm not short-circuiting (@0xfca4/@0xfccc) · config.mode == 2 = OPTIC_BOSA
+    (`lw $3,0x5fc($16)` @0xfcac / `bne $3,$2,0xfd6c` @0xfcb4, else the POSITIVE +0xfb1 = +4017 in
+    the delay slot @0xfcb8) · IFXOS_MutexGet == 0 · optic_mpd_tia_offset_set == 0 ·
+    optic_mpd_ota_calibration == 0 (`bnez $2,0xfd6c` @0xfd24) · BOTH optic_mpd_biasmod_update
+    calls == 0 (`bnez` @0xfd38, @0xfd4c). Success path only; $18 is 0 at the arm.
+  · ONE-SHOT: `readelf -rW`, all 8 relocation sections — 12 optic_timer_start/_stop sites, id 2 is
+    started at exactly one (@0xfd58) and stopped at NONE; add_timer x1 and del_timer x1 in
+    .rel.text, init_timer_key x1 in .rel.init.text, del_timer x3 in .rel.exit.text. Nothing cancels
+    id 2 on an FSM reset, and the handler cannot re-arm itself.
+  · optic_timer_start @0x1ae84 SILENTLY DROPS an arm while the timer is pending
+    (`lw $3,0x0($2)` @0x1ae9c + `bnez $3,0x1aee4` @0x1aea0), and computes expires =
+    jiffies + (ms*250)/1000 — i.e. HZ = 250 on the stock build.
+
+WHAT OURS DID
+  · drv_optic_linux.c optic_timer_handler: ids 0 and 1 only. No id-2 case.
+  · drv_optic_bosa.c optic_bosa_powerlevel_set: no optic_timer_start at all.
+  · drv_optic_timer.h: OPTIC_TIMER_GLOBAL_MAX 2, no constant for id 2 — index 2 was OUT OF BOUNDS.
+  · optic_mpd_ota_calibration itself has been ported since 999zzzzf6 and already runs
+    SYNCHRONOUSLY on this path; it had 11 callers to the oracle's 12, and (optic_timer_handler)
+    was the single missing edge.
+
+WHY THIS IS FAITHFUL, AND EXACTLY WHERE IT IS NOT
+  FAITHFUL: the arm (id 2, 1000 ms, success path, mode == OPTIC_BOSA, one-shot), the drop-while-
+  pending semantics (our optic_timer_start ALREADY tests timer_pending — no change needed, and
+  mod_timer() would have diverged), the three-timer array and the 3-iteration init/exit loops, the
+  handler's argument (&optic_ctrl[0]), the discarded return, the absence of any extra guard (the
+  oracle's 224-byte body has no busy flag and no state check), and NOT cancelling on an FSM reset.
+  THE ONE DIVERGENCE, AND IT IS FINISH_PLAN §0 ROW 7 — the one row that MUST differ: the id-2 arm
+  QUEUES A WORK ITEM instead of calling the calibration in TIMER_SOFTIRQ. The oracle's path sleeps
+  three separate ways — IFXOS_MutexGet tail-calls Linux `down` (ifxos .text+0x1998), disable_irq(56)
+  calls synchronize_irq, and optic_udelay busy-waits for minutes — all illegal in softirq on 3.10
+  and 6.12 alike. Consequence of the deferral, also stated as divergence: cancel_work_sync() +
+  destroy_workqueue() in optic_exit, which the oracle has no counterpart for.
+
+GATE CLAUSE PROPOSED (two-binary, on the EMITTED code — see W256 §3 for the exact shell)
+  (a) OURS: optic_bosa_powerlevel_set must contain a `jal optic_timer_start` whose a0 is the
+      literal 2, read off the call site (the last write to $4 before the jal, delay slot included),
+      and whose a1 is 1000 — the SAME two constants the ORACLE emits at @0xfd54/@0xfd58/@0xfd5c,
+      read the same way from port_scoping/oracle_751/ko/mod_optic.ko. Compare the pair, never a
+      remembered number.
+  (b) OURS: optic_timer_handler must reference OPTIC_TIMER_ID_OTA_RECAL's value and reach
+      optic_mpd_ota_calibration THROUGH the work function: `queue_work`/`__queue_work` in the
+      handler's callee set, and optic_ota_recal_work_fn -> optic_mpd_ota_calibration as an edge.
+      ⚠ Assert the PROPERTY (the deferral chain exists), not an instruction pattern: GCC may fold
+      the three id comparisons into a jump table or reorder them.
+  (c) NEGATIVE CONTROL: optic_timer_handler must NOT call optic_mpd_ota_calibration directly, and
+      optic_timer_stop must NOT reach cancel_work_sync (a sleeper on a path called under our locks).
+      Both are the specific ways this patch could be "simplified" into a hang.
+  (d) Free, already gated: irq_context_audit.py must stay at 0 findings on mod_optic. Its SOFTIRQ
+      root IS optic_timer_handler (it reads the timer_setup callback argument), so a direct call
+      would make gate 6e fail by itself — that is the mechanical proof the workqueue is required.
+
+BLAST RADIUS
+  · caller_diff LEDGER, caller_diff.py:479 ("optic_timer_start", "optic_bosa_powerlevel_set") —
+    RETIRE. The edge becomes real and direct.
+  · caller_diff LEDGER, caller_diff.py:468 ("optic_mpd_ota_calibration", "optic_timer_handler") —
+    ⛔ DO NOT retire; REWRITE. The edge is still absent in the binary because the call is deferred
+    through optic_ota_recal_work_fn. Its new reason is the row-7 deferral, and its old text ("with
+    nothing arming the timer, case 2 is unreachable") is now false in both halves.
+  · ko_audit baseline port_scoping/ko_audit_baseline_optic.txt: MISSING-CALLEE optic_timer_handler
+    (:176) keeps a residual for the same reason, but gains OURS-EXTRA-CALLEE (queue_work);
+    MISSING-CALLEE optic_bosa_powerlevel_set (:145) loses optic_timer_start but keeps its other
+    rows (optic_ll_mpd_gain_tia_set), so it is NOT retired either. Both rows need their verdicts
+    re-adjudicated in the LEDGER rather than deleted.
+  · New kernel imports in mod_optic: __queue_work/queue_work_on, __init_work/INIT_WORK glue,
+    alloc_workqueue, destroy_workqueue, cancel_work_sync (import_census / byte_account move).
+  · .bss grows by one pointer + one struct work_struct; symbol-keyed axes gain
+    optic_ota_recal_work_fn (LOCAL FUNC) and two LOCAL OBJECTs.
+  · DEVIATIONS B19 -> CLOSED-BY-PORT, with the residual deferral recorded as a row-7 entry.
+  · No MMIO change: reg_effect is untouched (the work function calls the same function the same way).
+  · TASKS #336 -> closable; W251 §2.6's REFUTATIONS stand and are carried into W256.
+
+diff -urN a/src/drv_optic_bosa.c b/src/drv_optic_bosa.c
+--- a/src/drv_optic_bosa.c	2026-09-08 17:34:25.649038646 +0100
++++ b/src/drv_optic_bosa.c	2026-09-08 17:34:25.651323971 +0100
+@@ -1866,30 +1866,36 @@
+ 			   The return is TESTED and PROPAGATED, aborting the two biasmod updates
+ 			   below, which is what the existing `== OK' / `>= OK' ladder already does.
+ 
+-			   ⛔⛔ THE `optic_timer_start(2, 1000)` THAT THE ORACLE ISSUES AFTER THIS
+-			   IS DELIBERATELY NOT PORTED, AND IT IS A SANCTIONED DEVIATION, NOT AN
+-			   OMISSION. Reproducing it would put a SLEEP IN SOFTIRQ:
+-			     · the oracle's `optic_timer' is 3 x 0x1c with `.function' at +0x10 --
+-			       exactly a Linux 3.10 `struct timer_list' (entry 8 + expires 4 +
+-			       base 4 = 16), so its handler runs in TIMER_SOFTIRQ;
+-			     · `optic_mpd_ota_calibration' holds IFXOS mutex ctrl+0x108 across the
+-			       whole four-stage sequence (W59 SS10.1);
+-			     · and `IFXOS_MutexGet' in the oracle's own drv_ifxos.ko @0x1968 is a
+-			       TAIL CALL INTO LINUX `down' (R_MIPS_26 `down' @0x1998) -- a SLEEPING
+-			       primitive. W59 SS12 item 1 named this exact disassembly as what would
+-			       settle the question and recorded the module as unavailable; it was
+-			       added to the oracle set on 2026-08-20, so it is now measured.
+-			   ⇒ 7.5.1 itself calls `down()' from a timer softirq on that path. That is
+-			     illegal on 3.10 and on 6.12 alike, and with CONFIG_DEBUG_ATOMIC_SLEEP=n
+-			     we would not even get the warning. This is FINISH_PLAN SS0 row 7 -- the
+-			     one row that MUST differ (a kernel-API divergence).
+-			   ⇒ The BEHAVIOUR (a periodic OTA re-calibration ~1 s after a power-level
+-			     change) is worth having; the MECHANISM has to be a sleepable context,
+-			     i.e. a workqueue kicked by the timer rather than the timer itself. That
+-			     is a design step with its own gate, not a line to sneak in here.
+-			   ⚠ Do NOT "finish the fan-in" by adding optic_timer_start(2,1000): our
+-			     tree has only OPTIC_TIMER_ID_MEASURE 0 and _APD_ADAPT 1, so index 2 is
+-			     also OUT OF BOUNDS on optic_timer[] today. */
++			   ✅ #FAITHFUL-999zzzzzzzzzze2 — THE `optic_timer_start(2, 1000)` AFTER THIS IS
++			   NOW PORTED (task #336, spec W256).  It used to be a sanctioned deviation
++			   (DEVIATIONS B19) whose stated reason was that reproducing it puts a SLEEP IN
++			   SOFTIRQ.  That reason was CORRECT and is unchanged; what changed is that the
++			   softirq is no longer where the calibration runs — optic_timer_handler's id-2
++			   arm now queues a work item and the calibration runs in PROCESS context.
++			   ⇒ The DEFERRAL is FINISH_PLAN §0 row 7, the one row that must differ; the ARM
++			     below is oracle-exact.  Nothing else about this function changed.
++			   ORACLE, re-disassembled here rather than taken from the spec:
++			     fd38  bnez  $2, 0xfd6c      biasmod_update(BIAS) != 0 -> return it
++			     fd4c  bnez  $2, 0xfd6c      biasmod_update(MOD)  != 0 -> return it
++			     fd54  addiu $4, $zero, 0x2  a0 = timer id 2
++			     fd58  jal   optic_timer_start
++			     fd5c  addiu $5, $zero, 0x3e8  DELAY SLOT: a1 = 1000 ms
++			   and the mode gate that dominates it, twenty instructions earlier:
++			     fcac  lw    $3, 0x5fc($16)  config.mode
++			     fcb4  bne   $3, $2(=2), 0xfd6c   not BOSA -> return
++			     fcb8  addiu $18, $zero, 0xfb1    DELAY SLOT: +4017, POSITIVE
++			   ⚠ WE GATE THE ARM ON config.mode, NOT THE WHOLE FUNCTION.  The oracle's mode
++			     test guards everything from the gain_tia load onwards and returns +4017;
++			     ours has never had it, and adding it here would change what this function
++			     does in OMU/BOSA_2 mode — a separate, larger change (W66 §10 residual 1).
++			     Gating only the arm makes OUR arm condition a strict SUBSET of the oracle's:
++			     it can never fire where stock would not.  The remaining gap is the other
++			     direction and is pre-existing — our enclosing `cal->powerlevel != powerlevel'
++			     test (the oracle has no such compare; it stores unconditionally @0xfca8) means
++			     a repeat SET of the SAME level arms nothing here and does arm in stock.
++			   ⚠ `ret == OPTIC_STATUS_OK', not `>= ': the oracle's two `bnez' above abort on ANY
++			     non-zero, positive included, so a MPD_UPDATE_THRES_NOT_REACHED that our `>= OK'
++			     ladder tolerates must still suppress the arm. */
+ 			ret = optic_mpd_ota_calibration ( p_ctrl );
+ 			/* update can throw
+ 			   OPTIC_STATUS_MPD_UPDATE_THRES_NOT_REACHED */
+@@ -1899,6 +1905,11 @@
+ 			if (ret >= OPTIC_STATUS_OK)
+ 				ret = optic_mpd_biasmod_update ( p_ctrl,
+ 							         OPTIC_MOD );
++
++			if ((ret == OPTIC_STATUS_OK) &&
++			    (p_ctrl->config.mode == OPTIC_BOSA))
++				optic_timer_start ( OPTIC_TIMER_ID_OTA_RECAL,
++				                    1000 );
+ 		}
+ 		break;
+ 	default:
+diff -urN a/src/drv_optic_linux.c b/src/drv_optic_linux.c
+--- a/src/drv_optic_linux.c	2026-09-08 17:34:25.648950981 +0100
++++ b/src/drv_optic_linux.c	2026-09-08 17:34:25.650700850 +0100
+@@ -65,6 +65,8 @@
+ #include <linux/leds.h>
+ #include <linux/sched.h>
+ #include <linux/timer.h>
++/* #FAITHFUL-999zzzzzzzzzze2: the OTA re-calibration work item (see optic_timer_handler) */
++#include <linux/workqueue.h>
+ 
+ /* for reboot notification */
+ #include <linux/notifier.h>
+@@ -103,6 +105,7 @@
+ #include "drv_optic_common.h"
+ #include "drv_optic_calc.h"
+ #include "drv_optic_bosa.h"
++#include "drv_optic_mpd.h"	/* #FAITHFUL-999zzzzzzzzzze2: optic_mpd_ota_calibration */
+ #include "drv_optic_cli_core.h"
+ #include "drv_optic_timer.h"
+ #include "drv_optic_register.h"
+@@ -172,6 +175,17 @@
+ /** common timer handler */
+ STATIC void optic_timer_handler ( struct timer_list *t );
+ 
++/* #FAITHFUL-999zzzzzzzzzze2 — the DEFERRAL half of oracle timer id 2.  The oracle runs
++   optic_mpd_ota_calibration straight out of the timer callback; we cannot (see the block
++   above optic_timer_handler), so the id-2 arm hands it to this work item instead.
++   ⚠ A DEDICATED ORDERED QUEUE, NOT system_wq: the item can busy-wait for minutes
++   (optic_ll_mpd_* udelay ladders, OPTIC_LL_MPD_CFRATIO_ORACLE_SPEC §7.3), and parking
++   that on the shared queue would stall every other subsystem's work behind it.  Ordered
++   also gives the deferred runs the oracle's own serialisation for free. */
++STATIC struct workqueue_struct *optic_ota_recal_wq;
++STATIC struct work_struct optic_ota_recal_work;
++STATIC void optic_ota_recal_work_fn ( struct work_struct *work );
++
+ STATIC irqreturn_t optic_isr_pma_rx ( int irq, void *ctrl );
+ STATIC irqreturn_t optic_isr_pma_tx ( int irq, void *ctrl );
+ STATIC irqreturn_t optic_isr_tx_disable ( int irq, void *ctrl );
+@@ -2094,27 +2108,43 @@
+    oracle.  Nothing else in our tree relies on this handler running atomically: `local_irq_save`
+    appears here and nowhere else in drv_optic_linux.c's timer path.
+ 
+-   ⬜ THE id-2 ARM IS STILL DELIBERATELY ABSENT — BUT ITS STATED REASON HAS EXPIRED, AND THE
+-   REAL ONE IS STRONGER.  #FAITHFUL-999zzzzzzzzzze0.  This paragraph used to read "Adding it means
+-   replacing our optic_mpd_calibrate_level + optic_mpd_codeword_calc decomposition with
+-   optic_mpd_ota_calibration at all SEVEN oracle call sites AT ONCE".  Both halves are now false:
+-   999zzzzfc DELETED both of those functions (0 definitions in src/, 0 symbols in the built
+-   module), and 999zzzzf6 LANDED the fan-in.  Measured 2026-09-08 with re_callees --callers on
+-   both modules: optic_mpd_ota_calibration has ELEVEN callers on our side and TWELVE on the
+-   oracle's, and THIS ROW IS THE ONLY DIFFERENCE.  So it is no longer "one atomic change" — it
+-   is one edge.
+-   🔴 WHAT KEEPS THE ARM OUT IS THE SOFTIRQ HAZARD ALONE, and that is still binding.  A
+-   timer_list callback runs in TIMER_SOFTIRQ; optic_mpd_ota_calibration takes the sleepable IFXOS
+-   mutex access.dac_lock (IFXOS_mutex_t is a struct semaphore in this build) and holds it across
+-   optic_ll_mpd_level_find's udelay ladder, whose emitted bound is minutes.  Sleeping there is a
+-   hard hang with no console and no watchdog path.
+-   ⭐ WHY OMITTING IT IS COHERENT RATHER THAN A SECOND GAP: NOTHING ARMS TIMER ID 2.  Every live
+-   optic_timer_start call site in this tree passes OPTIC_TIMER_ID_MEASURE (0) or
+-   OPTIC_TIMER_ID_APD_ADAPT (1); there is no OPTIC_TIMER_ID constant for 2 and no numeric-2 call.
+-   The oracle's only armer is optic_timer_start(2,1000) in optic_bosa_powerlevel_set, which is
+-   itself a sanctioned deviation for exactly this reason (see drv_optic_bosa.c above that site).
+-   ⛔ IF THE ARMING IS EVER PORTED, THIS ARM MUST LAND IN THE SAME PATCH.  A handler missing the
+-   case its own timer fires is a SILENT no-op, which is worse than either half alone. */
++   ✅ THE id-2 ARM IS NOW PORTED — DEFERRED, NOT DROPPED.  #FAITHFUL-999zzzzzzzzzze2, task #336.
++   This paragraph used to read "THE id-2 ARM IS STILL DELIBERATELY ABSENT" and cited two
++   reasons; the FIRST had already expired when it was written (999zzzzfc deleted
++   optic_mpd_calibrate_level + optic_mpd_codeword_calc and 999zzzzf6 landed the fan-in, so the
++   arm was never "one atomic change" — it was one edge), and the SECOND, the softirq hazard, is
++   real and is what the mechanism below answers rather than what forbids it.
++   🔴 THE HAZARD, RESTATED BECAUSE IT STILL BINDS THE SHAPE OF THE FIX.  A timer_list callback
++   runs in TIMER_SOFTIRQ.  optic_mpd_ota_calibration takes the sleepable IFXOS mutex
++   access.dac_lock (oracle ctrl+0x108 / ours offsetof 0x304, `./struct_offset.py --path
++   optic_control.access.dac_lock') through optic_ll_set_calibration_mode and holds it across all
++   four calibrations, and IFXOS_MutexGet in the oracle's own drv_ifxos.ko TAIL-CALLS Linux `down'
++   (R_MIPS_26 `down' @ ifxos .text+0x1998, W251 §2.4a).  The same path also reaches
++   disable_irq(56) -> synchronize_irq and an optic_udelay ladder bounded in minutes.  Three
++   independent softirq illegalities, so 7.5.1 itself sleeps in a timer softirq here.
++   ⇒ FINISH_PLAN §0 ROW 7 — the ONE row that MUST differ (a kernel-API divergence).  The
++   BEHAVIOUR is ported exactly: id 2 fires 1000 ms after a successful BOSA power-level change and
++   runs optic_mpd_ota_calibration(&optic_ctrl[0]) — the oracle's own argument, `&optic_ctrl' via
++   HI16/LO16 @0x1a738/@0x1a740, NOT the timer's `.data'.  Only the CONTEXT differs: process
++   context on a dedicated ordered workqueue instead of TIMER_SOFTIRQ.  Nothing else about the
++   deferral is discretionary — no extra guard, no busy flag, no state check, because W251 §2.5c
++   read the oracle's whole 224-byte body and it has none.
++   ⭐ AND THE DEFERRAL MOVES US TOWARD THE ORACLE ON A SECOND AXIS: optic_bosa_powerlevel_set
++   already ran this same calibration SYNCHRONOUSLY three instructions earlier (@0xfd1c), in
++   PROCESS context.  Stock's two runs are therefore in two different contexts; ours are in one.
++   ⚠ WHAT IS *NOT* DEFERRED: ids 0 and 1.  Their closures are 4 and 19 nodes with no blocking
++   primitive at all (W251 §2.4c), so they are softirq-legal in the oracle AND here.  Do not
++   "fix" them onto the workqueue — that would be a divergence with nothing to buy. */
++STATIC void optic_ota_recal_work_fn ( struct work_struct *work )
++{
++	(void) work;
++
++	/* #FAITHFUL-999zzzzzzzzzze2 — the oracle's id-2 arm is `j optic_mpd_ota_calibration'
++	   with a0 = &optic_ctrl (@0x1a73c).  A TAIL jump from a void handler discards the
++	   return, so discarding it here is the faithful reading, not laziness. */
++	(void) optic_mpd_ota_calibration ( &optic_ctrl[0] );
++}
++
+ STATIC void optic_timer_handler(struct timer_list *t)
+ {
+ 	struct optic_control *ctrl = &optic_ctrl[0];
+@@ -2124,6 +2154,12 @@
+ 		optic_timer_measure (ctrl);
+ 	if (timer_no == OPTIC_TIMER_ID_APD_ADAPT)
+ 		optic_timer_dcdc_apd_adapt (ctrl);
++	/* #FAITHFUL-999zzzzzzzzzze2 — oracle arm 2 @0x1a734..0x1a740.  queue_work() is legal from
++	   softirq and never sleeps; the NULL test covers an alloc_ordered_workqueue() failure at
++	   init, where losing the DEFERRED re-calibration is degradation, not breakage — the
++	   SYNCHRONOUS run at optic_bosa_powerlevel_set has already happened. */
++	if (timer_no == OPTIC_TIMER_ID_OTA_RECAL && optic_ota_recal_wq != NULL)
++		queue_work (optic_ota_recal_wq, &optic_ota_recal_work);
+ }
+ 
+ /**
+@@ -2446,6 +2482,15 @@
+ 	optic_proc_install();
+ #endif
+ 
++	/* #FAITHFUL-999zzzzzzzzzze2 — the loop now runs THREE times, which is the oracle's own
++	   count (`addiu $18,$zero,0x3' at .init.text+0x260); it ran twice before because
++	   OPTIC_TIMER_GLOBAL_MAX was 2 and timer id 2 was unported.  The work item is set up
++	   BEFORE the timers so no callback can find it uninitialised. */
++	INIT_WORK(&optic_ota_recal_work, optic_ota_recal_work_fn);
++	optic_ota_recal_wq = alloc_ordered_workqueue("optic_ota_recal", 0);
++	if (optic_ota_recal_wq == NULL)
++		OPTIC_DEBUG_ERR("can't create the OTA re-calibration workqueue");
++
+ 	for (i = 0; i < OPTIC_TIMER_GLOBAL_MAX; i++) {
+ 		timer_setup(&optic_timer[i], optic_timer_handler, 0);
+ 	}
+@@ -2568,6 +2613,25 @@
+ 		del_timer (&optic_timer[i]);
+ 	}
+ 
++	/* #FAITHFUL-999zzzzzzzzzze2 — A KERNEL-API NECESSITY OF THE DEFERRAL, STATED AS SUCH.
++	   The oracle has nothing to cancel because it has no work item; we do, and a work item
++	   whose function lives in module text MUST NOT outlive the module.  Ordering: the
++	   del_timer loop above first (no new kicks), then the drain.
++	   ⚠ del_timer, NOT del_timer_sync, in that loop — the oracle's optic_timer_stop and its
++	   three .exit.text calls are all plain `del_timer' (W251 §2.5e) and we keep that.  On
++	   this UP build (maxvpes=1) a softirq cannot run concurrently with this process-context
++	   path, so the loop-then-drain order is sufficient; on an SMP kernel it would not be,
++	   and del_timer_sync for id 2 would be the (divergent) fix.  Recorded, not hidden.
++	   ⛔ AND NOT IN optic_timer_stop: cancel_work_sync() SLEEPS, and optic_timer_stop is
++	   called from optic_ctrl_reset / optic_context_free / cal_mm_disable / optic_mm_init /
++	   goi_init_ctrl for ids 0 and 1 only.  Putting a sleeper there would invent a hazard
++	   the oracle does not have, and the oracle cancels id 2 nowhere but here. */
++	cancel_work_sync (&optic_ota_recal_work);
++	if (optic_ota_recal_wq != NULL) {
++		destroy_workqueue (optic_ota_recal_wq);
++		optic_ota_recal_wq = NULL;
++	}
++
+ #ifdef INCLUDE_CLI_SUPPORT
+ 	optic_cli_shutdown();
+ #endif
+diff -urN a/src/drv_optic_timer.h b/src/drv_optic_timer.h
+--- a/src/drv_optic_timer.h	2026-09-08 17:34:25.648870740 +0100
++++ b/src/drv_optic_timer.h	2026-09-08 17:34:25.649155275 +0100
+@@ -23,8 +23,26 @@
+ 
+ #define OPTIC_TIMER_ID_MEASURE 0
+ #define OPTIC_TIMER_ID_APD_ADAPT 1
++/* #FAITHFUL-999zzzzzzzzzze2 — 7.5.1 HAS THREE TIMERS, NOT TWO, AND THE THIRD IS THE
++   POST-POWER-LEVEL OTA RE-CALIBRATION.  Oracle DATA, re-verified here against
++   port_scoping/oracle_751/ko/mod_optic.ko:
++     · `optic_timer' is .bss+0x9f0, 84 bytes = 3 x 0x1c (`readelf -sW');
++     · optic_init's registration loop is bounded by `addiu $18,$zero,0x3'
++       (.init.text+0x260) and writes `.data' = 0/1/2 at .init.text+0x294;
++     · .exit.text carries THREE `del_timer' calls, on optic_timer+0x0/+0x1c/+0x38;
++     · id 2 is STARTED at exactly one of the module's twelve optic_timer_start/_stop
++       sites — `optic_timer_start(2, 1000)' in optic_bosa_powerlevel_set, a0 =
++       `addiu $4,$zero,0x2' @0xfd54, `jal' @0xfd58, a1 = `addiu $5,$zero,0x3e8' in the
++       DELAY SLOT @0xfd5c — and STOPPED at none, i.e. it is ONE-SHOT;
++     · optic_timer_handler @0x1a70c dispatches id 2 to optic_mpd_ota_calibration
++       (`j' TAIL, a0 = &optic_ctrl via HI16/LO16 @0x1a738/@0x1a740).
++   ⚠ THE NAME IS OURS, THE VALUE IS THE ORACLE'S.  The oracle has no symbol for the id;
++   only the literal 2 and the count 3 are DATA.  Do not renumber: the id indexes
++   optic_timer[] directly, and W251 §2.3 shows the handler's `id >= 3' arm is a
++   silent no-op — a wrong id is not an error, it is nothing happening. */
++#define OPTIC_TIMER_ID_OTA_RECAL 2
+ /** Maximum of used timers */
+-#define OPTIC_TIMER_GLOBAL_MAX  2
++#define OPTIC_TIMER_GLOBAL_MAX  3
+ 
+ extern void optic_timer_start ( const uint32_t timer_no, uint32_t timeout);
+ extern void optic_timer_stop ( const uint32_t timer_no);

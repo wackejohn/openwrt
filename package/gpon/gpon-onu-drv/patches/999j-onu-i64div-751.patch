@@ -1,0 +1,97 @@
+# #153 part 1 of 4 -- onu_i64div, the arithmetic spine of the tod_reload_update chain.
+#
+# ORACLE onu_i64div @0x21F64, 164 B. ABSENT from our tree. It sits immediately after
+# onu_round_div in the oracle's .text and has three call sites, all of which arrive with the
+# rest of this series: tod_reload_update @0x66F28 and @0x66FE4, gtc_onu_resp_time_ns_get
+# @0x56C5C.
+#
+# SIGNED 64-bit numerator / UNSIGNED 32-bit divisor, truncating toward zero. o32 passes the
+# int64 in the a0:a1 pair and this is BIG-ENDIAN MIPS, so a0 is the HIGH word -- which is why
+# `slti $17,$4,0x0` @0x21F74 is a complete sign test and not a partial one.
+#
+# THE TWO CONDITIONAL MOVES ARE ADJACENT AND OPPOSITE. Read from the RAW ENCODINGS, because
+# CLAUDE.md's own list of recurring MIPS traps has `movz` polarity on it:
+#     @0x21F7C  0x0051800b  funct=0x0B MOVN  rd=$16 rs=$2  rt=$17  -> $16 = -1 WHEN $17 != 0
+#     @0x21F84  0x0011100a  funct=0x0A MOVZ  rd=$2  rs=$0  rt=$17  -> $2  =  0 WHEN $17 == 0
+# $16 is the +-1 sign multiplier and $2 becomes its sign-extension word; the pair is then used
+# as a 64-bit multiplicand to negate {hi,lo} without a branch. Inverting either one silently
+# returns the negation of the right answer.
+#
+# TWO DELIBERATE NON-CHANGES, both stated in the source rather than quietly applied:
+#   - `den == 0` is NOT guarded. The oracle walks straight into divu/__div64_32.
+#   - div64_s64() is NOT used. It is signed/signed, so a divisor with bit 31 set would be read
+#     as negative; the oracle's is unsigned (`divu` @0x21FB4, and __div64_32 takes a u32).
+#
+# The C negate is written as a modular `0 - x` on the unsigned value, not a bare `-num`:
+# `-num` at INT64_MIN is undefined behaviour, while the oracle's multiply simply wraps.
+# Same bits, no UB.
+#
+# ⚠ do_div() divides IN PLACE and evaluates to the REMAINDER. The quotient is what is left in
+# the variable, which is why the return statement reads `n` rather than do_div()'s value.
+#
+# Verified: the function is reached from the three sites above only; nothing else in the
+# module carries an R_MIPS_26 naming it.
+--- a/src/drv_onu_common.c
++++ b/src/drv_onu_common.c
+@@ -1568,6 +1568,47 @@
+ 	return (uint32_t)z;
+ }
+ 
++/* #FAITHFUL-PORT (patch 999j, #153): ORACLE onu_i64div @0x21F64, 164 B -- ABSENT from our tree
++   until now. It sits immediately after onu_round_div in the oracle's .text and is the arithmetic
++   spine of the whole tod_reload_update chain (3 call sites: tod_reload_update @0x66F28 and
++   @0x66FE4, gtc_onu_resp_time_ns_get @0x56C5C).
++
++   SIGNED 64-bit numerator, UNSIGNED 32-bit divisor, truncating toward zero. o32 passes the int64
++   in the a0:a1 register pair and MIPS here is BIG-ENDIAN, so a0 holds the HIGH word:
++
++       21f74  slti  $17, $4, 0x0    ; sign test on the HIGH WORD ONLY  ==  (num < 0)
++       21f7c  movn  $16, $2, $17    ; $16 = -1 when negative else +1      <- sign multiplier
++       21f84  movz  $2,  $0, $17    ; $2  =  0 when NOT negative else -1  <- its sign-extension
++       21f80..21fa8                 ; {hi,lo} *= {$2,$16}  ==  |num|, i.e. negate via 64x64 mul
++       21fac  bnez  $5, 0x21fc4     ; is the high word of |num| non-zero?
++       21fb4    divu $zero, $3, $6  ;   no  -> 32/32 fast path, quotient high word is 0
++       21fc8    jal  __div64_32     ;   yes -> the kernel helper, divides the u64 IN PLACE
++       21fd8..21ff8                 ; quotient *= sign, again as a 64x64 multiply
++
++   THE TWO CONDITIONAL MOVES ARE ADJACENT AND OPPOSITE, so they were read from the RAW
++   ENCODINGS and not from the mnemonics -- this project has inverted a movz before:
++       @0x21F7C  0x0051800b  funct=0x0B MOVN  rd=$16 rs=$2  rt=$17  -> $16 = -1 WHEN $17 != 0
++       @0x21F84  0x0011100a  funct=0x0A MOVZ  rd=$2  rs=$0  rt=$17  -> $2  =  0 WHEN $17 == 0
++
++   `den == 0` IS NOT GUARDED, deliberately. The oracle walks straight into divu/__div64_32; a
++   guard here would be a bench deviation dressed up as a fix. Stated rather than silently added.
++   DO NOT substitute div64_s64(): that is signed/signed, so a `den` with bit 31 set would be
++   read as negative and diverge. The oracle's divisor is UNSIGNED -- see the `divu` above.
++   The negate is written as a modular 0 - x on the UNSIGNED value rather than a bare `-num`,
++   because `-num` at INT64_MIN is undefined behaviour in C while the oracle's multiply simply
++   wraps. Same bits, no UB.
++   do_div() divides its first argument IN PLACE and EVALUATES TO THE REMAINDER -- the quotient
++   is what is left in `n`, which is why the return reads `n` and not the do_div() expression. */
++int64_t onu_i64div(int64_t num, uint32_t den)
++{
++	int neg = (num < 0);
++	uint64_t n = neg ? (uint64_t)0 - (uint64_t)num : (uint64_t)num;
++
++	do_div(n, den);
++
++	return neg ? (int64_t)((uint64_t)0 - n) : (int64_t)n;
++}
++
+ uint32_t onu_bit_rev(uint32_t x)
+ {
+ 	x = ((x & 0x55555555) << 1) | ((x >> 1) & 0x55555555);
+--- a/src/drv_onu_api.h
++++ b/src/drv_onu_api.h
+@@ -1182,6 +1182,11 @@
+ 			     const size_t data_size);
+ 
+ uint32_t onu_round_div(const uint32_t x, const uint32_t y);
++/** Truncating SIGNED 64/32 division. ORACLE onu_i64div @0x21F64 (patch 999j, #153).
++    \param num Signed 64-bit numerator
++    \param den UNSIGNED 32-bit divisor -- NOT signed, and not checked against zero,
++               both of which are the oracle's behaviour. See the body's comment. */
++int64_t onu_i64div(int64_t num, uint32_t den);
+ /** Returns bit reversed value of input */
+ uint32_t onu_bit_rev(uint32_t x);
+ uint32_t onu_gpon_link_status_get(void);

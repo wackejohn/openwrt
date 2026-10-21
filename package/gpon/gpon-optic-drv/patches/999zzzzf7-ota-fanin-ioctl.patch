@@ -1,0 +1,159 @@
+# #FAITHFUL-PORT — the `optic_mpd_ota_calibration` FAN-IN, part 2 of 3: the two `cal_mpd_*_ref_codeword_set`
+# IOCTL sites. Spec: port_scoping/a4_specs/W78_OTA_CALIBRATION_CALL_SITES.md §16 rows 5 and 6.
+# 
+# 🔴🔴 THE MEASUREMENT THAT RESHAPED THIS WHOLE TASK, AND IT IS NOT WHAT THE FAN-IN LOOKED LIKE.
+# Our five "CLASS A" sites were described as running a *decomposition* of `optic_mpd_ota_calibration`.
+# **They are not a decomposition of it. They are a different algorithm.** `re_callees` on both sides:
+#     ours   optic_mpd_calibrate_level : gainctrl_set x3, dac_level_search x2, powerlevel2gainbank,
+#                                        offset_cancel, rogue_int_set, IFXOS_MutexGet/Release
+#            optic_mpd_codeword_calc   : calc_codeword x2, codeword_set x2, calc_gain_correct x2,
+#                                        shift_temp_back
+#     oracle optic_mpd_ota_calibration : set+reset_calibration_mode, bfd_calibration_set x2,
+#                                        cfr_calibration, mpd_calibration, p_calibration x2
+# **ZERO callee overlap**, and `readelf -sW` reports BOTH of ours **ABSENT from the oracle** — so they
+# are 4.5.0 scaffolding and every one of these sites is a genuine algorithm SWAP, not a merge.
+# (`coverage_ledger_optic.txt` already recorded this: the 2026-08-13 "our block IS that function
+# inlined" hypothesis is marked REFUTED. This patch is the first to act on that.)
+# 
+# ⛔ WHICH IS WHY THIS PATCH TAKES ONLY THE TWO IOCTL SITES. Wiring the callee "newly admits FOUR
+# multi-minute calibrations" wherever it lands — its `optic_ll_mpd_*` sweeps busy-wait for minutes and
+# it holds `IFXOS_MutexGet(ctrl+0x108)` across all of them (W59 §10.1). That is acceptable on a
+# **user-initiated ioctl on a sleepable path**, which is exactly these two verbs and exactly what stock
+# does. It is NOT acceptable, or not yet decided, on the others:
+#   * **`bosa_dualloop_ctrl` (the periodic servo) is BLOCKED and stays blocked.** Its drift TRIGGER and
+#     its ARM are a coupled pair: ours compares against a FILE-STATIC and uses the drift to ENTER a
+#     block, where the oracle compares the STRUCT MEMBER `ctrl+0x576` (= `calibrate.temperature_int_ota`,
+#     which we now have) and uses the arm to LEAVE via the calibration. **Half-applying that drives the
+#     laser servo from a trigger whose two halves disagree — the r194→r198 shape, which cost four
+#     images.** A full decode of `0xfe58..0x10120` as ONE piece is in flight (W79); no code before it.
+#   * **`optic_bosa_powerlevel_set` carries the `timer_start(2, 1000)` arm** and goes with the timer.
+#   * **`optic_bosa_init` is the INIT path** — a four-stage calibration there changes boot timing and
+#     has its own tolerance contract (`{0,+4313,-4314,-4315}` → caller sees 0, anything else → `-4002`
+#     SILENTLY, W78 §13). Own patch.
+#   * **`cal_mpd_offset_find`** is also an ioctl but is a bigger rewrite: the oracle's copy is FRAMELESS
+#     WITH ONE CALLEE, where ours brackets `optic_mpd_offset_cancel` with a rogue-interrupt save/restore.
+# 
+# ✅ BOTH GUARDS WERE ALREADY CORRECT AT BOTH SITES — that is what makes these two safe to do now, and
+# it was checked per condition rather than assumed:
+#   * **dbg twin (row 5), guards `a1 != NULL` AND `ctrl+0x77c != 0` (cal-debug ON):** both already
+#     early returns, `-1` and **`+4801`** — and our existing comment already cited the oracle's own
+#     `addiu $2,$zero,0x12c1` idiom for that 4801. ⇒ The tail call is therefore UNCONDITIONAL here, so
+#     the inner `if (debug_mode == true)` that wrapped the old calls was redundant; removing it moves
+#     us TOWARDS the oracle's shape. The four stores stay BEFORE the call, matching the oracle's four
+#     pre-call `sh` into `ctrl+0x718/71a/71c/71e`.
+#   * **live twin (row 6), guards `a1 != NULL` AND `(unsigned)a1[0] < 3` AND `ctrl+0x77c == 0` AND
+#     `ctrl+0x558 == a1[0]`:** the first two are early returns above — and the range one **was off by
+#     one until 999zzzzf5, where it was an out-of-bounds write** — and the last two ARE the surviving
+#     `if`, so that condition is KEPT and only its body becomes the tail call. Falling through returns
+#     0, which is what the oracle returns when either of those two gates fails.
+#   ⚠ The two twins differ in whether the gates are early returns or a branch, so the edits are NOT
+#   symmetric. W78 §16.1 warns these sites use three different failure conventions; each was wired
+#   from its own row.
+# 
+# ⚠ FOUR ORPHANED LOCALS DELETED PER FUNCTION (`ret`, `dac_coarse`, `dac_fine`, `calibrate`), verified
+# used only by the removed calls **within each function's own span**. 🔴 NEAR-TRAP WORTH RECORDING:
+# `calibrate` is ALSO a struct member (`p_ctrl->calibrate.powerlevel`), so a bare token grep shows a
+# surviving use that is a DIFFERENT OBJECT. The local arrays are dead; the struct member is untouched.
+# 
+# PRE-REGISTERED EFFECT: `re_callees --callers optic_mpd_ota_calibration` goes **5 → 7**. Expect NEW
+# `ko_audit` rows of the OURS-EXTRA/MISSING-CALLEE kind at both sites as the old pair drops out — those
+# are the intended effect, not a regression, and each gets a written verdict.
+
+diff -urN a/src/drv_optic_cal.c b/src/drv_optic_cal.c
+--- a/src/drv_optic_cal.c	2026-08-25 08:40:59.184084854 +0100
++++ b/src/drv_optic_cal.c	2026-08-25 08:40:59.190366045 +0100
+@@ -1281,11 +1281,7 @@
+ 					        const struct
+ 					        optic_refcw_set *param )
+ {
+-	enum optic_errorcode ret = OPTIC_STATUS_OK;
+ 	struct optic_control *p_ctrl = p_dev->p_ctrl;
+-	int16_t dac_coarse[2], dac_fine[2];
+-	static const bool calibrate[2] = { OPTIC_MPD_CALIBRATE_P0,
+-		OPTIC_MPD_CALIBRATE_P1 };
+ 	enum optic_powerlevel powerlevel_set;
+ 	enum optic_powerlevel powerlevel_act = p_ctrl->calibrate.powerlevel;
+ 
+@@ -1328,17 +1324,17 @@
+ 
+ 	if ((p_ctrl->config.debug_mode == false) &&
+ 	    (powerlevel_set == powerlevel_act)) {
+-		ret = optic_mpd_calibrate_level (p_ctrl, 
+-			OPTIC_MPD_CALIBRATE_OFFSET, calibrate,
+-			dac_coarse, dac_fine);
+-		if (ret != OPTIC_STATUS_OK)
+-			return ret;
+-
+-		ret = optic_mpd_codeword_calc ( p_ctrl, calibrate,
+-						OPTIC_MPD_CALIBRATE_OFFSET,
+-						dac_coarse, dac_fine );
+-		if (ret != OPTIC_STATUS_OK)
+-			return ret;
++		/* #FAITHFUL-999zzzzf7 -- same swap as the dbg twin above; see that comment for why our
++		   two functions are a DIFFERENT algorithm and not a decomposition of this one.
++		   W78 SS16 row 6 gives this site FOUR guards and all four are now present: `a1 != NULL'
++		   and `(unsigned)a1[0] < 3' as early returns above (the range one was off by one until
++		   999zzzzf5 -- it was an OOB write), and `ctrl+0x77c == 0' (debug OFF) plus
++		   `ctrl+0x558 == a1[0]' (the requested level IS the active one) as THIS `if'.
++		   ⚠ So unlike the dbg twin the condition is KEPT: there the two gates are early
++		   returns, here they are the branch, and W78 SS16.1 warns that the five `mode'/gate
++		   sites use three different failure conventions. Falling through returns 0, which is
++		   what the oracle returns when either of these two gates fails. */
++		return optic_mpd_ota_calibration ( p_ctrl );
+ 	}
+ 
+ 	return OPTIC_STATUS_OK;
+@@ -1386,11 +1382,7 @@
+ 					            const struct optic_dbg_refcw
+ 					            *param )
+ {
+-	enum optic_errorcode ret = OPTIC_STATUS_OK;
+ 	struct optic_control *p_ctrl = p_dev->p_ctrl;
+-	int16_t dac_coarse[2], dac_fine[2];
+-	static const bool calibrate[2] = { OPTIC_MPD_CALIBRATE_P0, 
+-		OPTIC_MPD_CALIBRATE_P1 };
+ 
+ 	if (param == NULL)
+ 		return OPTIC_STATUS_ERR;
+@@ -1413,20 +1405,27 @@
+ 	p_ctrl->config.debug.dref_p0 =     param->dref_p0;
+ 	p_ctrl->config.debug.dref_p1 =     param->dref_p1;
+ 
+-	if (p_ctrl->config.debug_mode == true) {
+-		ret = optic_mpd_calibrate_level (p_ctrl,
+-			OPTIC_MPD_CALIBRATE_OFFSET, calibrate,
+-			dac_coarse, dac_fine);
+-		if (ret != OPTIC_STATUS_OK)
+-			return ret;
+-
+-		ret = optic_mpd_codeword_calc (p_ctrl, calibrate,
+-			OPTIC_MPD_CALIBRATE_OFFSET, dac_coarse, dac_fine);
+-		if (ret != OPTIC_STATUS_OK)
+-			return ret;
+-	}
+-
+-	return OPTIC_STATUS_OK;
++	/* #FAITHFUL-999zzzzf7 -- the oracle TAIL-CALLS optic_mpd_ota_calibration here, and it is
++	   UNCONDITIONAL at this point.  W78 SS16 row 5: the only two guards are `a1 != NULL' and
++	   `ctrl+0x77c != 0' (cal-debug ON), and BOTH are already enforced above as early returns
++	   (-1 and +4801).  So the inner `if (debug_mode == true)' that used to wrap the calls was
++	   redundant, and removing it moves us TOWARDS the oracle's shape, not away from it.
++	   The four stores stay BEFORE the call, which is also what the oracle does (4x `sh' into
++	   ctrl+0x718/71a/71c/71e from a1[0x00/04/08/0c], all pre-call).
++	   🔴 WHAT WE USED TO RUN HERE IS A DIFFERENT ALGORITHM, NOT A DECOMPOSITION OF THIS ONE.
++	   Measured with re_callees on both sides: optic_mpd_calibrate_level +
++	   optic_mpd_codeword_calc share ZERO callees with optic_mpd_ota_calibration (ours:
++	   gainctrl_set x3 / dac_level_search x2 / powerlevel2gainbank / offset_cancel /
++	   rogue_int_set under its own dac_lock; the oracle's: set+reset_calibration_mode /
++	   bfd_calibration_set x2 / cfr_calibration / mpd_calibration / p_calibration x2).
++	   Neither of ours exists in the oracle at all (`readelf -sW' = ABSENT for both), so they
++	   are 4.5.0 scaffolding and this is a genuine algorithm SWAP.
++	   ⚠ IT IS SLOW BY DESIGN: the callee holds IFXOS mutex ctrl+0x108 across four
++	   calibrations whose optic_ll_mpd_* sweeps busy-wait for minutes (W59 SS10.1).  That is
++	   acceptable HERE because this is a user-initiated ioctl on a sleepable path, and it is
++	   what stock does.  ⛔ It is NOT acceptable from the 1000 ms timer arm, which is why that
++	   site is deliberately still unwired. */
++	return optic_mpd_ota_calibration ( p_ctrl );
+ }
+ 
+ /**

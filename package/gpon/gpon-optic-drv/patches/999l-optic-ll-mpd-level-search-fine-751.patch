@@ -1,0 +1,485 @@
+Port the LL MPD fine-index SWEEP ENGINE — level_search_fine + its two anon helpers
+
+Three oracle functions land as ONE unit because they are useless apart: the sweep calls both
+helpers on every index step, and neither helper has any other caller we have ported.
+
+  anon@0x171d0 (260 B)  -> optic_ll_mpd_cfratio_code   level+cfratio -> DAC code word
+  anon@0x172d4 (436 B)  -> optic_ll_mpd_duty_measure   write a code, measure comparator duty
+  optic_ll_mpd_level_search_fine @0x17488 (744 B)      the sweep itself
+
+WHAT IT IS.  Given a coarse/fine DAC layout it sweeps the fine index upward, running an N-tap
+moving average of the comparator duty cycle, latches where the average first reaches 0x66 and
+stops when it reaches 0x9a, then returns the midpoint of that window minus (N+1).  It is the
+measurement primitive the whole MPD coarse/fine-ratio calibration is built on:
+optic_ll_mpd_cfratio_p_find runs three sweeps per call, and optic_mpd_cfr_calibration runs
+that ten times.
+
+WHY NOW.  The 12-word descriptor these take by value already exists in our tree as
+`struct optic_ll_mpd_dac_layout` (patch 999e), and optic_ll_mpd_cf_code — one of the two code
+generators the sweep dispatches to — is already ported.  This patch is the layer directly on
+top of them, so it is the cheapest step that moves the calibration engine forward.
+
+⛔⛔ THE ONE THING TO CARRY FORWARD: THIS FAMILY MUST NEVER RUN UNDER A SPINLOCK.
+optic_ll_mpd_duty_measure busy-waits up to rounds x 5 x 255 us per call (~408 ms at the
+default rounds = 32) and the sweep calls it once per index step, so a single sweep can spin
+for tens of seconds.  Our lock is spin_lock_irqsave where the oracle's is local_bh_disable —
+BH-disabled context MAY sleep, so STOCK LEGALLY SLEEPS EXACTLY WHERE WE CANNOT.  The oracle
+takes no lock anywhere in this family (re_callees lists no *lock* callee and the closure is
+complete); serialisation belongs to the caller's IFXOS mutex.  A transcription that wraps
+this in our lock inherits a multi-second IRQs-off critical section stock never has.
+
+FOUR DECODE TRAPS, each verified against the instruction stream rather than taken from prose:
+ · THE `9` IN cfratio_code IS A LITERAL, NOT layout->fine_shift.  Both are 9 at every known
+   call site, so values cannot distinguish them.  Checked directly: @0x17220 is
+   `addiu $5, $zero, 0x9`, an immediate with no relocation and no descriptor load.
+ · THE SWEEP IS A REAL `while`, NOT a do/while.  @0x17554 `j 0x17700` jumps to the test FIRST,
+   so start_index past the bound runs the body ZERO times.  A bottom-tested transcription
+   would take one measurement at an out-of-range index before returning.
+ · `settle == 0` MEANS 32.  @0x17508 `movn $23,$2,$2` moves when the source is NON-zero and
+   $23 was preloaded with 32, so zero keeps the default.  A literal 0 would make every duty
+   measurement divide by zero instead of sampling.
+ · THE INVERT IS `m11 == 0`.  DAC 2 has m11=1 (no invert), DAC 3 has m11=0 (invert), so
+   reading the polarity backwards flips exactly one channel — the hardest kind to spot.
+
+ONE DELIBERATE SAFETY DEVIATION, and it is the only one.  anon@0x171d0 @0x17238 divides by the
+cfratio with NO zero check; on MIPS32 `divu` by zero is architecturally UNPREDICTABLE and the
+oracle reports nothing.  The path is reachable by construction (cfratio is the low 16 bits of
+a 32-bit selector, so a selector of 0x10000 gives cfratio 0 while still being non-zero) and
+unreachable in practice.  We return OPTIC_STATUS_ERR instead.  This converts an undefined
+result into a defined error and cannot change behaviour on any input the oracle itself handles.
+
+ALSO LANDS THE 7.5.1 MPD STATUS BLOCK 4313..4317, read off the instruction stream.  Only -4317
+has a consumer here; the other four are declared now so the calibration engine lands against a
+settled enum instead of renumbering it under itself.
+⚠ FOUR OF THE FIVE ARE POSITIVE OR MIXED-SIGN.  This enum already had positive members
+(4304/4305/4306), so "an optic_errorcode is negative" is false — and that assumption is
+exactly why a decode of optic_mpd_integration concluded +4316 "is not a member of the
+optic_errorcode family".  These are wire-visible; stock omcid/ocal read the 7.5.1 values.
+
+Spec: port_scoping/OPTIC_LL_MPD_CFRATIO_ORACLE_SPEC_2026-08-11.md §0.3, §6, §7.1, §7.2, §7.3
+Task #192.
+diff -urN a/src/drv_optic_ll_mpd.c b/src/drv_optic_ll_mpd.c
+--- a/src/drv_optic_ll_mpd.c	2026-08-13 02:17:15.409403151 +0100
++++ b/src/drv_optic_ll_mpd.c	2026-08-13 02:17:15.409914085 +0100
+@@ -1103,6 +1103,358 @@
+ 	return OPTIC_STATUS_OK;
+ }
+ 
++/**
++   level + cfratio -> DAC code word.  The DIVIDE variant of optic_ll_mpd_cf_code:
++   where cf_code is handed a (coarse, fine) pair, this one is handed a single LEVEL
++   and derives the pair from it using the coarse/fine ratio.
++   #FAITHFUL-PORT 7.5.1 anon@0x171d0 (260 B, 0x171d0..0x172d0, frame 0x30).
++
++   ⚠ THE ORACLE'S NAME IS STRIPPED.  llvm-objdump labels this span
++     `optic_ll_mpd_rogue_int_set+0x15c` because that symbol ends 8 bytes earlier; it
++     is NOT a tail body of it — it has its own `addiu $sp,$sp,-0x30` prologue and its
++     own `jr $ra` @0x172cc, and no `j` from rogue_int_set targets it.
++
++   THE ARITHMETIC, instruction for instruction:
++     @0x171f0  bgez $4            -> sign branch on the SIGNED level
++     @0x17210  subu (DELAY SLOT)  -> mag = -level, taken unconditionally on that arm
++     @0x17220  addiu $5,$zero,0x9 -> optic_shift_u32(mag, 9)     <-- A LITERAL 9
++     @0x17238  divu $zero,$2,$16  -> q = (mag<<9) / cfratio      <-- RAW, see below
++     @0x17250  movz $2,$20,$16    -> clamp q to 0xff when q >= 0x100
++     @0x1725c  optic_mult_u32(q, cfratio)                        <-- the CLAMPED q
++     @0x1727c  optic_div_round_u32(p, 0x200)
++     @0x17284  subu (DELAY SLOT)  -> fine = mag - (r & 0xffff)
++     @0x17290  movz $17,$20,$2    -> clamp fine to 0xff when fine >= 0x100
++     @0x17298  *code = (q << coarse_shift) | sign | (fine << fine_shift)
++
++   ⚠⚠ THE `9` AT @0x17220 IS A LITERAL, **NOT** layout->fine_shift, and the two are
++     easy to confuse because fine_shift is ALSO 9 at both known call sites.  Verified
++     directly: the instruction is `addiu $5, $zero, 0x9`, an immediate with no
++     relocation and no load from the descriptor.  If a future descriptor ever carries
++     a different fine_shift this must stay 9.
++   ⚠ BOTH `movz` MOVE WHEN THE THIRD OPERAND IS ZERO, and in both cases that operand
++     is the "in range" predicate — so the move IS the clamp, not the pass-through.
++     Inverting either one silently produces a saturated code word for every in-range
++     input.
++   🔴 SAFETY DEVIATION, DELIBERATE AND THE ONLY ONE HERE: @0x17238 is a RAW hardware
++     divide with NO zero check.  On MIPS32 `divu` by zero is architecturally
++     UNPREDICTABLE and the oracle reports nothing.  Our only caller reaches this path
++     with cfratio = (uint16)cfratio_sel and cfratio_sel != 0, so cfratio == 0 needs a
++     caller passing a non-zero multiple of 65536 — reachable by construction, never
++     reached in practice.  We return OPTIC_STATUS_ERR instead of executing the divide.
++     Recorded as a divergence rather than smuggled in: it converts an undefined result
++     into a defined error, and it cannot change behaviour on any input the oracle
++     itself handles.
++*/
++static enum optic_errorcode optic_ll_mpd_cfratio_code ( const int16_t level,
++                                                        const uint16_t cfratio,
++                                                        const struct
++                                                        optic_ll_mpd_dac_layout
++                                                        *layout,
++                                                        uint32_t *code )
++{
++	int32_t l = level;
++	uint32_t mag;
++	uint32_t sign = 0;
++	uint32_t q, p, r, fine;
++	enum optic_errorcode ret;
++
++	if (l < 0) {
++		sign = (1u << layout->fine_sign_bit) |
++		       (1u << layout->coarse_sign_bit);
++		mag = (uint32_t) (-l);
++	} else {
++		mag = (uint32_t) l;
++	}
++
++	q = optic_shift_u32 ( mag, 9, &ret );
++	if (ret != OPTIC_STATUS_OK)
++		return ret;
++
++	/* 🔴 see the SAFETY DEVIATION note above — the oracle divides unguarded. */
++	if (cfratio == 0)
++		return OPTIC_STATUS_ERR;
++
++	q = q / cfratio;
++	if (q >= 0x100)
++		q = 0xff;
++
++	p = optic_mult_u32 ( q, cfratio, &ret );
++	if (ret != OPTIC_STATUS_OK)
++		return ret;
++
++	r = optic_div_round_u32 ( p, 0x200, &ret );
++	if (ret != OPTIC_STATUS_OK)
++		return ret;
++
++	fine = mag - (r & 0xffff);
++	if (fine >= 0x100)
++		fine = 0xff;
++
++	*code = (q << layout->coarse_shift) | sign |
++	        (fine << layout->fine_shift);
++
++	return OPTIC_STATUS_OK;
++}
++
++/**
++   Write one DAC code word, then measure the comparator DUTY CYCLE at that code.
++   #FAITHFUL-PORT 7.5.1 anon@0x172d4 (436 B, 0x172d4..0x17484, frame 0x48).
++
++   Returns a 0..255 duty in *result: the fraction of `rounds` sample groups in which
++   at least 3 of 5 consecutive hardware samples saw the comparator asserted.
++
++   THE SHAPE:
++     @0x17304  last = (*stat_reg & seq_mask) >> seq_shift        <-- BEFORE the write
++     @0x17310  *code_reg = code                                  <-- THE REGISTER WRITE
++     @0x17338  *result = 0
++     outer  i = 0 .. rounds-1
++       inner  k = 5 downto 1
++         wait for the SEQUENCE field to change, budget 255 x optic_udelay(1)
++         hits += (comparator field != 0)
++       if (hits >= 3) (*result)++
++     @0x17408  optic_mult_u32(*result, 0xff)
++     @0x17424  optic_div_round_u32(p, rounds)
++     @0x1743c  *result = v & 0xff                                <-- DELAY SLOT
++     @0x1744c  if (!no_invert) *result = ~*result                <-- `nor`
++
++   ⚠ THE `sw $3,0x0($4)` @0x17310 IS THE CODE REGISTER, NOT *result.  $4 still holds
++     a0 there and is only reloaded with the result pointer at 0x17318, ONE instruction
++     later; the *result zeroing is the `sb $zero,0($4)` @0x17338.  Two different
++     pointers four instructions apart — misreading this makes the function look like
++     it never writes hardware at all.
++   ⚠ THE SEQUENCE SNAPSHOT IS TAKEN BEFORE THE WRITE and the first inner iteration
++     then waits for it to CHANGE.  That ordering is what makes the first sample
++     belong to the new code word; taking it after the write would race.
++   ⚠ `last` is updated at the END of each inner iteration (@0x173d0) from the value
++     that ENDED the wait, not from a fresh read.
++   ⚠ THE INVERT IS `no_invert == 0`, i.e. m11 == 0 INVERTS.  The member name reads the
++     other way round on a careless glance; DAC 2 has m11 = 1 (no invert) and DAC 3 has
++     m11 = 0 (invert), so getting it backwards flips one channel only, which is the
++     hardest kind of error to spot on a bench.
++   ⏱ WORST CASE: rounds x 5 x 255 us.  With the caller's default rounds = 32 that is
++     ~408 ms of BUSY-WAITING in one call.  Every bound is finite, so it cannot hang —
++     but see the header note on optic_ll_mpd_level_search_fine: this family must never
++     run under a spinlock.
++*/
++static enum optic_errorcode optic_ll_mpd_duty_measure ( const struct
++                                                        optic_ll_mpd_dac_layout
++                                                        *layout,
++                                                        const int16_t rounds,
++                                                        const uint32_t code,
++                                                        uint8_t *result )
++{
++	volatile uint32_t *code_reg = (volatile uint32_t *) layout->code_reg;
++	volatile uint32_t *stat_reg = (volatile uint32_t *) layout->status_reg;
++	uint32_t last, cur, reg;
++	uint32_t p, v;
++	int32_t i;
++	uint8_t k, hits, budget;
++	enum optic_errorcode ret;
++
++	last = ((reg_r32 ( stat_reg ) & layout->change_mask) >>
++	        layout->change_shift) & 0xffff;
++
++	reg_w32 ( code, code_reg );
++
++	*result = 0;
++
++	for (i = 0; i < (int32_t) rounds; i++) {
++		hits = 0;
++		for (k = 5; k != 0; k--) {
++			reg = reg_r32 ( stat_reg );
++			budget = 0xff;
++			cur = ((reg & layout->change_mask) >>
++			       layout->change_shift) & 0xffff;
++
++			while (cur == last) {
++				if (budget == 0)
++					return OPTIC_STATUS_MPD_COMPTIMEOUT;
++				optic_udelay ( 1 );
++				reg = reg_r32 ( stat_reg );
++				cur = ((reg & layout->change_mask) >>
++				       layout->change_shift) & 0xffff;
++				budget--;
++			}
++
++			if ((((reg & layout->comp_mask) >>
++			      layout->comp_shift) & 0xffff) != 0)
++				hits++;
++
++			last = cur;
++		}
++
++		if (hits >= 3)
++			(*result)++;
++	}
++
++	p = optic_mult_u32 ( *result, 0xff, &ret );
++	if (ret != OPTIC_STATUS_OK)
++		return ret;
++
++	v = optic_div_round_u32 ( p, (uint32_t) rounds, &ret );
++	if (ret != OPTIC_STATUS_OK)
++		return ret;
++
++	*result = (uint8_t) (v & 0xff);
++
++	if (layout->invert == 0)
++		*result = (uint8_t) ~(*result);
++
++	return OPTIC_STATUS_OK;
++}
++
++/**
++   THE FINE-INDEX SWEEP — the engine the MPD coarse/fine-ratio calibration is built on.
++   #FAITHFUL-PORT 7.5.1 optic_ll_mpd_level_search_fine @0x17488 (744 B, frame 0x88).
++
++   Sweeps the fine index upward from start_index running an N-tap moving average of
++   the comparator duty; latches where the average first reaches 0x66 (102), stops when
++   it reaches 0x9a (154), and returns the MIDPOINT of that window minus (N+1).
++
++   ⛔⛔ NEVER CALL THIS UNDER A SPINLOCK, AND THIS IS NOT GENERIC CAUTION.
++     optic_ll_mpd_duty_measure busy-waits up to rounds x 5 x 255 us per call and this
++     function calls it once per index step (up to max_index + N + 1 steps), so one
++     sweep can spin for tens of seconds; its own caller optic_ll_mpd_cfratio_p_find
++     runs three of them.  ⚠ OUR LOCK IS spin_lock_irqsave WHERE THE ORACLE'S IS
++     local_bh_disable — BH-disabled context MAY sleep, so STOCK LEGALLY SLEEPS EXACTLY
++     WHERE WE CANNOT, and a transcription that adds our lock here inherits a
++     multi-second IRQs-off critical section stock never has.  The oracle takes NO lock
++     in this family (re_callees lists no *lock* callee and the closure is complete);
++     serialisation is the caller's IFXOS mutex.
++
++   THE 19-ARGUMENT SIGNATURE IS A 12-WORD DESCRIPTOR PLUS 7 SCALARS (spec §0.3), and
++   we pass the descriptor by const pointer — behaviourally identical, since no member
++   is ever written.  Do NOT flatten it back into positional arguments: the oracle
++   forwards it to optic_ll_mpd_cf_code with a 16-byte block copy, and a transcription
++   of 19 positional parameters turns every one of them into a guess.
++
++   THE TWO CODE PATHS, selected by cfratio_sel:
++     cfratio_sel == 0  -> optic_ll_mpd_cf_code(coarse, index, ...)   an explicit pair
++     cfratio_sel != 0  -> optic_ll_mpd_cfratio_code(index, (uint16)cfratio_sel, ...)
++                          and the LOW 16 BITS of cfratio_sel ARE the ratio (@0x17530
++                          `lhu $3,0xba($sp)` reads the low half of the arg13 word,
++                          while @0x17584 `lw $8,0xb8($sp)` tests the FULL word).
++                          One argument carrying both a selector and a value.
++
++   ⚠ `settle == 0` MEANS 32, NOT 0.  @0x17508 `movn $23,$2,$2` moves when the source
++     is non-zero, and $23 was preloaded with 32 @0x174c0 — so zero keeps the default.
++     A `settle = 0` transcribed literally would make every duty measurement return an
++     immediate divide-by-zero instead of sampling.
++   ⚠ THE out-of-range COARSE CHECK IS A WARNING, NOT A GATE.  @0x174c4/@0x17504 print
++     at ERR level and fall through; the sweep still runs.  Do not turn it into a
++     return — that would refuse inputs stock accepts.
++   ⚠ `max_index < index` SKIPS THE MEASUREMENT and feeds 0xff into the average
++     (@0x17580, a DELAY SLOT so it is unconditional on that arm).  Those trailing
++     iterations are what let the average reach 0x9a after the sweep passes max_index,
++     which is how a window that opens late still closes.  Deleting them hangs the
++     search at "armed but never satisfied" until the loop bound expires.
++   ⚠ THE LOOP IS A REAL `while`, NOT A do/while: @0x17554 `j 0x17700` jumps to the
++     test FIRST, so start_index > max_index + N + 1 runs the body ZERO times and
++     returns -4317 immediately.  Verified directly, because a bottom-tested
++     transcription would measure once with an out-of-range index.
++   ⚠ THE MIDPOINT DIVIDE ROUNDS TOWARD ZERO (`srl 31; addu; sra 1` @0x176c8..0x176d4),
++     which is C's `/ 2` on a signed value — NOT `>> 1`, which rounds toward -inf and
++     differs for a negative sum.
++*/
++enum optic_errorcode optic_ll_mpd_level_search_fine ( const struct
++                                                      optic_ll_mpd_dac_layout
++                                                      *layout,
++                                                      const uint32_t cfratio_sel,
++                                                      const int16_t coarse,
++                                                      const uint16_t weight,
++                                                      const int16_t max_index,
++                                                      const int16_t start_index,
++                                                      const uint8_t settle,
++                                                      int16_t *out_index )
++{
++	int32_t a = coarse;
++	uint16_t n1 = (uint16_t) (weight + 1);
++	int16_t eff = 32;
++	uint16_t cfratio = (uint16_t) cfratio_sel;
++	int32_t limit;
++	int32_t idx;
++	int32_t lo = 0;
++	int32_t armed = 0;
++	uint32_t avg = 0;
++	uint32_t prod, num, v;
++	uint32_t code;
++	uint8_t sample;
++	enum optic_errorcode ret;
++
++	/* settle == 0 keeps the default of 32 — see the note above. */
++	if (settle != 0)
++		eff = (int16_t) settle;
++
++	if (abs (a) >= 0x100)
++		OPTIC_DEBUG_ERR("%s,%d: invalid coarse: %d)", __func__,
++		                499, a);
++
++	*out_index = start_index;
++	limit = (int32_t) max_index + (int32_t) (int16_t) n1;
++	idx = start_index;
++
++	while (idx <= limit) {
++		prod = optic_mult_u32 ( weight, avg, &ret );
++		if (ret != OPTIC_STATUS_OK)
++			return ret;
++
++		idx = *out_index;
++
++		if (max_index < idx) {
++			num = prod + 0xff;
++		} else {
++			if (cfratio_sel == 0)
++				ret = optic_ll_mpd_cf_code ( coarse,
++				                             (int16_t) idx,
++				                             layout, &code );
++			else
++				ret = optic_ll_mpd_cfratio_code ( (int16_t) idx,
++				                                  cfratio,
++				                                  layout, &code );
++			if (ret != OPTIC_STATUS_OK)
++				return ret;
++
++			ret = optic_ll_mpd_duty_measure ( layout, eff, code,
++			                                  &sample );
++			if (ret != OPTIC_STATUS_OK)
++				return ret;
++
++			num = prod + sample;
++		}
++
++		v = optic_div_round_u32 ( num, n1, &ret );
++		if (ret != OPTIC_STATUS_OK)
++			return ret;
++
++		avg = v & 0xff;
++
++		if (armed == 0) {
++			if (avg >= 0x66) {
++				lo = *out_index;
++				armed = 1;
++			}
++		} else {
++			if (avg >= 0x9a) {
++				int32_t mid = (int32_t) *out_index - 1 + lo;
++
++				/* rounds TOWARD ZERO — not >>1, see above */
++				mid = mid / 2;
++				*out_index = (int16_t) (mid - (int32_t) n1);
++				return OPTIC_STATUS_OK;
++			}
++			armed = 1;
++		}
++
++		*out_index = (int16_t) (*out_index + 1);
++		idx = *out_index;
++	}
++
++	OPTIC_DEBUG_ERR("%s,%d: no level found (p_level=%d level=%d)",
++	                __func__, 553, layout->cfr_sel, idx);
++
++	return OPTIC_STATUS_MPD_LEVEL_NOT_FOUND;
++}
++
+ enum optic_errorcode optic_ll_mpd_dac_set ( enum optic_dac_type dac,
+                                             const int16_t coarse,
+ 					    const int16_t fine )
+diff -urN a/src/drv_optic_ll_mpd.h b/src/drv_optic_ll_mpd.h
+--- a/src/drv_optic_ll_mpd.h	2026-08-13 02:17:15.409480328 +0100
++++ b/src/drv_optic_ll_mpd.h	2026-08-13 02:17:15.409989670 +0100
+@@ -167,6 +167,20 @@
+                                                 const int16_t fine,
+                                                 const uint16_t cfratio,
+                                                 int16_t *level );
++/** 999l — the fine-index sweep.  ⛔ NEVER under a spinlock: it busy-waits for tens
++    of seconds in the worst case (see the body comment).  The two static helpers it
++    drives, optic_ll_mpd_cfratio_code and optic_ll_mpd_duty_measure, stay file-local
++    exactly as the oracle keeps them name-stripped. */
++enum optic_errorcode optic_ll_mpd_level_search_fine ( const struct
++                                                      optic_ll_mpd_dac_layout
++                                                      *layout,
++                                                      const uint32_t cfratio_sel,
++                                                      const int16_t coarse,
++                                                      const uint16_t weight,
++                                                      const int16_t max_index,
++                                                      const int16_t start_index,
++                                                      const uint8_t settle,
++                                                      int16_t *out_index );
+ enum optic_errorcode optic_ll_mpd_level_to_cf ( const int16_t level,
+                                                 const uint16_t cfratio,
+                                                 int16_t *coarse,
+diff -urN a/src/include/drv_optic_error.h b/src/include/drv_optic_error.h
+--- a/src/include/drv_optic_error.h	2026-08-13 02:17:15.409302569 +0100
++++ b/src/include/drv_optic_error.h	2026-08-13 02:17:15.409579848 +0100
+@@ -139,6 +139,35 @@
+ 	/** APD regulation error */
+ 	OPTIC_STATUS_REGULATION = -4312,
+ 
++	/* 999l / #192 — THE 7.5.1 MPD SWEEP-ENGINE STATUS BLOCK, 4313..4317.
++	   4.5.0's enum stops at -4312; 7.5.1 extends it and the literals below are read
++	   straight off the oracle's instruction stream, not inferred from a name:
++	     +0x10d9 = +4313  optic_mpd_p_calibration  "gain correction not possible"
++	     -0x10da = -4314  optic_mpd_p_calibration / optic_mpd_cfr_calibration
++	     -0x10db = -4315  optic_mpd_mpd_calibration  "offset not found"
++	     +0x10dc = +4316  optic_mpd_integration, swallowed by bosa_dualloop_ctrl
++	     -0x10dd = -4317  optic_ll_mpd_level_search_fine  "no level found"
++	   ⚠⚠ FOUR OF THE FIVE ARE POSITIVE OR MIXED-SIGN, AND THAT IS NOT A TYPO.
++	     This enum ALREADY has positive members (4304/4305/4306 above), so "an
++	     optic_errorcode is negative" is false and a search for a NEGATIVE literal
++	     will miss them — which is exactly how a decode of optic_mpd_integration
++	     concluded +4316 was "not a member of the optic_errorcode family".
++	   ⚠ ONLY -4317 HAS A CONSUMER IN THIS PATCH.  The other four are declared here
++	     so the calibration engine lands against a settled enum instead of
++	     renumbering it under itself; each is unreferenced until its function lands.
++	   ⛔ DO NOT RENUMBER THESE.  They are wire-visible: stock omcid/ocal read the
++	     7.5.1 values, so a different number is a userland-visible ABI bug. */
++	/** Gain correction not possible (soft, non-fatal — optic_bosa_init tolerates it) */
++	OPTIC_STATUS_MPD_GAIN_CORR_IMPOSSIBLE = 4313,
++	/** Current reference level not found */
++	OPTIC_STATUS_MPD_REF_LEVEL_NOT_FOUND = -4314,
++	/** MPD offset not found */
++	OPTIC_STATUS_MPD_OFFSET_NOT_FOUND = -4315,
++	/** biasmod_learn reported something; the dual-loop caller treats it as non-fatal */
++	OPTIC_STATUS_MPD_LEARN_REPORTED = 4316,
++	/** The fine-index sweep ran off max_index without crossing both thresholds */
++	OPTIC_STATUS_MPD_LEVEL_NOT_FOUND = -4317,
++
+ 	/* #183, patch 880 — the two arithmetic-overflow codes optic_mult_i32 reports. Both were
+ 	   ABSENT from our tree; the literals are the oracle's, read off the instruction stream:
+ 	     -0x1261 = -4705  @0x3f14, logged with "multiplication overflow in %s/%s #%d"

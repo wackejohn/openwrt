@@ -1,0 +1,235 @@
+mod_optic: DCDC APD F0+F0b — restore the oracle 208-byte leaf, and call it at bring-up
+
+🔴 THIS IS THE STEP THAT MAKES F3/F4 POSSIBLE, and the reason the original F4 was a no-op.
+
+Our `optic_ll_dcdc_apd_voltage_set` is NOT the oracle`s leaf. The oracle`s @0x19c00 is 208 B
+with FOUR scalars, no out pointer and NO argument check, and it programs pdi_dig_ref
+UNCONDITIONALLY. Ours is a 568-byte SW ramp state machine that returns +4503 WITHOUT touching
+any register when abs(regulation_error) >= 129 — which is exactly the condition that reaches the
+10-strike escape, so re-calling it there programs nothing.
+
+F0 splits them: the arithmetic + register write become the oracle`s leaf under its own name, and
+our state machine is renamed optic_ll_dcdc_apd_ramp_step. Behaviour on the ramp path is
+unchanged — same four checked helpers, same order, same constants.
+
+F0b: optic_bosa_init now calls the LEAF, as the oracle does @0xf770. We were calling the ramp
+machine, so on any boot where the just-initialised converter did not read settled, stock
+programmed vapd_min and we programmed nothing.
+
+⚠ The compare uses the UNMASKED sum and the write the MASKED one, on both sides — the andi sits
+in the branch`s delay slot @0x19ca8. Do not tidy it into a masked compare: an overflowing
+codeword would then compare equal to its own truncation and the write would be skipped.
+⚠ The bring-up rc stays discarded, as the oracle discards it.
+
+diff -urN a/src/drv_optic_bosa.c b/src/drv_optic_bosa.c
+--- a/src/drv_optic_bosa.c	2026-09-01 23:45:33.845377532 +0100
++++ b/src/drv_optic_bosa.c	2026-09-01 23:45:33.867956755 +0100
+@@ -1263,17 +1263,22 @@
+ 		     and ours, and `optic_bosa_init` discards the code that would have said so. */
+ 		(void) optic_ll_dcdc_apd_saturation_set ( p_ctrl->config.range.sat_min );
+ 
+-		{
+-			uint16_t vapd_actual = 0;
+-
+-			(void) optic_ll_dcdc_apd_voltage_set (
+-					p_ctrl->config.fuses.offset_dcdc_apd,
+-					p_ctrl->config.fuses.gain_dcdc_apd,
+-					p_ctrl->config.dcdc_apd.ext_att,
+-					p_ctrl->config.range.vapd_min,
+-					p_ctrl->config.range.vapd_min,
+-					&vapd_actual );
+-		}
++		/* 🔴 #FAITHFUL-PORT(999zzzzzzzzz1 / F0b): 7.5.1 @0xf770 CALLS THE 4-ARGUMENT LEAF —
++		   it programs the initial codeword UNCONDITIONALLY. We were calling the SW-ramp
++		   state machine, which begins by MEASURING the rail and returns +4503 WITHOUT ANY
++		   REGISTER ACCESS when `abs(regulation_error) >= 129`.
++		   ⇒ At bring-up the converter has only just been initialised, so that is precisely
++		   the moment the regulator is LEAST likely to read settled — and on such a boot
++		   stock programs vapd_min and we programmed nothing at all.
++		   ⚠ THE RC STAYS DISCARDED, deliberately: the oracle discards it (@0xf774 is a
++		   STORE, not a test) even though the leaf can fail inside optic_shift_u32. Only
++		   `optic_dcdc_apd_set` below is checked, and its failure is a silent -4002. Do not
++		   regularise that asymmetry — it is stock's. */
++		(void) optic_ll_dcdc_apd_voltage_set (
++				p_ctrl->config.fuses.offset_dcdc_apd,	/* @0xf764 lb  0x60e */
++				p_ctrl->config.fuses.gain_dcdc_apd,	/* @0xf768 lbu 0x60f */
++				p_ctrl->config.dcdc_apd.ext_att,	/* @0xf76c lhu 0x648 */
++				p_ctrl->config.range.vapd_min );	/* @0xf760 lhu 0x62a */
+ 
+ 		/* @0xf774 — the delay-slot store: target := vapd_min */
+ 		p_ctrl->calibrate.vapd_target = p_ctrl->config.range.vapd_min;
+diff -urN a/src/drv_optic_dcdc_apd.c b/src/drv_optic_dcdc_apd.c
+--- a/src/drv_optic_dcdc_apd.c	2026-09-01 23:45:33.845325614 +0100
++++ b/src/drv_optic_dcdc_apd.c	2026-09-01 23:45:33.867031085 +0100
+@@ -348,7 +348,7 @@
+ 
+ 	/* ret = 0 -> no adaptation necessary */
+ 
+-	ret = optic_ll_dcdc_apd_voltage_set ( fuses->offset_dcdc_apd,
++	ret = optic_ll_dcdc_apd_ramp_step ( fuses->offset_dcdc_apd,
+ 					      	  	  	  	  fuses->gain_dcdc_apd,
+ 					      	  	  	  	  config->dcdc_apd.ext_att,
+ 	                                      vapd_desired,
+diff -urN a/src/drv_optic_ll_dcdc_apd.c b/src/drv_optic_ll_dcdc_apd.c
+--- a/src/drv_optic_ll_dcdc_apd.c	2026-09-01 23:45:33.845195059 +0100
++++ b/src/drv_optic_ll_dcdc_apd.c	2026-09-01 23:45:33.865786295 +0100
+@@ -287,7 +287,79 @@
+ 	(>1 ms wait time between the voltage steps, 1 V per step).
+ 
+ */
+-enum optic_errorcode optic_ll_dcdc_apd_voltage_set (
++/** #FAITHFUL-PORT(999zzzzzzzzz1 / F0): THE ORACLE'S ACTUAL LEAF —
++    7.5.1 `optic_ll_dcdc_apd_voltage_set` @0x19c00, 208 B, FOUR scalars, no out pointer.
++
++    ⛔ NO ARGUMENT CHECK, DELIBERATELY. There is no `beqz`/`sltiu` on $4..$7 anywhere in the
++    oracle's 208-byte span — the only branches are the four `bnez $3` checked-arith error tests
++    and the `beq $2,$18` register compare @0x19ca4. A zero voltage is NOT rejected here.
++    ⭐ WHY THIS HAD TO BECOME A SEPARATE FUNCTION AGAIN, and it is the load-bearing half of this
++    patch: everything below is UNCONDITIONAL in 7.5.1, while our ramp machine gates it behind
++    `abs(regulation_error) <= 128`. The oracle needs an UNCONDITIONAL writer at TWO sites the
++    gated version can never serve — `optic_bosa_init` @0xf770 (bring-up) and the 10-strike
++    escape @0x12950, which BY CONSTRUCTION runs only when that regulation test has just FAILED.
++    ⇒ Without this split, the escape hatch and the bring-up write are silent no-ops.
++    ⚠ THE COMPARE USES THE UNMASKED SUM AND THE WRITE USES THE MASKED ONE, on both sides:
++    oracle @0x19ca4 `beq $2,$18` with `$18` still 32-bit, and the `andi $18,$18,0xff` sits in
++    that branch's DELAY SLOT @0x19ca8 — so it lands AFTER the comparison and only the store sees
++    it. Ours matches by construction (`dcdc_apd_r8` masks, `reg_write` does not, `dcdc_apd_w8`
++    masks). ⛔ Do NOT "tidy" it into a masked compare: a codeword that overflows 8 bits would
++    then compare EQUAL to its own truncation and the write would be SKIPPED. */
++enum optic_errorcode optic_ll_dcdc_apd_voltage_set ( const int8_t offset_dcdc_apd,
++						     const uint8_t gain_dcdc_apd,
++						     const uint16_t ext_att,
++						     const uint16_t vapd )
++{
++	enum optic_errorcode ret = OPTIC_STATUS_OK;
++	uint32_t reg_write, reg_read;
++	uint32_t temp;
++
++	temp = optic_shift_u32 ( vapd,
++				 OPTIC_FLOAT2INTSHIFT_EXTATT + 7, &ret );	/* @0x19c28 */
++	if (ret != OPTIC_STATUS_OK)
++		return ret;						/* @0x19c34 */
++
++	temp = optic_div_round_u32 ( temp, ext_att, &ret );		/* @0x19c44 */
++	if (ret != OPTIC_STATUS_OK)
++		return ret;						/* @0x19c50 */
++
++	/* ⛔ THE -384 MUST STAY BETWEEN THE DIVIDE AND THE MULTIPLY (W54): fusing that pair
++	   mis-scales the term by (gain+288). */
++	temp -= (3 << (OPTIC_FLOAT2INTSHIFT_VOLTAGE-2));		/* @0x19c58 addiu -0x180 */
++
++	temp = optic_mult_u32 ( temp, 288 + gain_dcdc_apd, &ret );	/* @0x19c60, $5=$17+0x120 */
++	if (ret != OPTIC_STATUS_OK)
++		return ret;						/* @0x19c6c */
++
++	temp = optic_div_round_u32 ( temp,
++				     320 << OPTIC_FLOAT2INTSHIFT_VOLTAGE, &ret ); /* @0x19c80 */
++	if (ret != OPTIC_STATUS_OK)
++		return ret;						/* @0x19c8c */
++
++	reg_write = temp + offset_dcdc_apd;				/* @0x19c98 addu */
++
++	reg_read = dcdc_apd_r8 ( pdi_dig_ref );				/* @0x19c9c/@0x19ca0 */
++	if (reg_read != reg_write) {					/* @0x19ca4 */
++#if (OPTIC_APD_DEBUG == ACTIVE)
++		OPTIC_DEBUG_ERR("writing pdi_dig_ref = %d now...", reg_write);
++#endif
++		/* 7.5.1 clears the PID controller status BEFORE moving the setpoint —
++		   @0x19cac `sw $zero,0x54($4)` then @0x19cb0 `sw $18,0x2c($4)`. Both stores sit
++		   INSIDE this arm, in this order, so the regulator's accumulated status is
++		   discarded whenever the reference moves and never touched when it does not. */
++		dcdc_apd_w8 ( 0, pdi_pid_status );			/* @0x19cac */
++		dcdc_apd_w8 ( reg_write, pdi_dig_ref );			/* @0x19cb0 */
++	}
++
++	return ret;							/* @0x19cc4 */
++}
++
++/** OURS-ONLY: the SW ramp / regulation state machine that 7.5.1 keeps in the CALLER
++    (`optic_dcdc_apd_voltage_set` ARM A @0x12734 / ARM B @0x12808).
++    ⭐ RENAMED from `optic_ll_dcdc_apd_voltage_set` by 999zzzzzzzzz1 so a symbol-keyed instrument
++    stops pairing a 568-byte state machine with the oracle's 208-byte 4-argument leaf. That
++    mis-pairing is what made the 10-strike escape look portable when it was not. */
++enum optic_errorcode optic_ll_dcdc_apd_ramp_step (
+ 							 const int8_t offset_dcdc_apd,
+ 						     const uint8_t gain_dcdc_apd,
+ 						     const uint16_t ext_att,
+@@ -403,51 +475,16 @@
+ 	   (which is what calls this one, at 0x128e4/0x12950). THIS PATCH CONVERTS THE ARITHMETIC
+ 	   ONLY and makes no claim about the ramp logic or the signature; that split is a separate,
+ 	   pre-existing divergence and is not silently fixed here. */
+-	temp = optic_shift_u32 ( vapd_target,
+-				 OPTIC_FLOAT2INTSHIFT_EXTATT + 7, &ret );
+-	if (ret != OPTIC_STATUS_OK)
+-		return ret;
+-
+-	temp = optic_div_round_u32 ( temp, ext_att, &ret );
+-	if (ret != OPTIC_STATUS_OK)
+-		return ret;
+-
+-	temp -= (3 << (OPTIC_FLOAT2INTSHIFT_VOLTAGE-2));
+-
+-	temp = optic_mult_u32 ( temp, 288 + gain_dcdc_apd, &ret );
++	/* #FAITHFUL-PORT(999zzzzzzzzz1 / F0): the codeword conversion and the register write are
++	   now the ORACLE'S OWN LEAF above, called with the ramped target. Behaviour is unchanged
++	   on this path — the same four checked helpers in the same order with the same constants —
++	   and the value of the split is that the leaf is now callable UNCONDITIONALLY, which is
++	   what `optic_bosa_init` and the 10-strike escape need. */
++	ret = optic_ll_dcdc_apd_voltage_set ( offset_dcdc_apd, gain_dcdc_apd,
++					      ext_att, vapd_target );
+ 	if (ret != OPTIC_STATUS_OK)
+ 		return ret;
+ 
+-	temp = optic_div_round_u32 ( temp,
+-				     320 << OPTIC_FLOAT2INTSHIFT_VOLTAGE, &ret );
+-	if (ret != OPTIC_STATUS_OK)
+-		return ret;
+-
+-	reg_write = temp + offset_dcdc_apd;
+-
+-	/* read "last" reference value */
+-	reg_read = dcdc_apd_r8 ( pdi_dig_ref );
+-	if(reg_read != reg_write) {
+-#if (OPTIC_APD_DEBUG == ACTIVE)
+-		OPTIC_DEBUG_ERR("writing pdi_dig_ref = %d now...", reg_write);
+-#endif
+-		/* 7.5.1: clear the PID controller status BEFORE moving the setpoint.
+-		   Oracle mod_optic optic_ll_dcdc_apd_voltage_set @0x19cac:
+-		       sw $zero, 0x54($4)   ; pdi_pid_status = 0
+-		       sw $18,   0x2c($4)   ; pdi_dig_ref    = new reference
+-		   Both stores sit INSIDE the reg_read != reg_write arm, in this order, so the
+-		   regulator's accumulated status is discarded whenever the reference moves and
+-		   never touched when it does not. We were writing pdi_dig_ref alone, leaving
+-		   stale PID status across a setpoint step - which this function's own caller then
+-		   reads back as `regulation_error` and can answer
+-		   OPTIC_STATUS_DCDC_APD_RAMP_WAIT on, stalling the ramp.
+-		   dcdc_apd_w8 expands to reg_w32((val) & 0xFF, ...), i.e. a 32-bit store, so
+-		   writing 0 here is byte-identical to the oracle's `sw $zero`. */
+-		dcdc_apd_w8 ( 0, pdi_pid_status );
+-		/* set reference value */
+-		dcdc_apd_w8 ( reg_write, pdi_dig_ref );
+-	}
+-
+ 	if (vapd_target == vapd_desired) {
+ 		/* desired voltage has been reached */
+ #if (OPTIC_APD_DEBUG == ACTIVE)
+diff -urN a/src/drv_optic_ll_dcdc_apd.h b/src/drv_optic_ll_dcdc_apd.h
+--- a/src/drv_optic_ll_dcdc_apd.h	2026-09-01 23:45:33.845284948 +0100
++++ b/src/drv_optic_ll_dcdc_apd.h	2026-09-01 23:45:33.866785092 +0100
+@@ -34,7 +34,15 @@
+ enum optic_errorcode optic_ll_dcdc_apd_exit ( void );
+ enum optic_errorcode optic_ll_dcdc_apd_set ( const enum optic_activation mode );
+ enum optic_errorcode optic_ll_dcdc_apd_get ( enum optic_activation *mode );
+-enum optic_errorcode optic_ll_dcdc_apd_voltage_set ( const int8_t
++/* 7.5.1's leaf @0x19c00, 208 B, 4 scalars, no out pointer, no argument check. Programs the
++   pdi_dig_ref codeword UNCONDITIONALLY — which is why it is separate from the ramp step. */
++enum optic_errorcode optic_ll_dcdc_apd_voltage_set ( const int8_t offset_dcdc_apd,
++						     const uint8_t gain_dcdc_apd,
++						     const uint16_t ext_att,
++						     const uint16_t vapd );
++
++/* OURS-ONLY: the SW ramp state machine 7.5.1 keeps in its CALLER. Renamed 999zzzzzzzzz1. */
++enum optic_errorcode optic_ll_dcdc_apd_ramp_step ( const int8_t
+ 						     offset_dcdc_apd,
+ 						     const uint8_t
+ 						     gain_dcdc_apd,

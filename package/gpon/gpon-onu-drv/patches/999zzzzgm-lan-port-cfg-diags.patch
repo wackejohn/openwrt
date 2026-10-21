@@ -1,0 +1,100 @@
+lan_port_cfg_set: announce the two failures 7.5.1 announces
+
+Diagnostic parity only — the control flow around both was already correct, which
+is why this is a small patch on a function with a 260-byte size gap.
+
+EVENT-ADD FAILURE.  7.5.1 has TWO event_add sites here where we have one
+computed call: @0x44bdc writes {index, 0} (`sw $zero,0x50($sp)` in its jal delay
+slot) and @0x45034 writes {index, 1} (`addiu $2,$zero,0x1` then
+`sw $2,0x50($sp)`), both event id 0x14 and both 8 bytes.  Ours emits the same
+payloads from one call with `ev[1] = (mode != LAN_MODE_OFF)`, so that is a
+construction difference, not a behavioural one.  NEITHER oracle site changes the
+return — @0x44be4 falls through, @0x4503c prints and jumps to the epilogue where
+`move $2,$18` restores the running status — which is W170 fact 15, already
+recorded in our own comment there.  So the print was the whole gap.
+
+CONFIG-FUNCTION FAILURE.  `jalr $18` @0x44ee0, `beqz $2,0x44f10` @0x44ee8, then
+$LC43 at level 2 @0x44f00 and `j 0x45070` returning the failed status in $18.
+Our control flow already matches: we fall past the `ret == ONU_STATUS_OK` blocks
+and return `ret`.  Only the announcement was missing.
+
+THE cfg_fn_ran GUARD IS THERE TO AVOID AN OURS-ONLY PRINT.  Our switch has a
+`default:` arm setting LAN_STATUS_NOT_INITIALIZED for an unsupported mux mode —
+a different failure, which the oracle rejects elsewhere and does not announce
+with this string.  Printing on that arm too would have been the exact
+ours-only-diagnostic divergence 999zzzzc6 removed from ssb_data_write, so the
+flag records whether a per-mode config function actually ran.
+
+diff -urN a/src/drv_onu_lan.c b/src/drv_onu_lan.c
+--- a/src/drv_onu_lan.c	2026-09-06 00:47:12.468503548 +0100
++++ b/src/drv_onu_lan.c	2026-09-06 00:47:12.471678317 +0100
+@@ -2282,6 +2282,8 @@
+ 	enum onu_errorcode ret = ONU_STATUS_OK;
+ 	struct onu_control *ctrl = p_dev->ctrl;
+ 	enum lan_interface_mux_mode lan_mux_mode;
++	/* #FAITHFUL-999zzzzgm: did a per-mode config function actually run? */
++	bool cfg_fn_ran = false;
+ 	struct lan_port_cfg port_cfg_curr;
+ 
+ 	if (param->index >= ONU_GPE_MAX_ETH_UNI)
+@@ -2363,6 +2365,10 @@
+ 		/* get mux_mode from the internal ONU context*/
+ 		lan_mux_mode = ctrl->lan_mux_mode;
+ 
++		/* #FAITHFUL-999zzzzgm: true unless the switch falls to `default:`,
++		   i.e. unless no per-mode config function was called at all. */
++		cfg_fn_ran = true;
++
+ 		switch (lan_mux_mode) {
+ 		case LAN_MUX_FEPHY4:
+ 			ret = fephy_config_set(ctrl, param);
+@@ -2387,9 +2393,23 @@
+ 			break;
+ 		default:
+ 			ret = LAN_STATUS_NOT_INITIALIZED;
++			/* the per-mode config function never ran on this arm */
++			cfg_fn_ran = false;
+ 			break;
+ 		}
+ 
++		/* #FAITHFUL-999zzzzgm: 7.5.1 announces a failed per-mode config call
++		   before bailing -- `jalr $18` @0x44ee0, `beqz $2,0x44f10` @0x44ee8,
++		   then $LC43 at level 2 @0x44f00 and `j 0x45070`, whose epilogue
++		   returns the failed status held in $18. Our control flow already
++		   matches (we fall past the `ret == OK` blocks and return `ret`);
++		   only the announcement was missing.
++		   ⚠ Guarded on cfg_fn_ran so the `default:` arm above -- an
++		   unsupported mux mode, a DIFFERENT failure the oracle rejects
++		   elsewhere -- does not gain an ours-only print. */
++		if (cfg_fn_ran && ret != ONU_STATUS_OK)
++			ONU_DEBUG_ERR("LAN(%u) config set failed", param->index);
++
+ 		if (ret == ONU_STATUS_OK) {
+ 			memcpy(&ctrl->lan_port_cfg[param->index], param,
+ 			       sizeof(struct lan_port_cfg));
+@@ -2415,8 +2435,23 @@
+ 
+ 				ev[0] = param->index;
+ 				ev[1] = (param->mode != LAN_MODE_OFF) ? 1u : 0u;
+-				(void)event_add(ctrl, ONU_EVENT_LAN_PORT_INIT,
+-						&ev[0], sizeof(ev));
++				/* #FAITHFUL-999zzzzgm: 7.5.1 CHECKS this and warns.
++				   It has TWO event_add sites here rather than our one
++				   computed call -- @0x44bdc writing {index, 0} (the
++				   `sw $zero,0x50($sp)` in its jal delay slot) and
++				   @0x45034 writing {index, 1} (`addiu $2,$zero,0x1`
++				   then `sw $2,0x50($sp)`), both event id 0x14 and both
++				   8 bytes. Same payloads, same id, same size: a
++				   construction difference, not a behavioural one.
++				   ⚠ NEITHER site changes the return -- @0x44be4 falls
++				   through, and @0x4503c prints then jumps to the
++				   epilogue where `move $2,$18` restores the running
++				   status. That is W170 fact 15, already recorded just
++				   above, so the PRINT is all that was missing. */
++				if (event_add(ctrl, ONU_EVENT_LAN_PORT_INIT,
++					      &ev[0], sizeof(ev)) != 0)
++					ONU_DEBUG_ERR("LAN(%d) port init event add failed!",
++						      param->index);
+ 			}
+ 			/* #FAITHFUL-490: oracle sets the mux AFTER the cfg store
+ 			   (@0x44e9c): GMAC(3-index) <- gmux_mode. This is what puts

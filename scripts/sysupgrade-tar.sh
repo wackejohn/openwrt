@@ -35,6 +35,12 @@ while [ "$1" ]; do
 		shift
 		continue
 		;;
+	"--uboot")
+		uboot="$2"
+		shift
+		shift
+		continue
+		;;
 	*)
 		if [ ! "$outfile" ]; then
 			outfile=$1
@@ -45,7 +51,7 @@ while [ "$1" ]; do
 	esac
 done
 
-if [ ! -n "$board" -o ! -r "$kernel" -a  ! -r "$rootfs" -o ! "$outfile" -o -n "$dtb" -a ! -r "$dtb" ]; then
+if [ -z "$board" -o ! -r "$kernel" -a ! -r "$rootfs" -o -z "$outfile" -o -n "$dtb" -a ! -r "$dtb" ]; then
 	echo "syntax: $0 [--board boardname] [--kernel kernelimage] [--rootfs rootfs] [--dtb dtb] out"
 	exit 1
 fi
@@ -74,6 +80,7 @@ if [ -n "${rootfs}" ]; then
 fi
 [ -z "${kernel}" ] || cp "${kernel}" "${tmpdir}/sysupgrade-${board}/kernel"
 [ -z "${dtb}" ] || cp "${dtb}" "${tmpdir}/sysupgrade-${board}/dtb"
+[ -z "${uboot}" ] || cp "${uboot}" "${tmpdir}/sysupgrade-${board}/u-boot.bin"
 
 mtime=""
 if [ -n "$SOURCE_DATE_EPOCH" ]; then

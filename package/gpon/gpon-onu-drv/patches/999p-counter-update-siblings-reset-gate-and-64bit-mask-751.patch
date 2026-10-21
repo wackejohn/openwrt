@@ -1,0 +1,215 @@
+# #151-SIBLINGS -- the SAME reset-loop divergence 999o fixed in gtc_counter_update exists in all
+# FOUR sibling counter-update functions, and in lan_cnt_update the mask shift was actually WRONG.
+#
+# ============================================================================================
+# HOW THIS WAS FOUND, because the method is the transferable part
+# ============================================================================================
+# NOT by an audit sweep. By DESIGNING THE BOOT PROBE for 999o. The plan was to discriminate the
+# old `curr = true` hardcode from the fix by pinging lct0 to make LAN counters non-zero, issuing
+# `onu onucr 0`, and checking whether the CURRENT interval survived. Writing that down forced a
+# read of lan_cnt_update -- and there was `if (curr)` sitting on its reset loop, the identical
+# defect I had just removed from gtc_counter_update one function away.
+# ⇒ The probe would still have "passed", because with the gate in place `onucr 0` clears nothing
+# and the current interval survives for the WRONG REASON. A green result would have been recorded
+# as confirmation of the fix. That is the broken-instrument family in its most seductive form: not
+# a probe that fails to measure, but one that returns the expected answer via the wrong mechanism.
+# ⭐ THE GENERALISABLE BIT: when a fix is "remove a wrong gate from function X", the next question
+# is always "which functions are shaped like X?" -- here, the four siblings dispatched from the
+# same switch in onu_interval_counter_update. 999o asked it about the CALL SITES (and found the
+# hardcoded `curr = true`) but not about the CALLEES.
+#
+# ============================================================================================
+# THE ORACLE, read per function -- all four converge on the reset, none gates it on curr
+# ============================================================================================
+# The shape is identical in every case: the !curr arm computes the COMPLEMENT bank and jumps into
+# the shared `data` test, whose arms both fall through to the reset block; the reset is guarded by
+# a RESET-MASK BIT, never by curr. In every one of the four the complement `sltiu ..,0x1` sits in
+# the jump's DELAY SLOT, so it executes unconditionally -- the same idiom in four places.
+#
+#   lan_cnt_update            @0x49838  curr branch `beqz $4,0x49940` @0x49890
+#                                       !curr arm -> `j 0x49d48` @0x49978 (complement @0x49968)
+#                                       reset loop head @0x49DE4, 46 slots (`addiu $7,$zero,0x2e`)
+#   gpe_gem_cnt_update        @0x29890  !curr arm @0x2998C -> `j 0x29ad0` @0x29990
+#                                       reset guard @0x29BA8 `beqz $4` on `andi $4,$4,0x1`
+#   gpe_bridge_cnt_update     @0x29C04  !curr arm @0x29CE4 -> `j 0x29d10` @0x29CF4
+#                                       reset guard @0x29D58 `beqz $19` on `andi $19,$19,0x1`
+#   gpe_bridge_port_cnt_update@0x29DCC  !curr arm @0x29E9C -> `j 0x29f54` @0x29EA4
+#                                       reset guard @0x2A05C `beqz $4` on `andi $4,$4,0x1`
+#
+# ⚠⚠ THE MISREAD I ALMOST PUBLISHED, kept because the next reader will hit the same thing.
+# My first pass tagged `beqz $2,0x49e44` @0x49870 as lan_cnt_update's curr branch, which would
+# have made the !curr arm land PAST the reset loop -- i.e. the exact opposite conclusion, "the
+# oracle skips the reset when !curr, our gate is faithful." It is not the curr branch: $2 there is
+# `sltiu $2,$22,0x4` @0x49844, the UNI index bounds check, and 0x49E44 is the
+# `addiu $18,$zero,-0x5` range-error exit. curr is merely LOADED in that branch's delay slot
+# (`lbu $4,0x1fb($sp)` @0x49874) and tested 32 bytes later. Two CLAUDE.md rules stacked in one
+# instruction pair: a delay slot is unconditional, and "look at the specific lines before
+# believing either side" beats pattern-matching a branch by shape.
+#
+# ============================================================================================
+# 🔴 AND IN lan_cnt_update THE SHIFT WAS A REAL BUG, NOT A FAITHFULNESS NIT
+# ============================================================================================
+# All five loops tested `reset_mask & (1 << i)` with `reset_mask` a uint64_t. 999o called that
+# change INERT for gtc_counter_update and that was correct -- 21 slots, i <= 20, `1 << i` is a
+# well-defined positive int throughout.
+# lan_cnt_update has **46** slots. For i >= 31 `1 << i` is undefined, and MIPS makes the
+# undefined behaviour concrete and silent: `sllv` uses only the low 5 bits of the shift amount, so
+# `1 << 32` == 1, `1 << 33` == 2, and so on. Slots 32..45 therefore ALIASED mask bits 0..13:
+#   · resetting LAN counter slot 0 also zeroed slot 32,
+#   · and slots 32..45 could never be reset on their own at all.
+# The oracle does a genuine 64-bit shift (`srlv`/`sllv` pair with the `andi $5,$2,0x20` high-half
+# select @0x49DFC), which is what `1ULL << i` now emits.
+# ⭐ VERIFIED IN BOTH DIRECTIONS, which is what makes it more than a plausible story: counting the
+# `andi $N,$M,0x20` high-half-select instruction, ours now matches the oracle in ALL FIVE
+# functions -- 1/1 for lan, gem, bridge_port and gtc, and **0/0 for gpe_bridge_cnt_update**. The
+# zero matters: that function has a single mask bit, GCC folds the 64-bit path away, and the
+# oracle folds it too. So `1ULL` was not blindly sprayed until something matched; where the oracle
+# has no 64-bit shift, neither do we.
+#
+# ============================================================================================
+# WHAT THIS DOES *NOT* CLAIM
+# ============================================================================================
+# · The bench can exercise the LAN half of this (lct0 carries real traffic, so LAN counters are
+#   non-zero and `onucr 0` is observable). GEM / BRIDGE / BRIDGE_PORT counters are all zero
+#   fiber-less, so for those three the evidence is the oracle read alone.
+# · Slots 32..45 of lan_cnt_val are the tail of the MAC counter block. Nothing in the current
+#   bench path resets an individual high slot, so this bug was latent rather than firing -- it
+#   would have surfaced the first time omcid asked for a selective LAN counter reset over OMCI.
+# · This patch does NOT touch the k / bank selection in any of the four; that was already correct
+#   in all of them (`curr ? current_counter : !current_counter`), matching the oracle's
+#   sltu/sltiu pair. Only the reset block's gate and its shift width change.
+--- a/src/drv_onu_lan.c
++++ b/src/drv_onu_lan.c
+@@ -2657,15 +2657,29 @@
+ 		memcpy(lan_data, &ctrl->lan_cnt[k][ONU_COUNTER_ACC][index],
+ 		       sizeof(struct lan_cnt_val));
+ 	}
+-	if (curr) {
+-		dest = (uint64_t *) &ctrl->lan_cnt[k][ONU_COUNTER_ACC][index];
+-		tca = (uint64_t *) &ctrl->
+-				lan_cnt[1][ONU_COUNTER_THRESHOLD][index];
+-		for (i = 0; i < sizeof(struct lan_cnt_val) / sizeof(uint64_t); i++) {
+-			if (reset_mask & (1 << i)) {
+-				dest[i] = 0;
+-				tca[i] = 0;
+-			}
++	/* 🔴🔴 #151-SIBLINGS (999p) — THE WORST OF THE FIVE, AND THE ONLY ONE WHERE THE SHIFT
++	   WAS ACTUALLY WRONG RATHER THAN MERELY UNFAITHFUL.
++	   (a) NO `if (curr)` GATE. ORACLE @0x49838: the real curr branch is
++	       `beqz $4,0x49940` @0x49890 ($4 = `lbu 0x1fb($sp)` = curr); its arm computes the
++	       complement bank (`sltiu $2,$2,0x1` @0x49968) and `j 0x49d48` @0x49978 — the DATA
++	       test, both of whose arms converge on the reset loop head @0x49DE4. So stock DOES
++	       clear the previous interval and we silently did nothing.
++	       ⚠ DO NOT mistake `beqz $2,0x49e44` @0x49870 for the curr branch: $2 there is
++	       `sltiu $2,$22,0x4` @0x49844, the UNI index bounds check, and 0x49E44 is the
++	       `addiu $18,$zero,-0x5` range-error exit. curr is merely loaded in its delay slot.
++	       I misread exactly that branch once before checking it.
++	   (b) `1ULL << i`, NOT `1 << i`. This loop runs to **46** slots (oracle
++	       `addiu $7,$zero,0x2e` @0x49DEC, memcpy len 0x170 = 46*8), so for i >= 31 the old
++	       `1 << i` was undefined — and on MIPS `sllv` uses only the low 5 bits of the shift,
++	       so slots 32..45 ALIASED mask bits 0..13: resetting slot 0 also zeroed slot 32, and
++	       slots 32..45 could never be reset at all. The oracle does a real 64-bit shift
++	       (`srlv`/`sllv` pair with the `andi $5,$2,0x20` high-half select @0x49DFC). */
++	dest = (uint64_t *) &ctrl->lan_cnt[k][ONU_COUNTER_ACC][index];
++	tca = (uint64_t *) &ctrl->lan_cnt[1][ONU_COUNTER_THRESHOLD][index];
++	for (i = 0; i < sizeof(struct lan_cnt_val) / sizeof(uint64_t); i++) {
++		if (reset_mask & (1ULL << i)) {
++			dest[i] = 0;
++			tca[i] = 0;
+ 		}
+ 	}
+ 
+--- a/src/drv_onu_gpe.c
++++ b/src/drv_onu_gpe.c
+@@ -9986,16 +9986,17 @@
+ 		       &ctrl->gem_cnt[k][ONU_COUNTER_ACC][index],
+ 		       sizeof(struct gpe_cnt_gem_val));
+ 	}
+-	if (curr) {
+-		dest = (uint64_t *) &ctrl->gem_cnt[k][ONU_COUNTER_ACC][index];
+-		tca = (uint64_t *) &ctrl->
+-				       gem_cnt[1][ONU_COUNTER_THRESHOLD][index];
+-		for (i = 0; i < sizeof(struct gpe_cnt_gem_val) /
+-				sizeof(uint64_t); i++) {
+-			if (reset_mask & (1 << i)) {
+-				dest[i] = 0;
+-				tca[i] = 0;
+-			}
++	/* #151-SIBLINGS (999p): no `if (curr)` — ORACLE @0x29890, the !curr arm @0x2998C ends
++	   `j 0x29ad0` @0x29990 with the complement `sltiu $20,$20,0x1` in its DELAY SLOT, and
++	   0x29AD0 flows into the reset block whose guard @0x29BA8 is `beqz $4` on a MASK BIT
++	   (`andi $4,$4,0x1` @0x29BA4, after the 64-bit `srlv`/`movn` select @0x29B98/0x29BA0) —
++	   not on curr. `1ULL << i` matches that 64-bit shift. */
++	dest = (uint64_t *) &ctrl->gem_cnt[k][ONU_COUNTER_ACC][index];
++	tca = (uint64_t *) &ctrl->gem_cnt[1][ONU_COUNTER_THRESHOLD][index];
++	for (i = 0; i < sizeof(struct gpe_cnt_gem_val) / sizeof(uint64_t); i++) {
++		if (reset_mask & (1ULL << i)) {
++			dest[i] = 0;
++			tca[i] = 0;
+ 		}
+ 	}
+ 
+@@ -10052,18 +10053,20 @@
+ 		       learning_discard,
+ 		       sizeof(bridge_cnt));
+ 	}
+-	if (curr) {
+-		dest = (uint64_t *) &ctrl->
+-				bridge_cnt[k][ONU_COUNTER_ACC][index].
+-				learning_discard;
+-		tca = (uint64_t *) &ctrl->
+-				bridge_cnt[1][ONU_COUNTER_THRESHOLD][index].
+-				learning_discard;
+-		for (i = 0; i < sizeof(bridge_cnt) / sizeof(uint64_t); i++) {
+-			if (reset_mask & (1 << i)) {
+-				dest[i] = 0;
+-				tca[i] = 0;
+-			}
++	/* #151-SIBLINGS (999p): no `if (curr)` — ORACLE @0x29C04 is the clearest of the five
++	   because it is only 456 B and has no loop. `beqz $2,0x29ce4` @0x29C3C is the curr
++	   branch; the !curr arm @0x29CE4 reads current_counter and `j 0x29d10` @0x29CF4 with the
++	   complement `sltiu $18,$18,0x1` in its DELAY SLOT (unconditional). 0x29D10 is the data
++	   test, which falls through to `andi $19,$19,0x1` + `beqz $19` @0x29D54/0x29D58 —
++	   i.e. the reset is gated on RESET-MASK BIT 0, never on curr. */
++	dest = (uint64_t *) &ctrl->
++			bridge_cnt[k][ONU_COUNTER_ACC][index].learning_discard;
++	tca = (uint64_t *) &ctrl->
++			bridge_cnt[1][ONU_COUNTER_THRESHOLD][index].learning_discard;
++	for (i = 0; i < sizeof(bridge_cnt) / sizeof(uint64_t); i++) {
++		if (reset_mask & (1ULL << i)) {
++			dest[i] = 0;
++			tca[i] = 0;
+ 		}
+ 	}
+ 
+@@ -10124,18 +10127,18 @@
+ 		       &ctrl->bridge_port_cnt[k][ONU_COUNTER_ACC][index],
+ 		       sizeof(*bridge_port_data));
+ 	}
+-	if (curr) {
+-		dest = (uint64_t *) &ctrl->
+-				bridge_port_cnt[k][ONU_COUNTER_ACC][index].
+-				learning_discard;
+-		tca = (uint64_t *) &ctrl->
+-				bridge_port_cnt[1][ONU_COUNTER_THRESHOLD][index].
+-				learning_discard;
+-		for (i = 0; i < sizeof(bridge_port_cnt) / sizeof(uint64_t); i++) {
+-			if (reset_mask & (1 << i)) {
+-				dest[i] = 0;
+-				tca[i] = 0;
+-			}
++	/* #151-SIBLINGS (999p): no `if (curr)` — ORACLE @0x29DCC, !curr arm @0x29E9C ends
++	   `j 0x29f54` @0x29EA4 with the complement `sltiu $20,$20,0x1` @0x29EA0 in its DELAY
++	   SLOT; the reset guard @0x2A05C is `beqz $4` on a mask bit (`andi $4,$4,0x1` @0x2A058
++	   after the 64-bit select @0x2A04C/0x2A054). 5 slots (oracle memcpy 0x28). */
++	dest = (uint64_t *) &ctrl->
++			bridge_port_cnt[k][ONU_COUNTER_ACC][index].learning_discard;
++	tca = (uint64_t *) &ctrl->
++			bridge_port_cnt[1][ONU_COUNTER_THRESHOLD][index].learning_discard;
++	for (i = 0; i < sizeof(bridge_port_cnt) / sizeof(uint64_t); i++) {
++		if (reset_mask & (1ULL << i)) {
++			dest[i] = 0;
++			tca[i] = 0;
+ 		}
+ 	}
+ 

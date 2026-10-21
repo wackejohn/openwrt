@@ -1,0 +1,94 @@
+diff -urN a/src/drv_onu_linux.c b/src/drv_onu_linux.c
+--- a/src/drv_onu_linux.c	2026-08-28 13:00:44.111395355 +0100
++++ b/src/drv_onu_linux.c	2026-08-28 13:00:44.113077996 +0100
+@@ -1826,13 +1826,24 @@
+ #else
+ 	int ret = 0;
+ 	const struct firmware *fw;
+-	static char dirname[ONU_PE_FIRMWARE_NAME_MAX + 4];
+-
+-	if (strlen(name) > ONU_PE_FIRMWARE_NAME_MAX - 1) {
+-		printk(KERN_ERR DEBUG_PREFIX
+-		       " Error loading firmware (fw name is too long)\n");
+-		return -5;
+-	}
++	/* #FAITHFUL-999zzzw7 (1 of 3): 96-byte AUTOMATIC buffer + a BOUNDED write, both read off the
++	   oracle. 7.5.1 does `snprintf($sp+0x18, 0x60, $LC90, ...)`: $4 = sp+0x18 (@0x4d278) so the
++	   buffer is on the STACK, and $5 = 0x60 (@0x4d274) so the write is bounded to 96 bytes. It has
++	   NO name-length check and NO strlen -- an over-long name is TRUNCATED and the following
++	   request_firmware simply misses, which is the -3 path this function already has.
++	   WHAT THIS REPLACES, and why it was worth changing code that worked:
++	     * `static char dirname[36]` -- a SHARED buffer where the oracle uses a per-call stack one,
++	       so two concurrent loaders raced on it. The oracle cannot have that bug.
++	     * `sprintf` -- UNBOUNDED. It stayed in bounds only because the removed `strlen > 31` check
++	       kept it there, with EXACTLY ZERO margin: 4 + 31 + 1 == 36 == sizeof(dirname). Any later
++	       edit to the prefix or to ONU_PE_FIRMWARE_NAME_MAX overflows it silently.
++	     * `return -5` -- an OURS-ONLY rejection of a name stock ACCEPTS, and the name is userland
++	       supplied (`onu_pe_fw_load(&param->fw_name[0], ...)`, drv_onu_gpe.c, an ioctl payload),
++	       so the divergence was reachable from an unprivileged caller.
++	   => Faithful and safe move TOGETHER here: the bounded snprintf makes the length check
++	   unnecessary rather than merely deleting it. Found by `ret_set --diff --strong`, which
++	   flagged the -5 as ours-only against the oracle's set {-1,-2,-3,-4,0}. */
++	char dirname[96];
+ 
+ 	if (dev[0] == NULL) {
+ 		printk(KERN_ERR DEBUG_PREFIX
+@@ -1850,7 +1861,7 @@
+ 	   both lib/firmware/sfu/tse*.bin (stock's own layout) and a duplicate lib/firmware/a2x/tse*.bin,
+ 	   so `a2x/tse0.bin` resolved and the r183 log looked healthy. Stock ships ONLY sfu/.
+ 	   Spec: port_scoping/a4_specs/W17_FIRMWARE_REQUEST_PATHS.md. */
+-	sprintf (dirname, "sfu/%s", name);
++	snprintf(dirname, sizeof(dirname), "sfu/%s", name);
+ 
+ 	if (request_firmware(&fw, dirname, dev[0])) {
+ 		if (!pe_fw->bin || !pe_fw->len) {
+@@ -1960,7 +1971,22 @@
+ #ifdef PE_FW_SIMULATION
+ 	return 0;
+ #else
+-	static char dirname[20];
++	/* #FAITHFUL-999zzzw7 (2 of 3): THIS ONE WAS A REACHABLE .bss OVERFLOW, not a tidy-up.
++	   `static char dirname[20]` took an UNBOUNDED `sprintf(dirname, "sfu/%s", name)` with no
++	   length check anywhere on the path. "sfu/" spends 4 of the 20, leaving 15 chars + NUL --
++	   and `drv_onu_gpe.c` calls `onu_microcode_load(ctrl, &param->mc_name[0])` where the wire
++	   field is `char mc_name[32]` (drv_onu_gpe_interface.h). So an unprivileged ioctl carrying a
++	   31-character name writes 4 + 31 + 1 = 36 bytes into a 20-byte static: SIXTEEN BYTES past
++	   the end, into kernel .bss, at an address fixed at link time.
++	   The oracle has none of this: `snprintf(..., 0x60, ...)` @0x4d3c8 -- same 96-byte bound and
++	   same automatic buffer as its sibling above.
++	   🔴 THE COMMENT BELOW ASSERTED THE SAFETY PROPERTY THAT HID IT, and the wording is kept so
++	   the mistake stays legible: "Its six boot names are fully determined by the binary with zero
++	   userland input". That is true of the `drv_onu_ll_cop.c` caller (`tse_images[cop_id]`) and
++	   FALSE of the ioctl caller -- a PER-CALL-SITE property written down as a per-function one.
++	   The fix that generalises is the same one the `sfu/`-prefix bullet already records: after
++	   claiming a value has no userland path, grep every caller, not the one you were reading. */
++	char dirname[96];
+ 
+ 	if (dev[0] == NULL) {
+ 		printk(KERN_ERR DEBUG_PREFIX
+@@ -1971,8 +1997,9 @@
+ 	   takes it as its a1 (`move $7,$5` @0x4d3c0) into the SAME "%s%s" format symbol. Its six boot
+ 	   names are fully determined by the binary with zero userland input -- `sprintf("tse%1d.bin", i)`
+ 	   for i = 0..5 (`bne $17,6` @0x4e3d4) -- so stock unambiguously requests
+-	   sfu/tse0.bin .. sfu/tse5.bin, exactly the files it ships. */
+-	sprintf (dirname, "sfu/%s", name);
++	   sfu/tse0.bin .. sfu/tse5.bin, exactly the files it ships.
++	   ⚠ TRUE OF THE drv_onu_ll_cop.c CALLER ONLY -- see the 999zzzw7 block above. */
++	snprintf(dirname, sizeof(dirname), "sfu/%s", name);
+ 	printk(KERN_ERR DEBUG_PREFIX
+ 		"loading microcode %s\n", dirname);
+ 	if (request_firmware(&fw, dirname, dev[0])) {
+@@ -2100,7 +2127,12 @@
+ int onu_gphy_firmware_download(struct onu_control *ctrl, const char *name)
+ {
+ 	int ret;
+-	static char dirname[ONU_GPHY_FIRMWARE_NAME_MAX + 4];
++	/* #FAITHFUL-999zzzw7 (3 of 3): AUTOMATIC, not static. The writes here were already bounded
++	   (`snprintf(..., sizeof(dirname), ...)` on both arms), so this is the re-entrancy half of
++	   the family alone -- a file-scope buffer shared by every concurrent caller where the oracle
++	   uses stack. No behavioural change on a single caller. The separate a1x/a2x retry residue
++	   below is UNTOUCHED and still filed. */
++	char dirname[ONU_GPHY_FIRMWARE_NAME_MAX + 4];
+ 
+ 	ret = gphy_firmware_download(ctrl, name, 1);
+ 	if (ret) {

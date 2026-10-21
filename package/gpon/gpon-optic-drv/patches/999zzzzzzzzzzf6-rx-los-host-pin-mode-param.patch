@@ -1,0 +1,450 @@
+THE HOST-FACING RX_LOS PIN BECOMES RUNTIME-SELECTABLE POLICY, DEFAULT "NEVER ASSERT"
+mod_optic, task #369, W282 route (a) / W283 / W284.  SUPERSEDES the wave-7 draft
+999zzzzzzzzzzf6-rx-los-host-pin-never-asserted.patch, which hardcoded the same deviation
+as a compile-time macro.
+
+USER DECISION 2026-09-09, verbatim, and it is the whole reason this patch exists:
+  "make it so it defaults to lan enabled regardless of fiber status and implement a
+   solution that allows one to select the behaviour (lan always enabled, lan only enabled
+   when fiber up) from luci. The solution must be a clean one that preferably can be
+   toggled without rebooting the gpon, and binary patching a driver seems very hacky."
+#FAITHFUL-DEVIATION(user: lan-link-mode), DEVIATIONS B24.  It is not a bench hack: it is
+the same change stock's own userland makes -- by dd'ing a byte into the .ko -- when
+gpon.onu.disable_rx_los_status is set.  This patch makes that a policy variable instead.
+
+WHAT THE ORACLE DOES.  port_scoping/oracle_751/ko/mod_optic.ko drives a hard-coded
+host-facing LOS output on GPIO 3, labelled "RX_LOS", from exactly three places (addresses
+from W282/W283, re-checked against our own source's transcribed decodes):
+
+  optic_init            .init.text+0x14c..0x15c   optic_gpio_init(3, 1, NULL, "RX_LOS")
+      -> gpio_direction_output(3, 1) @0x14c88: DRIVEN HIGH = asserted, from insmod.
+  optic_check_rx_alarm  .text+0x136b0  addiu $4,$zero,0x3
+                        .text+0x136b4  addiu $5,$zero,0x1     <-- the argument in question
+                        .text+0x136b8  jal   optic_gpio_set   (R_MIPS_26)
+                        .text+0x136bc  sw    $3,0x980($2)     DELAY SLOT, the edge latch
+      -> optic_gpio_set(3, 1) is gpio_direction_input(3) @0x14d80: released to high-Z,
+         which on this open-drain net IS the asserted state.
+  optic_check_rx_alarm  .text+0x13708/0x1370c/0x13710  optic_gpio_set(3, 0)
+      -> gpio_direction_output(3, 0) @0x14d88: actively driven LOW = "light present".
+
+WHAT OURS DID.  Byte-for-byte the same (W283 section 2.1-2.2: callee multisets IDENTICAL,
+optic_alarm x6 + optic_gpio_set x2 + one jalr, oracle @0x13650 / ours @0x5050).  So this is
+a pure deviation, not a port.
+
+WHAT THIS PATCH DOES.  Six hunks in four files; ONE behavioural variable.
+  drv_optic_common.h   OPTIC_RX_LOS_HOST_{ENABLED,DISABLED} + the three entry points.
+  drv_optic_ll_gpio.c  the policy layer, beside optic_gpio_set (the layer that owns
+                       <linux/gpio.h>): the policy byte, a mirror of the oracle's edge
+                       latch, a "pin 3 is claimed" flag, one mutex and one noinline
+                       drive() that makes the pin a pure function of (policy, latch).
+  drv_optic_calc.c     the oracle's two call sites call optic_rx_los_host_pin_set(1|0)
+                       instead of optic_gpio_set(3, 1|0).  Nothing else in the function
+                       moves: latch, signal_lost, the six optic_alarm calls, the jalr.
+  drv_optic_linux.c    module_param_cb(rx_los_host_disable, ..., 0644) whose SET CALLBACK
+                       applies the policy immediately, and the optic_init hand-off.
+
+POLARITY IS THE VENDOR'S AND IS DELIBERATELY NOT INVERTED ANYWHERE.
+  1 = disabled = "LAN always enabled"  == gpon.onu.disable_rx_los_status = 1  (DEFAULT)
+  0 = enabled  = "LAN up only when the fibre is up" == 7.5.1
+The driver parameter, the UCI key and the LuCI flag all carry the same meaning of 1, so
+there is no place left for an inversion bug.  Two of this project's worst decode errors
+were inversions (movn/movz; "beqz branches AWAY to success").
+
+WHY A MODULE PARAMETER AND NOT A CLI VERB + IOCTL -- measured, not preferred:
+  * gate 2fd's OURS-ONLY allowlist for mod_optic is EMPTY since 999zzzzzzzzzzf4 (build_verify.sh
+    :8829).  The optic verb set is exactly 7.5.1's today; one ours-only verb re-opens that
+    ratchet and needs a permanent allowlist entry.
+  * optic_ioctl asserts _IOC_NR(id) == index (CLAUDE.md METHOD 20), so a new ioctl must be
+    appended, becomes an ours-only wire number, and lands on gate 6z / wire_layout_check.
+  * a sysfs parameter adds NO ABI: one `echo` from a shell script, readable back for
+    verification, settable at insmod time, and reachable from LuCI through the init script
+    without teaching the UI a new binary.  It is also the mechanism the user asked for
+    ("without rebooting", "binary patching a driver seems very hacky").
+  * `debug` is already a module parameter in this file, so the idiom is the module's own.
+    ⚠ It is declared with perm 0, i.e. NO sysfs file; ours needs 0644.
+
+LOCKING -- CHECKED, NOT ASSUMED.
+  * optic_check_rx_alarm has exactly ONE caller: optic_thread_measure, drv_optic_common.c
+    :1824, a kernel thread.  `grep -rn optic_check_rx_alarm` over the r493 snapshot finds
+    no other call site, and no lock is held anywhere in that loop.
+  * the parameter setter runs in process context from a sysfs write.
+  * BOTH are sleepable, so a MUTEX is the right primitive and a spinlock would be WRONG:
+    on 6.12 gpio_direction_input() -> gpiod_direction_input() walks a blocking notifier
+    chain, so optic_gpio_set must not run with a spinlock held.  This is the same hazard
+    class as the optic_ll_mpd_* busy-wait rule in CLAUDE.md, from the other direction.
+  * the mutex is a LEAF: nothing called under it takes another driver lock.
+  * it makes the pin an atomic function of (policy, latch), so a LuCI toggle cannot
+    interleave with a fibre edge and leave the pin stuck at the wrong level -- which a
+    lock-free version could, until the next edge, i.e. possibly forever with no fibre.
+
+WHAT IS PROVABLY UNTOUCHED (source census over the r493 snapshot; W283 section 2.5):
+  optic_alarm calls in optic_check_rx_alarm       6 -> 6   (LOS 12 both edges, 10, 11)
+  alarm bit 29 / irq->signal_lost                 unchanged, both edges
+  the los_pin_floated edge latch (oracle .bss+0x980)   unchanged, both stores
+  p_ctrl->los_pin_update callback (the jalr)      unchanged
+  all five loss_of_signal getters                 unchanged -- they read irq->signal_lost,
+      never a GPIO: drv_optic_bosa.c:665,:917, drv_optic_goi.c:680,:916,
+      drv_optic_ll_int.c:306.  optic_gpio_get has callers only in the tx_disable paths.
+  optic_gpio_set itself                           unchanged (gate 2dc still holds)
+  the optic CLI verb set                          unchanged (gate 2fd)
+  the optic ioctl surface                         unchanged (gates 6z, 6p)
+
+IN OPTIC_RX_LOS_HOST_ENABLED THE BEHAVIOUR IS THE ORACLE'S AT EVERY SITE:
+  optic_init            -> optic_rx_los_host_pin_claimed() drives NOTHING, so the pin stays
+                           exactly where optic_gpio_init(3,1) left it.
+  assert  (rx < los_threshold_set)   -> optic_gpio_set(3, 1), the oracle's call.
+  clear   (los_threshold_clear < rx) -> optic_gpio_set(3, 0), the oracle's call.
+  The only emitted difference is one policy load and one branch per site, plus the mutex.
+
+GATE CLAUSES PROPOSED.
+  2cf RE-AIM (build_verify.sh, the "exactly TWO optic_gpio_set" clause).  It WILL FAIL on
+     correct code after this patch, because the two calls become optic_rx_los_host_pin_set.
+     Re-aim it STRICTER, do not widen it:
+       - optic_check_rx_alarm makes exactly 2 R_MIPS_26 optic_rx_los_host_pin_set and
+         exactly 0 optic_gpio_set.  Deterministic: the callee lives in a DIFFERENT
+         translation unit (drv_optic_ll_gpio.c) and the build has no -flto (0 hits for
+         flto/LTO in the package Makefile and target/linux/lantiq/config-6.12), so it
+         cannot be inlined into drv_optic_calc.c.
+       - the 6 optic_alarm calls, the "RX_LOS" label string and the thresh_codeword_los
+         absence clauses are UNCHANGED.
+       - the clause's failure TEXT must lose "float on assert, drive-low on clear", which
+         is now the ENABLED policy only.
+  2fp NEW, two-binary, asserting the OUTCOME:
+     C1 (ORACLE, the positive control that makes C2 non-vacuous): in the oracle's
+        optic_check_rx_alarm span there are exactly 2 R_MIPS_26 optic_gpio_set relocations
+        and exactly 1 instruction materialising 1 into $5 (addiu $5,$zero,0x1 @0x136b4).
+        If that is ever not 1, report BROKEN -- the detector stopped detecting.
+     C2 (OURS): optic_rx_los_host_drive exists and its span carries exactly 1 R_MIPS_26
+        optic_gpio_set; optic_rx_los_host_pin_set, _pin_claimed and _disable_set each carry
+        exactly 1 R_MIPS_26 optic_rx_los_host_drive and >= 1 mutex_lock.  Pre-registered:
+        1 / 1,1,1.  (noinline on drive() is what makes these counts deterministic; if a
+        future GCC clones it as .isra/.part, resolve BY PREFIX -- CLAUDE.md METHOD 8.)
+     C3 (OURS, the parameter is REACHABLE, which is the whole user requirement): the string
+        "rx_los_host_disable" appears in mod_optic.ko's __param section AND the emitted
+        kernel_param's perm word is 0644 -- a parameter with perm 0 (like `debug`) creates
+        no sysfs file at all and would silently make the LuCI switch a no-op.
+     C4 (DEFAULT, pre-registered): optic_rx_los_host_disable's initialiser reads 1.  A
+        default of 0 silently restores the fibre-follows behaviour the user rejected.
+     C5 (negative control): ours still makes exactly 6 optic_alarm calls and 1 jalr in
+        optic_check_rx_alarm -- the detection half did not move.
+     BROKEN on an unreadable side; never a pass.
+
+BLAST RADIUS.
+  * 2cf -- FAILS until re-aimed as above.  This is a correct patch invalidating a gate:
+    make it stricter, never wider (CLAUDE.md PROCESS 12).
+  * 6ap arg_diff.py -- the shared edge (optic, optic_check_rx_alarm, optic_gpio_set)
+    DISAPPEARS from our side entirely (the call moves to another function), so expect an
+    edge-absent row rather than a changed-constant row.  ROW_LEDGER text:
+      ("optic","optic_check_rx_alarm","optic_gpio_set"):
+        "#FAITHFUL-DEVIATION(user: lan-link-mode) #369 / 999zzzzzzzzzzf6 / DEVIATIONS B24 --
+         the two oracle calls @.text+0x136b8 and @.text+0x13710 are routed through
+         optic_rx_los_host_pin_set so the host-pin policy can be changed at runtime from
+         /sys/module/mod_optic/parameters/rx_los_host_disable.  In OPTIC_RX_LOS_HOST_ENABLED
+         the arguments reaching optic_gpio_set are the oracle's 1 and 0 unchanged."
+  * 6af caller_diff.py -- NEW ours-only edges: optic_check_rx_alarm ->
+    optic_rx_los_host_pin_set, optic_init -> optic_rx_los_host_pin_claimed, and the three
+    wrappers -> optic_rx_los_host_drive -> optic_gpio_set.  Expect them in the
+    ours-only/UNCONFIRMABLE bucket; ledger them with the same text.
+  * 6ab byte_account.py -- mod_optic grows by ~4 small functions plus one mutex and two
+    bytes of .bss/.data.  Read the SUM-CHECK line.
+  * 6t reg_effect.py -- DOES NOT MOVE, and this is not an assumption: reg_effect resolves
+    accesses as (base_symbol, offset, value) from relocations against the MMIO block-base
+    globals.  A GPIO touch leaves the module through gpiolib symbols with no MMIO base
+    relocation in this module.  This is a GPIO, not MMIO.
+  * static_audit -- three new file-statics in drv_optic_ll_gpio.c
+    (optic_rx_los_host_want, _claimed, _lock) and one new global (optic_rx_los_host_disable).
+    Expect four new rows; each is live code, so they retire with a written verdict.
+  * lock_audit -- one new mutex.  Its only holders are two process-context paths (above).
+  * 2fd / 6z / 6p / wire_layout_check -- unmoved by design: no CLI verb, no ioctl.
+  * mod_optic.ko md5 moves, as on every optic patch.
+
+USERLAND AND LuCI ARE A SEPARATE, NON-PATCH DELIVERABLE (this patch is driver-only):
+  port_scoping/drafts/files_2026-09-09_wave7/I/ carries the uci default
+  (gpon.onu.disable_rx_los_status = 1), the procd init script /etc/init.d/lan_link_mode
+  that applies BOTH halves at boot and on `reload`, the ucitrack drop-in that makes LuCI's
+  Save&Apply fire that reload, the config_onu.sh neutralisation hunk, and the LuCI wording
+  change.  W284 sections 3.3-3.6 hold the rationale and the bench recipe.
+
+RESIDUAL, STATED NOT HIDDEN.
+  R1  If gpio_request(3) FAILS, optic_rx_los_host_claimed stays false and we drive nothing,
+      where the oracle drives the pin anyway.  That is a divergence in ENABLED policy, in a
+      state where 7.5.1 is manipulating a GPIO it does not own -- a defect our own
+      patch-920 comment already names.  Strictly safer, bounded, and recorded here.
+  R2  With the fibre out and the default policy, the host is told "signal present".  The
+      truth stays readable in band: `optic bosarsg` / `optic bosaasg` / `optic goisg` all
+      report loss_of_signal from alarm bit 29, and the OMCI ANI alarm path is untouched.
+  R3  mod_onu's own LOS pin (GPIO 5, configurable, `sfp_pins` says 5) is NOT touched by this
+      patch.  It is handled entirely in userland by the vendor's own pin_cfg.sh arm, driven
+      by the same UCI key.
+diff -urN a/src/drv_optic_calc.c b/src/drv_optic_calc.c
+--- a/src/drv_optic_calc.c	2026-09-09 16:21:15.045498792 +0100
++++ b/src/drv_optic_calc.c	2026-09-09 16:21:15.047858513 +0100
+@@ -2037,7 +2037,16 @@
+ 	if (power < bosa->los_threshold_set) {
+ 		if (los_pin_floated == 0) {
+ 			los_pin_floated = 1;
+-			optic_gpio_set ( OPTIC_GPIO_PIN_RX_LOS, 1 );
++			/* #FAITHFUL-DEVIATION(user: lan-link-mode) #369 999zzzzzzzzzzf6 —
++			   the oracle materialises 1 here (`addiu $5,$zero,0x1`
++			   @.text+0x136b4, feeding `jal optic_gpio_set` @.text+0x136b8),
++			   which RELEASES pin 3 and therefore ASSERTS LOS toward the SFP
++			   host. optic_rx_los_host_pin_set(1) IS that call whenever
++			   optic_rx_los_host_disable == OPTIC_RX_LOS_HOST_ENABLED, and is a
++			   pin no-op otherwise. The latch above, the signal_lost flag and the
++			   optic_alarm arm below are untouched, so this function keeps its 6
++			   optic_alarm calls and its two pin-drive sites (gate 2cf). */
++			optic_rx_los_host_pin_set ( 1 );
+ 		}
+ 		if (irq->signal_lost == false) {
+ 			irq->signal_lost = true;
+@@ -2048,7 +2057,13 @@
+ 	if (bosa->los_threshold_clear < power) {
+ 		if (los_pin_floated != 0) {
+ 			los_pin_floated = 0;
+-			optic_gpio_set ( OPTIC_GPIO_PIN_RX_LOS, 0 );
++			/* #FAITHFUL-DEVIATION(user: lan-link-mode) #369 999zzzzzzzzzzf6 —
++			   the oracle's CLEAR arm, @.text+0x13708/0x1370c/0x13710
++			   (`addiu $4,$zero,0x3` / `move $5,$zero` / `jal optic_gpio_set`).
++			   It is routed through the same entry point ONLY so the policy layer
++			   keeps tracking what 7.5.1 last asked for; in BOTH policies this
++			   still drives the pin low, exactly as the oracle does. */
++			optic_rx_los_host_pin_set ( 0 );
+ 		}
+ 		if (irq->signal_lost == true) {
+ 			irq->signal_lost = false;
+diff -urN a/src/drv_optic_common.h b/src/drv_optic_common.h
+--- a/src/drv_optic_common.h	2026-09-09 16:21:15.045654665 +0100
++++ b/src/drv_optic_common.h	2026-09-09 16:21:15.046998344 +0100
+@@ -1910,6 +1910,35 @@
+ /* The SFP RX_LOS pin. HARDCODED in the oracle (optic_init @0x14c passes literal 3) — it does
+    NOT come from optic_pin_cfg_set, which manages only tx_disable/tx_fault. */
+ #define OPTIC_GPIO_PIN_RX_LOS		3
++/* 🔴 #FAITHFUL-DEVIATION(user: lan-link-mode) #369 999zzzzzzzzzzf6 — THE HOST-FACING RX_LOS
++   PIN IS POLICY, SELECTABLE AT RUNTIME, AND DEFAULTS TO "NEVER ASSERT".
++   USER DECISION 2026-09-09: "make it so it defaults to lan enabled regardless of fiber
++   status and implement a solution that allows one to select the behaviour (lan always
++   enabled, lan only enabled when fiber up) from luci ... preferably ... without rebooting
++   the gpon, and binary patching a driver seems very hacky".
++   THE ORACLE (port_scoping/oracle_751/ko/mod_optic.ko), all three sites:
++     optic_init          .init.text+0x14c..0x15c  optic_gpio_init(3, 1, NULL, "RX_LOS")
++                         => gpio_direction_output(3, 1): pin driven HIGH from insmod
++     optic_check_rx_alarm .text+0x136b0 addiu $4,$zero,0x3
++                          .text+0x136b4 addiu $5,$zero,0x1
++                          .text+0x136b8 jal optic_gpio_set  (R_MIPS_26), latch
++                          `sw $3,0x980($2)` in the delay slot
++                         => gpio_direction_input(3) = released to high-Z = ASSERTED
++     optic_check_rx_alarm .text+0x13708/0x1370c/0x13710  optic_gpio_set(3, 0)
++                         => gpio_direction_output(3, 0) = driven LOW = "light present"
++   ⭐ THIS IS STOCK'S OWN SWITCH. files/opt/lantiq/bin/config_onu.sh disable_rx_los_status()
++   implements the vendor UCI key gpon.onu.disable_rx_los_status=1 by writing one 0x00 byte
++   into mod_optic.ko at FILE offset 79607; .text sits at file offset 0x40 (readelf -SW), so
++   79607 = 0x136f7 = .text+0x136b7 = the low immediate byte of that `addiu $5,$zero,0x1`.
++   The vendor's supported way to disable RX_LOS is to turn optic_gpio_set(3, 1) into
++   optic_gpio_set(3, 0) BY PATCHING THE BINARY. We do the same thing as a policy variable,
++   so it can be flipped from LuCI with no reboot and no writable .ko.
++   ⇒ VALUES ARE THE VENDOR'S, NOT INVERTED, ON PURPOSE: 1 == disable == "LAN always
++     enabled" == gpon.onu.disable_rx_los_status=1. Every inversion in this project has cost
++     a defect (movn/movz, beqz-branches-away), so the driver, the UCI key and the LuCI flag
++     all carry the same polarity and the same name-shape. */
++#define OPTIC_RX_LOS_HOST_ENABLED	0	/* 7.5.1 behaviour: LOS follows the fibre */
++#define OPTIC_RX_LOS_HOST_DISABLED	1	/* pin never asserted (DEFAULT) */
+ #define OPTIC_ALARM_RX_THRESH_HIGH	10
+ #define OPTIC_ALARM_RX_THRESH_LOW	11
+ #define OPTIC_ALARM_LOS			12
+@@ -1920,6 +1949,25 @@
+ /** set a GPIO direction (7.5.1 optic_gpio_set @0x14d70, 32 B) */
+ void optic_gpio_set ( const uint8_t pin, const uint8_t dir );
+ 
++/* #FAITHFUL-DEVIATION(user: lan-link-mode) #369 999zzzzzzzzzzf6 — the RX_LOS host-pin
++   policy layer. Defined in drv_optic_ll_gpio.c beside optic_gpio_set, which is the layer
++   that owns <linux/gpio.h>. All three take the same mutex, so the pin is always a pure
++   function of (policy, what the oracle last asked for) and a LuCI toggle cannot interleave
++   with a fibre edge. Written from process context only: optic_check_rx_alarm runs in the
++   optic_thread_measure kernel thread (its ONLY caller, drv_optic_common.c:1824) and the
++   parameter setter runs from a sysfs write, so a MUTEX is legal here and a spinlock would
++   not be — gpiod_direction_*() on 6.12 walks a blocking notifier chain. */
++/** the policy itself. OPTIC_RX_LOS_HOST_DISABLED by default; runtime-writable through
++    /sys/module/mod_optic/parameters/rx_los_host_disable (drv_optic_linux.c). */
++extern uint8_t optic_rx_los_host_disable;
++/** the oracle's own two call sites in optic_check_rx_alarm funnel through here.
++    assert == 1 is 7.5.1's `optic_gpio_set(3, 1)`, assert == 0 its `optic_gpio_set(3, 0)`. */
++void optic_rx_los_host_pin_set ( const uint8_t assert );
++/** optic_init calls this once pin 3 has actually been gpio_request()ed. */
++void optic_rx_los_host_pin_claimed ( void );
++/** apply a new policy AND re-drive the pin from the current latch, immediately. */
++enum optic_errorcode optic_rx_los_host_disable_set ( const uint8_t disable );
++
+ /* ── THE 7.5.1 GPIO LAYER (#192, patch 920) ────────────────────────────────────────────
+    ⭐ THIS IS A LAYER RESTRUCTURE, NOT FOUR MISSING FUNCTIONS, and measuring that first is
+    what stopped it becoming a duplicate abstraction. The oracle has FIVE optic_gpio_*
+diff -urN a/src/drv_optic_linux.c b/src/drv_optic_linux.c
+--- a/src/drv_optic_linux.c	2026-09-09 16:21:15.045741759 +0100
++++ b/src/drv_optic_linux.c	2026-09-09 16:21:15.048303590 +0100
+@@ -274,6 +274,49 @@
+ module_param(debug, byte, 0);
+ MODULE_PARM_DESC(debug, "off (4), msg (0), warn (1), err (2)");
+ 
++/* ══ #FAITHFUL-DEVIATION(user: lan-link-mode) #369 999zzzzzzzzzzf6 ═══════════════════════
++   THE RUNTIME SWITCH. /sys/module/mod_optic/parameters/rx_los_host_disable, mode 0644:
++       echo 1 > …/rx_los_host_disable   # LAN always enabled  (default)
++       echo 0 > …/rx_los_host_disable   # LAN enabled only when the fibre is up = 7.5.1
++   Applied by the SET CALLBACK, so it takes effect on the write — no reboot, no rmmod, and
++   no writable .ko (which is how stock does it: config_onu.sh dd's a 0x00 into the module
++   file at offset 79607, see drv_optic_common.h). The value is also accepted at insmod time.
++   ⚠ `debug` above is `module_param(..., 0)` = NO sysfs file at all; this one needs 0644,
++     which is why it is a separate declaration and not a second plain module_param.
++   ⚠ kstrtou8 accepts one trailing newline, which is what `echo` writes.
++   ══════════════════════════════════════════════════════════════════════════════════════ */
++STATIC int optic_rx_los_host_disable_param_set ( const char *val,
++						 const struct kernel_param *kp )
++{
++	uint8_t disable;
++	int ret;
++
++	if (val == NULL)
++		return -EINVAL;
++
++	ret = kstrtou8 ( val, 0, &disable );
++	if (ret != 0)
++		return ret;
++
++	/* writes optic_rx_los_host_disable (== kp->arg) under the pin mutex and re-drives the
++	   pin from the current latch, so param_get_byte reads back what was applied. */
++	if (optic_rx_los_host_disable_set ( disable ) != OPTIC_STATUS_OK)
++		return -ERANGE;
++
++	return 0;
++}
++
++STATIC const struct kernel_param_ops optic_rx_los_host_disable_ops = {
++	.set	= optic_rx_los_host_disable_param_set,
++	.get	= param_get_byte,
++};
++
++module_param_cb(rx_los_host_disable, &optic_rx_los_host_disable_ops,
++		&optic_rx_los_host_disable, 0644);
++MODULE_PARM_DESC(rx_los_host_disable,
++	"host RX_LOS pin: 1 = never assert, the LAN link survives a fibre outage (default); "
++	"0 = 7.5.1 behaviour, assert RX_LOS toward the SFP host while the fibre is down");
++
+ STATIC struct file_operations optic_fops =
+ {
+ 	owner:		THIS_MODULE,
+@@ -2537,6 +2580,18 @@
+ 	if (optic_gpio_init ( OPTIC_GPIO_PIN_RX_LOS, 1, NULL, "RX_LOS" )
+ 	    != OPTIC_STATUS_OK) {
+ 		OPTIC_DEBUG_ERR("[los]gpio%d request failed", OPTIC_GPIO_PIN_RX_LOS);
++	} else {
++		/* #FAITHFUL-DEVIATION(user: lan-link-mode) #369 999zzzzzzzzzzf6 — hand the
++		   claimed pin to the policy layer. It drives pin 3 LOW right here when the
++		   policy is DISABLED (the default), because optic_gpio_init has just driven
++		   it HIGH = asserted; when the policy is ENABLED it does NOTHING, so the
++		   oracle's own insmod state survives untouched.
++		   ⚠ ORDER IS LOAD-BEARING and so is the `else`: the pin must be CLAIMED
++		     first. Passing as_output = 0 above is NOT an alternative (W168) — that
++		     argument selects "configure as a driven output", not a level, and 0
++		     skips gpio_direction_output entirely, leaving the line high-Z, i.e.
++		     pulled up, i.e. asserted. Only optic_gpio_set can drive it low. */
++		optic_rx_los_host_pin_claimed ();
+ 	}
+ 	if (!pma)
+ 		result = -ENODEV;
+diff -urN a/src/drv_optic_ll_gpio.c b/src/drv_optic_ll_gpio.c
+--- a/src/drv_optic_ll_gpio.c	2026-09-09 16:21:15.045823663 +0100
++++ b/src/drv_optic_ll_gpio.c	2026-09-09 16:21:15.047103562 +0100
+@@ -27,6 +27,8 @@
+ #if defined(LINUX)
+ #ifdef __KERNEL__
+ #include <linux/gpio.h>
++/* #FAITHFUL-DEVIATION(user: lan-link-mode) #369 999zzzzzzzzzzf6 */
++#include <linux/mutex.h>
+ #endif
+ #endif
+ #ifdef OPTIC_LIBRARY
+@@ -94,6 +96,86 @@
+ 		(void) gpio_direction_output ( pin, 0 );
+ }
+ 
++/* ══ #FAITHFUL-DEVIATION(user: lan-link-mode) #369 999zzzzzzzzzzf6 ═══════════════════════
++   THE RX_LOS HOST-PIN POLICY LAYER. Rationale, the oracle addresses and the vendor's own
++   byte-patch switch are all in drv_optic_common.h beside OPTIC_RX_LOS_HOST_ENABLED.
++   ⭐ WHY A MODULE PARAMETER AND NOT A CLI VERB + IOCTL, decided from measurements not taste:
++     · gate 2fd's ours-only allowlist for mod_optic is EMPTY since 999zzzzzzzzzzf4 — the verb
++       set is EXACTLY 7.5.1's. One ours-only verb re-opens that ratchet.
++     · optic_ioctl asserts _IOC_NR(id) == index, so a new ioctl must be appended and becomes
++       an ours-only wire number that gates 6z / wire_layout_check then have to carry.
++     · a sysfs parameter needs no ABI at all, is writable by root with one `echo`, is
++       readable back for verification, and survives being set at insmod time.
++   ⛔ In OPTIC_RX_LOS_HOST_ENABLED the executed call sequence at every site is the oracle's,
++     instruction for instruction — this block only chooses the ARGUMENT 7.5.1 hardcodes.
++   ══════════════════════════════════════════════════════════════════════════════════════ */
++
++/** the policy. Default = "never assert", per the 2026-09-09 user decision. */
++uint8_t optic_rx_los_host_disable = OPTIC_RX_LOS_HOST_DISABLED;
++
++/** WHAT THE ORACLE LAST ASKED FOR — a mirror of optic_check_rx_alarm's own edge latch
++    (oracle .bss+0x980). Seeded 1 because that IS the state optic_gpio_init leaves pin 3 in
++    (gpio_direction_output(3, 1) @.init.text+0x15c), so switching policy before the first
++    measure tick reproduces the oracle's insmod state rather than inventing one.
++    ⚠ Deliberately a SECOND copy rather than exporting optic_check_rx_alarm's static: that
++      function keeps its latch, its structure and its callee count untouched. */
++static uint8_t optic_rx_los_host_want = 1;
++
++/** false until optic_init has gpio_request()ed pin 3. Without it an insmod-time parameter
++    write would touch a GPIO nobody owns — the exact defect drv_optic_linux.c's patch-920
++    comment records for the open-coded request it replaced. */
++static bool optic_rx_los_host_claimed;
++
++static DEFINE_MUTEX(optic_rx_los_host_lock);
++
++/** the pin is a pure function of (policy, want). `noinline` is OURS and is not cosmetic:
++    it keeps exactly ONE R_MIPS_26 optic_gpio_set relocation in this group so gate 2fp can
++    count it, instead of GCC scattering three inlined copies. */
++static noinline void optic_rx_los_host_drive ( void )
++{
++	if (!optic_rx_los_host_claimed)
++		return;
++
++	optic_gpio_set ( OPTIC_GPIO_PIN_RX_LOS,
++			 (optic_rx_los_host_disable == OPTIC_RX_LOS_HOST_ENABLED) ?
++			 optic_rx_los_host_want : 0 );
++}
++
++void optic_rx_los_host_pin_set ( const uint8_t assert )
++{
++	mutex_lock ( &optic_rx_los_host_lock );
++	optic_rx_los_host_want = assert;
++	optic_rx_los_host_drive ();
++	mutex_unlock ( &optic_rx_los_host_lock );
++}
++
++void optic_rx_los_host_pin_claimed ( void )
++{
++	mutex_lock ( &optic_rx_los_host_lock );
++	optic_rx_los_host_claimed = true;
++	/* ⛔ ORACLE-EXACT IN THE ENABLED CASE: 7.5.1 leaves the pin exactly as optic_gpio_init
++	   left it until the first optic_check_rx_alarm pass, so we must NOT drive it here. */
++	if (optic_rx_los_host_disable != OPTIC_RX_LOS_HOST_ENABLED)
++		optic_rx_los_host_drive ();
++	mutex_unlock ( &optic_rx_los_host_lock );
++}
++
++enum optic_errorcode optic_rx_los_host_disable_set ( const uint8_t disable )
++{
++	if (disable > OPTIC_RX_LOS_HOST_DISABLED)
++		return OPTIC_STATUS_POOR;
++
++	mutex_lock ( &optic_rx_los_host_lock );
++	optic_rx_los_host_disable = disable;
++	/* re-drive from the CURRENT latch, so the host sees the new policy at once: switching
++	   to ENABLED with the fibre already down asserts immediately rather than waiting for
++	   the next LOS edge, which fibre-less would never come. */
++	optic_rx_los_host_drive ();
++	mutex_unlock ( &optic_rx_los_host_lock );
++
++	return OPTIC_STATUS_OK;
++}
++
+ /* ==========================================================================================
+    THE 7.5.1 GPIO LAYER (#192, patch 920) — four wrappers, transcribed instruction by
+    instruction. See drv_optic_common.h for why this is a restructure and not four additions.

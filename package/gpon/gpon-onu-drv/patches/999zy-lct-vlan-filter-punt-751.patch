@@ -1,0 +1,73 @@
+--- a/src/drv_onu_gpe.c
++++ b/src/drv_onu_gpe.c
+@@ -11247,7 +11247,58 @@
+ 	if (netdev_port < 0)
+ 		return -1;
+ 
+-	/* Strip the full 8-byte exception header (raw.m[4] + raw.e[4]).
++	/* #FAITHFUL-PORT (#180, patch 999zy) — the LCT-VLAN FILTER, oracle 0x68454-0x684dc.
++	   This closes the deferral the comment below used to record ("that config table is not
++	   reproduced here"). ⚠ THAT NOTE WAS STALE: `lan_lct_vlan_cfg[]` HAS existed since the
++	   #66 wave ported lan_port_lct_vlan_cfg_set (drv_onu_gpe.c:1464) — the deferral outlived
++	   its own blocker, which is why it is worth saying out loud rather than silently deleting.
++
++	   ORACLE, decoded and personally re-verified:
++	     0x68468  port = ctrl->port_map[idx]           ; ctrl+0xFDDA, the PHYSICAL port
++	     0x68488  lbu  -0xef(ctrl + 0x10000 + port*0x124)   ; lct[port].enable
++	     0x68498  ext  bit 7 of pdu[4]  -> untagged => DROP
++	     0x684a0  vid  = ((pdu[4] & 0x0F) << 8) | pdu[5]
++	     0x684a4  lhu  -0xee(...)  ; lct[port].vlan, compared masked to 12 bits
++	     0x684b8  bne  vid mismatch => DROP
++	     0x684c4  memmove(pdu + 12, pdu + 8, 12)       ; slides DA+SA up, deleting the tag
++	     0x684d0  hdrlen = 12 (instead of 8)
++	   Both DROP arms free the buffer at the caller (our `return -1`), matching 0x6849c/0x684b8.
++
++	   🔴 THE INDEX ASYMMETRY IS THE ORACLE'S OWN, AND IS REPRODUCED DELIBERATELY. The SETTER
++	   indexes by the LOGICAL lport it is handed (`lport*0x124` @0x46178-0x46188, storing to
++	   -0xEF/-0xEE), while this READER indexes by the PHYSICAL `port_map[idx]`. They coincide
++	   only while the map is the identity — which is our default. Do NOT "correct" the reader to
++	   use the logical index: stock reads physical, and a mismatch here is a faithful step to
++	   find elsewhere, never a licence to diverge.
++
++	   ⚠ DELIBERATE NON-FAITHFULNESS, one guard: the oracle issues the memmove with NO length
++	   check, so a runt frame that reached this point would touch pdu[12..24) out of bounds. We
++	   require len >= 24 first. Same shape as the DS-PLOAM drain loop's bounded recovery (#110):
++	   the oracle's unchecked form is recorded, ours is bounded, and this is NOT to be "fixed"
++	   back. A frame shorter than 24 B cannot be a tagged Ethernet frame, so the guard cannot
++	   reject anything the filter was meant to accept. */
++	{
++		const uint8_t pport = onu_lport2pport.map[lan_port_idx];
++
++		if (pport < ARRAY_SIZE(lan_lct_vlan_cfg) &&
++		    lan_lct_vlan_cfg[pport].enable) {
++			const uint8_t *pkt = net_buf->data;
++			uint16_t vid;
++
++			if ((pkt[4] & 0x80) == 0)		/* 0x68498: untagged */
++				return -1;
++			vid = (uint16_t)(((pkt[4] & 0x0F) << 8) | pkt[5]);
++			if ((lan_lct_vlan_cfg[pport].vlan & 0x0FFF) != vid)
++				return -1;			/* 0x684b8 */
++			if (net_buf->len >= 24) {		/* our guard, see above */
++				memmove(net_buf->data + 12,
++					net_buf->data + 8, 12);	/* 0x684c4 */
++				hdr_len = 12;			/* 0x684d0 */
++			}
++		}
++	}
++
++	/* Strip the exception header (raw.m[4] + raw.e[4]); 12 when the LCT-VLAN tag was removed.
+ 	 *
+ 	 * #FAITHFUL-600: expressed the oracle's way -- grow ->off, shrink ->len,
+ 	 * and NEVER touch ->data. mod_onu.ko 0x684f8-0x68518:
+@@ -11260,9 +11311,7 @@
+ 	 * ->data here and returned -1 on a runt; both are now oracle-exact.
+ 	 * The netdev RX side consumes ->off via skb_put(len+off)/skb_pull(off).
+ 	 *
+-	 * (A further 4-byte inner-VLAN strip - 12 total - happens only when a
+-	 * per-UNI VLAN config matches; that config table is not reproduced here.
+-	 * See PUNT_RX_DELIVERY_SPEC.md open item "the 12-byte inner-VLAN path".) */
++	 * (The 12-byte inner-VLAN path is LANDED as of 999zy — see the block above.) */
+ 	if (hdr_len < net_buf->len) {
+ 		net_buf->len -= hdr_len;
+ 		net_buf->off += hdr_len;

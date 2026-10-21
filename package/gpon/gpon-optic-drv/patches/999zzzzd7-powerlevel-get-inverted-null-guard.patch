@@ -1,0 +1,62 @@
+LIVE DEFECT FIX: `optic_powerlevel_get`'s NULL guard was INVERTED — an exported entry point that
+returned an error for every valid caller and dereferenced NULL for the invalid one.
+
+    ours:   if (powerlevel != NULL)  return OPTIC_STATUS_INVAL;      <-- backwards
+    oracle: ebf8: beqz $4, 0xec14                                    <-- branch away when NULL
+
+Consequences, both real:
+· a caller passing a valid pointer got `OPTIC_STATUS_INVAL` immediately and the function never did
+  anything — it has never worked;
+· a caller passing NULL fell THROUGH the guard to `*powerlevel = (uint8_t) pl;` and dereferenced NULL
+  in kernel context.
+So the guard did the opposite of its job in both directions, which is why neither a compile nor a
+smoke test would show it: the failing path returns a plausible error code and the crashing path is the
+one nobody exercises.
+
+THE ORACLE SETTLES BOTH HALVES, and its error code matches ours already:
+```
+ebf8: beqz  $4, 0xec14        ; powerlevel == NULL -> the error exit
+ec04: lw    $3, 0x558(optic_ctrl)   ; calibrate.powerlevel
+ec08: move  $2, $zero         ; return OPTIC_STATUS_OK
+ec10: sb    $3, 0x0($4)       ; DELAY SLOT: *powerlevel = pl
+ec14: jr    $ra
+ec18: addiu $2, $zero, -0xfae ; DELAY SLOT: -4014 == OPTIC_STATUS_INVAL
+```
+⇒ only the CONDITION was wrong; `OPTIC_STATUS_INVAL` was the right constant. One-line fix.
+
+⚠ SEVERITY, measured rather than assumed: the symbol is `EXPORT_SYMBOL`'d
+(`drv_optic_linux.c:2307`), but `mod_onu` does **not** import it (0 hits in its symbol table), so
+nothing in the shipped module set was crashing on it. It is a broken exported ABI entry point rather
+than an active crash — which is the reason it survived, not a reason to leave it.
+
+⭐ HOW IT WAS FOUND, and the mechanism is the reusable part: a stage-C FED agent mapping a DIFFERENT
+function (`optic_debug_switch`) reported it in passing while walking `drv_optic_bosa.c`. That is the
+third live defect this week surfaced by a field-by-field reconcile rather than by any gate — the same
+route that found the `ctrl+0x5c8` mis-read in `optic_mpd_mpd_calibration`. Gates compare callee sets,
+sizes and return sets; none of them reads a predicate's polarity.
+
+⬜ NOT CHANGED, deliberately: our version also carries a `RSSI_autolevel` / `auto_powerlevel` override
+(GPONSW-998) that the oracle's 36-byte body does not have. That is a separate ours-extra question with
+its own history, and conflating it with a one-character polarity fix would make both harder to review.
+
+diff -urN a/src/drv_optic_bosa.c b/src/drv_optic_bosa.c
+--- a/src/drv_optic_bosa.c	2026-08-23 08:52:03.867577376 +0100
++++ b/src/drv_optic_bosa.c	2026-08-23 08:52:03.867840953 +0100
+@@ -1291,7 +1291,16 @@
+ 	enum optic_powerlevel pl;
+ 	struct optic_control *p_ctrl = &(optic_ctrl[0]);
+ 
+-	if (powerlevel != NULL)
++	/* #FAITHFUL-999zzzzd7 — THE GUARD WAS INVERTED.  It read `!= NULL', so every
++	   legitimate caller got OPTIC_STATUS_INVAL and a NULL caller fell through to the
++	   `*powerlevel' store below and dereferenced NULL.  The oracle @0xebf8 is
++	   `beqz $4, 0xec14' -- it branches AWAY when the pointer IS null -- and its NULL
++	   path returns `addiu $2,$zero,-0xfae' @0xec18 == -4014 == OPTIC_STATUS_INVAL, so
++	   the error code was already right and only the condition was backwards.
++	   ⚠ This symbol is EXPORT_SYMBOL'd (drv_optic_linux.c:2307).  Measured: mod_onu does
++	   not import it today (0 hits), so nothing in-tree was crashing on it -- but it was
++	   100% non-functional for every valid caller of an exported ABI entry point. */
++	if (powerlevel == NULL)
+ 		return OPTIC_STATUS_INVAL;
+ 
+ 	ret = optic_bosa_powerlevel_get ( p_ctrl, &pl );

@@ -24,6 +24,7 @@
 #include <linux/phylink.h>
 #include <linux/platform_device.h>
 #include <linux/regmap.h>
+#include <linux/version.h>
 
 #include <dt-bindings/net/qca-uniphy.h>
 
@@ -55,11 +56,15 @@ qca_uniphy_clk_recalc_rate(struct clk_hw *hw, unsigned long parent_rate)
 	 * PHY mode.
 	 */
 	regmap_read(uniphy->regmap, UNIPHY_MODE_CTRL, &val);
-	if (val & UNIPHY_SGPLUS_MODE ||
-	    val & UNIPHY_XPCS_MODE)
+	if (val & UNIPHY_SGMII_MODE ||
+	    val & UNIPHY_CH0_PSGMII_QSGMII ||
+	    val & UNIPHY_CH0_QSGMII_SGMII)
+		return 125000000;
+	else if (val & UNIPHY_SGPLUS_MODE ||
+		 val & UNIPHY_XPCS_MODE)
 		return 312500000;
 
-	return 125000000;
+	return 0;
 }
 
 static const struct clk_ops qca_uniphy_clk_ops = {
@@ -395,17 +400,6 @@ static void qca_uniphy_pcs_get_state_usxgmii(struct qca_uniphy *uniphy,
 		return;
 	}
 
-	/* The PHY can report its link before it writes the new rate into
-	 * the code word, and phylink takes the speed only when the link
-	 * comes up. Report a rate change as a link drop so that phylink
-	 * resolves the link again at the new rate.
-	 */
-	if (state->speed != uniphy->usxgmii_speed) {
-		uniphy->usxgmii_speed = state->speed;
-		state->link = false;
-		return;
-	}
-
 	state->duplex = DUPLEX_FULL;
 }
 
@@ -431,7 +425,9 @@ static void qca_uniphy_pcs_get_state_10base_r(struct qca_uniphy *uniphy,
 }
 
 static void qca_uniphy_pcs_get_state(struct phylink_pcs *pcs,
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 18, 0)
 				     unsigned int neg_mode,
+#endif
 				     struct phylink_link_state *state)
 {
 	struct qca_uniphy_pcs *upcs = to_qca_uniphy_pcs(pcs);
@@ -469,17 +465,6 @@ static bool uniphy_ch_forced(struct phylink_pcs *pcs, unsigned int neg_mode)
 	       !phylink_expects_phy(pcs->phylink);
 }
 
-/* The PSGMII instance, the only one with a clock pair per channel, runs
- * SGMII on channel 0 with every mode select bit clear.
- */
-static u32 uniphy_sgmii_mode(struct qca_uniphy *uniphy)
-{
-	if (uniphy->num_clks == 2 + 2 * QCA_UNIPHY_CHANNELS)
-		return 0;
-
-	return UNIPHY_SGMII_MODE;
-}
-
 static int qca_uniphy_pcs_config_mode(struct phylink_pcs *pcs,
 				      unsigned int neg_mode,
 				      phy_interface_t interface,
@@ -502,11 +487,11 @@ static int qca_uniphy_pcs_config_mode(struct phylink_pcs *pcs,
 	switch (interface) {
 	case PHY_INTERFACE_MODE_1000BASEX:
 		misc2_phy_mode = UNIPHY_MISC2_SGMII;
-		mode_ctrl = uniphy_sgmii_mode(uniphy);
+		mode_ctrl = UNIPHY_SGMII_MODE;
 		break;
 	case PHY_INTERFACE_MODE_SGMII:
 		misc2_phy_mode = UNIPHY_MISC2_SGMII;
-		mode_ctrl = uniphy_sgmii_mode(uniphy);
+		mode_ctrl = UNIPHY_SGMII_MODE;
 		mode_ctrl |= FIELD_PREP(UNIPHY_CH0_MODE_CTRL_25M, UNIPHY_CH0_MODE_MAC);
 		mode_ctrl |= UNIPHY_AUTONEG_MODE_ATH;
 		break;
@@ -1054,7 +1039,6 @@ static const struct regmap_config uniphy_regmap_cfg = {
 
 static int qca_uniphy_probe(struct platform_device *pdev)
 {
-	struct fwnode_pcs_provider *provider;
 	struct device *dev = &pdev->dev;
 	struct clk_bulk_data *clks;
 	struct qca_uniphy *uniphy;
@@ -1107,6 +1091,9 @@ static int qca_uniphy_probe(struct platform_device *pdev)
 
 	for (i = 0; i < QCA_UNIPHY_CHANNELS; i++) {
 		uniphy->port_pcs[i].pcs.ops = &qca_uniphy_pcs_ops;
+#if LINUX_VERSION_CODE < KERNEL_VERSION(6, 18, 0)
+		uniphy->port_pcs[i].pcs.neg_mode = true;
+#endif
 		uniphy->port_pcs[i].pcs.poll = true;
 		uniphy->port_pcs[i].uniphy = uniphy;
 		uniphy->port_pcs[i].channel = i;
@@ -1116,12 +1103,8 @@ static int qca_uniphy_probe(struct platform_device *pdev)
 
 	platform_set_drvdata(pdev, uniphy);
 
-	provider = devm_fwnode_pcs_add_provider(dev, dev_fwnode(dev),
-						qca_uniphy_get, uniphy);
-	if (IS_ERR(provider))
-		return dev_err_probe(dev, PTR_ERR(provider), "Failed to add PCS provider\n");
-
-	return 0;
+	return fwnode_pcs_add_provider(dev_fwnode(dev), qca_uniphy_get,
+				       uniphy);
 }
 
 static struct platform_driver qca_uniphy_driver = {

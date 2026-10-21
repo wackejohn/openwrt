@@ -1,0 +1,192 @@
+COP loader: take the 7.5.1 resource model, and get 2 KB off the kernel stack
+
+FOUND BY GCC 15's -Wframe-larger-than -- the ninth axis, which no other axis in this tree can see.
+Two of the five oversized frames have oracle FUNC symbols, so their prologues compare directly:
+
+    gpe_cop_download   ORACLE 392 B (0x188)   OURS 2160 B   (5.5x)
+    cop_code_set       ORACLE 432 B (0x1b0)   OURS 2200 B   (5.1x)
+
+2,200 bytes is ~26% of an 8 KB MIPS kernel stack, in the microcode-download path -- the same
+family as the patch-580 STACK-SMASH this project already warns about.
+
+── WHAT THIS PATCH CHANGES, each item sourced to an address ──
+
+1. names buffer 2048 -> 320 B (the whole frame delta). Both oracle setup sites load the literal
+   0x140 = 320 and store it as a **u16** (`sh`, not `sw`) into both length fields:
+     gpe_cop_download @0x289dc: `addiu $3,$zero,0x140` @0x28a5c, then `sh $3,0x168($sp)`
+                               (NamesBufLen) and `sh $3,0x160($sp)` (BufLen)
+     cop_code_set     @0x4e260: `addiu $20,$zero,0x140` @0x4e300
+   and the buffer is a STACK slot at `$sp+0x10` inside a 392-byte frame (`addiu $2,$sp,0x10`
+   @0x28a4c, `addiu $4,$sp,0x10` @0x4e2a0) -- which a 2048-byte array could not fit.
+   ⇒ New constant ONU_GPE_COP_NAMES_BUF_SIZE = 320, rather than editing ONU_GPE_COP_LABEL_MAX.
+
+2. labelmapping_t 40 -> 44 B, adding the member 7.5.1 clears at +40. THE STRIDE IS MEASURED
+   THREE INDEPENDENT WAYS AND ALL THREE SAY 44:
+     (a) `readelf -sW`: labelmapping is 1144 B, and 1144 = 26 * 44
+     (b) cop_code_set's init loop: `addiu $2,$2,0x2c` @0x4e2d8, end `addiu $3,$16,0x478`
+         @0x4e2c4  =>  0x478 / 44 = 26 entries
+     (c) the dump loop: `addiu $17,$17,0x2c` @0x3a92c, base+8, end base+0x480
+         =>  (1152 - 8) / 44 = 26 entries
+   40 is already 4-aligned, so 44 cannot be padding -- it is a real member.
+   ⬜ ITS PURPOSE IS UNKNOWN, AND THAT IS STATED RATHER THAN GUESSED. All FOUR referrers were
+   enumerated (10 relocations naming `labelmapping`, not the 3 an earlier collapsed listing
+   showed): cop_code_set CLEARS it; cop_exec @0x50d00 reads +0x4; the lookup helper @0x28930
+   reads +0x8 via `44*idx + 8`; the dump @0x3a8f0 prints +0x0/+0x4/+0x8. **Nothing reads +0x28.**
+   Both symbols are LOCAL, so no other module can see them. Hence the name `reserved_40`.
+
+3. The `|| label_idx == IF_LABEL_MAX` disjunct in gpe_cop_download's remap loop was OURS-ONLY.
+   The oracle's helper @0x28928 terminates on one test: `lhu $13,0x0($4)` @0x289b8 then
+   `bnez $13,0x28948` @0x289cc -- while tse_interface[cop_label_idx].id != 0.
+   ⚠ AND BEING `||`, OURS NEVER GUARDED ANYTHING. It could only EXTEND the loop, by one
+   iteration, in exactly the case the oracle stops. Removing it is faithful AND strictly safer;
+   it is not the removal of a bound. I initially mis-read it as a broken guard -- it is not a
+   guard at all.
+   ⚠ The unbounded `label_idx` advance STAYS: the oracle advances its own label pointer every
+   iteration with no bound either (`addiu $6,$6,0x8` @0x289c4), so stock carries the identical
+   exposure. Changing that needs its own oracle basis.
+
+4. drv_onu_gpe_tables.c's extern declared labelmapping with ONU_GPE_NUMBER_OF_COP *
+   ONU_GPE_COP_LABEL_MAX = 8*64 = 512 entries where drv_onu_ll_cop.c DEFINES 256 and
+   drv_onu_gpe.c declares 256. A mismatched extern array bound is not diagnosable across TUs
+   without LTO. Harmless today only because every loop bounds on IF_LABEL_MAX (19) instead of
+   the declared extent -- a `sizeof` or full-extent walk there would have run 10,240 bytes past
+   the object. Made to agree.
+
+── WHAT THIS PATCH DELIBERATELY DOES *NOT* CHANGE ──
+⛔ ONU_GPE_COP_LABEL_MAX (ours 64, oracle 10 -- its tse_interface is 80 B at stride 8) and
+   ONU_GPE_ALL_COP_LABEL_MAX (ours 256, oracle 26). Both are real divergences and both are
+   recorded in TASKS.md T1c. They are NOT touched here because shrinking them TIGHTENS arrays
+   that the (faithful) unbounded label_idx walk indexes, and IF_LABEL_MAX is 19 > 10 -- so a
+   naive shrink would convert a latent stock-identical exposure into a live out-of-bounds of
+   our own making. That needs its own pass with its own evidence.
+⇒ This patch is the subset that is faithful, independently sourced, and cannot make anything
+  worse. The frames are the part that matters for safety and they are fixed by item 1 alone.
+
+VERIFIED SAFE FOR ITEM 2: no memcpy/memset/sizeof of labelmapping or tse_interface anywhere in
+the tree (swept with ./rgrep, which unlike the ambient grep can see openwrt-build/), so nothing
+bulk-copies these arrays at the old 40-byte stride.
+
+diff -urN a/src/drv_onu_gpe.c b/src/drv_onu_gpe.c
+--- a/src/drv_onu_gpe.c	2026-09-04 14:41:12.694615623 +0100
++++ b/src/drv_onu_gpe.c	2026-09-04 14:41:12.701059559 +0100
+@@ -16074,7 +16074,7 @@
+ 	tse_loader_t loader;
+ 	uint32_t label_idx;
+ 	uint32_t cop_label_idx;
+-	char names_buf[ONU_GPE_COP_LABEL_MAX * ONU_GPE_COP_LABEL_STR_SIZE_MAX];
++	char names_buf[ONU_GPE_COP_NAMES_BUF_SIZE];	/* #FAITHFUL-PORT(999zzzze8): oracle 0x140 */
+ 
+ 	/* reboot and activate */
+ 	sys_gpe_hw_activate_or_reboot(SYS_GPE_ACTS_COP0 << param->cop_id);
+@@ -16099,8 +16099,17 @@
+ 	   logical IDs, new labels will not be updated! */
+ 	cop_label_idx = 0;
+ 	label_idx = 0;
+-	while (tse_interface[cop_label_idx].id != 0 ||
+-		   label_idx == IF_LABEL_MAX) {
++	/* #FAITHFUL-FIX(999zzzze8): the `|| label_idx == IF_LABEL_MAX` disjunct was OURS-ONLY.
++	   The oracle's remap helper @0x28928 terminates on ONE test and nothing else:
++	     @0x289b8 `lhu $13,0x0($4)`  ; $13 = tse_interface[cop_label_idx].id
++	     @0x289cc `bnez $13,0x28948` ; loop while that id != 0
++	   ⚠ AND BEING `||`, OURS NEVER GUARDED ANYTHING -- it could only EXTEND the loop, by
++	   one iteration, in exactly the case the oracle stops (id == 0 while label_idx == 19).
++	   So removing it is both faithful AND strictly safer; it is not the removal of a bound.
++	   ⚠ The unbounded `label_idx` advance is FAITHFUL and stays: the oracle advances its own
++	   label pointer every iteration with no bound either (`addiu $6,$6,0x8` @0x289c4), so
++	   stock carries the identical exposure. Do not "fix" that without an oracle basis. */
++	while (tse_interface[cop_label_idx].id != 0) {
+ 
+ 		if (strcmp(labelmapping[tse_interface[label_idx].id].label_name,
+ 		           tse_interface[cop_label_idx].name) == 0) {
+diff -urN a/src/drv_onu_gpe_tables.c b/src/drv_onu_gpe_tables.c
+--- a/src/drv_onu_gpe_tables.c	2026-09-04 14:41:12.694956575 +0100
++++ b/src/drv_onu_gpe_tables.c	2026-09-04 14:41:12.697583280 +0100
+@@ -50,7 +50,14 @@
+ 
+ extern onu_lock_t mailbox_lock;
+ extern tse_interface_t tse_interface[ONU_GPE_COP_LABEL_MAX];
+-extern labelmapping_t labelmapping[ONU_GPE_NUMBER_OF_COP*ONU_GPE_COP_LABEL_MAX];
++/* #FAITHFUL-FIX(999zzzze8): this said ONU_GPE_NUMBER_OF_COP*ONU_GPE_COP_LABEL_MAX =
++   8*64 = 512 entries, while drv_onu_ll_cop.c:44 DEFINES 256
++   (ONU_GPE_ALL_COP_LABEL_MAX) and drv_onu_gpe.c declares 256. A mismatched extern array
++   bound is not diagnosable across translation units without LTO, so nothing caught it.
++   Harmless in practice TODAY only because both loops here and in drv_onu_gpe.c bound on
++   IF_LABEL_MAX (19), not on the declared extent -- but a `sizeof` or a full-extent walk
++   in this TU would have read 10,240 bytes past the object. Made to agree. */
++extern labelmapping_t labelmapping[ONU_GPE_ALL_COP_LABEL_MAX];
+ 
+ extern uint8_t timestamp_now;
+ static uint16_t prescale = 0;
+diff -urN a/src/drv_onu_ll_cop.c b/src/drv_onu_ll_cop.c
+--- a/src/drv_onu_ll_cop.c	2026-09-04 14:41:12.694549902 +0100
++++ b/src/drv_onu_ll_cop.c	2026-09-04 14:41:12.699526129 +0100
+@@ -130,7 +130,7 @@
+ 	tse_loader_t loader;
+ 	uint16_t cop_id;
+ 	uint32_t label_idx;
+-	char names_buffer[ONU_GPE_COP_LABEL_MAX*ONU_GPE_COP_LABEL_STR_SIZE_MAX];
++	char names_buffer[ONU_GPE_COP_NAMES_BUF_SIZE];	/* #FAITHFUL-PORT(999zzzze8): oracle 0x140 */
+ 
+ 	/* handle structure of images for COP loader */
+ 	const char* tse_images[ONU_GPE_NUMBER_OF_COPWMC] = {
+@@ -154,6 +154,8 @@
+ 		labelmapping[label_idx].cop_id = 0;
+ 		labelmapping[label_idx].func_addr = 0;
+ 		labelmapping[label_idx].label_name[0] = '\0';
++		/* #FAITHFUL-PORT(999zzzze8): the oracle's 4th store, `sw $zero,0x28($2)` @0x4e2d4. */
++		labelmapping[label_idx].reserved_40 = 0;
+ 	}
+ 
+ 	/* activate clock */
+diff -urN a/src/drv_onu_ll_cop.h b/src/drv_onu_ll_cop.h
+--- a/src/drv_onu_ll_cop.h	2026-09-04 14:41:12.694465345 +0100
++++ b/src/drv_onu_ll_cop.h	2026-09-04 14:41:12.697143495 +0100
+@@ -167,6 +167,24 @@
+ #define ONU_GPE_ALL_COP_LABEL_MAX 	256
+ /* Maximum string size for one COP label */
+ #define ONU_GPE_COP_LABEL_STR_SIZE_MAX  32
++/** Bytes of scratch handed to tse_load() for the label NAME table.
++    #FAITHFUL-PORT(999zzzze8): 7.5.1 uses **320**, not
++    ONU_GPE_COP_LABEL_MAX*ONU_GPE_COP_LABEL_STR_SIZE_MAX. Both oracle setup sites load the
++    literal 0x140 = 320 and store it as a **u16** (`sh`, not `sw`) into both length fields:
++      gpe_cop_download @0x289dc: `addiu $3,$zero,0x140` @0x28a5c, then
++                                 `sh $3,0x168($sp)` (NamesBufLen) and `sh $3,0x160($sp)` (BufLen)
++      cop_code_set     @0x4e260: `addiu $20,$zero,0x140` @0x4e300
++    and the buffer itself is a STACK slot at `$sp+0x10` inside a 0x188 = 392-byte frame
++    (`addiu $4,$sp,0x10` @0x4e2a0 / `addiu $2,$sp,0x10` @0x28a4c), which a 2048-byte array
++    could not fit. Ours was 64*32 = 2048, giving frames of 2160 B (gpe_cop_download) and
++    2200 B (cop_code_set) against the oracle's 392 B and 432 B -- ~26% of an 8 KB MIPS kernel
++    stack, in the microcode-download path. Surfaced by GCC 15 -Wframe-larger-than.
++    ⚠ 320 == 10*32, i.e. it is ONU_GPE_COP_LABEL_MAX*STR_SIZE_MAX for the ORACLE's label max
++    of 10 (its tse_interface is 80 B at stride 8). Ours still says 64; shrinking THAT is a
++    separate, riskier change (it tightens arrays that an unbounded label_idx walk touches)
++    and is deliberately NOT part of this patch -- see TASKS.md T1c. */
++#define ONU_GPE_COP_NAMES_BUF_SIZE	320
++
+ 
+ /* Shift factor handling for LIST Mgmt A21 */
+ #define ONU_GPE_LIST_NIL_SHIFTFACTOR 5
+@@ -196,6 +214,23 @@
+ 	uint32_t func_addr;
+ 	/** Label name for debugging purposes */
+ 	char label_name[32];
++	/** #FAITHFUL-PORT(999zzzze8): a 4-byte member 7.5.1 has at +40 and we lacked, which
++	    made our struct 40 B against the oracle's 44. THE STRIDE IS MEASURED THREE
++	    INDEPENDENT WAYS, all agreeing on 44:
++	      1. `readelf -sW` -- labelmapping is 1144 B, and 1144 = 26 * 44
++	      2. cop_code_set's init loop @0x4e2d8: `addiu $2,$2,0x2c` (0x2c = 44), with
++	         end sentinel `addiu $3,$16,0x478` @0x4e2c4 => (0x478)/44 = 26 entries
++	      3. the dump loop @0x3a92c: `addiu $17,$17,0x2c`, base+8, end base+0x480
++	         => (1152-8)/44 = 26 entries
++	    40 is already 4-aligned, so 44 cannot be padding -- it is a real member.
++	    ⬜ ITS PURPOSE IS UNKNOWN AND THAT IS STATED, NOT GUESSED. All four oracle
++	    referrers were enumerated (10 relocations naming `labelmapping`): cop_code_set
++	    @0x4e2b8 CLEARS it (`sw $zero,0x28($2)` @0x4e2d4); cop_exec @0x50d00 reads +0x4
++	    (func_addr); the lookup helper @0x28930 reads +0x8 (label_name, via `44*idx+8`);
++	    the dump @0x3a8f0 prints +0x0/+0x4/+0x8 only. **Nothing reads +0x28.** So it is
++	    initialised and never used inside mod_onu, and both symbols are LOCAL, so no other
++	    module can see them. Named `reserved_40` rather than invented a meaning. */
++	uint32_t reserved_40;
+ } labelmapping_t;
+ 
+ /** Hardware coprocessor operation status */

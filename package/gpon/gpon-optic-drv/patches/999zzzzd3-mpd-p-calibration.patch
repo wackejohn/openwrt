@@ -1,0 +1,391 @@
+Faithful 7.5.1: port `optic_mpd_p_calibration` (@0xaf44, 1648 B) — the largest function in the MPD
+calibration chain, and the second link of the chain that gates eight of mod_optic's remaining rows.
+
+Depends on 999zzzzd1 (`optic_calc_target`, its only absent callee) and 999zzzzd2 (which settled
+`ctrl+0x5c8`, the field this function's PHASE-2 gate reads).
+
+SOURCES. Oracle decode: `port_scoping/a4_specs/W60_MPD_P_CALIBRATION.md` §4 and §4.1, cross-checked
+against `port_scoping/OPTIC_MPD_PCAL_ORACLE_SPEC_2026-08-12.md` §3 (W60 is a verify-and-correct pass
+over it and tabulates 14 corrections). Ours-side field map:
+`port_scoping/a4_specs/W62_PCAL_FIELD_MAP_OURS.md` §2 — **34 offsets, every row verified at
+`struct_offset.py` rc 0, ZERO absent.** The goto shape is the oracle's own control flow and is
+deliberately not restructured.
+
+⛔⛔ THE ONE THING A VERBATIM TRANSCRIPTION GETS CATASTROPHICALLY WRONG, and it is not in either
+oracle spec because it is a property of OUR tree. The oracle uses ONE value — 2 for idx 0, 3 for
+idx 1 — for BOTH the level-search channel AND the DAC selector. In ours those are two different
+numbering spaces:
+
+    OPTIC_LL_LEVEL_FIND_CH_P0 = 2 · CH_P1 = 3      (drv_optic_ll_mpd.h:206-207)
+    OPTIC_DAC_P0_LEVEL        = 1 · P1_LEVEL = 2    (drv_optic_ll_mpd.h:42-46)
+
+Passing the oracle's literal to `optic_ll_mpd_dac_set` would select **P1_LEVEL for idx 0** and
+**OPTIC_DAC_MAX — out of range — for idx 1**, i.e. it would mis-program the laser DAC on both paths.
+So `ch` and `dac` are TWO variables here. Measured, not inferred: every existing `dac_set` call site
+in our tree passes an `OPTIC_DAC_*` enumerator, never a literal. W63 flagged this class as "the
+loudest port trap, not in the brief" while mapping a different function; it is real, and this is the
+function it would have hit.
+
+FIVE MORE TRAPS, all from W60's own DATA and all commented at the code:
+1. `gain` is seeded ONCE in phase 0 with `optic_float_init(100,100,11)` == 2048 (unity, Q11), and the
+   `delta <= 0` arm deliberately LEAVES it at unity rather than loading the stored correction factor
+   (§4.1(a)). A port that seeds `gain` from the stored field diverges silently — nothing would fail.
+2. TWO PATHS READ THE idx-0 GAIN SLOT AND STORE IT INTO THE idx-1 SLOT (oracle 0xb298, 0xb384): the
+   phase-5 `old_gain_correction` arm and the loop-failure prologue. It looks like a 7.5.1 copy/paste
+   defect. ⛔ PORTED ANYWAY — and note the failure arm further down reloads the *correct* slot, which
+   is what makes the asymmetry deliberate-looking rather than uniform.
+3. `dbg` is RE-READ from `config.debug_mode` at FIVE points (oracle 0xb10c, 0xb244, 0xb318, 0xb368,
+   0xb40c). It is not loop-invariant: phase 1's non-debug arms force it to 0 locally and phase 2
+   reloads the real value. Hoisting it would change which slot phase 3 and the stores write.
+4. The 5-sample average divides through the CHECKED helper (`optic_div_round_i32(acc, 5, &err)`), not
+   `/5`, and `n` is masked to 8 bits each round (the oracle's `andi 0xff` sits in the back-edge's
+   delay slot).
+5. `first_st` is latched by phase 2 and consumed only at the very END — a non-zero value turns an
+   otherwise successful run into -4314. It is NOT an early exit, and treating it as one would lose
+   the -4314 entirely.
+
+THE RETURN SET IS ABI. `optic_bosa_init` aborts with **-4002** for anything outside
+{0, +4313, -4314, -4315}, so the codes are not free to tidy. Note **+4313 is POSITIVE**
+(`OPTIC_STATUS_MPD_GAIN_CORR_IMPOSSIBLE`) — a soft failure that callers must not treat as an error by
+sign. `-4314` is `OPTIC_STATUS_MPD_REF_LEVEL_NOT_FOUND`. Both enumerators already existed
+(`include/drv_optic_error.h:212/214`), refuting a stale RECONCILE claim that they did not.
+
+⚠ TWO SMALLER FIDELITY POINTS WORTH THE INK:
+· The `dbg == 1` tests are `== 1`, not `!= 0` (oracle 0xb090). W60 §4.2 shows the field can only ever
+  hold 0 or 1, so the distinction is inert today — transcribed literally anyway, because the day it
+  stops being inert is the day the difference matters.
+· `optic_ll_mpd_bfd_calibration_set` is `void` in our tree, which MATCHES the oracle: W59 measured
+  that its 44-byte body never writes `$2` at all, so the oracle's two calls here discard nothing.
+
+⬜ NO CALL SITE YET. Its only oracle caller is `optic_mpd_ota_calibration` (224 B), which is the next
+patch and for which this was the last absent callee. Declared in `drv_optic_mpd.h` so GCC cannot drop
+it in the meantime.
+
+diff -urN a/src/drv_optic_mpd.c b/src/drv_optic_mpd.c
+--- a/src/drv_optic_mpd.c	2026-08-23 08:24:59.241384812 +0100
++++ b/src/drv_optic_mpd.c	2026-08-23 08:24:59.241961634 +0100
+@@ -1937,6 +1937,306 @@
+ #undef OPTIC_CFR_CAL_MPD_SAMPLES
+ }
+ 
++/**
++	Calibrate one P-level reference point.
++
++	#FAITHFUL-PORT 7.5.1 `optic_mpd_p_calibration` @0xaf44 (1648 B).  Oracle decode:
++	`port_scoping/a4_specs/W60_MPD_P_CALIBRATION.md` §4 (+ its §4.1 traps), cross-checked
++	against `port_scoping/OPTIC_MPD_PCAL_ORACLE_SPEC_2026-08-12.md` §3.  Ours-side field map:
++	`port_scoping/a4_specs/W62_PCAL_FIELD_MAP_OURS.md` §2 — 34 offsets, every row verified at
++	`struct_offset.py` rc 0, ZERO absent.  The goto shape below is the oracle's own control
++	flow; it is deliberately not restructured.
++
++	⛔⛔ THE ONE THING A VERBATIM TRANSCRIPTION GETS CATASTROPHICALLY WRONG.  The oracle uses
++	ONE value (2 for idx 0, 3 for idx 1) for BOTH the level-search channel AND the DAC
++	selector.  In OUR tree those are two DIFFERENT numbering spaces:
++	    OPTIC_LL_LEVEL_FIND_CH_P0 = 2 · CH_P1 = 3        (drv_optic_ll_mpd.h:206-207)
++	    OPTIC_DAC_P0_LEVEL        = 1 · P1_LEVEL = 2      (drv_optic_ll_mpd.h:42-46)
++	Passing the oracle's literal to `optic_ll_mpd_dac_set` would select P1_LEVEL for idx 0 and
++	OPTIC_DAC_MAX (out of range) for idx 1 — i.e. it would mis-program the laser DAC.  Hence
++	`ch` and `dac` are TWO variables here.  Measured, not inferred: every existing
++	`dac_set` call site in our tree uses the OPTIC_DAC_* enumerators.
++
++	⚠ FIVE MORE TRAPS, all from W60's own DATA:
++	1. `gain` is seeded ONCE in phase 0 with optic_float_init(100,100,11) == 2048 (unity, Q11),
++	   and the `delta <= 0` arm deliberately leaves it at that unity value rather than loading
++	   the stored correction factor (§4.1(a)).  Seeding `gain` from the stored field diverges
++	   silently.
++	2. TWO PATHS READ THE idx-0 GAIN SLOT AND STORE IT INTO THE idx-1 SLOT (oracle 0xb298 and
++	   0xb384) — the phase-5 `old_gain_correction` arm and the loop-failure prologue.  It looks
++	   like a 7.5.1 copy/paste defect.  ⛔ PORT IT ANYWAY; the failure arm below reloads the
++	   correct slot, which is what makes the asymmetry visible rather than harmless.
++	3. `dbg` is RE-READ from config.debug_mode at four separate points (oracle 0xb10c, 0xb244,
++	   0xb318, 0xb40c, 0xb368).  It is not a loop-invariant: phase 1's non-debug arms force it
++	   to 0 locally, and phase 2 reloads the real value.  Do not hoist it.
++	4. The averaging divisor is a CHECKED divide by 5 — `optic_div_round_i32`, not `/5` — and
++	   `n` is masked to 8 bits each round (oracle `andi 0xff` in the back-edge's delay slot).
++	5. `first_st` is latched by phase 2 and consumed only at the very END: a non-zero value
++	   turns an otherwise successful run into -4314.  It is NOT an early exit.
++
++	\param p_ctrl Pointer to the optic control structure
++	\param idx    0 = P0, 1 = P1
++	\param offs   the offset-cancellation selector handed to the level search
++	\return 0 · +4313 (soft: gain correction impossible) · -4314 (offset not found) ·
++	        or a propagated checked-arithmetic / converter error
++*/
++enum optic_errorcode optic_mpd_p_calibration ( struct optic_control *p_ctrl,
++                                               const int8_t idx,
++                                               const uint32_t offs )
++{
++	struct optic_calibrate *cal = &(p_ctrl->calibrate);
++	struct optic_config *cfg = &(p_ctrl->config);
++	enum optic_errorcode err = OPTIC_STATUS_OK;
++	uint32_t pl = cal->powerlevel;
++	uint32_t ch;
++	enum optic_dac_type dac;
++	uint32_t cal_current;
++	int32_t divisor, dref, gain, dbg;
++	uint16_t cfr;
++	int16_t off_level = 0, coarse = 0, fine = 0, lvl = 0, ref = 0;
++	int32_t first_st = 0, soft_fail = 0, st;
++	int32_t acc, avg, delta;
++	uint8_t n;
++
++	/* ---- PHASE 0 — unity gain (2048, Q11) and the power level ---------- 0xaf88 */
++	gain = optic_float_init ( 100, 100, 11 );
++
++	/* ---- PHASE 1 — pick the P0/P1 parameter set, normal or debug ------- 0xaf9c */
++	dbg = (int32_t) cfg->debug_mode;
++	if (idx == 0) {
++		ch  = OPTIC_LL_LEVEL_FIND_CH_P0;        /* oracle 2 */
++		dac = OPTIC_DAC_P0_LEVEL;               /* NOT 2 — see the header note */
++		if (dbg) {
++			divisor     = cfg->debug.dcal_ref_p0;
++			dref        = cfg->debug.dref_p0;
++			cfr         = cal->dbg_ratio_p0;
++			cal_current = (uint32_t) cfg->debug.cal_current;
++		} else {
++			divisor     = cfg->monitor.dcal_ref_p0[pl];
++			dref        = cfg->monitor.dref_p0[pl];
++			cfr         = cal->ratio_p0[pl];
++			cal_current = (uint32_t) cfg->monitor.cal_current[pl];
++			dbg         = 0;                /* oracle 0xaff4 */
++		}
++	} else {
++		ch  = OPTIC_LL_LEVEL_FIND_CH_P1;        /* oracle 3 */
++		dac = OPTIC_DAC_P1_LEVEL;               /* NOT 3 */
++		if (dbg) {
++			divisor     = cfg->debug.dcal_ref_p1;
++			dref        = cfg->debug.dref_p1;
++			cfr         = cal->dbg_ratio_p1;
++			cal_current = (uint32_t) cfg->debug.cal_current;
++		} else {
++			divisor     = cfg->monitor.dcal_ref_p1[pl];
++			dref        = cfg->monitor.dref_p1[pl];
++			cfr         = cal->ratio_p1[pl];
++			cal_current = (uint32_t) cfg->monitor.cal_current[pl];
++			dbg         = 0;
++		}
++	}
++
++	/* ---- PHASE 2 — establish the level OFFSET -------------------------- 0xaff8 */
++	if (cal->p1_delta_offset != 0) {
++		first_st = (int32_t) optic_ll_mpd_level_find ( offs, ch, cfr, 21,
++		                                              cal->mpd_settle,
++		                                              (uint32_t) dbg, &lvl );
++		if (first_st == 0) {
++			off_level = lvl;        /* the PRE-CALL lvl — oracle 0xb04c DS */
++			err = optic_ll_mpd_level_to_cf ( lvl, cfr, &coarse, &fine );
++			if (err != OPTIC_STATUS_OK)
++				return err;
++		} else {
++			OPTIC_DEBUG_ERR("%s: P%d level offset not found! (%d)",
++					"optic_mpd_p_calibration", idx, first_st);
++			if (dbg == 1) {         /* oracle 0xb090 tests == 1, not != 0 */
++				if (idx == 0) {
++					coarse = cal->dbg_dac_offset_delta_p0_c;
++					fine   = cal->dbg_dac_offset_delta_p0_f;
++				} else {
++					coarse = cal->dbg_dac_offset_delta_p1_c;
++					fine   = cal->dbg_dac_offset_delta_p1_f;
++				}
++			} else {
++				if (idx == 0) {
++					coarse = cal->dac_offset_delta_p0_c[pl];
++					fine   = cal->dac_offset_delta_p0_f[pl];
++				} else {
++					coarse = cal->dac_offset_delta_p1_c[pl];
++					fine   = cal->dac_offset_delta_p1_f[pl];
++				}
++			}
++			err = optic_ll_mpd_cf_to_level ( coarse, fine, cfr, &off_level );
++			if (err != OPTIC_STATUS_OK)
++				return err;
++		}
++		dbg = (int32_t) cfg->debug_mode;        /* RELOAD — oracle 0xb10c */
++	} else {
++		coarse = 0; fine = 0; off_level = 0; first_st = 0;
++		/* dbg keeps PHASE 1's (possibly forced-0) value */
++	}
++
++	/* ---- PHASE 3 — write coarse/fine back ----------------------------- 0xb130 */
++	if (dbg) {
++		if (idx == 0) {
++			cal->dbg_dac_offset_delta_p0_c = coarse;
++			cal->dbg_dac_offset_delta_p0_f = fine;
++		} else {
++			cal->dbg_dac_offset_delta_p1_c = coarse;
++			cal->dbg_dac_offset_delta_p1_f = fine;
++		}
++	} else {
++		if (idx == 0) {
++			cal->dac_offset_delta_p0_c[pl] = coarse;
++			cal->dac_offset_delta_p0_f[pl] = fine;
++		} else {
++			cal->dac_offset_delta_p1_c[pl] = coarse;
++			cal->dac_offset_delta_p1_f[pl] = fine;
++		}
++	}
++
++	/* ---- PHASE 4 GATE ------------------------------- 0xb530 / 0xb510 */
++	if (((idx == 0) ? cal->p0_gain_cal : cal->p1_gain_cal) == 0)
++		goto use_stored;
++
++	/* ---- PHASE 4 — arm the BFD, average 5 level_find results ---------- 0xb17c */
++	optic_ll_mpd_bfd_calibration_set ( cal_current );
++	acc = 0;
++	n   = 5;
++	do {
++		soft_fail = (int32_t) optic_ll_mpd_level_find ( offs, ch, cfr, 21,
++		                                               cal->mpd_settle,
++		                                               (uint32_t) cfg->debug_mode,
++		                                               &lvl );
++		n = (uint8_t) (n - 1);
++		if (soft_fail != 0)
++			goto loop_failed;
++		acc += lvl;
++	} while (n);
++	optic_ll_mpd_bfd_calibration_set ( 1 );
++
++	avg = optic_div_round_i32 ( acc, 5, &err );
++	if (err != OPTIC_STATUS_OK)
++		return err;
++
++	delta = (int16_t) (avg - (uint16_t) off_level);
++	lvl   = (int16_t) delta;
++
++	if (delta <= 0) {
++		if (dbg == 1)
++			OPTIC_DEBUG_WRN("%s: Negative P%d current reference level!",
++					"optic_mpd_p_calibration", idx);
++		else
++			OPTIC_DEBUG_ERR("%s: Negative P%d current reference level!",
++					"optic_mpd_p_calibration", idx);
++		dbg       = (int32_t) cfg->debug_mode;
++		soft_fail = -1;
++		/* ⚠ `gain' STAYS at phase 0's unity 2048 here — W60 §4.1(a). */
++		if (idx == 0) {
++			ref = (int16_t) cal->digit_codeword_p0;
++			goto store_p0;
++		}
++		ref = (int16_t) cal->digit_codeword_p1;
++		goto store_p1;
++	}
++
++	/* ---- PHASE 5 — the gain correction -------------------------------- 0xb260 */
++	if ((idx == 1) && ((int32_t) cfg->monitor.old_gain_correction == (int32_t) idx)) {
++		/* ⚠ THE idx-0 SLOT, deliberately, even though idx == 1 — W60 §4.1(b). */
++		gain = dbg ? cal->dbg_gain_correct_p0 : cal->gain_correct_p0[pl];
++	} else {
++		int32_t t = optic_shift_i32 ( delta, 11, &err );
++		if (err != OPTIC_STATUS_OK)
++			return err;
++		gain = optic_div_round_i32 ( t, divisor, &err );
++		if (err != OPTIC_STATUS_OK)
++			return err;
++	}
++
++	st = (int32_t) optic_calc_target ( p_ctrl, (int16_t) dref,
++					   (uint32_t) (idx == 0),
++					   (int16_t) gain, &lvl );
++	if (st == 0)
++		goto st_ok;
++
++	OPTIC_DEBUG_ERR("%s: P%d gain correction not possible!",
++			"optic_mpd_p_calibration", idx);
++	dbg = (int32_t) cfg->debug_mode;
++	if (idx == 0) {
++		gain = dbg ? cal->dbg_gain_correct_p0 : cal->gain_correct_p0[pl];
++		ref  = (int16_t) cal->digit_codeword_p0;
++		goto store_p0;
++	}
++	gain = dbg ? cal->dbg_gain_correct_p1 : cal->gain_correct_p1[pl];
++	ref  = (int16_t) cal->digit_codeword_p1;
++	goto store_p1;
++
++use_stored:                                             /* 0xb3e4 */
++	lvl  = (int16_t) (uint16_t) ((idx == 0) ? cal->digit_codeword_p0
++	                                        : cal->digit_codeword_p1);
++	gain = optic_float_init ( 100, 100, 11 );        /* 2048 AGAIN — 0xb400 */
++	/* falls through */
++st_ok:                                                  /* 0xb40c */
++	dbg       = (int32_t) cfg->debug_mode;
++	ref       = (int16_t) lvl;
++	soft_fail = 0;
++	if (idx != 0)
++		goto store_p1;
++store_p0:                                               /* 0xb41c */
++	if (dbg)
++		cal->dbg_gain_correct_p0 = (uint16_t) gain;
++	else
++		cal->gain_correct_p0[pl] = (uint16_t) gain;
++	cal->digit_codeword_p0 = ref;
++	goto tail;
++store_p1:                                               /* 0xb444 */
++	if (dbg)
++		cal->dbg_gain_correct_p1 = (uint16_t) gain;
++	else
++		cal->gain_correct_p1[pl] = (uint16_t) gain;
++	cal->digit_codeword_p1 = ref;
++tail:                                                   /* 0xb468 */
++	lvl = (int16_t) (ref + (uint16_t) off_level);
++	err = optic_ll_mpd_level_to_cf ( lvl, cfr, &coarse, &fine );
++	if (err != OPTIC_STATUS_OK)
++		return err;
++	err = optic_ll_mpd_dac_set ( dac, coarse, fine );
++	if (err != OPTIC_STATUS_OK)
++		return err;
++
++	if (first_st != 0)
++		return OPTIC_STATUS_MPD_REF_LEVEL_NOT_FOUND;            /* -4314 */
++
++	return soft_fail ? OPTIC_STATUS_MPD_GAIN_CORR_IMPOSSIBLE     /* +4313, POSITIVE */
++	                 : OPTIC_STATUS_OK;
++
++loop_failed:                                            /* 0xb4c4 */
++	optic_ll_mpd_bfd_calibration_set ( 1 );
++	if (dbg == 1)
++		OPTIC_DEBUG_WRN("%s: P%d current reference level not found! (%d)",
++				"optic_mpd_p_calibration", idx, soft_fail);
++	else
++		OPTIC_DEBUG_ERR("%s: P%d current reference level not found! (%d)",
++				"optic_mpd_p_calibration", idx, soft_fail);
++	dbg = (int32_t) cfg->debug_mode;
++	/* ⚠ ALWAYS the idx-0 slot, even when idx == 1 — W60 §4.1(b), oracle 0xb384. */
++	gain = dbg ? cal->dbg_gain_correct_p0 : cal->gain_correct_p0[pl];
++	if (idx == 0) {
++		ref = (int16_t) cal->digit_codeword_p0;
++		goto store_p0;
++	}
++	/* ⚠ arg3 is a LITERAL 0 here, not (idx == 0) — oracle 0xb3a4 move $6,$zero. */
++	st = (int32_t) optic_calc_target ( p_ctrl, (int16_t) dref, 0,
++					   (int16_t) gain, &lvl );
++	if (st == 0) {
++		ref = (int16_t) lvl;
++		goto store_p1;
++	}
++	dbg  = (int32_t) cfg->debug_mode;
++	gain = dbg ? cal->dbg_gain_correct_p1 : cal->gain_correct_p1[pl];
++	ref  = (int16_t) cal->digit_codeword_p1;
++	goto store_p1;
++}
++
+ enum optic_errorcode optic_mpd_codeword_set ( struct optic_control *p_ctrl,
+                                               bool p0 )
+ {
+diff -urN a/src/drv_optic_mpd.h b/src/drv_optic_mpd.h
+--- a/src/drv_optic_mpd.h	2026-08-23 08:24:59.241502102 +0100
++++ b/src/drv_optic_mpd.h	2026-08-23 08:24:59.241573536 +0100
+@@ -88,6 +88,14 @@
+ enum optic_errorcode optic_mpd_cfr_calibration ( struct optic_control *p_ctrl,
+                                                  const uint32_t offs_canc );
+ 
++/** #FAITHFUL-PORT 7.5.1 optic_mpd_p_calibration @0xaf44 (1648 B).  Calibrates one of the two
++    P-level reference points.  ⛔ NEVER from atomic context: two multi-second level searches.
++    ⚠ ITS RETURN SET IS ABI — optic_bosa_init aborts with -4002 for anything outside
++    {0, +4313, -4314, -4315}, and a SOFT failure returns +4313 which is POSITIVE. */
++enum optic_errorcode optic_mpd_p_calibration ( struct optic_control *p_ctrl,
++                                               const int8_t idx,
++                                               const uint32_t offs );
++
+ /** 999p — measure the actual P0/P1 MPD levels, restoring the DACs afterwards.
+     ⛔ NEVER from atomic context: holds an IFXOS mutex across two multi-second level searches.
+     ⚠ A FAILED SEARCH RETURNS 0 and signals only through a SENTINEL written to all three of that

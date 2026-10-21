@@ -1,0 +1,190 @@
+Port three rows: eim_sgmii_carrier_ext_set, eim_sgmii_autonegotiation_setup and
+onu_context_flag_get. Decoded in a4_specs/W120 (targets B and C) and re-verified here
+instruction-by-instruction; W107 §Q2 independently agrees on the SGMII pair.
+
+eim_sgmii_carrier_ext_set (@0x52ac4, 180 B) sets TBICTL bit 4 and TBICTLT bit 0 to
+(en & 0xff) != 0. ⚠ BOTH masks are applied on BOTH arms — the two `and`s sit in delay slots and
+only the OR differs — so a port that clears the bits only in the disable arm leaves them set
+forever once enabled. The `& 0xff` is the oracle's: a caller passing 0x100 disables.
+
+eim_sgmii_autonegotiation_setup (@0x52b78, 144 B) has two traps:
+  * ORDER — the carrier-extension teardown runs FIRST (jal @0x52b98, before every register write),
+    always with 0, even though it is the least conspicuous part of the function.
+  * THE THIRD ARM — mode 1 advertises 0x00000000 and mode 2 advertises 0x00000098, and these are
+    mutually exclusive arms of ONE branch, not a two-pass sequence; but ANY OTHER mode writes
+    NEITHER advertisement (`bne $16,$2,0x52be4` @0x52bbc jumps past both). ANEGCTL := 0x35 happens
+    on all modes regardless. That third arm is the part a port loses.
+  * There is NO write-1-to-clear acknowledge here — the function performs zero register reads of
+    its own, probe positive-controlled against 8 real W1C sites elsewhere. The SGMII block's ack is
+    in eim_sgmii_rxaneg_get on sxgmii+0x2c, landed in r273.
+
+onu_context_flag_get (@0x4cccc, 76 B) is a true leaf reading Linux's preempt_count and returning
+2 (hardirq) / 4 (softirq) / 8 (NMI) / 1 (task).
+  * THE ORACLE'S 0x10 RETURN IS PROVABLY DEAD AND IS NOT REPRODUCED. Reaching it requires
+    (pc & 0xff00) == 0, and 0x100 is a SUBSET of 0xff00, so the next test is necessarily zero and
+    `movz` overwrites the 0x10 with 1. $3 is loaded once and never rewritten in the whole span.
+    Writing that arm would add unreachable code, not fidelity.
+  * IT IS MARKED __maybe_unused DELIBERATELY. The oracle's single caller stores the result into
+    lock+0x14 — a field measured to have 238 relocations and ZERO loads, i.e. nothing ever reads it
+    — and our onu_lock_t is a real spinlock_t because the oracle's onu_spin_lock_get is not a
+    spinlock at all (task #124). There is no faithful destination for the store on our side, and
+    inventing one would add structure to a kernel spinlock_t for a value nobody reads.
+
+diff -urN a/src/drv_onu_linux.c b/src/drv_onu_linux.c
+--- a/src/drv_onu_linux.c	2026-08-28 00:11:31.269133220 +0100
++++ b/src/drv_onu_linux.c	2026-08-28 00:11:31.269589517 +0100
+@@ -1717,6 +1717,58 @@
+ 	return 0;
+ }
+ 
++/** Which execution context are we in? Returns the oracle's own flag encoding.
++
++    #FAITHFUL-PORT of the oracle's `onu_context_flag_get` @0x4cccc (76 B) — a true leaf: no stack
++    frame, no callees, no arguments, one exit. Decoded in a4_specs/W120 §B and re-checked.
++
++    It reads Linux's `preempt_count` once (`lw $3,0x14($gp)`, proven NOT a GOT load) and tests it
++    against three masks in order, each `addiu` sitting in a branch DELAY SLOT so the candidate
++    return value is loaded on both arms:
++
++        pc & 0x03FF0000  -> 2   HARDIRQ_MASK      (lui $4,0x3ff        @0x4ccd0)
++        pc & 0x0000FF00  -> 4   SOFTIRQ_MASK      (andi $4,$3,0xff00   @0x4cce0)
++        pc & 0x07FFFF00  -> 8   in_interrupt()    (lui 0x7ff + ori 0xff00 @0x4ccec/0x4ccf0)
++        otherwise        -> 1   task/process context
++
++    ⭐ THE THIRD ARM CAN ONLY BE NMI. By the time it is reached the hardirq and softirq bits are
++    already known clear, so the only bit of 0x07FFFF00 still live is NMI_MASK (0x04000000).
++
++    ⛔ THE ORACLE'S `0x10` RETURN IS PROVABLY DEAD AND IS DELIBERATELY NOT REPRODUCED. Reaching
++    `addiu $2,$zero,0x10` @0x4cd04 requires `(pc & 0xff00) == 0`, and `0x100` is a SUBSET of
++    `0xff00`, so the very next test `andi $3,$3,0x100` @0x4cd00 is necessarily zero — whereupon
++    `movz $2,$4,$3` @0x4cd0c overwrites the 0x10 with 1. `$3` is loaded once and never rewritten in
++    the whole 76-byte span. So the oracle can return only {1,2,4,8}, and writing the 0x10 arm here
++    would add unreachable code, not fidelity.
++
++    ⚠ ITS RESULT IS OBSERVABLY INERT, and that is measured rather than assumed: the single caller
++    (`onu_spin_lock_release`'s statistics block) stores it into one field, `lock+0x14`, that NOTHING
++    in the module ever reads — 238 relocations, zero loads. It is ported for completeness of the
++    lock-statistics block, not for behaviour.
++
++    ⛔ `__maybe_unused` IS DELIBERATE AND IS NOT A LOOSE END. The oracle's one caller stores this
++    into `lock+0x14` of ITS lock object — but OUR `onu_lock_t` is a real `spinlock_t` and
++    `onu_spin_lock_release` is a real `spin_unlock_irqrestore`, because the oracle's
++    `onu_spin_lock_get` is NOT a spinlock at all (task #124: at type 1 it acquires nothing and only
++    reads CP0 Count to time the hold). That divergence is long-standing and deliberate, so there is
++    no statistics field here to write into — and inventing one would add structure to a kernel
++    `spinlock_t` for a value that, measured, NOTHING in the oracle ever reads back. ⇒ The function
++    is ported exactly; the store is not, because the store's destination does not exist on our
++    side. Wire it the day our lock type grows the oracle's statistics block. */
++static uint32_t onu_context_flag_get(void) __maybe_unused;
++static uint32_t onu_context_flag_get(void)
++{
++	const uint32_t pc = (uint32_t)preempt_count();
++
++	if (pc & 0x03FF0000u)		/* @0x4ccd0 — hard IRQ */
++		return 2;
++	if (pc & 0x0000FF00u)		/* @0x4cce0 — soft IRQ */
++		return 4;
++	if (pc & 0x07FFFF00u)		/* @0x4ccec — NMI (the only bits left) */
++		return 8;
++	return 1;			/* @0x4cd08 — task context */
++}
++
+ int32_t onu_spin_lock_release(onu_lock_t *id, ulong_t flags)
+ {
+ 	spin_unlock_irqrestore(id, flags);
+diff -urN a/src/drv_onu_ll_eim.c b/src/drv_onu_ll_eim.c
+--- a/src/drv_onu_ll_eim.c	2026-08-28 00:11:31.268997806 +0100
++++ b/src/drv_onu_ll_eim.c	2026-08-28 00:11:31.269269817 +0100
+@@ -662,6 +662,74 @@
+ 		     mii_pdi[xmii_idx & 0x1].mii_cfg);
+ }
+ 
++/** Enable or disable SGMII carrier extension.
++
++    #FAITHFUL-PORT of the oracle's `eim_sgmii_carrier_ext_set` @0x52ac4 (180 B), decoded
++    personally 2026-08-27. Two read-modify-writes on the TBI PDI block, both set-or-clear:
++
++        52adc  andi  $18, $4, 0xff         <- the argument is truncated to 8 bits FIRST
++        52af0  addiu $5, $zero, -0x11      <- ~0x10
++        52af4  bnez  $18, 0x52b4c            (the enable arm)
++        52af8    and $5, $2, $5              DELAY SLOT: tbictl &= ~0x10 on BOTH arms
++        52b4c  ori   $5, $5, 0x10          <- enable arm only
++        ...    tbictlt &= ~1  on both arms (52b3c/52b68)
++        52b48  move  $3, $zero             <- disable arm: bit := 0   (a delay slot)
++        52b74  addiu $3, $zero, 0x1        <- enable  arm: bit := 1   (a delay slot)
++        52b18  or    $5, $5, $3            <- converge, then TAIL j onu_register_write
++
++    ⇒ `tbictl` (+0x14) bit 4 and `tbictlt` (+0x18) bit 0 both become `(en & 0xff) != 0`.
++    ⚠ THE MASK IS APPLIED ON BOTH ARMS and only the OR differs — the two `and`s sit in delay slots,
++    so a port that clears the bit only in the disable arm leaves it set forever once enabled.
++    ⚠ The `& 0xff` is the oracle's, not a tidy-up: a caller passing 0x100 disables. */
++void eim_sgmii_carrier_ext_set(const uint32_t en)
++{
++	const uint32_t e = (en & 0xff) ? 1u : 0u;
++
++	sxgmii_w32_mask(0x10, e ? 0x10 : 0, tbi_pdi_tbictl);	/* +0x14 bit 4 */
++	sxgmii_w32_mask(0x01, e, tbi_pdi_tbictlt);		/* +0x18 bit 0 */
++}
++
++/** Program the SGMII auto-negotiation advertisement and control.
++
++    #FAITHFUL-PORT of the oracle's `eim_sgmii_autonegotiation_setup` @0x52b78 (144 B), decoded
++    personally; a4_specs/W120 §C and W107 §Q2 agree instruction-for-instruction.
++
++    ⚠⚠ ORDER MATTERS AND IT IS NOT THE OBVIOUS ONE: the carrier-extension teardown runs FIRST
++    (`jal` @0x52b98, before every register write), even though it is the least conspicuous part of
++    the function. It is always called with 0.
++
++    ⚠ THE `mode` DISPATCH HAS THREE OUTCOMES, and the third is the one a port loses:
++      mode == 1 -> txanegh := 0x00000000, txanegl := 1     (`move $5,$zero` @0x52bb8, a delay slot)
++      mode == 2 -> txanegh := 0x00000098, txanegl := 1     (`addiu $5,$zero,0x98` @0x52bc8)
++      anything else -> NEITHER advertisement write happens  (`bne $16,$2,0x52be4` @0x52bbc jumps
++                       straight past both)
++    The two `txanegh` values are mutually exclusive arms of one branch, NOT a two-pass sequence.
++
++    ⚠ `anegctl` (+0x10) := 0x35 on ALL modes, including the ones that skip the advertisement.
++    ⚠ There is NO write-1-to-clear acknowledge anywhere here — this function performs ZERO register
++    reads of its own (W120 §C.3, probe positive-controlled against 8 real W1C sites elsewhere). The
++    SGMII block's ack lives in `eim_sgmii_rxaneg_get` on `sxgmii+0x2c`, landed separately in r273.
++    ⚠ Returns literal 0 (`move $2,$zero` @0x52bfc); no error path exists. */
++int eim_sgmii_autonegotiation_setup(const uint32_t mode)
++{
++	/* @0x52b90, level 1 = ONU_DBG_MSG, which is SILENT at our init debug level. */
++	ONU_DEBUG_MSG("eim_sgmii_autonegotiation_setup: mode %u", mode);
++
++	eim_sgmii_carrier_ext_set(0);				/* @0x52b98 — FIRST */
++
++	if (mode == 1) {
++		sxgmii_w32(0x00000000, tbi_pdi_txanegh);	/* @0x52bb8 */
++		sxgmii_w32(0x00000001, tbi_pdi_txanegl);	/* @0x52bd8 */
++	} else if (mode == 2) {
++		sxgmii_w32(0x00000098, tbi_pdi_txanegh);	/* @0x52bc8 */
++		sxgmii_w32(0x00000001, tbi_pdi_txanegl);
++	}
++	/* modes 0 and >= 3 write NEITHER advertisement — the oracle's own third arm. */
++
++	sxgmii_w32(0x00000035, tbi_pdi_anegctl);		/* @0x52be8 — ALL modes */
++	return 0;
++}
++
+ void eim_sgmii_loop_enable(const bool en)
+ {
+ 	sxgmii_w32_mask(CFG_LPB, en ? CFG_LPB_LOOP : 0, s_sgmii_pcs_pdi_cfg);
+diff -urN a/src/drv_onu_ll_eim.h b/src/drv_onu_ll_eim.h
+--- a/src/drv_onu_ll_eim.h	2026-08-28 00:11:31.269085561 +0100
++++ b/src/drv_onu_ll_eim.h	2026-08-28 00:11:31.269385404 +0100
+@@ -427,6 +427,14 @@
+     (bne @0x4a2fc -> the bare return at 0x4a328).
+     ⚠ Every call site in lan_synce_cfg_set passes 0 (= un-squelch). The oracle never calls it with
+     1 from there — do not invent a squelch path. */
++/** SGMII carrier extension: TBICTL bit 4 and TBICTLT bit 0 := (en & 0xff) != 0
++    (oracle eim_sgmii_carrier_ext_set @0x52ac4). */
++void eim_sgmii_carrier_ext_set(const uint32_t en);
++
++/** SGMII auto-negotiation advertisement + control (oracle @0x52b78).
++    ⚠ mode 1 and 2 advertise differently; ANY OTHER mode advertises nothing at all. */
++int eim_sgmii_autonegotiation_setup(const uint32_t mode);
++
+ void lan_sgmii_intf_squelch_force(const uint8_t squelch);
+ 
+ /** The SyncE-gated squelch (oracle lan_sgmii_intf_squelch @0x4a4b0). ⛔ NOT the same

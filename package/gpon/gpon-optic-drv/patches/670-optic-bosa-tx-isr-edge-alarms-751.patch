@@ -1,0 +1,158 @@
+#108 part 2 / the BOSA TX ISR announces nothing: give it the oracle's edge-detect shape
+
+Our optic_isr_pma_tx merges the new interrupt state STRAIGHT INTO the live
+`p_ctrl->state.interrupts` and returns. Stock does not: it reads into a ZEROED TEMP, diffs the
+temp against the live shadow, announces an alarm on each edge, and only then merges bit by bit.
+⇒ Every BOSA TX alarm stock reports to userland — bias overload, rogue-ONT P0, and the
+unnamed code-1 event — is SILENT on our port. This is a userland-visible event gap, not cosmetic:
+omcid learns of a rogue transmitter only through this FIFO.
+
+⚠ The RX side is NOT the same and must NOT be changed. The oracle's optic_isr_pma_rx @0x1a5f8
+passes `&ctrl+0x8f4` DIRECTLY (`move $4,$zero` selector 0, delay slot `addiu $5,$5,0x8f4`) — it
+merges in place with no edge detection and no alarms, exactly like ours already does. Only the TX
+ISR uses the temp-and-diff shape. Merging the two would be a regression.
+
+ORACLE, decoded before writing a line — mod_optic.ko `optic_bosa_tx_isr` @0x13988 (356 B).
+Callee set (re_callees.py): optic_ll_int_bosa_handle x1, optic_alarm x3, optic_fifo_write x1;
+0 local .text callees, 0 jalr. Entry is optic_isr_pma_tx @0x1a61c (32 B), which forwards a1 as a0
+(`move $4,$5` in the jal's delay slot) and returns literal 1 = IRQ_HANDLED.
+
+    13988  addiu $sp,$sp,-0x28
+    1398c  addiu $2,$zero,0x1          ; fifo payload word = 1
+    13990  addiu $5,$sp,0x1c           ; a1 = &status_temp
+    1399c  addiu $4,$zero,0x1          ; a0 = 1  <- BANK SELECTOR: 1 = TX (rx ISR passes 0)
+    139a8  jal   optic_ll_int_bosa_handle
+    139ac    sw  $zero,0x1c($sp)       ; DELAY SLOT: *status_temp = 0 BEFORE the call
+
+  then, per bit, `delta = s ^ shadow`:
+    139cc  jal optic_alarm   code 7 (li @0x139d0, DELAY SLOT)  val = (s>>16)&1  guard delta.b16
+    13a0c  jal optic_alarm   code 3 (li @0x13a10, DELAY SLOT)  val = 1          guard delta.b22 && s.b22
+    13a4c  jal optic_alarm   code 1 (li @0x13a50, DELAY SLOT)  val = 1          guard delta.b20 && s.b20
+
+⚠ Bit 16 announces BOTH EDGES (val = the live bit); bits 22 and 20 are RISING-ONLY (val = literal
+  1) and are never cleared from here — optic_alarm_state_reset clears them en masse.
+⚠ The operand ordering is NOT uniform even within this one function: at the first site `$4` is set
+  in the DELAY SLOT OF THE GUARD BRANCH (0x139c4), so it executes on the skip path too; at the
+  other two it is set inline. The (code,val) pairs were extracted by a backward register walk, not
+  by eye.
+⚠ All four shadow stores sit in BRANCH DELAY SLOTS (0x139f4/0x13a34/0x13a70) or the unconditional
+  tail (0x13ad8) ⇒ every merge is UNCONDITIONAL regardless of whether its alarm fired. The
+  property to preserve is: each test reads the shadow with the PREVIOUS bits already merged and
+  its OWN bit not yet merged.
+
+THE BIT -> FIELD MAPPING IS VERIFIED BY TWO INDEPENDENT SITES, and that mattered — guessing it
+would have emitted `rogue_ont_p0` where stock means something else, the exact error patch 660
+avoided. Our own drv_optic_bosa.c bosa_alarm_status_get already maps our bools onto the ORACLE'S
+OWN payload field names, and the oracle's bosa_alarm_status_get (@0xf064, memset 0x38 = 14 u32)
+maps those same names onto bit positions. The two agree field for field:
+
+    oracle bit | oracle ABI name       | alarm code | our struct optic_interrupts field
+    -----------+-----------------------+------------+----------------------------------
+        15     | modulation_overload   | (FIFO 8)   | tx_mod_limit
+        16     | bias_overload         |     7      | tx_bias_limit
+        20     | (in NO status struct) |     1      | tx_p0_intraburst_alarm
+        22     | rogue_ont_p0          |     3      | tx_p0_interburst_alarm
+        27     | laser_overload        | (FIFO 8)   | tx_overcurrent
+
+Bit 20 is matched BY ELIMINATION and that is a real signal, not a shrug: it is the only TX bit the
+oracle's bosa_alarm_status_get does not export, and tx_p0_intraburst_alarm is the only TX flag our
+bosa_alarm_status_get does not export. Cross-checked a third time against
+optic_alarm_state_reset's 12-entry (bit,code) table, which pairs (16,7) (22,3) (20,1) from a
+different function.
+
+⬜ DELIBERATELY OMITTED, with the reason stated: the oracle's fourth arm writes FIFO id 8 (a
+4-byte u32 = 1, "TX fault") when bit15 or bit27 rises, gated on `p_ctrl+0x778 != 0xFF`. That
+offset is the TX-FAULT GPIO PIN, and our tree has no such field — it belongs to the pin_cfg layer
+(#111) we have not ported. Porting the arm now would hand GCC a condition with no input, which is
+how the #110 synce_mode arm and the #173 lock got folded away or landed wrong. The two bits are
+still merged into the live state below; only the FIFO write waits. RE-OPEN with #111.
+
+⚠ CONTEXT: this runs in HARDIRQ. optic_irq_tbl_bosa @.data+0x36c is stride 0x10, 2 entries
+{hwirq 57 "pma_rx", hwirq 56 "pma_tx"}, flags 0x100, and optic_request_irq passes a2 = $zero
+(thread_fn = NULL) at all three request_threaded_irq sites — so there is no threaded half and no
+IRQF_ONESHOT. optic_alarm -> optic_fifo_write takes a spinlock and calls IFXOS_EventWakeUp from
+hardirq; that is stock's own behaviour. parity_risk = context_sensitive. lock_audit (6d) and
+irq_context_audit (6e) are the standing check on it.
+
+⚠ NOT BENCH-OBSERVABLE and that is measured, not assumed: pma_tx/pma_rx do not appear in
+/proc/interrupts because the optic FSM never reaches optic_irq_set(...,ENABLE) (#106), so this ISR
+cannot fire yet. ./laser_gate.sh is the readout for when it can. The evidence for this patch is
+the disassembly plus gate 2cd, not a bench observation.
+
+--- a/src/drv_optic_common.h
++++ b/src/drv_optic_common.h
+@@ -1145,6 +1145,18 @@
+    their MEANINGS stay `inferred` until we port those functions. Add them then, not before. */
+ #define OPTIC_ALARM_TEMP_YELLOW		5
+ #define OPTIC_ALARM_TEMP_RED		6
++/* Landed with patch 670 (optic_bosa_tx_isr). The bit<->field binding is VERIFIED by TWO
++   independent sites -- our own bosa_alarm_status_get and the oracle's, which agree field for
++   field -- plus a third from optic_alarm_state_reset's 12-entry (bit,code) table:
++       oracle bit 16 `bias_overload`  = code 7 = our tx_bias_limit
++       oracle bit 22 `rogue_ont_p0`   = code 3 = our tx_p0_interburst_alarm
++       oracle bit 20 (unexported)     = code 1 = our tx_p0_intraburst_alarm   [by elimination]
++   ⚠ ROGUE_ONT_P0 and TX_P0_INTRA are RISING-EDGE ONLY: the oracle never emits val=0 for them,
++     they are cleared only en masse by optic_alarm_state_reset. BIAS_OVERLOAD announces BOTH
++     edges. Do not "regularise" the three into one shape. */
++#define OPTIC_ALARM_TX_P0_INTRA		1
++#define OPTIC_ALARM_ROGUE_ONT_P0	3
++#define OPTIC_ALARM_BIAS_OVERLOAD	7
+ /** announce ONE alarm on the worker FIFO (7.5.1 oracle optic_alarm @0x132f4) */
+ void optic_alarm ( struct optic_control *p_ctrl,
+ 		   const uint32_t code,
+--- a/src/drv_optic_linux.c
++++ b/src/drv_optic_linux.c
+@@ -1559,11 +1559,52 @@
+ STATIC irqreturn_t optic_isr_pma_tx ( int irq, void *ctrl )
+ {
+ 	struct optic_control *p_ctrl = (struct optic_control *) ctrl;
++	struct optic_interrupts *live = &(p_ctrl->state.interrupts);
++	struct optic_interrupts s;
++
++	/* #FAITHFUL-PORT 7.5.1 optic_bosa_tx_isr @0x13988 (356 B).
++	   The temp is ZEROED BEFORE the call -- oracle 0x139ac `sw $zero,0x1c($sp)` sits in the
++	   jal's DELAY SLOT -- because the handler read-modify-writes it. Reading into the LIVE
++	   state instead (what we did before) destroys the edge information the alarms need, so
++	   every BOSA TX alarm stock reports to userland was silent here.
++	   ⚠ The RX ISR is DELIBERATELY NOT like this: oracle optic_isr_pma_rx @0x1a5f8 passes
++	     &ctrl+0x8f4 directly and emits no alarms. Do not unify the two. */
++	memset ( &s, 0x00, sizeof(struct optic_interrupts) );
++
+ 	optic_ll_int_bosa_handle ( OPTIC_IRQ_TYPE_INTTX ,
+ 			           p_ctrl->config.callback_isr,
+ 			           p_ctrl->calibrate.thresh_codeword_los,
+ 			           p_ctrl->calibrate.thresh_codeword_ovl,
+-			           &(p_ctrl->state.interrupts) );
++			           &s );
++
++	/* bit 16 `bias_overload` -> alarm 7. BOTH EDGES: oracle 0x139c8 `ext $6,$6,0x10,0x1`
++	   passes the LIVE bit as val, so a clear is announced too. */
++	if (s.tx_bias_limit != live->tx_bias_limit)
++		optic_alarm ( p_ctrl, OPTIC_ALARM_BIAS_OVERLOAD,
++			      s.tx_bias_limit ? 1 : 0 );
++	live->tx_bias_limit = s.tx_bias_limit;
++
++	/* bit 22 `rogue_ont_p0` -> alarm 3. RISING ONLY: oracle 0x13a04 `addiu $6,$zero,0x1` is
++	   a literal, and guard-B (0x139fc `beqz $3`) requires the NEW bit to be set. */
++	if ((s.tx_p0_interburst_alarm != live->tx_p0_interburst_alarm) &&
++	    (s.tx_p0_interburst_alarm == true))
++		optic_alarm ( p_ctrl, OPTIC_ALARM_ROGUE_ONT_P0, 1 );
++	live->tx_p0_interburst_alarm = s.tx_p0_interburst_alarm;
++
++	/* bit 20 -> alarm 1. RISING ONLY, same shape (oracle 0x13a44, guard 0x13a3c). */
++	if ((s.tx_p0_intraburst_alarm != live->tx_p0_intraburst_alarm) &&
++	    (s.tx_p0_intraburst_alarm == true))
++		optic_alarm ( p_ctrl, OPTIC_ALARM_TX_P0_INTRA, 1 );
++	live->tx_p0_intraburst_alarm = s.tx_p0_intraburst_alarm;
++
++	/* bits 15 `modulation_overload` and 27 `laser_overload`.
++	   ⬜ The oracle ALSO writes FIFO id 8 (u32 payload = 1, len 4) when either RISES, gated on
++	      `p_ctrl+0x778 != 0xFF` = the TX-FAULT GPIO PIN. We have no such field: it belongs to
++	      the pin_cfg layer (#111) we have not ported. Porting the arm with no input would hand
++	      GCC a constant condition -- the #110 synce_mode mistake. The MERGE below is faithful
++	      and is what the status getters read; only the FIFO write waits. RE-OPEN with #111. */
++	live->tx_mod_limit   = s.tx_mod_limit;
++	live->tx_overcurrent = s.tx_overcurrent;
+ 
+ 	return IRQ_HANDLED;
+ }

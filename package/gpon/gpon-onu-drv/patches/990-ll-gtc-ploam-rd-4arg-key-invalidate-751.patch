@@ -1,0 +1,340 @@
+From: MA5671A port
+Subject: [PATCH] ll_gtc residue: gtc_ploam_rd's 4th argument, the missing key-switch invalidate, and gtc_ll_cfg_get's signature
+
+Task #149 — the three divergences deliberately left out of patch 980 so that failure
+attribution stayed clean. All three were decoded in
+port_scoping/LL_GTC_ORACLE_CITATIONS_2026-08-05.md and re-verified against the oracle here.
+
+1. gtc_ploam_rd GAINS ITS 4TH ARGUMENT (oracle @0x54f88, 516 B). The oracle takes an
+   "ignore RX loss" boolean: `andi $20,$7,0xff` @0x54fbc keeps a3, and on an RXOFL overflow
+   it ABANDONS the message and returns literal -3 (@0x55038, in the delay slot of
+   `bnez $20,0x54fec` @0x55034) unless the flag is set. The caller loads that flag in the
+   DELAY SLOT of its own `jal gtc_ploam_rd` (`lbu $7,0x565e($8)` @0x1fd3c, $8 = ctrl+0x20000)
+   and on -3 drains the FIFO via gtc_ploam_rd_flush (`jal` @0x1fd5c). ctx_access.py confirms
+   onu_control+0x2565E has exactly 3 accessors, written only by onu_test_mode_set
+   @0x1edd0/@0x1ede4 — it is the `ignore_ploam_rx_loss_enable` test-mode keyword.
+   Our carried 4.5.0 gtc_ploam_rd was 3-arg, so -3 was unreachable and the drain never ran.
+   Reading a message out of an overflowed FIFO yields a frame whose predecessor was silently
+   dropped, so PLOAM sequencing and the repeat counter can be silently wrong.
+   ⭐ This also gives tm_ignore_ploam_rx_loss_enable its FIRST READER: static_audit (#137) had
+   it as WRITE-ONLY-ABSENT, i.e. the compiler could see that nothing ever read it. Two
+   independent tools were pointing at the same gap.
+   Same function, two smaller oracle-order fixes: RXDAT is now tested BEFORE RXOFL and logs
+   "PLOAM Rx - No data?! " on the -2 path (the oracle does, @0x54fc0/@0x54fdc; ours returned
+   -2 silently), and msg_curr is NULL-guarded as the oracle guards it (@0x55018).
+   ⚠ Also tightened a coupled guard that was ours alone: the repeat-count block was gated on
+   msg_prev while its body also wrote *ds_repeat_count. Those are independent pointers, and it
+   was safe only because the one caller passing NULL passes NULL for both.
+
+2. gtc_ploam_rd_flush is NEW (oracle @0x54f24, 100 B): while GTC_DSSTAT_1 (gtc+0x000) has
+   RXDAT set, read GTC_MRX_1/2/3 (gtc+0x060/0x064/0x068) and discard — reading MRX_3 pops the
+   entry. Loop test at the TOP (the oracle jumps straight to it, `j 0x54f64` @0x54f38).
+   ⚠ DELIBERATE BOUNDED DIVERGENCE, ledgered in ko_audit: the oracle's loop is UNBOUNDED, so a
+   wedged RXDAT hangs stock in kernel context with no diagnostic. Ours bounds at 256 (the FIFO
+   is at most 128 deep, so the bound is unreachable on working hardware and behaviourally
+   invisible there) and logs once if it fails to drain. Same reasoning as patch 950's gpio
+   claim mask: a literal transcription would be wrong for OUR kernel, not the vendor's.
+
+3. gtc_key_switching_time_invalidate is NEW (oracle @0x56610, 60 B) — it was MISSING ENTIRELY,
+   verified absent from our .ko with zero source references anywhere. Read GTC_SFCNT
+   (gtc+0x03c) = the live superframe counter, minus one (`addiu $2,$2,-0x1` @0x56638), mask to
+   30 bits (`ext $5,$2,0x0,0x1e` @0x5663c), write GTC+0x050 via a TAIL-JUMP (`j` @0x56644).
+   Net effect: park a pending AES key switchover at a superframe that has already passed,
+   cancelling it. The same 30-bit ext on the same register appears in gtc_switching_time_set
+   @0x56564, which is what confirms the field width from two independent oracle sites.
+   CALL SITE PLACED, NOT GUESSED: the oracle's single R_MIPS_26 to it is at 0x68efc, inside a
+   name-stripped static region whose other relocations are exactly octrlg_tcont_alloc_id_delete
+   + gtc_tcont_alloc_id_remove + gpe_enqueue_enable — the three calls our Assign_Alloc-ID
+   de-assign branch (case 0xff) already makes, which identifies the region as that branch.
+   Without this our port could not cancel a pending key switchover at all.
+
+4. gtc_ll_cfg_get is now ONE argument doing ONE read, matching the oracle @0x575e8:
+   GTC_BERRINTV (gtc+0x01c) only. Ours also read GTC_RTIME_3 (gtc+0x108), which was the entire
+   +36 B, and our sole caller discarded the value. NOW BYTE-IDENTICAL TO THE ORACLE AT 52 B.
+
+⚠ ONE DIVERGENCE DELIBERATELY LEFT AND LEDGERED IN-SOURCE: the oracle never writes through
+msg_prev (proven by scanning all 30 stores in [0x54f88,0x55188) for a $18 base — zero found)
+because ITS caller keeps a 128-entry 12-B ring at ploam_ctx+0x3A and passes
+&ring[prev]/&ring[next]. OUR caller keeps a single 1-deep ds_msg_previous slot, achieving the
+same repeat detection with less state. Removing our store WITHOUT first porting the caller-side
+ring would BREAK repeat detection outright — a "faithful" transcription that introduces a bug.
+
+Also hoists the three tm_* test-mode file-statics above their first use: the new reader
+(onu_gtc_ds_handle) appears earlier in drv_onu_common.c than onu_test_mode_set does, and a
+file-static must be defined before use.
+
+--- a/src/drv_onu_ll_gtc.h
++++ b/src/drv_onu_ll_gtc.h
+@@ -53,8 +53,10 @@
+    \return -1 If no message (or all messages in FIFO were incorrect)
+    \return 0 If message was read
+ */
++/* ⚠ 4-ARGUMENT since patch 990 (#149): 7.5.1's gtc_ploam_rd @0x54f88 takes a 4th
++   "ignore RX loss" boolean, and our carried 4.5.0 prototype was 3-arg. See the body. */
+ int gtc_ploam_rd(struct ploam_msg *msg_curr, struct ploam_msg *msg_prev,
+-		 uint8_t *ds_repeat_count);
++		 uint8_t *ds_repeat_count, uint8_t ignore_rx_loss);
+ 
+ /** Send PLOAMu message repeat_factor times
+ 
+@@ -493,7 +495,11 @@
+    \param berrintv GTC BIP error interval
+    \param rtime GTC ranging time
+ */
+-void gtc_ll_cfg_get(uint32_t *berrintv, uint32_t *rtime);
++void gtc_ll_cfg_get(uint32_t *berrintv);
++/* #FAITHFUL-PORT (#149): oracle gtc_ploam_rd_flush @0x54f24, 100 B — drains the DS PLOAM FIFO. */
++void gtc_ploam_rd_flush(void);
++/* #FAITHFUL-PORT (#149): oracle gtc_key_switching_time_invalidate @0x56610, 60 B. */
++void gtc_key_switching_time_invalidate(void);
+ 
+ /** Set the rogue parameter to shut off the transmit laser through reception
+     of a dedicated PLOAMd message.
+--- a/src/drv_onu_ll_gtc.c
++++ b/src/drv_onu_ll_gtc.c
+@@ -346,7 +346,7 @@
+ 	     ploam_ctx+0x3A and passes &ring[prev]/&ring[next] (`sll`x2/`subu` = *12 @0x1fcd4-
+ 	     0x1fcf4, index `andi $3,$3,0x7f` @0x1fce4). Ours writes *msg_prev @0x45908-0x4591c. */
+ int gtc_ploam_rd(struct ploam_msg *msg_curr, struct ploam_msg *msg_prev,
+-		 uint8_t *ds_repeat_count)
++		 uint8_t *ds_repeat_count, uint8_t ignore_rx_loss)
+ {
+ 	uint32_t reg;
+ 	union ploam_msg_u dest;
+@@ -374,22 +374,56 @@
+ 	/* while FIFO is not empty */
+ 	reg = gtc_r32(downstr_gtc_dsstat_1);
+ 
+-	if (reg & GTC_DSSTAT_1_RXOFL)
+-		ONU_DEBUG_ERR("PLOAM Rx - message lost");
+-
+-	if ((reg & GTC_DSSTAT_1_RXDAT) == 0)
++	/* #FAITHFUL-PORT (#149): the oracle tests RXDAT **FIRST** (`andi $3,$2,0x1` @0x54fc0),
++	   logs "PLOAM Rx - No data?! " at debug level, and only then returns -2 (@0x54fdc).
++	   Ours tested RXOFL first and returned -2 SILENTLY, which loses the one log line that
++	   distinguishes "polled an empty FIFO" from "never polled". */
++	if ((reg & GTC_DSSTAT_1_RXDAT) == 0) {
++		ONU_DEBUG_MSG("PLOAM Rx - No data?! ");
+ 		return -2;
++	}
++
++	if (reg & GTC_DSSTAT_1_RXOFL) {
++		ONU_DEBUG_ERR("PLOAM Rx - message lost");
++		/* #FAITHFUL-PORT (#149): on overflow the oracle ABANDONS the message and returns
++		   literal **-3** (@0x55038, in the delay slot of `bnez $20,0x54fec` @0x55034)
++		   UNLESS its 4th argument is set. That argument is onu_control+0x2565E, which the
++		   caller loads in the DELAY SLOT of its own `jal gtc_ploam_rd` (`lbu $7,0x565e($8)`
++		   @0x1fd3c) and whose only writers are onu_test_mode_set @0x1edd0/@0x1ede4 — i.e.
++		   the `ignore_ploam_rx_loss_enable` test-mode keyword. On -3 the caller then drains
++		   the FIFO via gtc_ploam_rd_flush (`jal` @0x1fd5c).
++		   ⚠ Our 4.5.0 code had NO 4th argument, so it always read the message on overflow:
++		   -3 was unreachable and the companion FIFO drain never ran. Reading a message out
++		   of an overflowed FIFO yields a frame whose predecessor was silently dropped, so
++		   PLOAM sequencing (and the repeat counter below) can be silently wrong. */
++		if (!ignore_rx_loss)
++			return -3;
++	}
+ 
+ 	/* read PLOAMd */
+ 	/* GTC_MRX_3 .. 1 */
+ 	dest.data.data0 = gtc_r32(downstr_gtc_mrx_1);
+ 	dest.data.data1 = gtc_r32(downstr_gtc_mrx_2);
+ 	dest.data.data2 = gtc_r32(downstr_gtc_mrx_3);
+-	*msg_curr = dest.msg;
++	/* #FAITHFUL-PORT (#149): the oracle NULL-guards msg_curr (`bnez $17,0x55044` @0x55018,
++	   skipping the 12-B copy); ours dereferenced it unconditionally. Latent rather than live
++	   — our two callers both pass a real pointer — but the guard is free and the oracle has it. */
++	if (msg_curr)
++		*msg_curr = dest.msg;
+ 
+ 	/* ONU_DEBUG_ERR("PLOAM Rx: message %d", msg_curr->msg_id); */
+ 
+-	if (msg_prev) {
++	/* ⚠ LEDGERED DIVERGENCE, deliberately NOT "fixed" (#149): the oracle never writes through
++	   msg_prev — proven by scanning all 30 stores in [0x54f88,0x55188) for a $18 base, zero
++	   found — because ITS caller keeps a 128-entry 12-B ring at ploam_ctx+0x3A and passes
++	   &ring[prev]/&ring[next]. OUR caller keeps a single 1-deep ds_msg_previous slot, which
++	   achieves the same repeat detection with less state. Removing this store WITHOUT first
++	   porting the caller-side ring would BREAK repeat detection outright — a "faithful"
++	   transcription that introduces a bug. Revisit only together with the caller.
++	   ⚠ Also note the guard below is on msg_prev while the body writes *ds_repeat_count too:
++	   those are independent pointers, and it is only safe today because the one caller that
++	   passes NULL (drv_onu_gtc.c) passes NULL for BOTH. Guard each explicitly. */
++	if (msg_prev && ds_repeat_count) {
+ 		prev.msg = *msg_prev;
+ 
+ 		if ((dest.data.data0 == prev.data.data0) &&
+@@ -1938,10 +1972,63 @@
+ 	   7.5.1 the +0x108 read lives in gtc_onu_resp_time_ds_bit_get @0x56b48 (site 0x56bdc).
+ 	   Benign: RTIME_3 is a write-once init constant (gtc_ll_init writes 0xa2, a1 @0x56a10 /
+ 	   a0 @0x56a18) and our caller drops the value (drv_onu_gtc.c:182 rtime_unused). */
+-void gtc_ll_cfg_get(uint32_t *berrintv, uint32_t *rtime)
+-{
++/** Drain the downstream PLOAM FIFO.
++
++    #FAITHFUL-PORT (#149): oracle gtc_ploam_rd_flush @0x54f24, 100 B. Structure is a
++    while-loop with the test at the TOP (the oracle jumps straight to it: `j 0x54f64`
++    @0x54f38): read GTC_DSSTAT_1 (gtc+0x000, `lw $4,0($17)` with NO displacement @0x54f68),
++    `andi $2,$2,0x1` @0x54f6c = RXDAT, and while set read GTC_MRX_1/2/3
++    (gtc+0x060/0x064/0x068 — `addiu $4,$4,0x60/0x64/0x68` @0x54f48/0x54f54/0x54f60),
++    DISCARDING the values. Reading MRX_3 is what pops the FIFO entry.
++
++    ⚠ DELIBERATE BOUNDED DIVERGENCE: the oracle's loop is UNBOUNDED, so a wedged RXDAT hangs
++    stock in a kernel context. The FIFO is at most 128 deep, so 256 iterations cannot be
++    reached on working hardware and the bound is behaviourally invisible there — while
++    preventing an unkillable spin if the GTC ever wedges. Same reasoning as patch 950's gpio
++    claim mask: a literal transcription would be wrong for OUR kernel, not for the vendor's. */
++void gtc_ploam_rd_flush(void)
++{
++	uint32_t guard = 0;
++
++	while (gtc_r32(downstr_gtc_dsstat_1) & GTC_DSSTAT_1_RXDAT) {
++		(void)gtc_r32(downstr_gtc_mrx_1);
++		(void)gtc_r32(downstr_gtc_mrx_2);
++		(void)gtc_r32(downstr_gtc_mrx_3);
++		if (++guard > 2U * MAX_PLOAM_TX_FIFO) {
++			ONU_DEBUG_ERR("PLOAM Rx flush did not drain (RXDAT stuck)");
++			break;
++		}
++	}
++}
++
++/** Cancel a pending AES key switchover.
++
++    #FAITHFUL-PORT (#149): oracle gtc_key_switching_time_invalidate @0x56610, 60 B, decoded
++    instruction by instruction: read GTC_SFCNT (gtc+0x03c, `addiu $4,$4,0x3c` @0x56628 in the
++    jal delay slot) = the LIVE superframe counter; `addiu $2,$2,-0x1` @0x56638 = minus one;
++    `ext $5,$2,0x0,0x1e` @0x5663c = mask to 30 bits; then TAIL-JUMP (`j` @0x56644, not `jal`)
++    to onu_register_write with a0 = gtc+0x050 (`addiu $4,$4,0x50` @0x56640).
++    Net effect: park the pending key switchover at a superframe that has ALREADY PASSED, which
++    cancels it. The same 30-bit ext on the same register appears in gtc_switching_time_set
++    @0x56564 — two oracle sites, one field width, which is what confirms the width.
++    ⚠ Was MISSING ENTIRELY from our tree (verified: absent from our .ko, zero source
++    references), so our port could not cancel a pending key switchover at all. */
++void gtc_key_switching_time_invalidate(void)
++{
++	gtc_w32((gtc_r32(downstr_gtc_sfcnt) - 1) & 0x3FFFFFFF,
++		downstr_aes_key_switch);
++}
++
++void gtc_ll_cfg_get(uint32_t *berrintv)
++{
++	/* #FAITHFUL-PORT (#149): ONE read, matching the oracle @0x575e8 (52 B, one argument):
++	   GTC_BERRINTV (gtc+0x01c, `addiu $4,$2,0x1c` @0x57604, store @0x57608). Ours was 2-arg
++	   and ALSO read GTC_RTIME_3 (gtc+0x108) — that extra read plus the extra saved register
++	   was the entire +36 B, and the oracle's gtc_ll_cfg_get never references +0x108. Harmless
++	   (RTIME_3 is a plain control register that gtc_ll_init programs to 0xa2 and nothing
++	   clears on read) but it was one GTC bus read per gtc_cfg_get that stock does not make,
++	   and the exported prototype differed from 7.5.1's. Our only caller discarded the value. */
+ 	*berrintv = gtc_r32(downstr_gtc_berrintv);
+-	*rtime = gtc_r32(upstr_gtc_rtime_3);
+ }
+ 
+ /* GTC_RST_ROGUE packs TWO independent rogue-message triggers (divergence D61):
+--- a/src/drv_onu_gtc.c
++++ b/src/drv_onu_gtc.c
+@@ -173,15 +173,11 @@
+ {
+ 	memset(param, 0, sizeof(struct gtc_cfg));
+ 
+-	{
+-		/* 7.5.1 gtc_cfg_get returns NO response time (D61) — the value now lives in
+-		   gtc_status.onu_response_time. Read it into a throwaway so the low-level
+-		   accessor keeps its shape for the gtc_status path. */
+-		uint32_t rtime_unused;
+-
+-		gtc_ll_cfg_get(&param->bip_error_interval, &rtime_unused);
+-		(void)rtime_unused;
+-	}
++	/* 7.5.1 gtc_cfg_get returns NO response time (D61) — the value now lives in
++	   gtc_status.onu_response_time. Patch 990 (#149) also made gtc_ll_cfg_get ONE-argument
++	   to match the oracle @0x575e8, so the throwaway `rtime_unused` local that used to
++	   absorb its second output is gone with it. */
++	gtc_ll_cfg_get(&param->bip_error_interval);
+ 
+ 	param->sf_threshold = p_dev->ploam_ctx->sf_threshold;
+ 	param->sd_threshold = p_dev->ploam_ctx->sd_threshold;
+@@ -747,7 +743,11 @@
+ 
+ 	UNUSED_PARAM_DEV;
+ 
+-	if (gtc_ploam_rd(&m, NULL, NULL) <= 0) {
++	/* 4th arg = 1 (#149): ignore an RX-loss overflow and read the message anyway, which
++	   PRESERVES this path's existing behaviour exactly. The oracle's only known caller of
++	   gtc_ploam_rd is onu_gtc_ds_ploam_handle (1 R_MIPS_26 site), so there is no oracle
++	   precedent for what this diagnostic read should pass; changing it would be an invention. */
++	if (gtc_ploam_rd(&m, NULL, NULL, 1) <= 0) {
+ 		memset(param, 0x00, sizeof(struct gtc_ploamd));
+ 		return ONU_STATUS_ERR;
+ 	}
+--- a/src/drv_onu_common.c
++++ b/src/drv_onu_common.c
+@@ -45,6 +45,18 @@
+ #include "drv_onu_ll_cop.h"
+ #include "drv_onu_ll_ssb.h"
+ 
++
++/* 7.5.1 onu_test_mode_set keyword flags — HOISTED here by patch 990 (#149) because
++   gtc_ploam_rd's 4th argument is now read by onu_gtc_ds_handle, which appears EARLIER in
++   this file than onu_test_mode_set does. A file-static must be defined before first use;
++   the alternative (moving the whole #ifndef ONU_LIBRARY setter block up) would reorder
++   unrelated code. Full rationale for why these are file-statics rather than onu_control
++   fields is at onu_test_mode_set below (oracle ctrl+0x12edc/+0x12edd/+0x2565e, all
++   >0x10000 and therefore divergent in our layout). */
++static uint8_t tm_omci_download_enable;
++static uint8_t tm_omci_delay_tx_enable;
++static uint8_t tm_ignore_ploam_rx_loss_enable;
++
+ /** dump tables instead of using detailed printout */
+ uint8_t raw_mode = 0;
+ 
+@@ -407,10 +419,21 @@
+ 	/* PLOAMd received (ploamd fifo is not empty) */
+ 	if ((downstr_gtc_dsistat_1 & GTC_DSISTAT_1_RXDAT)
+ 	    || (downstr_gtc_dsstat_1 & GTC_DSSTAT_1_RXDAT)) {
++		/* #FAITHFUL-PORT (#149): the oracle's onu_gtc_ds_ploam_handle passes the
++		   `ignore_ploam_rx_loss_enable` test-mode flag as gtc_ploam_rd's 4th argument,
++		   loading it in the DELAY SLOT of its own `jal` (`lbu $7,0x565e($8)` @0x1fd3c),
++		   and on the resulting -3 (overflow, message abandoned) drains the FIFO via
++		   gtc_ploam_rd_flush (`jal` @0x1fd5c).
++		   ⭐ This also gives tm_ignore_ploam_rx_loss_enable its FIRST READER: static_audit
++		   (#137) had it as WRITE-ONLY-ABSENT, i.e. GCC could see nothing ever read it. Two
++		   independent tools pointing at the same gap. */
+ 		read_msg =
+ 		    gtc_ploam_rd(&ploam_ctx->ds_msg,
+ 				 &ploam_ctx->ds_msg_previous,
+-				 &ploam_ctx->ds_repeat_count);
++				 &ploam_ctx->ds_repeat_count,
++				 tm_ignore_ploam_rx_loss_enable);
++		if (read_msg == -3)
++			gtc_ploam_rd_flush();
+ 		if (read_msg == 0) {
+ 			ploam_ctx->event |= PLOAM_MSG_RECEIVED;
+ 			onu_ploam_log(ONU_EVENT_PLOAM_DS,
+@@ -785,9 +808,6 @@
+  *     wire during the RX chase, reading tm_ignore_ploam_rx_loss_enable, where it is testable.
+  *   - omci_download_enable / omci_delay_tx_enable: read in onu_gpe_omci_handle / gpe_omci_send
+  *     (post-O5 OMCI datapath, need an OLT) -> fiber-inert; wire if OMCI-over-fiber is exercised. */
+-static uint8_t tm_omci_download_enable;
+-static uint8_t tm_omci_delay_tx_enable;
+-static uint8_t tm_ignore_ploam_rx_loss_enable;
+ 
+ enum onu_errorcode onu_test_mode_set(struct onu_device *p_dev,
+ 				     const struct onu_test_mode *param)
+--- a/src/drv_onu_ploam.c
++++ b/src/drv_onu_ploam.c
+@@ -994,6 +994,14 @@
+ 		gpe_enqueue_enable(ploam_ctx->ctrl, repn, false);
+ 		gtc_tcont_alloc_id_remove(alloc_id);
+ 		octrlg_tcont_alloc_id_delete(alloc_id);
++		/* #FAITHFUL-PORT (#149): the oracle cancels any pending AES key switchover on the
++		   same Alloc-ID teardown. Call-site PLACED, not guessed: the oracle's single
++		   R_MIPS_26 to gtc_key_switching_time_invalidate is at 0x68efc, inside a
++		   name-stripped static region whose other relocations are exactly
++		   octrlg_tcont_alloc_id_delete + gtc_tcont_alloc_id_remove + gpe_enqueue_enable —
++		   i.e. the three calls immediately above this line, which identifies the region as
++		   this de-assign branch. */
++		gtc_key_switching_time_invalidate();
+ 		break;
+ 	default:
+ 		ONU_DEBUG_ERR("FSM O5 - Alloc-ID with type field = 0x%02x",

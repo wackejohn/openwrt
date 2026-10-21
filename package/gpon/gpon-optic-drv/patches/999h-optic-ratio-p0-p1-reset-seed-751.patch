@@ -1,0 +1,193 @@
+#198: seed calibrate.ratio_p0/ratio_p1 in optic_ctrl_reset — closes a live divide-by-zero
+
+The oracle's optic_ctrl_reset seeds THREE arrays in one 3-iteration loop, storing the same
+value to 0x514[i], 0x51a[i] and 0x520[i], plus 0x800 (=1.0) to 0x526[i]/0x52c[i]:
+
+    1fb4  addiu $4,$zero,0x14      ; 20
+    1fb8  addiu $5,$zero,0x9       ; 9
+    1fbc  jal   optic_shift_u32    ; -> 20 << 9 = 10240 = 0x2800
+    1fc0  addiu $6,$sp,0x10        ; DELAY SLOT: the err out-param
+    1fc4  move  $3,$2 / 1fc8 lw $2,0x10($sp) / 1fcc bnez $2,0x211c   <- propagate err
+    1fd4  andi  $2,$3,0xffff       ; the seed, 16-bit
+    1fe8  sh    $2,0x514($3)   1fec  sh $2,0x51a($3)   1ff0  sh $2,0x520($3)
+    1ff4  sh    $5,0x526($3)   1ff8  sh $5,0x52c($3)   (0x800)
+    1ffc  bnez  $4,0x1fe0      2000  addiu $3,$3,0x2   <- DELAY SLOT, stride 2 (uint16_t)
+
+We already seeded 0x514 (coarse_fine_ratio_mpd) as of patch 997 but deliberately skipped
+0x51a/0x520 — calibrate.ratio_p0/ratio_p1, de-arrayed to scalars here — on the grounds that
+they "have their own live writers" and that seeding them would change arithmetic.  Both
+observations were true; the conclusion was backwards.
+
+⚠ NOTE ON THE SEED VALUE: 10240 is never an immediate anywhere in the oracle, so a grep for
+0x2800 reads ZERO on both sides.  It is COMPUTED by optic_shift_u32(20, 9).  Same trap as
+the rest of this project's grep history — match the property, not the printed encoding.
+(10240 = 5 << 11 = 5.0 in COARSEFINERATIO fixed point; the 0x800 pair is 1.0.)
+
+WHY THIS IS A REAL DEFECT AND NOT COSMETIC PARITY — three measurements:
+  · drv_optic_mpd.c:725 does `found_codeword / p_ctrl->calibrate.ratio_p1`.  With ratio_p1
+    at 0, every multiply feeding found_codeword yields 0, so that line evaluates 0/0 — a
+    MIPS kernel divide error, not merely a wrong result.
+  · It is COMPILED IN.  OPTIC_MPD_P1_DELTA_OFFSET is ACTIVE (drv_optic_common.h:160) and
+    our built optic_mpd_offset_cancel (988 B) contains exactly ONE divide instruction.
+    Verified in the object, because "compiled in" and "present in the source" differ.
+  · THE WRITERS ARE NOT GUARANTEED TO RUN.  Both live on the bosa_init path
+    (drv_optic_bosa.c:856-857 from config.monitor.ratio_coarse_fine) or in the calibration
+    (drv_optic_mpd.c:923-925).  #194/r156 PROVED optic_bosa_init can abort early — it
+    returned -4002 three times and aborted optic init — and on that path neither writer
+    executes.  optic_ctrl_reset ALWAYS runs.  That asymmetry is exactly why stock seeds in
+    reset rather than relying on the writer, and it is the argument the earlier deferral
+    was missing.
+
+SAFETY CHECKED BEFORE CHANGING IT:
+  · No sentinel semantics.  There is no `ratio_p0 == 0` / `ratio_p1 == 0` test anywhere in
+    the tree, so a non-zero default cannot flip an existing branch.  (This project has been
+    bitten by a NON-ZERO sentinel before — probe_assert's 255 gap, #163 — so the check is
+    for a zero-test specifically, not for "is it zero now".)
+  · The writers still overwrite it, so 10240 is a DEFAULT and not a new hard constant.
+  · Scope held: 0x526/0x52c are gain-correction fields on the oracle side
+    (cal_gain_correction_get, optic_target_level_find) with no counterpart in our struct,
+    and stay out of scope.  Said so instead of silently widening.
+
+The stale half of the existing comment is REWRITTEN rather than annotated: it instructed the
+reader that seeding these two was "not this patch's job", which is no longer true, and
+leaving that standing next to code that does it is how a file acquires two contradictory
+claims.
+
+diff -urN a/src/drv_optic_common.c b/src/drv_optic_common.c
+── AND A SECOND DEFECT, FOUND WHILE LOOKING FOR A PROBE ───────────────────────────────────
+Hunting an in-band way to observe the seed led to /proc/driver/optic/monitor, and our printer
+for these two fields is wrong in the two ways that change the NUMBER:
+
+    ours:   optic_float2int(ratio_pN, OPTIC_FLOAT2INTSHIFT_COARSEFINERATIO /*11*/, 1000, …)
+    oracle: 3548  addiu $5,$zero,0x9    ; SHIFT = 9
+            3550  addiu $6,$zero,0x64   ; SCALE = 100   (delay slot of the jal)
+
+and the oracle's own format string settles the precision: " P0 coarse/fine ratio:
+%3d.%02d ..." — TWO decimals.  So these fields are NOT in COARSEFINERATIO (11) fixed point;
+they are shift-9, which is exactly consistent with the seed being 20 << 9 and not 20 << 11.
+The 11 constant divided every reading by 4: we printed 5.000 where stock prints 20.00.
+
+⭐⭐ CONFIRMED ON HARDWARE, which is what raised it from "plausible" to "settled".  Stock on
+this very spare, fiber-less, reports:
+     P0 coarse/fine ratio:      19.78         20.00         20.00          0.00
+     P1 coarse/fine ratio:      19.13         20.00         20.00          0.00
+Columns 2-3 are the UNTOUCHED SEED — 10240 at shift 9 = 20.00 — and column 4 is the GLOBAL
+slot the 3-iteration loop never reaches.  The bench and the disassembly agree independently.
+
+⚠ TWO DIVERGENCES ARE KNOWINGLY LEFT, and are recorded rather than quietly fixed:
+  · stock prints FOUR columns from an array (the 4th from a separate field at ctrl+0x540,
+    `lhu $4,0x540($16)` @0x355c) where we print ONE, because ratio_p0/ratio_p1 are DE-ARRAYED
+    to scalars here.  Re-arraying is a struct change, not a print fix.
+  · the label stays "gain c/f-ratio" rather than stock's "coarse/fine ratio" BECAUSE the
+    column count still differs — a line that reads like stock's while carrying one value
+    instead of four makes a future diff harder to trust, not easier.
+Only the NUMBER is made comparable.
+
+diff -urN a/src/drv_optic_common.c b/src/drv_optic_common.c
+--- a/src/drv_optic_common.c	2026-08-12 22:40:39.029345191 +0100
++++ b/src/drv_optic_common.c	2026-08-12 22:40:39.029811513 +0100
+@@ -2863,19 +2863,43 @@
+ 		     the same rather than swallowing it -- 20 << 9 = 10240 cannot overflow, so
+ 		     the arm is unreachable, but the propagation is free and the next reader
+ 		     should not have to re-derive that it was deliberate.
+-		   ⚠ WE SEED ONLY THE _mpd ARRAY. 0x51a/0x520 are calibrate.ratio_p0 /
+-		     ratio_p1 on our side and they have their own live writers
+-		     (drv_optic_bosa.c:856-857 from the wire, drv_optic_mpd.c:894/896 from the
+-		     calibration); adding a reset seed for them would change the arithmetic at
+-		     drv_optic_mpd.c:706, which is a BEHAVIOUR change and not this patch's job.
+-		     Recorded as a follow-up rather than done quietly. 0x526/0x52c are a
+-		     different pair again and are out of scope here. */
++		   ⭐ ALL THREE ARRAYS ARE SEEDED, which is what the oracle does: the loop
++		     stores the SAME 10240 to 0x514[i], 0x51a[i] AND 0x520[i].  0x51a/0x520 are
++		     calibrate.ratio_p0 / ratio_p1 on our side, DE-ARRAYED to scalars, so one
++		     assignment each is the faithful equivalent of the oracle's 3 stores.
++		     0x526/0x52c (seeded to 0x800 = 1.0) are a different pair -- they are
++		     gain-correction fields on the oracle side (cal_gain_correction_get,
++		     optic_target_level_find) with no counterpart in this struct -- and remain
++		     out of scope.
++		   🔴 #198, patch 999h.  THIS SEED PREVENTS A LIVE DIVIDE-BY-ZERO, and the two
++		     "live writers" that were previously the reason to skip it are exactly why
++		     it is needed:
++		       · drv_optic_mpd.c:725 does `found_codeword / p_ctrl->calibrate.ratio_p1`.
++		         With ratio_p1 == 0 every multiply above it yields 0, so that line
++		         computes 0/0 -- a MIPS kernel divide error, not a wrong number.
++		       · It is NOT compiled out: OPTIC_MPD_P1_DELTA_OFFSET is ACTIVE
++		         (drv_optic_common.h:160) and our built optic_mpd_offset_cancel (988 B)
++		         contains exactly ONE divide instruction.  Measured, not assumed.
++		       · Both writers live in optic_bosa_init (drv_optic_bosa.c:856-857, from
++		         config.monitor.ratio_coarse_fine) or in the calibration itself
++		         (drv_optic_mpd.c:923-925).  #194/r156 PROVED optic_bosa_init can ABORT
++		         EARLY -- it returned -4002 three times and aborted optic init -- and on
++		         that path the writers never run.  optic_ctrl_reset ALWAYS runs.  That
++		         asymmetry is precisely why stock seeds here and not only there.
++		     ⚠ Checked before changing it: NOTHING treats 0 as a "not yet calibrated"
++		       sentinel -- there is no `ratio_p0/ratio_p1 == 0` test anywhere in the
++		       tree -- so a non-zero default cannot flip an existing branch.  And the
++		       writers still overwrite it, so 10240 is a DEFAULT, not a new constant. */
+ 		ratio_seed = optic_shift_u32 ( 0x14, 9, &ret );
+ 		if (ret != OPTIC_STATUS_OK)
+ 			return ret;
+ 		for (i=OPTIC_POWERLEVEL_0; i<OPTIC_POWERLEVEL_MAX; i++)
+ 			p_ctrl->coarse_fine_ratio_mpd[i] =
+ 						(uint16_t) ratio_seed;
++		/* oracle 0x51a / 0x520, `sh $2,0x51a($3)` @0x1fec and `sh $2,0x520($3)`
++		   @0x1ff0 -- same seed, same loop, de-arrayed here. */
++		p_ctrl->calibrate.ratio_p0 = (uint16_t) ratio_seed;
++		p_ctrl->calibrate.ratio_p1 = (uint16_t) ratio_seed;
+ 
+ 		/** pre init */
+ 
+diff -urN a/src/drv_optic_linux.c b/src/drv_optic_linux.c
+--- a/src/drv_optic_linux.c	2026-08-12 22:40:39.029464036 +0100
++++ b/src/drv_optic_linux.c	2026-08-12 22:40:39.030029285 +0100
+@@ -1302,17 +1302,42 @@
+ 			p_ctrl->calibrate.dac_offset_delta_p1_f[OPTIC_GAINBANK_PL2],
+ 			p_ctrl->calibrate.dac_offset_delta_p1_f[OPTIC_GAINBANK_GLOBAL]);
+ 
+-		optic_float2int ( p_ctrl->calibrate.ratio_p0,
+-		                  OPTIC_FLOAT2INTSHIFT_COARSEFINERATIO,
+-		                  1000, &(ratio_high[0]), &(ratio_low[0]) );
++		/* 999h / #198 — SHIFT 9 AND SCALE 100, NOT 11 AND 1000.  The oracle's
++		   optic_proc_monitor_get loop @0x3528-0x3554 is unambiguous:
++		       3528  lhu   $4,0x51a($2)      ; ratio_p0[i]
++		       3548  addiu $5,$zero,0x9      ; a1 = SHIFT = 9
++		       354c  jal   optic_float2int
++		       3550  addiu $6,$zero,0x64     ; DELAY SLOT: a2 = SCALE = 100
++		       3554  bne   $17,$22,0x3528    ; i != 6, step 2 => 3 iterations
++		   and its format strings confirm the precision: " P0 coarse/fine ratio:
++		   %3d.%02d ..." -- TWO decimals, i.e. scale 100.
++		   ⭐ SO THESE TWO FIELDS ARE NOT IN COARSEFINERATIO (11) FIXED POINT AT ALL;
++		     they are shift-9, which is consistent with the seed being built as
++		     optic_shift_u32(20, 9) = 20 << 9 = 10240 rather than 20 << 11.  Using the
++		     11 constant here divided the reading by 4 and printed 5.000 where stock
++		     prints 20.00.
++		   ⭐⭐ CONFIRMED ON HARDWARE, not just in the disassembly: stock on this very
++		     spare reports " P0 coarse/fine ratio: 19.78  20.00  20.00  0.00" and
++		     " P1 ...: 19.13  20.00  20.00  0.00".  Columns 2-3 are the untouched SEED
++		     (=10240 at shift 9 = 20.00) and column 4 is the never-seeded GLOBAL slot,
++		     which is exactly what a 3-iteration seeding loop predicts.
++		   ⚠ TWO DIVERGENCES ARE KNOWINGLY LEFT: (a) stock prints FOUR columns from an
++		     ARRAY (plus a separate field at ctrl+0x540 for the 4th, `lhu $4,0x540($16)`
++		     @0x355c) while ours prints ONE, because ratio_p0/ratio_p1 are DE-ARRAYED to
++		     scalars on our side -- re-arraying them is a struct change, not a print fix;
++		     (b) the label stays "gain c/f-ratio" rather than stock's "coarse/fine ratio"
++		     precisely BECAUSE the column count differs -- a line that looks like stock's
++		     but carries one value instead of four would make a future diff harder to
++		     read, not easier.  Only the NUMBER is made comparable here. */
++		optic_float2int ( p_ctrl->calibrate.ratio_p0, 9,
++		                  100, &(ratio_high[0]), &(ratio_low[0]) );
+ 
+-		optic_float2int ( p_ctrl->calibrate.ratio_p1,
+-		                  OPTIC_FLOAT2INTSHIFT_COARSEFINERATIO,
+-		                  1000, &(ratio_high[1]), &(ratio_low[1]) );
++		optic_float2int ( p_ctrl->calibrate.ratio_p1, 9,
++		                  100, &(ratio_high[1]), &(ratio_low[1]) );
+ 
+-		seq_printf(s, " P0 gain c/f-ratio:                                                   %2d.%03d " OPTIC_CRLF,
++		seq_printf(s, " P0 gain c/f-ratio:                                                   %2d.%02d " OPTIC_CRLF,
+ 			ratio_high[0], ratio_low[0]);
+-		seq_printf(s, " P1 gain c/f-ratio:                                                   %2d.%03d " OPTIC_CRLF,
++		seq_printf(s, " P1 gain c/f-ratio:                                                   %2d.%02d " OPTIC_CRLF,
+ 			ratio_high[1], ratio_low[1]);
+ 
+ 		for (j=0; j<OPTIC_POWERLEVEL_MAX; j++) {

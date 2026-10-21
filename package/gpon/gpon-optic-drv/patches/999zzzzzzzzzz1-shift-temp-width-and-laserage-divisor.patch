@@ -1,0 +1,91 @@
+diff -urN a/src/drv_optic_calc.c b/src/drv_optic_calc.c
+--- a/src/drv_optic_calc.c	2026-09-02 11:14:47.688973495 +0100
++++ b/src/drv_optic_calc.c	2026-09-02 11:14:47.689693505 +0100
+@@ -416,11 +416,33 @@
+ 
+ uint16_t optic_shift_temp_back ( const uint16_t temperature )
+ {
+-	/* round compensation */
+-	uint16_t temp = temperature +
+-	                (1 << (OPTIC_FLOAT2INTSHIFT_TEMPERATURE-1));
++	/* 🔴 #FAITHFUL-PORT(999zzzzzzzzzz1 / W169 §Q2): W169: THE ROUNDING INTERMEDIATE MUST BE 32-BIT.
++	   This local was `uint16_t`, so `temperature + 8` WRAPPED and the function returned 0
++	   where the oracle returns 4096.
++	   The oracle @0x4398 (48 B, 12 instructions) is
++	       (uint16_t) optic_div_round_i32 ( a0 & 0xFFFF, 16, &err )
++	   with the divisor 16 materialised in the `jal`'s DELAY SLOT (@0x43ac
++	   `addiu $5,$zero,0x10`), and `optic_div_round_i32` does its arithmetic in **int32** —
++	   so `65535 + 8` is 65543 there and 7 here.
++	   ⇒ MEASURED over the whole 16-bit domain: exactly **8 inputs differ**, temperature
++	     65528..65535, where ours gives 0 and the oracle gives 4096.
++	   ⛔ AND THE FAILURE DIRECTION IS INVERTED, which is why 8 values are worth a patch: the
++	     consumers are threshold comparisons (`optic_calc_temperature_index`'s table index and
++	     two `bosa_*` readers). 0 K reads as FAR TOO COLD and 4096 K as FAR TOO HOT, so a
++	     garbage-high reading picked the OPPOSITE alarm arm from stock. And a raw 65535 is not
++	     hypothetical here — it is the value the temperature verbs published in the r194-r198
++	     brick signature.
++	   ⚠ The `+8` is the ONLY additive term in this function and there is no scaling on either
++	     side of it, so the `<<20`/`+64`/`<<5` mis-scaling class cannot arise — stated because
++	     that class has cost this project a 64x error and the shape looks similar.
++	   ⚠ NOT converted to a call to `optic_div_round_i32`: a named-callee diff shows the oracle
++	     calling it here and us not, but the values agree exactly once the width is fixed, and
++	     the oracle DISCARDS the error code at this site (it only zeroes the result). Widening
++	     the intermediate is the minimal change that makes the two functions equal. */
++	uint32_t temp = (uint32_t) temperature +
++	                (1u << (OPTIC_FLOAT2INTSHIFT_TEMPERATURE-1));
+ 
+-	return (temp >> OPTIC_FLOAT2INTSHIFT_TEMPERATURE);
++	return (uint16_t) (temp >> OPTIC_FLOAT2INTSHIFT_TEMPERATURE);
+ }
+ 
+ enum optic_errorcode optic_float2int ( int32_t float_val,
+diff -urN a/src/drv_optic_common.c b/src/drv_optic_common.c
+--- a/src/drv_optic_common.c	2026-09-02 11:14:47.689164145 +0100
++++ b/src/drv_optic_common.c	2026-09-02 11:14:47.690188559 +0100
+@@ -1281,8 +1281,44 @@
+ 	   a `uint8_t`'s address to the registered callback would overwrite 3 bytes of stack. */
+ 	uint32_t sec = 0;
+ 
+-	if (++cycle_cnt < (OPTIC_LASERAGE_UPDATE/conf->temperature_check_time))
+-		return ret;
++	/* 🔴 #FAITHFUL-DEVIATION(laserage divisor) — A DIVISION BY ZERO REACHABLE FROM AN
++	   UNPRIVILEGED ioctl, and it is the FIFTH sanctioned bound deviation in this tree.
++	   `conf->temperature_check_time` is assigned STRAIGHT off the wire in `goi_cfg_set`
++	   (`config->temperature_check_time = param->temp_monitor_interval;`) with no validation,
++	   and the ORACLE does not bound it either — `goi_cfg_set` @0x70cc contains **zero**
++	   `sltiu`/`sltu` in its 300 bytes.
++	   ⇒ Stock's protection is not a bound, it is the CHECKED DIVIDE. `optic_thread_measure`
++	     performs its two interval divisions through `optic_div_round_i32` and applies a
++	     LITERAL FALLBACK when the helper reports failure:
++	       3d8  jal optic_div_round_i32   (a0 = ctrl+0x5d0, a1 = ctrl+0x8f8, a2 = &sp+0x1c)
++	       3e8  beqz $2,0x3fc            err == 0 -> keep the quotient
++	       3f0  addiu $2,$zero,0x32      else FALLBACK 50
++	       40c  jal optic_div_round_i32   (a0 = ctrl+0x5f8, same divisor)
++	       424  addiu $2,$zero,0x64      FALLBACK 100
++	     `optic_div_round_i32` returns -4701 "division by zero", which is exactly what makes
++	     those fallbacks reachable.
++	   ⚠ WHAT IS **NOT** CLAIMED HERE: that this site is the oracle's counterpart of either of
++	     those two. Both oracle divides take their divisor from `ctrl+0x8f8`, whose only
++	     writers are @0x24a4 and @0x70c0, and our `mm_interval` — the field bounded to >= 10 by
++	     `goi_mm_interval_cfg_set` — is the better match for it. Our divisor here is a
++	     DIFFERENT, unbounded field, which makes this divide look like 4.5.0 scaffolding rather
++	     than a ported line. Resolving that mapping needs another decode; guarding the divisor
++	     does not.
++	   ⇒ So this is the minimal deviation: bound the divisor, reusing stock's own fallback
++	     constant for this second site (100) rather than inventing one. In-range behaviour is
++	     byte-identical — the guard fires only on 0, where the alternative is a MIPS `div` with
++	     a zero divisor leaving an unpredictable quotient in a cycle counter.
++	   ⛔ Do NOT "restore faithfulness" by removing the guard: that reinstates a kernel
++	     division by zero driven by an unprivileged `ioctl()` payload. Same standing as the
++	     four `sfp_i2c`/`gainbank` bound deviations, and stated rather than hidden. */
++	{
++		uint16_t _chk = conf->temperature_check_time;
++		uint16_t _cyc = (_chk != 0) ? (uint16_t)(OPTIC_LASERAGE_UPDATE / _chk)
++					    : (uint16_t) 100;
++
++		if (++cycle_cnt < _cyc)
++			return ret;
++	}
+ 
+ 	cycle_cnt = 0;
+ 

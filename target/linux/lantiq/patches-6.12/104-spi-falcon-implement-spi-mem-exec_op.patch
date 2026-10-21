@@ -1,0 +1,286 @@
+From: MA5671A port
+Subject: [PATCH] spi: falcon: implement spi-mem exec_op (fixes all reads coming from offset 0)
+
+The falcon sflash controller driver only implements ->transfer_one_message(),
+and its transfer state machine has to GUESS which phase of a flash command each
+spi_transfer belongs to. It guesses by assuming the opcode, the address and any
+dummy bytes all arrive CONCATENATED in the first transfer's tx_buf:
+
+    if (flags & FALCON_SPI_XFER_BEGIN) {
+            priv->sfcmd |= *txp;        /* opcode = first byte */
+            txp++; bytelen--;
+            if (bytelen)                /* ...rest of the SAME buffer */
+                    state = state_command_prepare;   /* addr + dummy */
+    }
+
+That was true of the old m25p80 driver. It is NOT true of spi-mem: when a
+controller provides no ->mem_ops, spi_mem_exec_op() splits the operation into
+SEPARATE transfers (drivers/spi/spi-mem.c, the no-mem_ops fallback):
+
+    xfers[0] = opcode,          len = op->cmd.nbytes   (1)
+    xfers[1] = address,         len = op->addr.nbytes
+    xfers[2] = dummy,           len = op->dummy.nbytes, memset to 0xff
+    xfers[3] = data
+
+So on 6.x the BEGIN transfer is one byte long, `bytelen` reaches 0, alen stays
+0, and SFADDR is NEVER WRITTEN. The address transfer then arrives with no BEGIN
+flag and is misrouted to state_write, i.e. the address bytes are pushed at the
+flash as WRITE DATA. A second, independent mismatch: state_command_prepare only
+counts a byte as dummy `if (*txp == 0)`, but spi_mem_exec_op() fills the dummy
+bytes with 0xff.
+
+MEASURED on a Huawei MA5671A (FALC ON-S, Spansion S25FL129P, kernel 6.12.94),
+comparing a full /dev/mtd0 readback against a known-good dump of the same chip:
+every 4 KiB chunk of the readback is BYTE-IDENTICAL to the first, and each equals
+[5 bytes of 00 00 00 00 ff] + [the first 4091 bytes of the flash]. That is, the
+read address never advances because it is never programmed, and the trailing
+0xff of the leading garbage is spi-mem's dummy byte. `strings` finds no U-Boot
+text at all in the readback even though the very same flash boots U-Boot.
+
+Fix it by implementing ->exec_op() instead of trying to reassemble the phases.
+This controller is command-oriented -- SFCMD carries OPC/ALEN/DUMLEN/DLEN with
+SFADDR and SFDATA beside it -- so a spi_mem_op maps onto it one-to-one and there
+is nothing left to guess. ->supports_op() rejects what the hardware cannot
+express (multi-byte opcodes, >3 address bytes, >15 dummy bytes; buswidth is
+already checked by spi_mem_default_supports_op()).
+
+->adjust_op_size() caps the data phase at 4096 bytes. SFDATA is 32 bits wide, so
+the data phase is a polled 4-bytes-per-command loop executed with ebu_lock held
+and interrupts off; without a cap a single large read (e.g. `cat` of a 7.4 MiB
+partition, which is exactly what verifying a flash backup does) would spin there
+for the entire transfer. spi-nor calls spi_mem_adjust_op_size() and loops, so the
+cap is transparent to callers.
+
+Three deliberate behaviour changes while doing so:
+  - ebu_lock is now held for the whole operation rather than per transfer. CS
+    stays asserted between the 4-byte chunks of one command, so another EBU user
+    must not be able to interleave in the middle of it.
+  - the CMD_PEND poll is bounded. The legacy path spun forever, which turns a
+    wedged EBU into a hard lockup since the lock is held with IRQs off.
+
+The legacy ->transfer_one_message() path is left in place for any non-spi-mem
+user of this bus.
+
+--- a/drivers/spi/spi-falcon.c
++++ b/drivers/spi/spi-falcon.c
+@@ -8,6 +8,7 @@
+ #include <linux/device.h>
+ #include <linux/platform_device.h>
+ #include <linux/spi/spi.h>
++#include <linux/spi/spi-mem.h>
+ #include <linux/delay.h>
+ #include <linux/of.h>
+ #include <linux/of_platform.h>
+@@ -388,6 +389,197 @@
+ 	return 0;
+ }
+ 
++/*
++ * spi-mem path.
++ *
++ * The legacy ->transfer_one_message() path above has to GUESS which phase of a
++ * flash command each spi_transfer belongs to, and it guesses by assuming the
++ * opcode, the address and the dummy bytes all arrive concatenated in the FIRST
++ * transfer's tx_buf. That was true of the old m25p80 driver, but it is NOT true
++ * of spi-mem: when a controller provides no ->mem_ops, spi_mem_exec_op() splits
++ * the operation into SEPARATE transfers (opcode / address / dummy / data), so
++ * the address never reaches SFADDR and every read comes back from offset 0.
++ *
++ * Implementing ->exec_op() removes the guessing entirely: this controller is
++ * command-oriented (SFCMD carries OPC/ALEN/DUMLEN/DLEN, with SFADDR and SFDATA
++ * beside it), so a spi_mem_op maps onto it one-to-one.
++ */
++
++/* SFCMD can move at most 4 data bytes per command (SFDATA is 32 bits wide) */
++#define FALCON_SFLASH_DLEN_MAX	4
++/* ALEN is 3 bits wide, but the device-size config (A23_0) means 3 address bytes */
++#define FALCON_SFLASH_ALEN_MAX	3
++/* DUMLEN is 4 bits wide */
++#define FALCON_SFLASH_DUMLEN_MAX 15
++
++static int falcon_sflash_wait_cmd(struct device *dev)
++{
++	/*
++	 * Bounded poll. The legacy path spun on CMD_PEND forever, which turns a
++	 * wedged EBU into a hard lockup because ebu_lock is held with IRQs off.
++	 * ltq_ebu_r32() is a macro, so readx_poll_timeout*() cannot be used.
++	 */
++	unsigned int tries = 1000000;
++	u32 val;
++
++	do {
++		val = ltq_ebu_r32(SFSTAT);
++		if (!(val & SFSTAT_CMD_PEND))
++			break;
++		cpu_relax();
++	} while (--tries);
++
++	if (!tries) {
++		dev_err(dev, "SFSTAT: CMD_PEND stuck (%x)\n", val);
++		return -ETIMEDOUT;
++	}
++
++	if (val & SFSTAT_CMD_ERR) {
++		dev_err(dev, "SFSTAT: CMD_ERR (%x)\n", val);
++		ltq_ebu_w32(SFSTAT_CMD_ERR, SFSTAT);
++		return -EBADE;
++	}
++
++	return 0;
++}
++
++/*
++ * Bound how much data one ->exec_op() moves. SFDATA is 32 bits wide, so the data
++ * phase is a polled 4-bytes-per-command loop run with ebu_lock held and IRQs
++ * off; without a cap, a single large read (e.g. `cat` of a 7.4 MiB partition)
++ * would spin there for the whole transfer. spi-nor calls
++ * spi_mem_adjust_op_size() and loops, so capping is transparent.
++ */
++#define FALCON_SFLASH_MAX_DATA	4096
++
++static int falcon_sflash_adjust_op_size(struct spi_mem *mem,
++					struct spi_mem_op *op)
++{
++	if (op->data.nbytes > FALCON_SFLASH_MAX_DATA)
++		op->data.nbytes = FALCON_SFLASH_MAX_DATA;
++
++	return 0;
++}
++
++static bool falcon_sflash_supports_op(struct spi_mem *mem,
++				      const struct spi_mem_op *op)
++{
++	if (!spi_mem_default_supports_op(mem, op))
++		return false;
++
++	/* one opcode byte, at most 3 address bytes, at most 15 dummy bytes */
++	if (op->cmd.nbytes != 1)
++		return false;
++	if (op->addr.nbytes > FALCON_SFLASH_ALEN_MAX)
++		return false;
++	if (op->dummy.nbytes > FALCON_SFLASH_DUMLEN_MAX)
++		return false;
++
++	return true;
++}
++
++static int falcon_sflash_exec_op(struct spi_mem *mem,
++				 const struct spi_mem_op *op)
++{
++	struct spi_device *spi = mem->spi;
++	struct device *dev = &spi->dev;
++	unsigned int bytelen = op->data.nbytes;
++	unsigned int len, i;
++	unsigned long flags;
++	u32 sfcmd, val;
++	int ret = 0;
++
++	/* the invariant part of SFCMD: CS, opcode, and the address/dummy lengths */
++	sfcmd  = (spi_get_chipselect(spi, 0) << SFCMD_CS_OFFSET) & SFCMD_CS_MASK;
++	sfcmd |= SFCMD_KEEP_CS_KEEP_SELECTED;
++	sfcmd |= op->cmd.opcode & SFCMD_OPC_MASK;
++	sfcmd |= (op->addr.nbytes << SFCMD_ALEN_OFFSET) & SFCMD_ALEN_MASK;
++	sfcmd |= (op->dummy.nbytes << SFCMD_DUMLEN_OFFSET) & SFCMD_DUMLEN_MASK;
++
++	/*
++	 * Held across the whole operation, not per transfer as the legacy path
++	 * did: CS stays asserted between the chunks of one command, so another
++	 * EBU user must not be able to interleave in the middle of it.
++	 */
++	spin_lock_irqsave(&ebu_lock, flags);
++
++	if (op->addr.nbytes)
++		ltq_ebu_w32(lower_32_bits(op->addr.val), SFADDR);
++
++	if (!bytelen) {
++		/* no data phase (WREN, erase, ...): release CS on this command */
++		sfcmd &= ~SFCMD_KEEP_CS_KEEP_SELECTED;
++		ltq_ebu_w32(sfcmd | (0 << SFCMD_DLEN_OFFSET), SFCMD);
++		ret = falcon_sflash_wait_cmd(dev);
++		goto out;
++	}
++
++	if (op->data.dir == SPI_MEM_DATA_IN) {
++		u8 *rxp = op->data.buf.in;
++
++		sfcmd &= ~SFCMD_DIR_WRITE;
++		do {
++			len = min_t(unsigned int, bytelen,
++				    FALCON_SFLASH_DLEN_MAX);
++			bytelen -= len;
++			/* release CS on the final chunk */
++			if (!bytelen)
++				sfcmd &= ~SFCMD_KEEP_CS_KEEP_SELECTED;
++
++			ltq_ebu_w32(sfcmd | (len << SFCMD_DLEN_OFFSET), SFCMD);
++			/*
++			 * Only the FIRST command of the sequence carries the
++			 * address and dummy phases; the rest keep streaming
++			 * with CS held.
++			 */
++			sfcmd &= ~(SFCMD_ALEN_MASK | SFCMD_DUMLEN_MASK);
++
++			ret = falcon_sflash_wait_cmd(dev);
++			if (ret)
++				goto out;
++
++			val = ltq_ebu_r32(SFDATA);
++			for (i = 0; i < len; i++) {
++				*rxp++ = val & 0xFF;
++				val >>= 8;
++			}
++		} while (bytelen);
++	} else {
++		const u8 *txp = op->data.buf.out;
++
++		sfcmd |= SFCMD_DIR_WRITE;
++		do {
++			len = min_t(unsigned int, bytelen,
++				    FALCON_SFLASH_DLEN_MAX);
++			bytelen -= len;
++			if (!bytelen)
++				sfcmd &= ~SFCMD_KEEP_CS_KEEP_SELECTED;
++
++			val = 0;
++			for (i = 0; i < len; i++)
++				val |= (u32)(*txp++) << (8 * i);
++
++			ltq_ebu_w32(val, SFDATA);
++			ltq_ebu_w32(sfcmd | (len << SFCMD_DLEN_OFFSET), SFCMD);
++			sfcmd &= ~(SFCMD_ALEN_MASK | SFCMD_DUMLEN_MASK);
++
++			ret = falcon_sflash_wait_cmd(dev);
++			if (ret)
++				goto out;
++		} while (bytelen);
++	}
++
++out:
++	spin_unlock_irqrestore(&ebu_lock, flags);
++	return ret;
++}
++
++static const struct spi_controller_mem_ops falcon_sflash_mem_ops = {
++	.adjust_op_size	= falcon_sflash_adjust_op_size,
++	.supports_op	= falcon_sflash_supports_op,
++	.exec_op	= falcon_sflash_exec_op,
++};
++
+ static int falcon_sflash_probe(struct platform_device *pdev)
+ {
+ 	struct falcon_sflash *priv;
+@@ -405,6 +597,14 @@
+ 	host->flags = SPI_CONTROLLER_HALF_DUPLEX;
+ 	host->setup = falcon_sflash_setup;
+ 	host->transfer_one_message = falcon_sflash_xfer_one;
++	/*
++	 * With ->mem_ops present, spi-mem hands us the whole spi_mem_op instead
++	 * of splitting it into opcode/address/dummy/data transfers that
++	 * ->transfer_one_message() would have to reassemble by guesswork (and
++	 * got wrong: the address never reached SFADDR). The legacy path is kept
++	 * for any non-spi-mem user of this bus.
++	 */
++	host->mem_ops = &falcon_sflash_mem_ops;
+ 	host->dev.of_node = pdev->dev.of_node;
+ 
+ 	ret = devm_spi_register_controller(&pdev->dev, host);

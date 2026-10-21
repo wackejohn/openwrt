@@ -1,0 +1,85 @@
+diff -urN a/src/drv_onu_gpe.c b/src/drv_onu_gpe.c
+--- a/src/drv_onu_gpe.c	2026-08-28 17:17:02.240413879 +0100
++++ b/src/drv_onu_gpe.c	2026-08-28 17:17:02.244695684 +0100
+@@ -3960,20 +3960,50 @@
+ 		return ret;
+ 
+ 	onu_spin_lock_get(&mc_engine_lock, &flags);
++	/* #FAITHFUL-999zzzx4 (W127 B18 the table-0x22 row WRITER + B5 the allocator;
++	 * W135 sec M4.1/Q3-M4.3): LINK the channel we just allocated and filled INTO the
++	 * forwarding row. Until now this passed pointer=0 with msf_enable=0, i.e. it wrote 8
++	 * filter rows that nothing pointed at and then released them -- so the whole ioctl was
++	 * a NO-OP on the forwarding path: A FILTER_ADD THAT ADDS NO FILTER.
++	 * The oracle's row_buf carries +0x14 = boolify(count) as msf_enable and +0x18 = the
++	 * table-34 reference as source_filter_pointer (from the full disassembly of the IPv6
++	 * twin, recorded in gpe_long_fwd_ipv6_mc_filter_add's header in this file).
++	 * WARN: msf_enable = (count != 0) is DATA for the IPv6 twin and an INFERENCE BY ANALOGY
++	 * here. The semantics force it: count == 0 means no source entries, so filtering must
++	 * be off. */
+ 	ret = sub36c24_full(p_dev, 4, true /* is_mac_key */, mac_key, 0,
+ 			    0 /* bridge_index: not independently re-verified for 2.8, see header */,
+ 			    0 /* fid: ditto */,
+ 			    false /* direct_overwrite */, true /* or_merge */,
+ 			    1 /* include_enable_bits: carried from the OLD hardcoded value */,
+ 			    cap[0] /* port_map_bits */,
+-			    false /* msf_enable: not independently re-verified for 2.8 */,
+-			    0 /* source_filter_pointer: ditto */,
++			    count != 0 /* msf_enable, W135 sec Q3-M4.3 */,
++			    base_idx /* source_filter_pointer, W135 sec Q3-M4.3 */,
+ 			    false /* igmp: ditto */);
+-	release_mc_filter_channel(p_dev, 4, base_idx);		/* "late", per the map — called
+-								   unconditionally at the end, NOT
+-								   as cleanup-on-error, reproduced
+-								   literally even though ret may
+-								   already be an error here */
++
++	/* #FAITHFUL-DEVIATION(mc filter_add release target) -- ONE SITE, and it is a CHOICE
++	 * AMONG UNKNOWNS rather than a departure from a decoded value.
++	 * W135 sec M4.2 reconstructs this handler's helper ORDER from W127's caller offsets --
++	 * B11 +0x110 -> B5 +0x128 -> B18 +0x164 -> B10 +0x184 -> B19 +0x224 -> B12 +0x248 --
++	 * which reads as a READ-COPY-UPDATE: recover the OLD channel (B11), allocate a NEW one,
++	 * fill it, compute the port mask, re-point the row at the NEW channel, then release the
++	 * OLD one. That makes the 'late' release correct rather than absurd.
++	 * STOP: SO W134 sec 7.4's PROPOSED `release_mc_filter_channel(p_dev, 4, base_idx)` ON THE
++	 * SUCCESS PATH IS RELEASING THE WRONG CHANNEL -- the one it just linked -- which would
++	 * re-create the very no-op this fix removes. W134 flagged the smell itself; the offsets
++	 * say the ARGUMENT is the defect, not the timing.
++	 * We cannot compute the OLD pointer yet: B11's 4-byte key is 'an IPv4 address' (W127
++	 * B11) and this handler's own key handling is flagged unverified in its header (only the
++	 * first 6 bytes of the 16-byte block are used as a MAC).
++	 * => Keep the release, but ONLY on the failure path, where releasing base_idx is
++	 * unambiguously right.
++	 * WARN: RESIDUAL, STATED NOT HIDDEN -- a filter_add on a group that ALREADY owns a
++	 * channel now leaks that old channel. It is BOUNDED (one channel per
++	 * re-add-without-delete, out of 64) and RECLAIMED on group delete, because 999zzzx2/x3
++	 * release whatever the forwarding row points at. Remove this deviation when W135
++	 * sec Q4.2 lands the key. */
++	if (ret != ONU_STATUS_OK)
++		release_mc_filter_channel(p_dev, 4, base_idx);
+ 	onu_spin_lock_release(&mc_engine_lock, flags);
+ 	return ret;
+ }
+@@ -4069,6 +4099,23 @@
+ 		uint32_t source_filter_pointer = 0;			/* ⚠STILL-OPEN, see this function's
+ 									   header comment — NOT anon@0x36518-
+ 									   verified, do not trust as faithful */
++		/* #FAITHFUL-DEVIATION(mc source-filter pointer unresolved) -- ONE SITE,
++		 * W135 sec Q3-M4.4. The oracle's value here is DECODED-ADJACENT, not unknown:
++		 * this function's own header records it as anon@0x36518 (oracle 0x38444, called
++		 * with the ALREADY-RESOLVED found_row.index as its own 4-byte key) plus a 9-bit
++		 * extract from ITS output (oracle 0x38460 `ext $2,$2,0xc,0x9`) -- pos 12, size 9,
++		 * which is EXACTLY source_filter_pointer in the short/long-fwd row by our own bit
++		 * tally. What is missing is the KEY, and W135 sec Q4.2 is the one oracle command
++		 * that settles it.
++		 * STOP: UNTIL THEN, msf_enable=1 WITH pointer=0 IS WORSE THAN DISABLED: it tells the
++		 * hardware to source-filter against table-0x22 channel 0 -- a channel this group
++		 * does not own and that find_free_mc_filter_channel hands to whoever asks first --
++		 * so it can silently DROP multicast that should be forwarded. Leaving source
++		 * filtering OFF forwards too much, which is the RECOVERABLE direction.
++		 * => Keep the PAIR coherent. Remove this whole block when the pointer lands; it is
++		 * not a value we chose, it is a value we do not have. */
++		if (source_filter_pointer == 0)
++			msf_enable = false;
+ 
+ 		onu_spin_lock_get(&mc_engine_lock, &flags);
+ 		ret = commit_long_fwd_row(p_dev, key16, bridge_index, fid,

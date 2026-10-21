@@ -1,0 +1,110 @@
+#187: `rogue_onu_threshold_p0/p1` — the oracle stores them as ONE SIGNED BYTE each, so the
+      32-bit wire value is TRUNCATED on set and SIGN-EXTENDED on read. We stored the full
+      int32_t and echoed it back, which is why `optic goicg` reported 1000 where stock
+      reports -24.
+
+DERIVED ENTIRELY FROM THE ORACLE'S INSTRUCTION STREAM. Nothing about this needed the bench —
+the bench only supplied the two NUMBERS that made the question worth asking (ours 1000, stock
+-24), and the instruction stream then explained both exactly.
+
+🔴 THE TASK RECORD'S PREMISE WAS ALMOST RIGHT AND ITS MECHANISM WAS WRONG. #187 was filed as
+"an ORACLE question — stock's getter is not reporting the wire field". The getter reports
+exactly the wire field. What it does is report a **byte** of it.
+
+WHAT THE ORACLE DOES  (goi_cfg_set @0x70a0.., goi_cfg_get @0x71f8..)
+--------------------------------------------------------------------
+SET, @0x71b0-0x71cc:
+    71b0  lwl   $3, 0x2a($5)      ; read the 32-bit wire field at 0x2a (unaligned pair,
+    71b4  lwr   $3, 0x2d($5)      ;   because 0x2a is not 4-byte aligned)
+    71b8  sb    $3, 0x5fa($4)     ; ⭐ store ONLY THE LOW BYTE to optic_control+0x5fa
+    71bc  lwl   $3, 0x2e($5)      ; same for p1
+    71c0  lwr   $3, 0x31($5)
+    71c4  sw    $6, 0x7d0($4)     ; (unrelated field, same basic block)
+    71c8  bne   $2, $6, 0x71e4
+    71cc  sb    $3, 0x5fb($4)     ; ⚠ DELAY SLOT => the p1 byte store is UNCONDITIONAL
+
+GET, @0x72d8-0x72f0:
+    72d8  lb    $3, 0x5fa($17)    ; ⭐ LOAD BYTE **SIGNED** => sign-extends to 32 bits
+    72dc  swl   $3, 0x2a($16)     ; write the full 32-bit wire field back
+    72e0  swr   $3, 0x2d($16)
+    72e4  lb    $3, 0x5fb($17)
+    72e8  swl   $3, 0x2e($16)
+    72ec  j     0x72f8
+    72f0  swr   $3, 0x31($16)     ; ⚠ DELAY SLOT => also unconditional
+
+`lb` (not `lbu`) is the whole finding: the byte is SIGNED. Contrast the same function's
+`lbu $3,0x5dc` / `lbu $3,0x5dd` two fields earlier, which are UNSIGNED bytes — the oracle
+uses both spellings deliberately in one function, so this is not an accident of codegen.
+
+⭐⭐ THE ARITHMETIC CLOSES WITH NOTHING LEFT OVER
+    wire value                 1000  = 0x3E8
+    low byte, as `sb` stores   0xE8  = 232
+    re-read by `lb`, signed    0xE8  = **-24**
+⇒ Stock and our clone receive the **SAME** wire value. We are not being handed a different
+  number by a different userland — we run the byte-identical STOCK userland, and it sends
+  1000 to both. The oracle narrows it to a byte and widens it back signed; we kept all 32
+  bits. -24 dBm is also the physically sensible rogue-ONU threshold, which is the tell that
+  the byte is the intended storage and 1000 is the raw configuration encoding.
+
+⚠ ONLY THE ACCESSORS EXIST — verified, not assumed:
+    ./ctx_access.py 0x5fa --optic  ->  goi_cfg_set @0x71b8 (write), goi_cfg_get @0x72d8 (read)
+    ./ctx_access.py 0x5fb --optic  ->  goi_cfg_set @0x71cc (write), goi_cfg_get @0x72e4 (read)
+  Two accesses each, both named, no internal seed and no consumer anywhere in the oracle.
+  So this is TODAY a reporting-only divergence — but it is a real ABI one, and it becomes a
+  BEHAVIOURAL one the moment the rogue-ONU detection path is ported and reads the field.
+  ⇒ Fixing it now means that port inherits a correct value instead of a 40x-too-large one.
+
+THE FIX, AND WHY IT IS THE MINIMAL FAITHFUL ONE
+-----------------------------------------------
+Make the internal storage `int8_t`. Then plain C assignment reproduces both instructions for
+free: `config->x = param->x` truncates exactly like `sb`, and `param->x = config->x` promotes
+int8_t -> int32_t with SIGN EXTENSION exactly like `lb`. No masking, no casts, no helper.
+`int8_t` (not `char`) because char's signedness is implementation-defined and this field's
+signedness is the entire point.
+
+⚠ The WIRE struct is untouched: `struct optic_goi_config.rogue_onu_threshold_p0/p1` stay
+  `int32_t` at wire 0x2a/0x2e. Those are correct already — `wire_layout_check --verb
+  goi_cfg_get` reports `OK  15 fields, 50B, packed`, and 0x2e+4 = 0x32 = the getter's own
+  `memset` length @0x7218 (`addiu $6,$zero,0x32`). This patch changes only INTERNAL storage.
+
+--- a/src/drv_optic_common.h
++++ b/src/drv_optic_common.h
+@@ -938,12 +938,32 @@
+ 
+ 	/** time interval to check the transmit power level in ms (7.5.1 wire, patch 820) */
+ 	uint32_t tx_level_check_interval;
+-	/** rogue-ONU detection thresholds, power levels 0/1 [dBm, signed]
+-	   (7.5.1 wire, patch 820). No consumer in our tree yet: they are STORED and
+-	   REPORTED so `optic goicg` matches stock, and so the rogue-ONU port has its
+-	   configuration already in the context when it lands. */
+-	int32_t rogue_onu_threshold_p0;
+-	int32_t rogue_onu_threshold_p1;
++	/** rogue-ONU detection thresholds, power levels 0/1 [dBm, signed].
++	   🔴 #187, patch 890 -- ONE SIGNED BYTE EACH, NOT int32_t. The oracle keeps these at
++	   optic_control+0x5fa / +0x5fb and moves them with BYTE instructions in BOTH directions:
++	     goi_cfg_set @0x71b8  `sb $3, 0x5fa($4)`   <- TRUNCATES the 32-bit wire field at 0x2a
++	     goi_cfg_get @0x72d8  `lb $3, 0x5fa($17)`  <- **signed** load, sign-extends it back
++	   `lb` and not `lbu` is the finding. The same function uses `lbu` at 0x5dc/0x5dd two
++	   fields earlier, so the signed spelling here is deliberate, not codegen noise.
++	   ⭐ This is why `optic goicg` reported 1000 where stock reports -24, and the arithmetic
++	   closes with nothing left over: 1000 = 0x3E8, low byte 0xE8, and 0xE8 read as a SIGNED
++	   byte is exactly -24. BOTH machines receive the same wire value 1000 from the same
++	   byte-identical stock userland -- the oracle narrows it to a byte and widens it back
++	   signed, we kept all 32 bits. -24 dBm is also the physically sensible threshold, which
++	   is the tell that the byte is the intended storage and 1000 the raw encoding.
++	   ⚠ int8_t, NOT char: char's signedness is implementation-defined and the signedness is
++	   the entire point here. With int8_t plain assignment reproduces both instructions for
++	   free -- truncating on store like `sb`, sign-extending on load like `lb`.
++	   ⚠ The WIRE struct stays int32_t at 0x2a/0x2e and was already correct
++	   (`./wire_layout_check.py --verb goi_cfg_get` = OK, 15 fields, 50B, packed; and
++	   0x2e+4 = 0x32 = the getter's own memset length @0x7218). Only INTERNAL storage changes.
++	   ⚠ `./ctx_access.py 0x5fa --optic` and `0x5fb --optic` each find EXACTLY the two
++	   accessors above in the oracle and nothing else -- no internal seed, no consumer. So this
++	   is reporting-only TODAY and becomes behavioural the moment rogue-ONU detection is
++	   ported; fixing it now means that port inherits a correct threshold, not one 40x too
++	   large. */
++	int8_t rogue_onu_threshold_p0;
++	int8_t rogue_onu_threshold_p1;
+ 
+ 	/** TX FiFo configuration: enable delay */
+ 	int16_t delay_tx_enable;

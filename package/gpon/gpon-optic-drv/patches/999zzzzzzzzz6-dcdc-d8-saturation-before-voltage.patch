@@ -1,0 +1,97 @@
+diff -urN a/src/drv_optic_dcdc_apd.c b/src/drv_optic_dcdc_apd.c
+--- a/src/drv_optic_dcdc_apd.c	2026-09-02 00:42:59.932486626 +0100
++++ b/src/drv_optic_dcdc_apd.c	2026-09-02 00:42:59.935448922 +0100
+@@ -530,6 +530,20 @@
+ 			ret = optic_ll_dcdc_apd_saturation_set ( sat_target );
+ 		}
+ 
++		/* 🔴 D8: SATURATION IS PROGRAMMED BEFORE THE VOLTAGE — oracle ARM B
++		   @0x128d0 (`saturation_set`) then @0x128e4 (`voltage_set`), straight-line.
++		   ⚠ OUTSIDE the `vapd_actual != vapd_desired` guard on purpose: the oracle
++		     programs the voltage UNCONDITIONALLY in this arm.  On the RAMP path the two
++		     are always unequal (equal returns CHANGE), so the guard is defensive and the
++		     placement only matters if that ever stops holding.
++		   rc DISCARDED as the oracle discards it — @0x128ec clobbers $2 with
++		   `lhu 0x5ac($16)` before anything can read it. */
++		(void) optic_ll_dcdc_apd_voltage_set (
++				fuses->offset_dcdc_apd,		/* @0x128d8 lb  0x60e, SIGNED */
++				fuses->gain_dcdc_apd,		/* @0x128dc lbu 0x60f */
++				config->dcdc_apd.ext_att,	/* @0x128e0 lhu 0x648 */
++				vapd_actual );			/* @0x128e8 move $7,$17 (delay slot) */
++
+ 		/* reload timer: 10 ms */
+ #if (OPTIC_APD_DEBUG == ACTIVE)
+ 		OPTIC_DEBUG_ERR("reload APD timer ...");
+@@ -580,6 +594,19 @@
+ 		   both sides (oracle `move $2,$zero` @0x19e0c), so this is equivalence TODAY — say
+ 		   it in code rather than relying on the callee staying that way. */
+ 		(void) optic_ll_dcdc_apd_saturation_set ( sat_target );
++
++		/* 🔴 D8, the same oracle pair as the RAMP arm above (@0x128d0 -> @0x128e4).  Our
++		   RAMP and CHANGE arms are two sub-cases of the oracle's single ARM B — it does the
++		   saturation/voltage pair ONCE and only then runs the shadow test @0x128f0 that
++		   decides ramp-complete vs still-ramping — so both of our sub-cases must carry it.
++		   ⚠ On this arm `vapd_actual == vapd_desired` by construction (that equality is what
++		     made ramp_step return CHANGE), so this programs the reached target, which is the
++		     oracle's `$17`. */
++		(void) optic_ll_dcdc_apd_voltage_set (
++				fuses->offset_dcdc_apd,
++				fuses->gain_dcdc_apd,
++				config->dcdc_apd.ext_att,
++				vapd_actual );
+ 		ret = OPTIC_STATUS_OK;
+ 		break;
+ 	default:
+diff -urN a/src/drv_optic_ll_dcdc_apd.c b/src/drv_optic_ll_dcdc_apd.c
+--- a/src/drv_optic_ll_dcdc_apd.c	2026-09-02 00:42:59.932387309 +0100
++++ b/src/drv_optic_ll_dcdc_apd.c	2026-09-02 00:42:59.934776729 +0100
+@@ -486,15 +486,30 @@
+ 	   (which is what calls this one, at 0x128e4/0x12950). THIS PATCH CONVERTS THE ARITHMETIC
+ 	   ONLY and makes no claim about the ramp logic or the signature; that split is a separate,
+ 	   pre-existing divergence and is not silently fixed here. */
+-	/* #FAITHFUL-PORT(999zzzzzzzzz1 / F0): the codeword conversion and the register write are
+-	   now the ORACLE'S OWN LEAF above, called with the ramped target. Behaviour is unchanged
+-	   on this path — the same four checked helpers in the same order with the same constants —
+-	   and the value of the split is that the leaf is now callable UNCONDITIONALLY, which is
+-	   what `optic_bosa_init` and the 10-strike escape need. */
+-	ret = optic_ll_dcdc_apd_voltage_set ( offset_dcdc_apd, gain_dcdc_apd,
+-					      ext_att, vapd_target );
+-	if (ret != OPTIC_STATUS_OK)
+-		return ret;
++	/* 🔴 #FAITHFUL-PORT(999zzzzzzzzz6 / D8): THE VOLTAGE WRITE MOVED OUT OF THIS FUNCTION,
++	   AND THAT IS THE WHOLE POINT OF THE PATCH.  F0 (999zzzzzzzzz1) put the oracle's own
++	   208-byte leaf here, called with the ramped target — correct as far as it went, and it
++	   left the ORDER inverted, which is what D8 is.
++	     · 7.5.1 programs the SATURATION FIRST and the VOLTAGE SECOND, on every path.  Its
++	       ARM B is `jal optic_ll_dcdc_apd_saturation_set` @0x128d0 then
++	       `jal optic_ll_dcdc_apd_voltage_set` @0x128e4 — straight-line, no branch and no
++	       branch TARGET between them; its give-up path pairs @0x127e0 with @0x12950; and
++	       `optic_bosa_init` pairs @0xf758 with @0xf770 in one basic block.  Three
++	       independent pairings, one order (a4_specs/W160 §Q3).
++	     · WE HAD IT BACKWARDS: this call ran BEFORE the caller's search + clamp +
++	       saturation_set, so every ordinary APD target change programmed the new voltage
++	       while the current limit was still the PREVIOUS target's.
++	   ⛔ THE ORDER IS OBSERVABLE IN HARDWARE, which is why this is a defect and not a
++	     refactor: the two leaves write DISJOINT registers — saturation `dcdc_apd+0x64`,
++	     voltage `+0x2c`/`+0x54` — so neither masks the other and caller order IS write
++	     order.  The saturation byte is the APD CURRENT LIMIT.
++	   ⇒ This function now only DECIDES and publishes the target; `optic_dcdc_apd_voltage_set`
++	     programs it after the saturation, at both of the sites that correspond to the
++	     oracle's ARM B. */
++	/* Publish the programmed target on BOTH arms.  ⚠ It used to be written only on the RAMP
++	   arm, so a caller reading it on the CHANGE arm got a STALE value; nothing read it there
++	   before, and D8 makes the caller read it on both. */
++	*vapd_actual = vapd_target;
+ 
+ 	if (vapd_target == vapd_desired) {
+ 		/* desired voltage has been reached */
+@@ -507,8 +522,7 @@
+ #if (OPTIC_APD_DEBUG == ACTIVE)
+ 		OPTIC_DEBUG_ERR("OPTIC_STATUS_DCDC_APD_RAMP vapd_desired=%d vapd_target=%d", vapd_desired, vapd_target);
+ #endif
+-		/* return the actual voltage to the top level function */
+-		*vapd_actual = vapd_target;
++		/* the actual voltage is published to the top level function above, on both arms */
+ 		ret = OPTIC_STATUS_DCDC_APD_RAMP;
+ 	}
+ 

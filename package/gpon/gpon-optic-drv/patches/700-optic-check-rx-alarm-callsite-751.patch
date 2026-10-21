@@ -1,0 +1,93 @@
+#108 item 2 fixup / optic_check_rx_alarm was placed behind gates the oracle does not have
+
+r128 (patch 690) landed the function correctly and it never ran. This moves ONE call.
+
+THE FAILURE, caught by the acceptance criterion written BEFORE the build:
+    expected:  loss_of_signal=1 fiber-less (stock says 1)  AND  gpio-3 claimed as RX_LOS
+    r128 got:  loss_of_signal=0                            AND  gpio-3 (RX_LOS) **out** hi
+Stock shows `in hi`. The pin DIRECTION is the instrument that settled it: the LOS-assert arm
+calls optic_gpio_set(3,1) -> gpio_direction_input, so `out` proves the arm never executed.
+⚠ Log absence was NOT usable evidence — optic_alarm announces at OPTIC_DEBUG_WRN, silent at the
+default level, and dmesg carries only 3 optic lines total. A state read beat a log line again.
+
+ROOT CAUSE: 690 placed the call at the END of the 4.5.0 measure chain, behind three
+`if (ret != OPTIC_STATUS_OK) continue;` guards (optic_dcdc_apd_update, optic_calc_offset_and_thresh,
+optic_mm_thresh_calc). The ORACLE has no such gate: in optic_mm_calculate, #7 @0xa41c and #8
+@0xa43c are LOGGED AND NOT PROPAGATED, and the branches at 0xa408/0xa414 SKIP them while still
+falling through to 0xa460 (optic_check_rx_alarm) and 0xa468 (optic_check_tx_alarm). Only
+`ctrl+0x5fc != 2` and four earlier failures can skip the alarm checks.
+⇒ We inherited 4.5.0's early-`continue` structure and hung a 7.5.1 function off the end of it.
+The BODY is oracle-exact — gate 2cf proves the callee set is {optic_alarm x6, optic_gpio_set x2}.
+The CALL SITE was the defect.
+
+⚠ WHY MOVE IT UP RATHER THAN DELETE THE `continue`s. The oracle's order is
+power_get -> dcdc -> calc -> check_rx_alarm, so strictly the most faithful edit is to stop those
+three propagating. But this function's ONLY input is calibrate.meas_power_1490_rssi, written by
+optic_mm_power_get directly above; it reads nothing dcdc/calc/thresh produce. Before-vs-after is
+therefore equivalent FOR ITS INPUTS, and moving it is the minimal change that restores the
+oracle's reachability without altering 4.5.0's error handling for the rest of the loop body.
+Deleting the guards would change what happens to the biasmod_average tail on error — a separate
+question, not this patch's.
+
+🔴 THE LESSON, and it is mistake pattern 9 from the other end: LEAF-CORRECT IS NOT
+INIT-COMPLETE. I decoded the function, verified its callee set against the oracle, gated it, and
+never checked what stood between the loop head and the call. The pre-registered acceptance test
+is the only reason this was caught in one boot instead of being recorded as "landed".
+
+SAME ACCEPTANCE TEST, UNCHANGED — deliberately not weakened to match the previous result:
+  `optic bosarsg` must report loss_of_signal=1, and /sys/kernel/debug/gpio must show `gpio-3 in`.
+
+--- a/src/drv_optic_common.c
++++ b/src/drv_optic_common.c
+@@ -1348,6 +1348,31 @@
+ 				OPTIC_DEBUG_ERR("power measurement: %d", ret);
+ 			}
+ 
++			/* #FAITHFUL-PORT patch 700 — MOVED UP FROM WHERE 690 PUT IT.
++			   690 placed this at the end of the 4.5.0 chain, BEHIND the three
++			   `if (ret != OPTIC_STATUS_OK) continue;` guards on optic_dcdc_apd_update,
++			   optic_calc_offset_and_thresh and optic_mm_thresh_calc. r128 booted clean
++			   and the PRE-REGISTERED acceptance test caught it: loss_of_signal stayed 0
++			   where stock reports 1, and /sys/kernel/debug/gpio showed `gpio-3 out` where
++			   stock shows `in` — i.e. optic_gpio_set(3,1) never ran, so the LOS-assert arm
++			   was never reached. The BODY was oracle-exact (gate 2cf); the CALL SITE was
++			   gated more tightly than stock.
++			   ORACLE: in optic_mm_calculate the equivalent steps (#7 optic_dcdc_apd_update
++			   @0xa41c, #8 optic_calc_offset @0xa43c) are LOGGED AND NOT PROPAGATED, and the
++			   branches at 0xa408/0xa414 SKIP them while still falling through to 0xa460
++			   (optic_check_rx_alarm). Only ctrl+0x5fc != 2 and four earlier failures can
++			   skip the alarm checks.
++			   ⚠ WHY MOVING UP RATHER THAN DELETING THE `continue`s: the oracle's own order
++			   is power_get -> dcdc -> calc -> check_rx_alarm, but this function's ONLY input
++			   is calibrate.meas_power_1490_rssi, written by optic_mm_power_get above — it
++			   reads nothing that dcdc/calc/thresh produce. So before-vs-after is equivalent
++			   for its inputs, and moving it is the minimal change that restores the oracle's
++			   REACHABILITY without altering 4.5.0's error handling for the rest of the loop
++			   (the biasmod_average tail still bails as it did).
++			   🔴 THE LESSON: leaf-correct is not init-complete, from the other end — I
++			   verified the function and not what stands between the loop head and it. */
++			optic_check_rx_alarm ( p_ctrl );
++
+ #if (OPTIC_DCDC_APD_UPDATE == ACTIVE)
+ 			/* temp -> VAPD, duty cycle saturation -> config apd */
+ 			ret = optic_dcdc_apd_update ( p_ctrl );
+@@ -1372,19 +1397,6 @@
+ 						ret);
+ 				continue;
+ 			}
+-			/* #FAITHFUL-PORT patch 690 — REPLACES the 4.5.0 "GPONSW-588" codeword
+-			   block with the 7.5.1 mechanism. The oracle calls optic_check_rx_alarm
+-			   from optic_mm_calculate, back-to-back with optic_check_tx_alarm and
+-			   behind the same BOSA-mode gate we are already inside; we do not have
+-			   mm_calculate as a separate function, so the call lands at the
+-			   equivalent point of our inlined measure chain.
+-			   🔴 THE OLD BLOCK WAS MEASURABLY WRONG, not merely different: fiber-less
+-			   it reported signal_lost=false while STOCK reports loss_of_signal=1, because
+-			   it compared CODEWORDS where 7.5.1 compares measured POWER against the
+-			   configured LOS thresholds (which only exist since patch 680).
+-			   ⬜ optic_check_tx_alarm is NOT called yet — it needs the bosa_tx_cfg 32->34 B
+-			      payload and the unresolved `pth` question. #108 item 3. */
+-			optic_check_rx_alarm ( p_ctrl );
+ 
+ 			/** debug mode? stop processing */
+ 			if ((p_ctrl->calibrate.temperature_ext == 0) ||

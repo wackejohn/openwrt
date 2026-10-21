@@ -1,0 +1,81 @@
+SCE ISR: forward the PSM event the oracle forwards (task #286)
+
+Our onu_isr_sce saw SCE istat[2] bit 28 -- a PSM event -- and LOGGED it instead of
+forwarding, behind the ours-only literal
+`sce irq: PSM event (istat2 b28) - PSM FSM stubbed, not forwarded'.
+
+THE ORACLE FORWARDS IT. Its thread_fn for this line is the UNNAMED body @0x4a6f4:
+
+    4a708  mfc0  $16,$9              hold-time stamp
+    4a70c  jal   sce_istat_get       $a0 = &istat[] at sp+0x10
+    4a714  lw    $2,0x18($sp)        istat[2]
+    4a718  ext   $2,$2,0x1c,0x1      bit 28
+    4a71c  beqz  $2,0x4a734          not set -> profiling tail, return 1
+    4a728  addu  $4,$17,0x13534      $a0 = ctrl + 0x13534
+    4a72c  jal   psm_event_set
+    4a730    addiu $5,$zero,0x1      DELAY SLOT: $a1 = 1
+
+⚠ BOUND THE FUNCTION YOURSELF. `readelf -sW' gives onu_mod_close as 80 B ending at
+0x4a6ec, so everything above is a SEPARATE unnamed function even though llvm-objdump
+labels it `onu_mod_close+0xNN' by nearest preceding symbol. Bounding it also corrected
+an over-claim of mine: the two `onu_gpe_omci_handle' calls at 0x4a784 and 0x4a818 are
+in two OTHER ISRs (@0x4a770 and @0x4a7c4), NOT in the SCE handler, and our tree already
+has both (drv_onu_linux.c:1353 and :1363). The SCE gap is this one call.
+
+THE OLD JUSTIFICATION IS REFUTED. It read: "we log it once instead of posting to a dead
+queue (adding a struct onu_psm + IFXOS event for zero consumer would be exactly the inert
+scaffolding this audit removes)". True when written, false now: psm_event_set has 12
+callers and wakes a real FSM thread (landed r319, the same change that expired the
+psm_fsm_disable stub verdict), and gtc_us_handle is already reached from another ISR.
+Nothing observable said the event was discarded -- the message is ONU_DEBUG_MSG, below
+mod_onu's ERR-only threshold, so it never printed.
+
+WHY IT IS SAFE, and it is the axis CLAUDE.md says to check before touching a lock or an
+ISR: our onu_irq_tbl entries are registered with request_threaded_irq() as thread_fn's
+(drv_onu_linux.c's own note "legal (thread ctx). request_irq(flags=0) was the
+port-flattening bug"), which is the same context the oracle runs this body in. So
+psm_event_set's semaphore and its IFXOS_EventWakeUp are both legal at this call site.
+
+ONE ARGUMENT, BY LEDGERED CONVENTION: the oracle calls psm_event_set(ctrl + 0x13534, 1);
+ours ORs the mask into a single file-static PSM context and drv_onu_ploam.c explicitly
+says "Do NOT invent a second argument". Unchanged here.
+
+RESIDUAL, STATED: psm_event_set drops bit 0 unless psm_state_store[0] >= 3 (the oracle's
+own @0x3fd24-@0x3fd38), so this lands the RAISER and does not by itself guarantee the FSM
+acts on the event. That is the oracle's behaviour, not a shortfall of this patch.
+
+diff -urN a/src/drv_onu_linux.c b/src/drv_onu_linux.c
+--- a/src/drv_onu_linux.c	2026-09-07 12:18:25.250763037 +0100
++++ b/src/drv_onu_linux.c	2026-09-07 12:18:25.251436983 +0100
+@@ -1382,8 +1382,30 @@
+ 	(void)ctrl;
+ 
+ 	sce_istat_get(istat);
++	/* #FAITHFUL-999zzzzhm FORWARD THE PSM EVENT. The oracle's thread_fn for this line is the
++	   UNNAMED body @0x4a6f4 (llvm-objdump mislabels it `onu_mod_close+0x58' -- onu_mod_close
++	   is 80 B and ends at 0x4a6ec, so bound it yourself):
++	     4a70c  jal   sce_istat_get      $a0 = &istat[] at sp+0x10
++	     4a714  lw    $2,0x18($sp)       istat[2]
++	     4a718  ext   $2,$2,0x1c,0x1     bit 28
++	     4a71c  beqz  $2,0x4a734         not set -> straight to the profiling tail
++	     4a728  addu  $4,$17,0x13534     $a0 = ctrl + 0x13534 (the PSM sub-struct)
++	     4a72c  jal   psm_event_set
++	     4a730    addiu $5,$zero,0x1     DELAY SLOT: $a1 = 1
++	   We log-and-dropped it instead, on a "zero consumer" ground that is now REFUTED: our
++	   psm_event_set has 12 callers and wakes a real FSM thread (r319), and one of those callers
++	   (gtc_us_handle) is already reached from another ISR.
++	   ⚠ CONTEXT IS THE SAME AS STOCK, which is what makes this safe: our onu_irq_tbl handlers
++	   are request_threaded_irq() thread_fn's, so the semaphore in psm_event_set and its
++	   IFXOS_EventWakeUp are both legal here, exactly as in the oracle's thread_fn.
++	   ⚠ ONE-ARG BY LEDGERED CONVENTION, not an oversight: the oracle passes
++	   psm_event_set(ctrl + 0x13534, 1) and ours ORs the mask into a single file-static PSM
++	   context (drv_onu_ploam.c's note: "Do NOT invent a second argument").
++	   ⚠ AND THE EVENT MAY STILL BE DROPPED INSIDE THE CALLEE, faithfully: psm_event_set's own
++	   `if ((ev & 1) && psm_state_store[0] < 3) ev &= ~1u' is the oracle's @0x3fd24-@0x3fd38.
++	   So this is the RAISER landing, not a guarantee the FSM acts on it. */
+ 	if (istat[2] & (1u << 28))
+-		ONU_DEBUG_MSG("sce irq: PSM event (istat2 b28) — PSM FSM stubbed, not forwarded");
++		(void)psm_event_set(1);
+ 
+ 	isr_statistics_update(7, t);
+ 	return IRQ_HANDLED;

@@ -1,0 +1,243 @@
+mod_onu_netdev: the ethtool_ops family (4 slots), and the ours-only random MAC
+
+TASK #355 — W262 §3-A flagged the ethtool_ops quartet as "MISSING, not stubbed ... bigger
+surface than clear-cut and small for this wave", and §3-D flagged the eth_hw_addr_random the
+oracle never calls.  Both are closed here, the second with an explicit droppable hunk.
+
+WHAT THE ORACLE DOES (port_scoping/oracle_751/ko/mod_onu_netdev.ko, 8,588 B)
+
+  THE TABLE.  `readelf -sW' names a LOCAL OBJECT `onu_ethtool_ops' at .rodata+0x14, size 184
+  = 0xb8, which is 3.10's `struct ethtool_ops' to the byte.  `readelf -rW' shows FOUR R_MIPS_32
+  relocations inside [0x14,0xcc) and no others:
+
+    .rodata off   ops+   slot (3.10 layout)   target
+    0x1c          0x08   get_drvinfo          .text+0x44   (in-place addend 0x00000044)
+    0x38          0x24   nway_reset           .text+0x28   (in-place addend 0x00000028)
+    0x3c          0x28   get_link             ethtool_op_get_link  (named reloc, addend 0)
+    0xb8          0xa4   get_ts_info          .text+0x00   (in-place addend 0)
+
+  ops+0x00/+0x04 — 3.10's get_settings/set_settings — HAVE NO RELOCATION.  onu_netdev_probe
+  wires the table up at .text+0x420 `sw $4,0xec($16)' (net_device+0xec = ethtool_ops), one
+  store after netdev_ops at +0xe8 (@0x40c).
+
+  THE THREE BODIES (llvm-objdump-18 -d -r --start-address=0x0 --stop-address=0xec)
+    .text+0x000  32 B  sw 0x1a,0x4($5) ; sw -1,0x8($5) ; sw $zero,0xc($5) ; sw $zero,0x1c($5) ;
+                       return 0.  = so_timestamping / phc_index / tx_types / rx_filters.
+                       0x1a = 2|8|16 = TX_SOFTWARE|RX_SOFTWARE|SOFTWARE, i.e. a hand-inlined
+                       copy of the kernel's own ethtool_op_get_ts_info.
+    .text+0x028  28 B  lw $4,0x34c($4) = dev->phydev ; if set, tail phy_start_aneg ;
+                       else `addiu $2,$zero,-0x7a' = -EOPNOTSUPP.
+    .text+0x044  68 B  strlcpy(info->driver, "onu_netdev", 0x20) ; TAIL
+                       strlcpy(info->version, "7.5.1.0", 0x20).  ($LC0/$LC1, ./fn_literals.py.)
+
+  THE MAC.  onu_netdev_probe @0x370-0x53c, disassembled in full, contains NO MAC assignment of
+  any kind, and three independent negative probes agree: (1) the module's 42 UND imports
+  include no eth_hw_addr_random / eth_hw_addr_set / eth_random_addr / get_random_bytes /
+  dev_addr_mod / of_get_mac_address; (2) its string table has no "ethaddr" and no MAC literal;
+  (3) no store to net_device+0x18c (3.10 dev_addr) exists in the probe.  Stock leaves the MAC
+  as alloc_etherdev_mqs left it and lets userland write one via ndo_set_mac_address.
+
+WHAT OURS DID (snapshot port_scoping/snapshots/src_r490, netdev/drv_onu_netdev.c)
+  · No ethtool_ops at all — `grep -n -i ethtool' finds only a citation comment at line 69.
+    `ethtool -i lct0' therefore reports the kernel's fallback, `ethtool lct0' has no link line,
+    and SIOCETHTOOL(ETHTOOL_NWAY_RST)/GET_TS_INFO return the core's defaults, not stock's.
+  · `eth_hw_addr_random(dev)' at line 728, on every port, every boot.
+
+WHY THIS IS FAITHFUL
+  Rule 2.  Every slot, every constant and every literal has an address or a relocation.  The
+  three bodies are ported by BEHAVIOUR (the reported values), which is all a caller can see.
+
+KERNEL-API DIVERGENCES — FINISH_PLAN §0 row 7, stated explicitly, both forced
+  1. `struct ethtool_ts_info' (3.10) is `struct kernel_ethtool_ts_info' in 6.12
+     (include/linux/ethtool.h:740).  Same four fields written, renamed type.
+  2. `strlcpy' does not exist in 6.12 (include/linux/string.h defines strscpy only).  Same
+     two copies, same 32-byte bound, via strscpy.
+  ⭐ AND ONE RENAME THAT DOES **NOT** APPLY, which is worth stating because the assignment
+     expected it: 3.10's get_settings/set_settings became 6.12's get_link_ksettings/
+     set_link_ksettings — but the oracle populates NEITHER (ops+0x00/+0x04 carry no
+     relocation), so there is nothing to port onto the new callbacks.  Ported by measurement,
+     not by the rename's reputation.
+
+GATE CLAUSE PROPOSED — two-binary where it can be
+  (a) TWO-BINARY, callee-set: `./re_callees.py --ko <ours mod_onu_netdev.ko>' over the module
+      must gain exactly the oracle's ethtool callees and nothing else — i.e. the import set
+      grows by `ethtool_op_get_link' (and by `sized_strscpy', the 6.12 spelling of the
+      oracle's `strlcpy'), and by nothing else.  A gain of `phy_start_aneg' means somebody
+      "restored" the PHY arm; a gain of `ethtool_op_get_ts_info' means the body was delegated
+      instead of ported.
+  (b) OURS, emission, on the built mod_onu_netdev.ko: the .rodata `onu_ethtool_ops' object
+      exists, and it has EXACTLY 4 relocations — matching the oracle's 4 — with the get_link
+      one naming `ethtool_op_get_link'.  Assert the COUNT and that symbol, not the offsets:
+      6.12's struct is a different size and the slot displacements legitimately differ.
+  (c) OURS, emission: the compiled get_ts_info body stores the literal 0x1a.  ⚠ Write this on
+      the VALUE, not on an `addiu' — GCC may materialise 26 with `li'/`ori'.
+  (d) `./string_diff.py' (gate 6ao): the module gains the two literals "onu_netdev" (already
+      present, merged) and "7.5.1.0" (new).  Register the second.
+  (e) MAC hunk only: assert `eth_hw_addr_random' is absent from the module's import set.
+
+BLAST RADIUS
+  · `mod_onu_netdev.ko' grows by 3 small functions + a 184-byte-class .rodata object and 2
+    imports.  ⚠ `ko_audit.py' has NO LEDGER for this module and `coverage_ledger.py --module`
+    does not know it (W262 §1: both refuse netdev by design, rc 3 / <25% named-FUNC
+    BROKEN-PROBE refusal at ko_audit.py:9896-9913), so NO symbol-keyed baseline moves — and
+    that is a blind spot, not a clean bill.  The instruments that DO see this module are
+    `string_diff' and a hand-run `re_callees'/`readelf' on the built .ko.
+  · No MMIO: `reg_effect' (6t) does not move.  No wire struct: 6p/6z/6y unchanged.
+  · `ret_set' (6u) gains {-EOPNOTSUPP} from a NEW function; the module's set is unchanged
+    (onu_netdev_if_do_ioctl already returns -0x7a).
+  · MAC hunk: removes one import (`eth_hw_addr_random' -> `get_random_bytes' + `dev_addr_mod'
+    on 6.12) and shrinks the probe.  No other function is touched.
+
+RISKS
+  · THE MAC HUNK IS THE ONE WITH A REAL RISK AND IT IS ISOLATED SO IT CAN BE DROPPED: with no
+    random MAC, every netdev carries 00:00:00:00:00:00 until userland writes one.  lct0 is
+    this bench's management path.  files/etc/init.d/lct.sh derives the MAC from the U-Boot
+    `ethaddr=' cmdline (mirroring stock's own opt/lantiq/bin/config_onu.sh), so the mitigation
+    exists — but its ORDERING relative to netifd's ifup was not verified here and cannot be
+    verified from the driver tree.  Verify, or drop this hunk and file a DEVIATIONS.md row;
+    today there is neither a row nor a justification for the ours-only call.
+  · The ethtool hunks are additive and cannot change any existing path: the table is new, the
+    three functions have no other caller, and `dev->ethtool_ops' was NULL before.
+  · NOT a build: generated and validated against the snapshot only.
+diff -urN a/netdev/drv_onu_netdev.c b/netdev/drv_onu_netdev.c
+--- a/netdev/drv_onu_netdev.c	2026-09-08 22:50:39.978821539 +0100
++++ b/netdev/drv_onu_netdev.c	2026-09-08 22:50:39.979299569 +0100
+@@ -25,6 +25,9 @@
+ #include <linux/netdevice.h>
+ #include <linux/etherdevice.h>
+ #include <linux/if_arp.h>	/* #FAITHFUL-PORT(999zzzzj2): ARPHRD_VOID, see onu_netdev_probe */
++#include <linux/ethtool.h>	/* #FAITHFUL-999zzzzl9: struct ethtool_ops, ethtool_op_get_link,
++				   struct kernel_ethtool_ts_info; NOT pulled in by netdevice.h
++				   in 6.12 (checked: 0 hits for the include there). */
+ 
+ /* #FAITHFUL-PORT(999zzzza8): the oracle's TX static compares skb->len against the
+    literal 0x40 (`sltiu $3, $2, 0x40` @0x1ac) and pads up to it. 64 = ETH_ZLEN (60)
+@@ -77,6 +80,86 @@
+ 	.ndo_set_mac_address = onu_netdev_if_set_mac_address
+ };
+ 
++/* #FAITHFUL-999zzzzl9 (W267, task #355): mod_onu_netdev.ko REGISTERS AN ethtool_ops AND WE HAD
++   NONE.  The table is the named LOCAL OBJECT `onu_ethtool_ops' at .rodata+0x14, size 184 =
++   0xb8 = a 3.10 `struct ethtool_ops' exactly (`readelf -sW'), and `readelf -rW' gives its four
++   populated slots as R_MIPS_32 relocations at .rodata section offsets 0x1c, 0x38, 0x3c, 0xb8
++   — i.e. onu_ethtool_ops + 0x08, +0x24, +0x28, +0xa4:
++       +0x08 get_drvinfo -> .text+0x44   (in-place addend 0x00000044)
++       +0x24 nway_reset  -> .text+0x28   (in-place addend 0x00000028)
++       +0x28 get_link    -> the KERNEL symbol `ethtool_op_get_link' (named reloc, addend 0)
++       +0xa4 get_ts_info -> .text+0x00   (in-place addend 0)
++   and onu_netdev_probe @.text+0x420 `sw $4,0xec($16)' stores &onu_ethtool_ops into
++   net_device+0xec = dev->ethtool_ops (the same store pattern as netdev_ops at +0xe8, @0x40c).
++   ⭐ THE `get_settings'/`set_settings' -> `get_link_ksettings'/`set_link_ksettings' RENAME DOES
++     NOT APPLY HERE, and checking that saved the work: those are ethtool_ops+0x00/+0x04 and
++     they have NO relocation at all in the oracle.  The four slots it DOES fill kept their
++     names and signatures from 3.10 to 6.12 (include/linux/ethtool.h:992/999/1000/1070).
++   ⚠ TWO KERNEL-API DIVERGENCES (FINISH_PLAN §0 row 7), both forced, neither a porting choice:
++     · 3.10's `struct ethtool_ts_info' is 6.12's `struct kernel_ethtool_ts_info'
++       (include/linux/ethtool.h:740) — the same four fields are written, the type is renamed.
++     · `strlcpy' no longer exists in 6.12 (include/linux/string.h defines strscpy only); the
++       oracle calls `strlcpy(dst, src, 0x20)' twice and we call strscpy with the same bound. */
++
++/* ORACLE .text+0x000, 32 B.  `sw $2,0x4($5)' with $2 = 0x1a, `sw $2,0x8($5)' with $2 = -1,
++   `sw $zero,0xc($5)', `sw $zero,0x1c($5)', `move $2,$zero' in the `jr $ra' delay slot —
++   displacements 0x4/0x8/0xc/0x1c of 3.10's struct ethtool_ts_info are so_timestamping,
++   phc_index, tx_types, rx_filters.  0x1a = 2|8|16 = SOF_TIMESTAMPING_TX_SOFTWARE |
++   SOF_TIMESTAMPING_RX_SOFTWARE | SOF_TIMESTAMPING_SOFTWARE, i.e. the oracle hand-inlined the
++   kernel's own ethtool_op_get_ts_info.  Written out here rather than delegated to that helper
++   so the REPORTED VALUES stay pinned to the oracle's if the helper ever changes. */
++STATIC int onu_netdev_if_get_ts_info(struct net_device *dev,
++				     struct kernel_ethtool_ts_info *info)
++{
++	(void)dev;
++	info->so_timestamping = SOF_TIMESTAMPING_TX_SOFTWARE |
++				SOF_TIMESTAMPING_RX_SOFTWARE |
++				SOF_TIMESTAMPING_SOFTWARE;	/* oracle 0x1a  @.text+0x000 */
++	info->phc_index = -1;					/* oracle -1    @.text+0x008 */
++	info->tx_types = HWTSTAMP_TX_OFF;			/* oracle 0     @.text+0x010 */
++	info->rx_filters = HWTSTAMP_FILTER_NONE;		/* oracle 0     @.text+0x014 */
++	return 0;						/* oracle @.text+0x01c */
++}
++
++/* ORACLE .text+0x028, 28 B: `lw $4,0x34c($4)' = dev->phydev; if non-NULL, TAIL-jump
++   phy_start_aneg; else `addiu $2,$zero,-0x7a' = -EOPNOTSUPP.
++   ⚠ THE PHY ARM IS DELIBERATELY NOT PORTED, and on this hardware that is not a behaviour
++     difference: this SFP has no external LAN PHY (DEVIATIONS.md B9, task #71) and `phydev' is
++     never assigned anywhere in this driver (grep over both netdev sources: 0 hits), so
++     the oracle's own predicate is false on every call and -EOPNOTSUPP is what stock returns.
++     Porting the branch would add an unreachable phy_start_aneg import — exactly the call
++     W262 §3-B declined for ndo_eth_ioctl, for exactly this reason. */
++STATIC int onu_netdev_if_nway_reset(struct net_device *dev)
++{
++	(void)dev;
++	return -EOPNOTSUPP;			/* oracle @.text+0x040 `addiu $2,$zero,-0x7a' */
++}
++
++/* ORACLE .text+0x044, 68 B: `strlcpy($5+0x4, $LC0, 0x20)' then a TAIL `strlcpy($16+0x24, $LC1,
++   0x20)'.  Displacements 0x4 and 0x24 of struct ethtool_drvinfo are `driver[32]' and
++   `version[32]' in 3.10 AND in 6.12 (uapi/linux/ethtool.h:185); fw_version and bus_info are
++   left as the ethtool core zeroed them, matching the oracle, which writes neither.
++   The two literals are $LC0 = "onu_netdev" and $LC1 = "7.5.1.0" (./fn_literals.py
++   port_scoping/oracle_751/ko/mod_onu_netdev.ko 0x44+0x44).
++   ⚠ "7.5.1.0" is spelled out rather than taken from ONU_NETDEV_VERSION, which is still "0.7.0"
++     in drv_onu_netdev.h — a separate, unfixed string divergence (the init banner prints it),
++     flagged in W267 §4.  Using the macro here would ship the wrong string. */
++STATIC void onu_netdev_if_get_drvinfo(struct net_device *dev,
++				      struct ethtool_drvinfo *info)
++{
++	(void)dev;
++	strscpy(info->driver, ONU_NETDEV_NAME, sizeof(info->driver));	/* $LC0, "onu_netdev" */
++	strscpy(info->version, "7.5.1.0", sizeof(info->version));	/* $LC1 */
++}
++
++static const struct ethtool_ops onu_ethtool_ops = {
++	.get_drvinfo	= onu_netdev_if_get_drvinfo,	/* oracle onu_ethtool_ops+0x08 */
++	.nway_reset	= onu_netdev_if_nway_reset,	/* oracle onu_ethtool_ops+0x24 */
++	.get_link	= ethtool_op_get_link,		/* oracle onu_ethtool_ops+0x28, kernel generic */
++	.get_ts_info	= onu_netdev_if_get_ts_info,	/* oracle onu_ethtool_ops+0xa4 */
++	/* every other slot NULL: no relocation exists anywhere else in the oracle's 184 bytes */
++};
++
+ /** \todo   dev->watchdog_timeo     = ONU_TX_TIMEOUT;*/
+ 
+ #endif
+@@ -644,6 +727,9 @@
+ 	dev->set_mac_address = onu_netdev_if_set_mac_address;
+ #  else
+ 	dev->netdev_ops = &onu_netdev_ops;
++	dev->ethtool_ops = &onu_ethtool_ops;	/* #FAITHFUL-999zzzzl9: oracle onu_netdev_probe
++						   @.text+0x420 `sw $4,0xec($16)', one store
++						   after netdev_ops at +0xe8 @0x40c */
+ #  endif
+ 
+ 	return dev;
+@@ -725,8 +811,29 @@
+ 		priv->port_number = i;
+ 		priv->lan_port_status_mask = 0;
+ 
+-		eth_hw_addr_random(dev);
+-
++		/* #FAITHFUL-999zzzzl9 (W267, task #355): NO MAC IS ASSIGNED HERE, AND THAT IS THE
++		   ORACLE'S BEHAVIOUR, NOT AN OMISSION.  This line used to be
++		   `eth_hw_addr_random(dev);'.  Three independent negative probes on
++		   mod_onu_netdev.ko: (1) its UND import list (readelf -sW, 42 symbols) contains no
++		   eth_hw_addr_random, eth_hw_addr_set, get_random_bytes, dev_addr_mod,
++		   of_get_mac_address or eth_random_addr; (2) its whole string table contains no
++		   "ethaddr" and no MAC-ish literal (the only "addr"-ish name is its own export
++		   net_mac_set); (3) onu_netdev_probe @0x370-0x53c, disassembled in full, stores
++		   only name/priv/type/netdev_ops/ethtool_ops before register_netdev — there is no
++		   write to net_device+0x18c (3.10's dev_addr) anywhere in it.  Stock leaves every
++		   netdev's MAC as alloc_etherdev left it and lets userland set one through
++		   ndo_set_mac_address, whose two silent validity early-outs 999zzzzb8 already
++		   ported.
++		   ⚠ THE CONSEQUENCE IS A BOOT-ORDER DEPENDENCY, AND IT IS THE ORCHESTRATOR'S CALL:
++		     until userland writes a MAC, every netdev here carries 00:00:00:00:00:00 rather
++		     than a random locally-administered address.  On this bench lct0 IS the
++		     management path (192.168.1.10), so the mitigation has to be verified before
++		     landing: files/etc/init.d/lct.sh derives the lct MAC from the U-Boot `ethaddr='
++		     cmdline exactly as stock's own opt/lantiq/bin/config_onu.sh does.  If that
++		     ordering cannot be confirmed, this hunk is the one to drop — it is independent
++		     of the ethtool_ops hunks above — and the alternative is a DEVIATIONS.md row,
++		     not silence: today there is none for this ours-only call. */
++		err = register_netdev(dev);
+ 		err = register_netdev(dev);
+ 		if (err) {
+ 			SW_INFO("%s register failed, error=%d\n",

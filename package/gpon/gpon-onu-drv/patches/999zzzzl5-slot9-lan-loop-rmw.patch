@@ -1,0 +1,283 @@
+Lock CALL-GRAPH parity: the SIX slot-9 LAN sites W259 §4.1 could not place -- and the "no counterpart function" premise was wrong (task #354)
+
+W259 §4.1 lists six oracle onu_spin_lock_* sites at 0x43a70 / 0x43ad4 / 0x43b10 / 0x43b70 /
+0x43cb8 / 0x43cd8 and says they "have no counterpart function in our tree at all", recommending a
+stage-B decode before a lock can be placed in one.  Decoded here: they are all inside ONE unnamed
+oracle function, .text+0x436ac..0x43d1c, and that function's own __func__ string -- read off $6 of
+its range-check print (`lui $6,0x2' @0x436f8 + `addiu $6,$6,-0x3b34' @0x43708 => .rodata+0x1c4cc)
+-- is `lan_loop_ctrl', printed with $LC13 "param->pport >= ONU_LAN_MAX".
+  ⇒ ITS COUNTERPART IS lan_loop_cfg_set, WHICH WE ALREADY HAVE (999zzzzhq, which cited these very
+    addresses).  This is not a handler gap.  What was missing was the lock, and only the lock.
+The six sites are two RMW regions, each an INLINED static helper whose __func__ is the a3 string:
+  lan_port_ingress_loop_enable  .rodata+0x1c4ac  get @0x43a70  rel @0x43ad4 (ok) / @0x43cb8 (err)
+  lan_port_mac_swap_enable      .rodata+0x1c490  get @0x43b10  rel @0x43b70 (ok) / @0x43cd8 (err)
+Object at both gets: $20 = global_onu_locks + 0xd8 == SLOT 9 == our gpe_cfg_lock (999zzzzk0), from
+the HI16 @0x43a30 / LO16 @0x43a44 pair.  Mode `addiu $5,$zero,0x1' @0x43a64 and @0x43b08 ==
+ONU_LOCK_MODE_NONE at every one of the six; ZERO sites at mode 4.  a2 = `addiu $6,$sp,0x6c' with
+`sw $zero,0x6c($sp)' immediately before it, i.e. a zeroed flags local, which is what ours passes.
+
+WHAT OURS DID.  lan_loop_cfg_set did the two read-modify-writes in a 2-iteration loop with no lock
+at all, and its own header comment gave a reason that is REFUTED here on both halves: it said an
+external acquire "would double-acquire" because gpe_table_entry_intresp/intcmd take mailbox_lock
+internally.  Those are DIFFERENT objects (slot 9 vs slot 6 == global_onu_locks+0x90) and the oracle
+nests exactly this pair itself; and since 999zzzzi0/999zzzzi9 nothing is acquired at mode 1 anyway.
+
+WHY THIS SHAPE IS THE FAITHFUL ONE.  Naming our two helpers after the oracle's a3 literals makes
+__func__ emit those literals with no explicit-a3 spelling -- the same way the oracle produced them,
+from two static helpers GCC inlined.  Ours are one-caller statics, so GCC inlines them too and the
+emitted body is the oracle's single function again.  The oracle's release POSITIONS are reproduced
+as read, not assumed: on the intresp-failure edge (`bnez $2,0x43ca8' @0x43a98) the oracle releases
+FIRST @0x43cb8 and then falls into the same $LC15 print at @0x43ae8 -- an announcement ours did not
+make; on the success edge it releases @0x43ad4 after gpe_table_entry_intcmd @0x43ab8 and only then
+tests `beqz $fp,0x43b00'.  Release first, print second, both edges.
+
+HAZARD REVIEW.  Mode is ONU_LOCK_MODE_NONE at all six added sites and zero are ONU_LOCK_MODE_BH.
+At mode 1 onu_spin_lock_get @0x4cc7c takes `beq $5,$2,0x4cca8' @0x4cc8c straight past
+`jal local_bh_disable' to `mfc0 $3,$9' + `sw $3,0x8($16)' + return 0: it acquires nothing, disables
+nothing and calls nothing.  So no lock-order question, no sleep-under-lock question, no IRQ-latency
+question arises, and lock_audit cannot change verdict because there is no critical section to walk.
+Nesting slot 9 over slot 6 is the oracle's own shape.  No MMIO read, write or ordering changes.
+
+PROPOSED GATE CLAUSE (assert the PROPERTY on the EMITTED code, two-binary).  The caller-NAME axis
+(gate 2fe) structurally CANNOT see these sites -- the oracle's callers are unnamed code -- so the
+instrument is the a3 LITERAL set: `string_diff.py' must find "lan_port_ingress_loop_enable" and
+"lan_port_mac_swap_enable" in BOTH modules' .rodata, and `re_callees.py --ko <ours> --callers
+onu_spin_lock_get' must list lan_loop_cfg_set (or, if GCC out-lines a helper, that helper).  Read
+the literals from the $7 HI16/LO16 pair at the release sites, never from a string scan (W259 §1).
+
+BLAST RADIUS.  string_diff (6ao): two currently ORACLE-ONLY literals appear on our side, so the
+oracle-only bucket shrinks by 2; no ours-only literal is added.  ko_audit: callee-set and SIZE rows
+on lan_loop_cfg_set (it gains onu_spin_lock_get/_release and two more onu_debug_print edges) and,
+if GCC out-lines either helper, one or two new FUNC rows.  caller_diff (6af): no MISSING edge
+closes, because the oracle's caller here is anon.  reg_effect (6t): unaffected -- no MMIO change.
+ret_set (6u): unaffected -- the return codes on every path are exactly the ones ours already
+produced (lret on an intresp failure, LAN_STATUS_ERR on an intcmd failure, and `ret' still carries
+the lan_mdio_access result, which a dedicated local deliberately protects).  lock_audit (6d/6d2):
+census moves by +2 get / +4 release relocations; unknown must stay 0, sleep candidates 0.
+DEVIATIONS: retires the "RESIDUAL, STATED" paragraph inside 999zzzzhq's own comment (rewritten in
+place, not appended) and closes W259 §4.1's first residual.
+
+RESIDUALS THIS PATCH DOES NOT TOUCH, both stated in W266 §4 with addresses: the oracle iterates the
+LAN-port table (`lbu $4,-0x227($2)' @0x43a34 bound, `lbu $2,-0x226($2)' @0x43a50 compare, entry
+index from $17 @0x43a94) where ours writes the single row param->index; and on an intcmd failure
+the oracle returns the raw callee code (`move $fp,$2' @0x43ac8) where ours returns LAN_STATUS_ERR.
+Both are handler-shape items with their own instruments, not lock parity.
+diff -urN a/src/drv_onu_lan.c b/src/drv_onu_lan.c
+--- a/src/drv_onu_lan.c	2026-09-08 22:45:14.364004821 +0100
++++ b/src/drv_onu_lan.c	2026-09-08 22:45:14.366088064 +0100
+@@ -50,6 +50,11 @@
+ typedef enum onu_errorcode (*lan_mode_set_t) (	struct onu_control *const ctrl,
+ 						const struct lan_port_cfg *in);
+ 
++/* #FAITHFUL-999zzzzl5 (task #354): oracle global_onu_locks+0xd8 == slot 9, the object
++   999zzzzk0 added.  The HI16/LO16 pair @0x43a30/@0x43a44 loads it into $20 and both
++   lan_loop_ctrl RMW regions pass $20 as a0. */
++extern onu_lock_t gpe_cfg_lock;
++
+ STATIC enum onu_errorcode lan_phy_loop_enable_set(struct onu_control *ctrl,
+ 		const int8_t phy_addr, const bool fe, const bool ne);
+ STATIC enum onu_errorcode lan_phy_mode_control_set(struct onu_control *ctrl,
+@@ -2769,6 +2774,131 @@
+ 
+ 	return ONU_STATUS_OK;
+ }
++
++/* #FAITHFUL-999zzzzl5 THE TWO SLOT-9 LOCK REGIONS THIS RMW HAD NO COUNTERPART FOR (task #354).
++   THE ORACLE BODY.  Loop config lives in the UNNAMED function at .text+0x436ac..0x43d1c
++   (llvm-objdump labels it `mdio_data_write+0x44'; that FUNC symbol is only the nearest
++   preceding one, it ends at 0x436ac).  Its own name is DATA, not a guess: the range-check
++   print @0x4370c passes $6 = .rodata+0x1c4cc = `lan_loop_ctrl' with $LC13
++   `param->pport >= ONU_LAN_MAX', so the oracle's lan_loop_ctrl is our lan_loop_cfg_set.
++   ⇒ W259 §4.1's "no counterpart function in our tree at all" for these six sites is REFUTED:
++   the counterpart is this file's lan_loop_cfg_set, ported by 999zzzzhq, which cited these very
++   addresses.  What it lacked was the lock, and only the lock.
++   THE TWO REGIONS.  The oracle does the LAN-port-table read-modify-write twice, as two INLINED
++   static helpers whose __func__ strings survive as the a3 (worst-holder) argument of
++   onu_spin_lock_release -- which is why W238 §3.1 could name them without a FUNC symbol:
++     `lan_port_ingress_loop_enable' (.rodata+0x1c4ac)  get @0x43a70  rel @0x43ad4 and @0x43cb8
++     `lan_port_mac_swap_enable'     (.rodata+0x1c490)  get @0x43b10  rel @0x43b70 and @0x43cd8
++   Naming our helpers the same makes __func__ yield those literals with no explicit-a3 spelling,
++   exactly as the oracle produced them; GCC inlines a one-caller static, so the emitted shape is
++   the oracle's single body again.  Object at both gets is $20 = global_onu_locks+0xd8 (SLOT 9,
++   our gpe_cfg_lock); mode is `addiu $5,$zero,0x1' @0x43a64 and @0x43b08 == ONU_LOCK_MODE_NONE at
++   all six sites, ZERO at mode 4; a2 is `addiu $6,$sp,0x6c' preceded by `sw $zero,0x6c($sp)',
++   i.e. a zeroed flags local.
++   POSITION, read not assumed.  get @0x43a70 is AFTER the entry is filled (`addiu $23,$zero,0x43'
++   / `addiu $22,$zero,0x3f' / `sw $17,0x20($sp)') and BEFORE gpe_table_entry_intresp @0x43a90.
++   The intresp-failure edge `bnez $2,0x43ca8' @0x43a98 lands on release @0x43cb8 and then jumps
++   into the SAME error print at @0x43ae8 -- so the oracle announces an intresp failure too, which
++   ours silently did not.  The success edge releases @0x43ad4 AFTER gpe_table_entry_intcmd
++   @0x43ab8 and only THEN tests `beqz $fp,0x43b00' -- release first, print second.
++   NESTING IS THE ORACLE'S OWN SHAPE, so 999zzzzhq's stated residual is retired here: the oracle
++   holds slot 9 across calls that themselves take slot 6 (global_onu_locks+0x90, our
++   gpe_table_entry_int{cmd,resp}).  That was never a double-acquire -- two different objects --
++   and since 999zzzzi0/999zzzzi9 it cannot be one in any case: at mode 1 onu_spin_lock_get
++   @0x4cc7c branches past local_bh_disable to `mfc0 $3,$9' + `sw $3,0x8($16)' + return 0.  It
++   acquires nothing, disables nothing, calls nothing, so there is no lock order to violate, no
++   sleep-under-lock question, and lock_audit has no region to walk.
++   ⚠ NOT CHANGED HERE, and both are listed in W266 §4: (1) the oracle iterates the LAN-port table
++   rows `for (i = 0; i < *(u8*)(ctrl+0xfdd9); i++) if (*(u8*)(ctrl+0xfdda+i) == param->index)'
++   (bound @0x43a34, compare @0x43a50/@0x43a54, index written from $17 @0x43a94) and uses i, not
++   param->index, as entry.index; ours does one row.  (2) On an intcmd failure the oracle returns
++   the raw callee code ($fp @0x43ac8, `move $2,$fp' @0x43cec) where ours returns LAN_STATUS_ERR.
++   Both are handler-shape items with their own blast radius (reg_effect / ret_set), not lock
++   parity, and neither is touched by this patch. */
++STATIC enum onu_errorcode lan_port_ingress_loop_enable(struct onu_control *ctrl,
++						       const uint32_t index,
++						       const uint32_t en)
++{
++	struct gpe_table_entry lpe;
++	enum onu_errorcode lret;
++	unsigned long flags = 0;
++
++	memset(&lpe, 0, sizeof(lpe));
++	lpe.id       = ONU_GPE_LAN_PORT_TABLE_ID;
++	lpe.instance = ONU_GPE_ALL_PE_MASK;
++	lpe.index    = index;
++
++	onu_spin_lock_get(&gpe_cfg_lock, ONU_LOCK_MODE_NONE, &flags);	/* oracle @0x43a70 */
++
++	lret = gpe_table_entry_intresp(ctrl, &lpe, ONU_GPE_COP_GET);
++	if (lret != ONU_STATUS_OK) {
++		onu_spin_lock_release(&gpe_cfg_lock, ONU_LOCK_MODE_NONE, flags);
++							/* oracle @0x43cb8, a3 __func__ */
++		ONU_DEBUG_ERR("LAN(%d) port ingress loop set failed!", index);
++							/* oracle $LC15 @0x43af0 */
++		return lret;
++	}
++
++	lpe.data.message.data[3] &= ~(1u << 29);	/* oracle ins $2,$21,0x1d,0x1 @0x43aac */
++	if (en)
++		lpe.data.message.data[3] |= (1u << 29);
++
++	lret = gpe_table_entry_intcmd(ctrl, &lpe, ONU_GPE_COP_SET);
++
++	onu_spin_lock_release(&gpe_cfg_lock, ONU_LOCK_MODE_NONE, flags);
++							/* oracle @0x43ad4, a3 __func__ */
++	if (lret != ONU_STATUS_OK) {
++		ONU_DEBUG_ERR("LAN(%d) port ingress loop set failed!", index);
++		return LAN_STATUS_ERR;
++	}
++
++	return ONU_STATUS_OK;
++}
++
++/* #FAITHFUL-999zzzzl5: the oracle's second inlined helper, byte-identical to the first except
++   for `ins $2,$21,0x1e,0x1' @0x43b48 (bit 30) and the $LC16 text @0x43b9c.  Same object, same
++   mode, same positions: get @0x43b10, release @0x43b70 (success edge) and @0x43cd8 (the
++   intresp-failure edge reached by `bnez $2,0x43cc8' @0x43b34). */
++STATIC enum onu_errorcode lan_port_mac_swap_enable(struct onu_control *ctrl,
++						   const uint32_t index,
++						   const uint32_t en)
++{
++	struct gpe_table_entry lpe;
++	enum onu_errorcode lret;
++	unsigned long flags = 0;
++
++	memset(&lpe, 0, sizeof(lpe));
++	lpe.id       = ONU_GPE_LAN_PORT_TABLE_ID;
++	lpe.instance = ONU_GPE_ALL_PE_MASK;
++	lpe.index    = index;
++
++	onu_spin_lock_get(&gpe_cfg_lock, ONU_LOCK_MODE_NONE, &flags);	/* oracle @0x43b10 */
++
++	lret = gpe_table_entry_intresp(ctrl, &lpe, ONU_GPE_COP_GET);
++	if (lret != ONU_STATUS_OK) {
++		onu_spin_lock_release(&gpe_cfg_lock, ONU_LOCK_MODE_NONE, flags);
++							/* oracle @0x43cd8, a3 __func__ */
++		ONU_DEBUG_ERR("LAN(%d) port MAC swapping set failed!", index);
++							/* oracle $LC16 @0x43b9c */
++		return lret;
++	}
++
++	lpe.data.message.data[3] &= ~(1u << 30);	/* oracle ins $2,$21,0x1e,0x1 @0x43b48 */
++	if (en)
++		lpe.data.message.data[3] |= (1u << 30);
++
++	lret = gpe_table_entry_intcmd(ctrl, &lpe, ONU_GPE_COP_SET);
++
++	onu_spin_lock_release(&gpe_cfg_lock, ONU_LOCK_MODE_NONE, flags);
++							/* oracle @0x43b70, a3 __func__ */
++	if (lret != ONU_STATUS_OK) {
++		ONU_DEBUG_ERR("LAN(%d) port MAC swapping set failed!", index);
++		return LAN_STATUS_ERR;
++	}
++
++	return ONU_STATUS_OK;
++}
++
+ /** The LAN_LooptCfgSet function is used to enable a diagnostic loop.
+ */
+ 
+@@ -2856,46 +2986,35 @@
+ 	   ⚠ RAW WORD OP ON PURPOSE, as in 999zzzzho: gpe_lan_port_table is bitfields and the
+ 	   struct IS the wire format (#304), so naming bits 29/30 would stake this on my own bit
+ 	   accounting rather than on the oracle's own `ins' operands.
+-	   ⚠ RESIDUAL, STATED: the oracle holds onu_spin_lock_get ACROSS read-modify-write
+-	   (@0x43a70 / @0x43ad4), making the RMW atomic. Ours cannot: our
++	   ⚠ THE "RESIDUAL, STATED" THAT USED TO END THIS COMMENT IS RETIRED BY 999zzzzl5, WHICH
++	   REFUTED BOTH HALVES OF IT.  It read: "the oracle holds onu_spin_lock_get ACROSS
++	   read-modify-write (@0x43a70 / @0x43ad4), making the RMW atomic.  Ours cannot: our
+ 	   gpe_table_entry_intresp/intcmd take mailbox_lock INTERNALLY, so an external acquire
+-	   would double-acquire. This follows the convention every other RMW in our tree already
+-	   uses (e.g. drv_onu_gpe.c's bridge-table read-then-write), and the exposure is a
+-	   concurrent writer to the SAME lan port entry between our two calls. */
++	   would double-acquire."  (1) The objects DIFFER -- the RMW takes global_onu_locks+0xd8
++	   (slot 9) and the table calls take +0x90 (slot 6), so it was never the same lock; the
++	   oracle nests exactly this pair itself.  (2) Since 999zzzzi0/999zzzzi9 the primitive is
++	   the oracle's, and at ONU_LOCK_MODE_NONE it acquires NOTHING (@0x4cc8c branches past
++	   local_bh_disable to a CP0-Count stamp), so "atomic" was never what the region bought on
++	   either side -- what it buys is the hold-time profiler entry.  The two regions now live
++	   in lan_port_ingress_loop_enable / lan_port_mac_swap_enable above, named for the oracle's
++	   own a3 literals. */
+ 	{
+-		struct gpe_table_entry lpe;
++		/* A DEDICATED LOCAL, DELIBERATELY: `ret' still carries the lan_mdio_access
++		   result from the phy branch above and is what this function returns, exactly
++		   as the oracle returns $fp (`move $fp,$2' @0x43a08 after phy_mdio_access,
++		   `move $2,$fp' @0x43cec).  Clobbering it here would silently swallow an
++		   auto-negotiation-restart failure. */
+ 		enum onu_errorcode lret;
+-		unsigned b;
+ 
+-		for (b = 0; b < 2; b++) {
+-			const uint32_t bit  = (b == 0) ? 29u : 30u;
+-			const uint32_t val  = (b == 0) ? param->lan_port_ingress_loop_en
+-						       : param->mac_swap_en;
+-
+-			memset(&lpe, 0, sizeof(lpe));
+-			lpe.id       = ONU_GPE_LAN_PORT_TABLE_ID;
+-			lpe.instance = ONU_GPE_ALL_PE_MASK;
+-			lpe.index    = param->index;
+-
+-			lret = gpe_table_entry_intresp(ctrl, &lpe, ONU_GPE_COP_GET);
+-			if (lret != ONU_STATUS_OK)
+-				return lret;		/* oracle bnez $2 -> its own error exit */
+-
+-			lpe.data.message.data[3] &= ~(1u << bit);
+-			if (val)
+-				lpe.data.message.data[3] |= (1u << bit);
+-
+-			lret = gpe_table_entry_intcmd(ctrl, &lpe, ONU_GPE_COP_SET);
+-			if (lret != ONU_STATUS_OK) {
+-				if (b == 0)
+-					ONU_DEBUG_ERR("LAN(%d) port ingress loop set failed!",
+-						      param->index);
+-				else
+-					ONU_DEBUG_ERR("LAN(%d) port MAC swapping set failed!",
+-						      param->index);
+-				return LAN_STATUS_ERR;
+-			}
+-		}
++		lret = lan_port_ingress_loop_enable(ctrl, param->index,
++						    param->lan_port_ingress_loop_en);
++		if (lret != ONU_STATUS_OK)
++			return lret;
++
++		lret = lan_port_mac_swap_enable(ctrl, param->index,
++						param->mac_swap_en);
++		if (lret != ONU_STATUS_OK)
++			return lret;
+ 	}
+ 
+ 	memcpy(	&ctrl->lan_loop_cfg[param->index], param,

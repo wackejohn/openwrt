@@ -1,0 +1,106 @@
+#231 — bound gpe_enqueue_flush's drain loop. DELIBERATE non-faithfulness, evidenced.
+
+THE ORACLE'S LOOP IS UNBOUNDED AND CANNOT SELF-TERMINATE. Its induction variable $16 is written
+at exactly three places in the 192-byte body — `move $16,$zero` @0x2a7b8, `addiu $16,$16,0x1`
+@0x2a7e8 (a delay slot), `addu $16,$16,$3` @0x2a810 after the loop — and is NEVER an operand of
+any compare or branch. It is a RESULT COUNTER, not a bound. The only exits are the callee's
+return and info+0x18 == NIL.
+
+Per the discriminator already on record this is the DANGEROUS shape: the loop clears no flag of
+its own, there is no bound to clamp, and every iteration's software inputs are bit-identical (the
+oracle re-materialises $4 from the same loop-invariant $17 in the back-edge delay slot). The
+contrast case is optic's cfratio_p_find, which correctly needs NO cap because its retry counter
+decrements unconditionally at the top of every iteration.
+
+🔴 THE ZERO-PROGRESS CASE IS REAL IN OUR TREE. Caller and callee use DIFFERENT emptiness tests:
+
+    gpe_enqueue_flush exits on   info.hlsa == NIL                        (one field)
+    ssb_egress_data_read bails   info->tlsa == NIL || info->hlsa == NIL  (drv_onu_ll_ssb.c:479)
+
+and that bail returns -1 BEFORE fsqm_segment_free (:500). With tlsa == NIL and hlsa != NIL:
+nothing is freed, the -1 is discarded by this loop, and it repeats with identical inputs forever.
+Both fields come from ONE register read of octrlc+0x24, split `& 0x7fff` and `ext …,0x10,0xf`,
+so any 0x7FFFxxxx value produces it — nothing constrains the halves to be NIL together.
+
+⚠ THIS IS A SOFT SPIN, NOT #69's BOARD HANG, and the distinction was measured rather than
+assumed. The oracle holds global_onu_locks+0x120 (slot 12) across this flush from
+gpe_egress_queue_cfg_set, and takes slot 1 per iteration inside ssb_egress_info_read. OUR
+gpe_egress_queue_cfg_set takes NO lock at all — deliberately, with the reasoning already written
+in drv_onu_gpe.c: the oracle's acquire is MODE 1, a hold-time/caller instrumentation record
+rather than mutual exclusion (only mode 4 calls local_bh_disable), whereas our onu_spin_lock_get
+is a hard di/ehb IRQ disable. So we spin with IRQs ON and no lock held: interruptible, and not
+the unrecoverable case #69 warns about. Bounding it is cheap insurance, not a hang fix.
+
+THE BOUND IS A TRUE UPPER BOUND, NOT A TUNED GUESS. A queue cannot hold more PDUs than the
+segment pool has segments, so ONU_GPE_LLT_MAX can never trip in correct operation. Each iteration
+is ~20 MMIO accesses with no udelay anywhere, so even the full bound costs single-digit ms.
+Logged at ERR, because ONU_DEBUG_ERR prints and its absence is therefore evidence.
+
+⚠ SCOPE: this patch changes ONLY the loop bound. The ledgered `MISSING-CALLEE gpe_enqueue_flush`
+verdict (our .part.0 carries both ssb_egress_* calls, union complete) is about the CALLEE SET and
+says so in its own text; it was never clearance for this question.
+
+Source: port_scoping/GPE_ENQUEUE_FLUSH_ORACLE_SPEC_2026-08-14.md §0 SAFETY / §0.8.
+diff -urN a/src/drv_onu_gpe.c b/src/drv_onu_gpe.c
+--- a/src/drv_onu_gpe.c	2026-08-14 01:41:50.573706930 +0100
++++ b/src/drv_onu_gpe.c	2026-08-14 01:41:50.575413194 +0100
+@@ -12994,7 +12994,46 @@
+ 	if(epn == 127)
+ 		return 0;
+ 
+-	while (1) {
++	/* ⛔ BENCH_DEVIATION (#231), DELIBERATE — the oracle's loop is UNBOUNDED and we bound it.
++	   Same call, same reasoning, as the DS-PLOAM ring-full spin (#110) and
++	   optic_ll_mpd_level_find's 512-round cap. DO NOT "fix" this back to a bare while(1).
++
++	   WHY THE ORACLE'S LOOP CANNOT SELF-TERMINATE. Its induction variable $16 is written at
++	   exactly three places in the 192-byte body (`move $16,$zero` @0x2a7b8,
++	   `addiu $16,$16,0x1` @0x2a7e8 in a delay slot, `addu $16,$16,$3` @0x2a810 after the loop)
++	   and is NEVER an operand of any compare or branch — it is a RESULT COUNTER, not a bound.
++	   The only exits are the callee's return and info+0x18 == NIL. Per the documented
++	   discriminator this is the DANGEROUS shape: the loop clears no flag of its own, there is
++	   no bound to clamp, and every iteration's software inputs are bit-identical (the oracle
++	   re-materialises $4 from the same loop-invariant $17 in the back-edge delay slot).
++	   Contrast optic's cfratio_p_find, which correctly needs NO cap because its retry counter
++	   decrements unconditionally at the top of every iteration.
++
++	   🔴 AND THE ZERO-PROGRESS CASE IS REAL IN OUR TREE, not hypothetical. The caller and the
++	   callee use DIFFERENT emptiness tests:
++	       this loop exits on          info.hlsa == NIL                      (one field)
++	       ssb_egress_data_read bails  info->tlsa == NIL || info->hlsa == NIL (drv_onu_ll_ssb.c:479)
++	   and that bail returns -1 BEFORE fsqm_segment_free (:500). So with tlsa == NIL and
++	   hlsa != NIL: nothing is freed, the -1 is discarded here, and the loop repeats with
++	   identical inputs forever. Both fields come from ONE register read of octrlc+0x24, split
++	   `& 0x7fff` and `ext …,0x10,0xf`, so any 0x7FFFxxxx value produces it — nothing
++	   constrains the two halves to be NIL together.
++
++	   ⚠ THIS IS A SOFT SPIN, NOT #69's BOARD HANG, and the distinction is already earned:
++	   the oracle holds global_onu_locks+0x120 across this flush from gpe_egress_queue_cfg_set,
++	   but OUR gpe_egress_queue_cfg_set deliberately takes NO lock (its own comment explains
++	   that the oracle's acquire is MODE 1 = hold-time instrumentation, not exclusion, while
++	   ours would be a hard di/ehb IRQ disable). So we spin with IRQs ON and no lock held.
++	   Bounding it is cheap insurance, not the fix for a hang we have.
++
++	   THE BOUND. A queue cannot hold more PDUs than the segment pool has segments, so
++	   ONU_GPE_LLT_MAX is a TRUE upper bound that can never trip in correct operation — it is
++	   not a tuned guess. Each iteration is ~20 MMIO accesses with no udelay anywhere, so even
++	   the full bound costs single-digit milliseconds.
++	   ⚠ Logged at ERR because ONU_DEBUG_ERR prints and its absence is therefore evidence. */
++#define GPE_ENQUEUE_FLUSH_MAX_ROUNDS	ONU_GPE_LLT_MAX
++
++	while (cnt < GPE_ENQUEUE_FLUSH_MAX_ROUNDS) {
+ 		ret = ssb_egress_info_read(epn, &info);
+ 		if (ret != 0 || info.hlsa == ONU_GPE_LLT_NIL)
+ 			break;
+@@ -13002,6 +13041,11 @@
+ 		cnt++;
+ 	}
+ 
++	if (cnt >= GPE_ENQUEUE_FLUSH_MAX_ROUNDS)
++		ONU_DEBUG_ERR("gpe_enqueue_flush(epn %u): drain hit the %u-round bound - the SSB "
++			      "egress FIFO is not draining (tlsa/hlsa NIL mismatch?)",
++			      epn, (uint32_t)GPE_ENQUEUE_FLUSH_MAX_ROUNDS);
++
+ 	if(ctrl)
+ 		ctrl->gc_count[epn] += cnt;
+ 

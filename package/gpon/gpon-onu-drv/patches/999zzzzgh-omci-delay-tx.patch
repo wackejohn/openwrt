@@ -1,0 +1,84 @@
+Port 7.5.1's omci_delay_tx_enable pre-transmit delay
+
+The second of the two OMCI test-mode readers drv_onu_common.c listed as deferred
+write-only storage; 999zzzzgg did the first.  Unlike that one this is genuinely
+small — a flag test and a sleep, not a state machine.
+
+7.5.1 gpe_omci_send @0x248e4:
+    2493c  lbu   $2,0x2edd($18)   ; ctrl+0x12edd == tm_omci_delay_tx_enable
+    24940  beqz  $2,0x24950       ; clear -> straight on
+    24948  jal   IFXOS_MSecSleep
+    2494c  addiu $4,$zero,0x32    ; DELAY SLOT: 50 ms
+
+POSITION IS THE PART THAT MATTERS.  The oracle sleeps AFTER onu_is_initialized
+(@0x2492c) and BEFORE event_add (@0x24964) — and therefore before IFXOS_MutexGet
+(@0x24984).  The sleep is NOT under the omci_lock, so the sleep-under-lock hazard
+CLAUDE.md records for phy_mmd_access does not arise; putting it inside the locked
+region would CREATE that hazard.  Our own lock comment already noted "cf. the
+IFXOS_MSecSleep the oracle also calls here" — the call was seen, reasoned about,
+and then not written.
+
+The flag stays a file-static (METHOD 17: ctrl+0x12edd is >0x10000 and therefore
+divergent in our layout) and is reached through an accessor, exactly as the
+download flag is.  That produces one OURS-EXTRA-CALLEE row against the oracle's
+inline `lbu`, pre-adjudicated with a written LEDGER verdict in ko_audit.py
+alongside the identical row for onu_gpe_omci_handle.
+
+Unexercised by construction, like everything on the PON side: this path needs an
+OLT.  Every constant comes from the disassembly.
+
+diff -urN a/src/drv_onu_api.h b/src/drv_onu_api.h
+--- a/src/drv_onu_api.h	2026-09-06 00:07:42.588446267 +0100
++++ b/src/drv_onu_api.h	2026-09-06 00:07:42.589301344 +0100
+@@ -1204,6 +1204,7 @@
+ uint8_t onu_omci_download_enable_get(void);
+ uint32_t onu_omci_download_size_get(void);
+ const uint8_t *onu_omci_download_data_get(void);
++uint8_t onu_omci_delay_tx_enable_get(void);
+ 
+ enum onu_errorcode onu_test_mode_set(struct onu_device *p_dev,
+ 				     const struct onu_test_mode *param);
+diff -urN a/src/drv_onu_common.c b/src/drv_onu_common.c
+--- a/src/drv_onu_common.c	2026-09-06 00:07:42.588313367 +0100
++++ b/src/drv_onu_common.c	2026-09-06 00:07:42.589152895 +0100
+@@ -70,6 +70,14 @@
+ 	return tm_omci_download_enable;
+ }
+ 
++/* #FAITHFUL-999zzzzgh: the second of the two deferred OMCI readers. Same
++   file-static rationale as the download flag above (7.5.1 keeps this one at
++   ctrl+0x12edd). */
++uint8_t onu_omci_delay_tx_enable_get(void)
++{
++	return tm_omci_delay_tx_enable;
++}
++
+ /** dump tables instead of using detailed printout */
+ uint8_t raw_mode = 0;
+ 
+diff -urN a/src/drv_onu_gpe.c b/src/drv_onu_gpe.c
+--- a/src/drv_onu_gpe.c	2026-09-06 00:07:42.588509956 +0100
++++ b/src/drv_onu_gpe.c	2026-09-06 00:07:42.590127145 +0100
+@@ -14067,6 +14067,22 @@
+ 	if (!onu_is_initialized())
+ 		return ONU_STATUS_ERR;
+ 
++	/* #FAITHFUL-999zzzzgh: the omci_delay_tx_enable pre-transmit delay, the
++	   second reader drv_onu_common.c listed as deferred write-only storage.
++	   7.5.1 @0x2493c-0x2494c:
++	     2493c  lbu   $2,0x2edd($18)   ; ctrl+0x12edd == tm_omci_delay_tx_enable
++	     24940  beqz  $2,0x24950       ; clear -> straight on
++	     24948  jal   IFXOS_MSecSleep
++	     2494c  addiu $4,$zero,0x32    ; DELAY SLOT: 50 ms
++	   ⭐ POSITION MATTERS AND IT IS THE EASY PART TO GET WRONG: the oracle
++	   sleeps AFTER onu_is_initialized (@0x2492c) and BEFORE event_add
++	   (@0x24964) -- and therefore before IFXOS_MutexGet (@0x24984). So this
++	   sleep is NOT under the omci_lock, and the sleep-under-lock question
++	   CLAUDE.md's phy_mmd_access incident exists for does not arise here.
++	   Putting it inside the locked region would create exactly that hazard. */
++	if (onu_omci_delay_tx_enable_get())
++		IFXOS_MSecSleep(50);
++
+ 	event_add(ctrl, ONU_EVENT_OMCI_SENT, param, param->length);
+ 
+ 	ctrl->omci_upstream++;

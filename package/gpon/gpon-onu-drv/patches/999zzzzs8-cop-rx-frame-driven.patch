@@ -1,0 +1,604 @@
+COP LINK2 receive made FRAME-DRIVEN like the oracle's (anon@0x4e13c + cop_message_receive
+@0x4f0c0 + link_fifo_read @0x5f484). Fixes the COP-link death seen on the r518 fibre run.
+
+SYMPTOM (outside tester, FTTR OLT, wake_logs/bootlog_nand_09.15.txt — our blessed r518 image
+booted from FLASH, ONU in O5 at 139.6 s, omcid configuring): from 147.0 s
+
+  [LNK2] expected vs. received resp len 2/4      then 6/8, 6/12, 6/16, 6/20, 2/20 x13, 6/24 ...
+  [LNK2] receive failed, return is 512           (35 pairs in 1.7 s)
+  [LNK2] tx FIFO access timeout, FIFO is full (0), (cop_id=N table_id=N, index=N)
+  [LNK2] send failed, return is 32               (527 pairs, every COP, until the log ends at 186 s)
+  PSM LWI disable failed, ret=-4032
+
+The received length grows by exactly the surplus of the previous mismatch (4 -> 8 -> 12 -> 16 ->
+20) and never falls: whatever we did not pop stayed in the RX FIFO. Once the RX side was full the
+coprocessors stopped accepting commands (LENX == 0) and every table operation timed out. Nothing
+recovers the link short of a reboot. Neither the r517 logs nor any bench boot show a single LNK2
+line — this path first runs when omcid programs GPE tables after O5, which needs an OLT.
+
+CAUSE, ours-only (drv_onu_ll_cop.c cop_message_receive before this patch): the receive polled the
+LINK2 LEN.LENR field until it reached the EXPECTED word count, popped ONE data0/data1 pair, and on
+`received != expected' returned COP_STATUS_RESP_LEN (999zzzzhw's check, placed BEFORE the copy
+loop) — leaving `received - 2' words in the FIFO. Before 999zzzzhw it popped exactly `expected'
+words and ignored the rest: the same residue, silently. It never read the ctrl word, so it could
+not see a frame boundary at all.
+
+THE ORACLE (COP_MESSAGE_LINK_FIFO_SPEC_2026-08-14 §2-§3, every address re-read from mod_onu.ko
+today) never knows the expected length inside the receive:
+  anon@0x4e13c   polls LEN.PACR (packets waiting, [28:24]) up to 1000 times, then calls
+                 link_fifo_read(2, &pos = 0, max = 10, buf) — ONE frame, SOP..EOP, at most LENR
+                 words — and returns the frame's real length; "[LNK2] bail out in receive..."
+                 (level 0) -> 0x20, "[LNK2] FIFO read failed" (level 2) -> 0x10.
+  @0x4f10c/4f118 a 0x7e trace record is printed, pctrl+0xf0 = 1 << cop_id is written so the
+                 stepped COP runs on, and the receive RETRIES.
+  @0x4f250       len < 2 -> "[LNK2] wrong packet length %u" -> 0x10; len >= 11 -> clamped to 10.
+  @0x4f16c       msg->response_length = len; @0x4f174..0x4f1bc the payload copy.
+  callers        (cop_read @0x4f714, anon@0x4f360 @0x4f448, cop_add/delete/search/searchr/
+                 searchw/exec) compare the ACTUAL length with the one they asked for AFTER
+                 cop_message returns, print $LC40 and return 0x200.
+  link_fifo_read never wraps *pos: a word beyond max is still read (into stack scratch) and *pos
+                 still advances (@0x5f530/0x5f548/0x5f554-0x5f560).
+
+WHAT CHANGES
+  drv_onu_ll_cop.c  new STATIC cop_rx_message() = anon@0x4e13c; cop_message_receive rewritten
+                    around it (trace retry + pctrl step write, len<2 / len>=11 arms, our struct's
+                    command[0]/command[1]/data[] filled from the frame, the debug-mode second
+                    receive); cop_debug_receive(temp0, temp1) — which read the trace record's
+                    tail from the FIFO itself — becomes cop_debug_trace_print(rec) over the frame
+                    buffer (oracle @0x4ef00, ONU_COP_LAYER_ORACLE_SPEC §25, with its 32-entry
+                    same-PC de-duplication and "message skipped"); the expected-vs-received
+                    comparison moves from the receive to cop_message, AFTER the frame is consumed
+                    (still once for all eight callers — 999zzzzhw's argument stands, its placement
+                    did not). Return values unchanged: 0x200 on mismatch, 0x10/0x20 on framing.
+  drv_onu_ll_ssb.c  link_fifo_read follows the oracle's loop exactly: SOP resets *pos, over-capacity
+                    words are read into scratch and discarded, *pos always advances by 2, and the
+                    return is built as the oracle builds it, -(eop ^ 1) (@0x5f524-0x5f540), so
+                    ret_set sees the same shape on both sides.
+  ONE DEVIATION     #FAITHFUL-DEVIATION(cop trace retry bound): the oracle's trace-record retry
+                    (`j 0x4f0f4' @0x4f130) has no counter (spec §2.3); ours gives up after LINK_TIMEOUT
+                    records and returns 0x20. Same class as gtc_ploam_rd_flush's drain bound
+                    (DEVIATIONS A12, now A32). Invisible unless a COP streams trace records forever.
+  drv_onu_ll_cop.h  prototype + the RESP_LEN enum comment.
+
+WHAT DOES NOT CHANGE: cop_message_send, every cop_table_entry_* expected length (all eight
+match the oracle's: 2 for add/delete/search/searchw/write, round_up_even(2 + words) for
+read/searchr, labelmapping tag for exec — checked against ONU_COP_LAYER_ORACLE_SPEC §9-§23
+before this patch was written), the BH lock, cop_debug_server.
+
+WHAT THIS DOES NOT EXPLAIN: which operation produced the FIRST 4-word reply to a 2-word request
+at 147.02 s. With this patch that costs one ioctl (stock prints the same line) instead of the
+link; the sibling defect — `COP LIST error (table id 34 ...)' x12 sixty milliseconds earlier —
+is decoded separately (W324).
+
+Generator: port_scoping/patch_scripts/gen_999zzzzs8_cop_rx_frame.py (patch_gen.py, anchors from
+build_dir with 999zzzzs7 applied; dry-run --fuzz=0 clean).
+
+diff -urN a/src/drv_onu_ll_cop.c b/src/drv_onu_ll_cop.c
+--- a/src/drv_onu_ll_cop.c	2026-09-15 17:13:03.265591549 +0100
++++ b/src/drv_onu_ll_cop.c	2026-09-15 17:13:03.268277335 +0100
+@@ -14,6 +14,7 @@
+ #include "drv_onu_gpe_tables_interface.h"
+ #include "drv_onu_ll_sys.h"
+ #include "drv_onu_ll_cop.h"
++#include "drv_onu_ll_ssb.h"	/* #FAITHFUL-999zzzzs8: link_fifo_read, the oracle's ONE FIFO reader */
+ #include "drv_onu_gpe_tables.h"
+ #include "drv_onu_tse_config.h"
+ #include "drv_onu_tse.h"
+@@ -884,163 +885,136 @@
+ 	return COP_STATUS_OK;
+ }
+ 
++/* #FAITHFUL-999zzzzs8 -- THE ORACLE'S RX HELPER, anon@0x4e13c (220 B, no symbol; the two call sites are
++   cop_message_receive @0x4f0f4 and @0x4f210). COP_MESSAGE_LINK_FIFO_SPEC section 2.1, re-read from
++   the .ko 2026-09-15. It waits for a whole PACKET, not for a word count:
++       4e16c  onu_register_read(link+0x220)   ; the LINK2 LEN register
++       4e174  ext $2,$2,0x18,0x5              ; PACR = LEN[28:24], packets waiting
++       4e1b4  beqz $2 -> poll, 1000 times     ; then $LC0 "[LNK2] bail out in receive..." (level 0), 0x20
++       4e1c8  jal link_fifo_read(2, &pos = 0, 10, buf)   ; ONE frame, SOP..EOP, at most LENR words
++       4e1d0  beqz $2 -> success              ; else $LC1 "[LNK2] FIFO read failed" (level 2), 0x10
++       4e1f4  sb $3,0($19)                    ; *out_len = pos, the frame's REAL length in words
++   WHY THIS MATTERS (wake_logs/bootlog_nand_09.15.txt, the r518 fibre run): our receive polled LENR
++   until it reached the EXPECTED length, popped exactly that many words, and on a length mismatch
++   returned with the surplus still in the RX FIFO. Every later receive then found its own reply
++   behind the leftovers -- 2/4, 6/8, 6/12, 6/16, 6/20 ... -- and 527 "tx FIFO access timeout"
++   lines later the COP had stopped consuming commands; the link stayed dead until reboot. The
++   oracle consumes a frame at a time, so a mismatch costs ONE operation and the FIFO is clean for
++   the next. Nothing in this function knows or needs the caller's expected length. */
++STATIC enum cop_errorcode cop_rx_message(uint32_t *buf, uint8_t *out_len)
++{
++	uint32_t i = 0, pos = 0;
++
++	while (((link_r32_table(len, port[2]) & LINK_LEN_PACR_MASK) >>
++						LINK_LEN_PACR_OFFSET) == 0) {
++		if (i >= LINK_TIMEOUT) {
++			ONU_DEBUG_MSG(LINK2 "bail out in receive...");	/* $LC0, level 0 @0x4e1a0 */
++			return COP_STATUS_TIMEOUT;			/* 0x20 @0x4e1b0 */
++		}
++		i++;
++	}
++
++	if (link_fifo_read(2, &pos, ONU_GPE_COP_DATASIZE_MAX, buf) != 0) {
++		ONU_DEBUG_ERR(LINK2 "FIFO read failed");		/* $LC1, level 2 @0x4e1dc */
++		return COP_STATUS_ERR;					/* 0x10 @0x4e1ec */
++	}
++
++	*out_len = (uint8_t)pos;					/* @0x4e1f4 */
++	return COP_STATUS_OK;
++}
++
+ /** The cop_message_receive function is used to receive data from
+  *  the COP hardware via the LINK2 interface for the software.
++ *
++ *  #FAITHFUL-999zzzzs8 -- ORACLE cop_message_receive @0x4f0c0 (460 B), decoded instruction by
++ *  instruction in COP_MESSAGE_LINK_FIFO_SPEC sections 2.2-2.5 and re-read from the .ko 2026-09-15:
++ *    4f0f4  cop_rx_message(rx, &len); ret != 0 -> return ret
++ *    4f10c  tag = rx[1][26:20]; 4f114 cop_id = rx[1] >> 27
++ *    4f110  tag == 0x7e -> cop_debug_trace_print(rx); pctrl+0xf0 = 1 << cop_id (@0x4f128); retry (@0x4f130)
++ *    4f250  len < 2   -> $LC37 "[LNK2] wrong packet length %u" (level 2), return 0x10
++ *    4f154  len >= 11 -> len = 10, 8 payload words (a CLAMP, not an error)
++ *    4f16c  msg->response_length = len (`sb $6,0x1($21)')
++ *    4f174  msg+0x2c = rx[1] (our command[0]); 4f17c len == 2: msg+0x04 = rx[0] (our data[0])
++ *    4f194  len > 2:  msg+0x30 = rx[0] (our command[1]); 4f19c..4f1bc copy rx[2..] -> msg+0x04.. (our data[])
++ *    4f1d8  cop_debugmode[cop_id] == 1 -> the debug-mode second receive (section 2.5), else return 0
++ *  Ours used to poll LENR for the EXPECTED count and pop that many words (see cop_rx_message).
++ *  The expected-vs-received comparison the oracle's eight callers make after cop_message returns
++ *  (999zzzzhw, task #308 Part B) now lives in cop_message, AFTER the frame has been consumed.
+  */
+ enum cop_errorcode cop_message_receive(struct cop_message *message)
+ {
+-	uint32_t i;
+-	uint32_t len, is_tracepacket = false;
+-	uint32_t temp0, temp1;
+-
+-#ifdef INCLUDE_COP_DEBUG
+-	uint32_t cop_id, thread_id, table_id, index;
++	uint32_t rx[ONU_GPE_COP_DATASIZE_MAX];
++	uint32_t i, n, cop_id, retries = 0;
++	uint8_t len;
+ 	enum cop_errorcode ret;
+-#endif
+ 
+-	if (message->response_length > ONU_GPE_COP_DATASIZE_MAX)
+-		return COP_STATUS_ERR;
++	for (;;) {
++		ret = cop_rx_message(rx, &len);			/* @0x4f0f4 */
++		if (ret != COP_STATUS_OK)
++			return ret;					/* @0x4f100 */
++
++		cop_id = (rx[1] >> ONU_GPE_COP_COPID_POS) &
++						ONU_GPE_COP_COPID_MSK;	/* @0x4f114 */
++		if (((rx[1] >> ONU_GPE_COP_TID_POS) & ONU_GPE_COP_TID_MSK) !=
++								TID_CPU32)
++			break;						/* @0x4f110: a normal reply */
+ 
+-	do {
+-		/* wait for number of 64 bit words */
+-		i=0;
+-		do {
+-			len = link_r32_table(len, port[2]);
+-			if (i >= LINK_TIMEOUT) {
+-				ONU_DEBUG_MSG(LINK2 "bail out in receive...");
+-				return COP_STATUS_TIMEOUT;
+-			}
+-			i++;
+-
+-		} while (((len & LINK_LEN_LENR_MASK) >> LINK_LEN_LENR_OFFSET) <
+-						   message->response_length/2U);
+-
+-		temp0 = link_r32_table(data0, port[2]);
+-		temp1 = link_r32_table(data1, port[2]);
++		/* a 0x7e TRACE record: print it, let the stepped COP run on, fetch the next frame.
++		   The pctrl write is the load-bearing half -- without it the COP waits forever. */
+ #ifdef INCLUDE_COP_DEBUG
+-		cop_id = ((temp1 >> ONU_GPE_COP_COPID_POS) & ONU_GPE_COP_COPID_MSK);
+-		thread_id = ((temp1 >> ONU_GPE_COP_TID_POS) & ONU_GPE_COP_TID_MSK);
+-		table_id = ((temp1 >> ONU_GPE_COP_TABLE_POS) & ONU_GPE_COP_TABLE_MSK);
+-		index = ((temp1 >> ONU_GPE_COP_INDEX_POS) & ONU_GPE_COP_INDEX_MSK);
+-
+-		/* check for tracing response */
+-		if (thread_id == TID_CPU32) {
+-
+-			ret = cop_debug_receive(temp0, temp1);
+-			if (ret)
+-				return ret;
+-
+-			cop_debug_step(1 << cop_id);
+-
+-			is_tracepacket = true;
+-
+-		} else {
+-			is_tracepacket = false;
+-		}
++		cop_debug_trace_print(rx);				/* @0x4f118 */
+ #endif
++		pctrl_w32(1 << cop_id, tsestep);			/* @0x4f128: pctrl+0xf0 = 1 << cop_id */
+ 
+-	} while (is_tracepacket);
+-
+-	/* #FAITHFUL-999zzzzhw THE RESPONSE-LENGTH CHECK (task #308 Part B). The oracle writes the
+-	   ACTUAL received length back into the caller's struct -- `sb $2,0x1($21)' @0x4f15c and
+-	   `sb $6,0x1($21)' @0x4f16c, i.e. cop_message.response_length at +1, and our struct agrees
+-	   (request_length +0, response_length +1, read from our own DWARF) -- then each caller
+-	   compares its stashed EXPECTED against it (`beq $7,$17' @0x4f714) and on mismatch prints
+-	   $LC40 '[LNK2] expected vs. received resp len %u/%u' @0x4f728 and returns the POSITIVE
+-	   literal 0x200 (`addiu $2,$zero,0x200' @0x4f734, in the j's DELAY SLOT).
+-	   ⚠ WE DO IT ONCE HERE RATHER THAN AT EIGHT CALL SITES, because our cop_message_receive is
+-	   the MERGED equivalent of the oracle's per-caller epilogues: the oracle's eight 0x200 arms
+-	   live in `anon@0x4f360' (the shared WRITE engine) plus cop_read/add/delete/search/searchr/
+-	   searchw/exec. One implementation covers all of them and cannot drift between them.
+-	   ⚠ PLACED AFTER THE TRACE-PACKET LOOP ON PURPOSE. A trace packet legitimately brings extra
+-	   words and the oracle's own trace arm branches BACK to the FIFO read (`j 0x4f0f4`), so a
+-	   check before this join would fire on every trace packet -- a false positive on a debug
+-	   feature. `len' here holds the LENR field from the final poll.
+-	   ⭐ AND IT IS NOT VACUOUS, which had to be checked before writing it: our poll loop spins
+-	   until `LENR >= response_length/2' or times out, so `received < expected' CANNOT occur on
+-	   this path (it returns COP_STATUS_TIMEOUT instead). What it catches is `received >
+-	   expected' -- MORE words than asked for -- which we previously ignored entirely, memcpy'ing
+-	   `wordsize*4' and LEAVING THE RESIDUE IN THE COP FIFO so the NEXT read returns stale words.
+-	   That desynchronisation is the more damaging half of the exposure, and nothing else in the
+-	   tree detects it. */
+-	{
+-		const uint32_t received =
+-			(((len & LINK_LEN_LENR_MASK) >> LINK_LEN_LENR_OFFSET) * 2U);
+-
+-		if (received != (uint32_t)message->response_length) {
+-			ONU_DEBUG_ERR(LINK2 "expected vs. received resp len %u/%u",
+-				      (unsigned int)message->response_length,
+-				      (unsigned int)received);
+-			message->response_length = (uint8_t)received;
+-			return COP_STATUS_RESP_LEN;
+-		}
+-		message->response_length = (uint8_t)received;
++		/* #FAITHFUL-DEVIATION(cop trace retry bound) -- the oracle's retry (`j 0x4f0f4' @0x4f130)
++		   has NO counter (COP_MESSAGE_LINK_FIFO_SPEC section 2.3, full-span scan): it ends only
++		   when a non-trace frame arrives or the helper's 1000-poll timeout fires. A COP that
++		   streamed trace records forever would hang stock here in kernel context. We cap the
++		   retries at LINK_TIMEOUT and return the helper's own timeout code -- the same class as
++		   gtc_ploam_rd_flush's drain bound (DEVIATIONS A12); invisible while the COP behaves. */
++		if (++retries >= LINK_TIMEOUT)
++			return COP_STATUS_TIMEOUT;
+ 	}
+ 
+-	if (message->response_length == 2) {
+-		/* single word */
+-		message->data[0]    = temp0;
+-		message->command[0] = temp1;
+-
+-#ifdef ONU_COP_DEBUG_LL
+-		ONU_DEBUG_MSG(LINK2
+-			"rec     %08x (cop_id=%d table_id=%d, "
+-			"index=%d, error=%d, result=%d, nil=%d)",
+-			   message->command[0], cop_id, table_id, index,
+-			   (message->command[0] >> ONU_GPE_COP_ERR_POS) &
+-							ONU_GPE_COP_ERR_MSK,
+-			   (message->command[0] >> ONU_GPE_COP_RESULT_POS) &
+-							ONU_GPE_COP_RESULT_MSK,
+-			   (message->command[0] >> ONU_GPE_COP_NIL_POS) &
+-							ONU_GPE_COP_NIL_MSK);
+-		ONU_DEBUG_MSG(LINK2 "rec     %08x ", message->data[0]);
+-#endif /* ONU_COP_DEBUG_LL */
++	if (len < 2) {
++		ONU_DEBUG_ERR(LINK2 "wrong packet length %u", len);	/* $LC37 @0x4f13c */
++		return COP_STATUS_ERR;					/* 0x10 @0x4f148 */
++	}
++	if (len >= 11) {						/* @0x4f14c: the over-capacity CLAMP */
++		len = 10;						/* @0x4f154 */
++		n = 8;							/* @0x4f164 */
+ 	} else {
+-		/* first word */
+-		message->command[1] = temp0;
+-		message->command[0] = temp1;
+-
+-#ifdef ONU_COP_DEBUG_LL
+-		ONU_DEBUG_MSG(LINK2
+-			"rec     %08x (cop_id=%d table_id=%d, "
+-			"index=%d, error=%d, result=%d, nil=%d)",
+-			   message->command[0], cop_id, table_id, index,
+-			   (message->command[0] >> ONU_GPE_COP_ERR_POS) &
+-							ONU_GPE_COP_ERR_MSK,
+-			   (message->command[0] >> ONU_GPE_COP_RESULT_POS) &
+-							ONU_GPE_COP_RESULT_MSK,
+-			   (message->command[0] >> ONU_GPE_COP_NIL_POS) &
+-			   	   	   	    ONU_GPE_COP_NIL_MSK);
+-		ONU_DEBUG_MSG(LINK2 "rec     %08x ", message->command[1]);
+-#endif /* ONU_COP_DEBUG_LL */
+-
+-		/* other words */
+-		for (i=0; i < (uint32_t)(message->response_length-2); i+=2) {
+-			message->data[i+0] = link_r32_table(data0, port[2]);
+-			message->data[i+1] = link_r32_table(data1, port[2]);
++		n = len - 2;						/* @0x4f180 */
++	}
+ 
+-#ifdef ONU_COP_DEBUG_LL
+-			ONU_DEBUG_MSG(LINK2 "rec     %08x ", message->data[i+0]);
+-			ONU_DEBUG_MSG(LINK2 "rec     %08x ", message->data[i+1]);
+-#endif /* ONU_COP_DEBUG_LL */
++	message->response_length = len;				/* @0x4f15c / @0x4f16c */
++	message->command[0] = rx[1];					/* @0x4f174 / @0x4f184: msg+0x2c */
++	if (len == 2) {
++		message->data[0] = rx[0];				/* @0x4f17c: msg+0x04 */
++	} else {
++		message->command[1] = rx[0];				/* @0x4f194: msg+0x30 */
++		for (i = 0; i < n; i += 2) {				/* @0x4f19c..@0x4f1bc, two words a step */
++			message->data[i + 0] = rx[2 + i];
++			message->data[i + 1] = rx[3 + i];
+ 		}
+ 	}
+ 
+ #ifdef INCLUDE_COP_DEBUG
+-	if (cop_debug_get(cop_id) == true) {
+-
+-		/* we do not assume to get a debug message */
+-		if (block_debug_read ) {
+-			/* release the blocking mechanism for debugging */
+-			block_debug_read = false;
++	/* section 2.5: in trace mode (cop_debugmode[cop_id] == 1 EXACTLY, @0x4f1d4/@0x4f1d8) the reply
++	   is followed by a trace record for the step that produced it, unless cop_debug_set has armed
++	   the one-shot `block_debug_read' (.bss+0x2788c), which is consumed here (@0x4f1f4). */
++	if (cop_debug_get(cop_id) == 1) {
++		if (block_debug_read) {
++			block_debug_read = 0;				/* @0x4f1f4 */
+ 		} else {
+-
+-			cop_debug_step(1 << cop_id);
+-
+-			/* wait for last 5 debug words */
+-			ret = cop_debug_receive(temp0, temp1);
+-			if (ret)
+-				return ret;
++			pctrl_w32(1 << cop_id, tsestep);		/* @0x4f204 */
++			ret = cop_rx_message(rx, &len);		/* @0x4f210 */
++			if (ret != COP_STATUS_OK)
++				return ret;				/* @0x4f218 */
++			if (((rx[1] >> ONU_GPE_COP_TID_POS) &
++						ONU_GPE_COP_TID_MSK) != TID_CPU32)
++				return COP_STATUS_ERR;			/* 0x10 @0x4f248 */
++			cop_debug_trace_print(rx);			/* @0x4f234 */
+ 		}
+ 	}
+ #endif
+@@ -1200,77 +1174,58 @@
+ #endif
+ 
+ #ifdef INCLUDE_COP_DEBUG
+-/** The cop_debug_receive function is used to debug data from
+- *  the COP hardware via the LINK2 interface for the software.
+- */
+-enum cop_errorcode cop_debug_receive(uint32_t temp0, uint32_t temp1)
++/* #FAITHFUL-999zzzzs8 -- ORACLE cop_debug_trace_print @0x4ef00 (448 B; ONU_COP_LAYER_ORACLE_SPEC section 25).
++   Takes the WHOLE 10-word trace record cop_rx_message already pulled from the FIFO. Our old
++   cop_debug_receive(temp0, temp1) read the record's last four word pairs itself, straight from
++   the FIFO -- a second, count-driven reader on the same link. Field map straight off the
++   oracle's `ext' instructions (section 25):
++       w0 [6:0] PC . [17:8] NEXT . [27:18] PREV . [30:28] ERR . [31] RES2
++       w1 [9:0] INDEX . [11:10] OFF . [15:12] TABLE . [19] RES1 . [26:20] type 0x7e . [31:27] cop_id
++       +0x08..+0x24 DATA[0..7]
++   Consecutive records with the same PC on the same COP are de-duplicated through a 32-entry
++   int16 table initialised to -1 (unnamed .data+0x870; `lh' @0x4ef38, `sh $3(=-1)' @0x4ef5c,
++   `sh $17(=pc)' @0x4ef94) and print $LC36 "message skipped" instead. All five prints are level 0. */
++void cop_debug_trace_print(const uint32_t *rec)
+ {
+-	uint32_t i, len, pc, temp[8], cop_id;
++	static int16_t last_pc[32] = { [0 ... 31] = -1 };
++	uint32_t pc, cop_id;
+ 	char opcode[256];
+ 
+-	i = 0;
+-	/* tracing response is always 5 words, thus remaining 4 needs to be
+-	   received */
+-	do {
+-		len = link_r32_table(len, port[2]);
+-		if (i >= LINK_TIMEOUT) {
+-			/* #FAITHFUL-999zzzzhf: ours-only VARIANT of a message we already carry
+-			   correctly. 7.5.1 has '[LNK2] bail out in receive...' (emitted from
+-			   cop_debug_server @0x14864) and we emit that exact text at two other
+-			   sites; this third site had invented "debug receive", which is why it
+-			   read as a separate literal rather than as a duplicate. */
+-			return COP_STATUS_TIMEOUT;
+-		}
+-		i++;
+-
+-	} while (((len & LINK_LEN_LENR_MASK) >> LINK_LEN_LENR_OFFSET) < 4);
++	cop_id = (rec[1] >> ONU_GPE_COP_COPID_POS) & ONU_GPE_COP_COPID_MSK;	/* @0x4ef28 */
++	pc = (rec[0] >> ONU_GPE_COP_DBGPC_POS) & ONU_GPE_COP_DBGPC_MSK;		/* @0x4ef3c */
+ 
+-	pc = ((temp0 >> ONU_GPE_COP_DBGPC_POS) & ONU_GPE_COP_DBGPC_MSK);
+-	cop_id = ((temp1 >> ONU_GPE_COP_COPID_POS) & ONU_GPE_COP_COPID_MSK);
++	if (last_pc[cop_id] == (int16_t)pc) {				/* @0x4ef40 */
++		last_pc[cop_id] = -1;					/* @0x4ef5c */
++		ONU_DEBUG_MSG("message skipped");			/* $LC36 @0x4ef58 */
++		return;
++	}
++	last_pc[cop_id] = (int16_t)pc;					/* @0x4ef94 */
++
++	/* #FAITHFUL-DEVIATION(cop trace copid bound) -- same guard, same reason as cop_debug_server:
++	   code_ram has ONU_GPE_NUMBER_OF_COP rows and cop_id is a 5-bit field from a microcode-written
++	   word; the oracle indexes it unbounded. Records with a valid cop_id behave identically. */
++	if (cop_id >= ONU_GPE_NUMBER_OF_COP)
++		return;
+ 
+ 	cop_debug_disassembly(code_ram[cop_id][pc], opcode, sizeof(opcode));
+ 
+ 	ONU_DEBUG_MSG("%s PC:    %03x      %04x  %s", cop_str[cop_id], pc,
+-		code_ram[cop_id][pc & 0xFF], opcode);
+-	ONU_DEBUG_MSG(
+-		"%s TABLE: %3d  PREV: %3d   RES1: %1d   OFF:  %1d",
+-			cop_str[cop_id],
+-			((temp1 >> ONU_GPE_COP_TABLE_POS) &
+-							ONU_GPE_COP_TABLE_MSK),
+-			((temp0 >> ONU_GPE_COP_DBGPREV_POS) &
+-							ONU_GPE_COP_DBGPREV_MSK),
+-			((temp1 >> ONU_GPE_COP_RESULT_POS) &
+-							ONU_GPE_COP_RESULT_MSK),
+-			((temp1 >> ONU_GPE_COP_DBGOFF_POS) &
+-							ONU_GPE_COP_DBGOFF_MSK)
+-			);
+-
+-	ONU_DEBUG_MSG(
+-		"%s INDEX: %3d  NEXT: %3d   RES2: %1d   ERR:  %1d",
+-			cop_str[cop_id],
+-			((temp1 >> ONU_GPE_COP_INDEX_POS) &
+-							ONU_GPE_COP_INDEX_MSK),
+-			((temp0 >> ONU_GPE_COP_DBGNEXT_POS) &
+-							ONU_GPE_COP_DBGNEXT_MSK),
+-			((temp0 >> ONU_GPE_COP_DBGRES2_POS) &
+-							ONU_GPE_COP_DBGRES2_MSK),
+-			((temp0 >> ONU_GPE_COP_DBGERR_POS) &
+-							ONU_GPE_COP_DBGERR_MSK)
+-			);
+-
+-	for (i=0; i < 7; i+=2) {
+-		temp[i] = link_r32_table(data0, port[2]);
+-		temp[i+1] = link_r32_table(data1, port[2]);
+-	}
+-
++		      code_ram[cop_id][pc & 0xFF], opcode);
++	ONU_DEBUG_MSG("%s TABLE: %3d  PREV: %3d   RES1: %1d   OFF:  %1d",
++		      cop_str[cop_id],
++		      (rec[1] >> ONU_GPE_COP_TABLE_POS) & ONU_GPE_COP_TABLE_MSK,
++		      (rec[0] >> ONU_GPE_COP_DBGPREV_POS) & ONU_GPE_COP_DBGPREV_MSK,
++		      (rec[1] >> ONU_GPE_COP_RESULT_POS) & ONU_GPE_COP_RESULT_MSK,
++		      (rec[1] >> ONU_GPE_COP_DBGOFF_POS) & ONU_GPE_COP_DBGOFF_MSK);
++	ONU_DEBUG_MSG("%s INDEX: %3d  NEXT: %3d   RES2: %1d   ERR:  %1d",
++		      cop_str[cop_id],
++		      (rec[1] >> ONU_GPE_COP_INDEX_POS) & ONU_GPE_COP_INDEX_MSK,
++		      (rec[0] >> ONU_GPE_COP_DBGNEXT_POS) & ONU_GPE_COP_DBGNEXT_MSK,
++		      (rec[0] >> ONU_GPE_COP_DBGRES2_POS) & ONU_GPE_COP_DBGRES2_MSK,
++		      (rec[0] >> ONU_GPE_COP_DBGERR_POS) & ONU_GPE_COP_DBGERR_MSK);
+ 	ONU_DEBUG_MSG("%s DATA:  %08x.%08x.%08x.%08x.%08x.%08x.%08x.%08x",
+-			cop_str[cop_id],
+-			temp[7], temp[6], temp[5], temp[4], temp[3], temp[2],
+-			temp[1], temp[0]);
+-
+-	ONU_DEBUG_MSG("");
+-
+-	return COP_STATUS_OK;
++		      cop_str[cop_id],
++		      rec[9], rec[8], rec[7], rec[6], rec[5], rec[4], rec[3], rec[2]);
+ }
+ #endif
+ 
+@@ -1552,6 +1507,7 @@
+ {
+ 	enum cop_errorcode errorcode;
+ 	uint32_t header;
++	uint8_t expected;
+ 	unsigned long flags = 0;
+ 
+ 	/* 1) send LINK C1 command request */
+@@ -1582,12 +1538,31 @@
+ 		goto COP_MESSAGE_ERROR;
+ 	}
+ 
++	expected = message->response_length;
+ 	errorcode = cop_message_receive(message);
+ 	if (errorcode != COP_STATUS_OK) {
+ 		ONU_DEBUG_ERR(LINK2 "receive failed, return is %i", errorcode);
+ 		goto COP_MESSAGE_ERROR;
+ 	}
+ 
++	/* #FAITHFUL-999zzzzhw, moved here by 999zzzzs8: THE RESPONSE-LENGTH CHECK (task #308 Part B).
++	   cop_message_receive writes the frame's ACTUAL length into response_length (oracle `sb'
++	   @0x4f15c/@0x4f16c) and each of the oracle's eight callers -- anon@0x4f360 (the write
++	   engine), cop_read/add/delete/search/searchr/searchw/exec -- compares it with the length it
++	   asked for (e.g. `lbu $7,0x11($sp)' + `beq $7,$17' @0x4f710/@0x4f714 in cop_read), prints
++	   $LC40 and returns the POSITIVE 0x200. Ours does it ONCE, here, for the same eight callers.
++	   It sits AFTER the receive on purpose: the frame is already consumed, so a mismatch costs
++	   this one operation and leaves the FIFO clean -- the 2026-09-15 fibre log is what happens
++	   when it does not (see cop_rx_message). The oracle's callers compare after cop_message has
++	   released the lock; comparing before the release changes nothing they can observe. */
++	if (message->response_length != expected) {
++		ONU_DEBUG_ERR(LINK2 "expected vs. received resp len %u/%u",
++			      (unsigned int)expected,
++			      (unsigned int)message->response_length);
++		errorcode = COP_STATUS_RESP_LEN;
++		goto COP_MESSAGE_ERROR;
++	}
++
+ 	header = message->command[0];
+ 
+ 	/* get result and error bit field */
+diff -urN a/src/drv_onu_ll_cop.h b/src/drv_onu_ll_cop.h
+--- a/src/drv_onu_ll_cop.h	2026-09-15 17:13:03.265710593 +0100
++++ b/src/drv_onu_ll_cop.h	2026-09-15 17:13:03.266812012 +0100
+@@ -276,7 +276,9 @@
+ 	    caller asked for. ⚠ A POSITIVE literal, like COP_STATUS_TABLE_CFG_MISMATCH's 0x10 --
+ 	    the oracle returns it with `addiu $2,$zero,0x200' @0x4f734, in the j's DELAY SLOT
+ 	    after printing $LC40 '[LNK2] expected vs. received resp len %u/%u' @0x4f728. Do NOT
+-	    "normalise" it to a negative errorcode. */
++	    "normalise" it to a negative errorcode. Since 999zzzzs8 the comparison is made in
++	    cop_message, AFTER the whole frame has been consumed (the oracle's receive never
++	    knows the expected length; its eight callers compare afterwards). */
+ 	COP_STATUS_RESP_LEN = 0x200,
+ 	/** #FAITHFUL-999zzzzhu Descriptor verification failed: the microcode's COP table
+ 	    config disagrees with software. ⚠ A POSITIVE literal, not a negative errorcode --
+@@ -364,7 +366,10 @@
+    \param temp0 	First data word of trace message
+    \param temp1 	Second data word of trace message
+ */
+-enum cop_errorcode cop_debug_receive(uint32_t temp0, uint32_t temp1);
++/* #FAITHFUL-999zzzzs8: prints ONE 0x7e trace record that cop_message_receive has already pulled from
++   the FIFO (oracle cop_debug_trace_print @0x4ef00). Replaces cop_debug_receive(temp0, temp1),
++   which read the record's tail from the FIFO itself -- a second, count-driven reader. */
++void cop_debug_trace_print(const uint32_t *rec);
+ #endif
+ 
+ #ifdef INCLUDE_COP_DEBUG
+diff -urN a/src/drv_onu_ll_ssb.c b/src/drv_onu_ll_ssb.c
+--- a/src/drv_onu_ll_ssb.c	2026-09-15 17:13:03.265771617 +0100
++++ b/src/drv_onu_ll_ssb.c	2026-09-15 17:13:03.266041785 +0100
+@@ -342,31 +342,36 @@
+ 	   direction hiding a dropped branch. This is the OURS-EXTRA MIRROR — our two extra prints
+ 	   were the visible edge of two extra ERROR RETURNS. An extra print is not automatically
+ 	   cosmetic either; check what its arm RETURNS. */
+-	uint32_t i, len;
+-	int ret = -1;
++	/* #FAITHFUL-999zzzzs8 (COP_MESSAGE_LINK_FIFO_SPEC section 3, re-read from the .ko 2026-09-15):
++	   THE ORACLE NEVER WRAPS `*pos'. Its only two writers are the SOP reset (`sw $zero,0($16)'
++	   @0x5f510, taken iff ctrl bit 1 is set) and the unconditional `+= 2' in the exit test's
++	   delay slot (@0x5f554-@0x5f560). A word whose position is >= max is still READ from the
++	   FIFO -- into an 8-byte stack scratch (`addiu $5,$sp,0x10' @0x5f548, selected by
++	   `sltu $3,$3,$22' @0x5f530) -- so the caller's buffer keeps the frame's FIRST `max' words
++	   and `*pos' reports the frame's TRUE length. We used to reset `*pos' to 0 when it reached
++	   max, which overwrote the START of the caller's buffer with the tail of an over-long frame
++	   and reported a wrapped length. cop_message_receive depends on the true length: its
++	   `len >= 11' arm is the over-capacity CLAMP (@0x4f154), unreachable behind a wrapping
++	   reader. Loop shape as the oracle's (@0x5f4fc..@0x5f568): SOP test, p = *pos, EOP test,
++	   read, *pos += 2, exit on i == len (returning the last word's EOP verdict) or on EOP. */
++	uint32_t i, len, p, scratch[2];
++	int ret = -1;				/* oracle @0x5f574: len == 0 -> -1, *pos untouched */
+ 
+ 	len = link_length_read(idx);
+ 	if (len == 0)
+ 		return ret;
+ 
+-	for (i=0;i<(len-1);i++) {
+-		if (link_sop(idx) || *pos >= max_size)
+-			*pos = 0;
+-		if (link_eop(idx))
++	for (i = 0; i < len; i++) {
++		if (link_sop(idx))			/* @0x5f4fc/@0x5f504: ctrl bit 1 */
++			*pos = 0;			/* @0x5f510 */
++		p = *pos;				/* @0x5f520, AFTER the SOP reset */
++		ret = -(link_eop(idx) ^ 1);		/* @0x5f518-@0x5f540: andi 1, xori 1, negu = -(eop ^ 1) */
++		link_data_read(idx, p < max_size ? &data[p] : scratch);	/* @0x5f54c, never skipped */
++		*pos += 2;				/* @0x5f554-@0x5f560, unconditional */
++		if (ret == 0)				/* @0x5f564 bnez $fp */
+ 			break;
+-		link_data_read(idx, &data[*pos]);
+-		*pos += 2;
+ 	}
+ 
+-	if (link_sop(idx) || *pos >= max_size)
+-		*pos = 0;
+-
+-	if (link_eop(idx))
+-		ret = 0;				/* oracle @0x5f528/@0x5f540 */
+-
+-	link_data_read(idx, &data[*pos]);
+-	*pos += 2;
+-
+ 	return ret;
+ }
+ 

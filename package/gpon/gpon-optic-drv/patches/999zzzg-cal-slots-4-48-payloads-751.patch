@@ -1,0 +1,199 @@
+cal slots 4 and 48: payloads to the oracle's sizes (4 and 2), + an OUT-OF-BOUNDS handler store
+
+Two of the four #211 rows, both clean width fixes at the CORRECT slot with MATCHING verb names (no
+re-order involved) -- plus a one-byte ioctl-buffer overrun the narrowing exposed. Decoded 2026-08-19 ->
+port_scoping/a4_specs/W20_CAL_SLOTS_4_41_48_PAYLOADS.md.
+
+  slot  4  FIO_CAL_DEBUG_STATUS_GET     oracle 0/4   ours 0/1   optic_debug_status  bool -> uint32_t
+  slot 48  FIO_CAL_CURRENT_OFFSET_GET   oracle 0/2   ours 0/3   optic_current_fine  drop is_positive
+
+🔴 THE FIND: mm_1490_optical_current_get WAS WRITING PAST ITS PAYLOAD, ON EVERY CALL.
+Its parameter is `struct optic_current_fine *` but its table row (mm slot 6) declares
+`sizeof(struct optic_current)` = 2, and its own memset uses that same 2. So optic_ll_copy allocated and
+copied 2 bytes while the handler wrote 3 -- `param->is_positive` landed one byte past the buffer,
+silently, with no error path. The oracle has no such field (its mm slot 6 is 0/2, a single uint16
+reply), so DELETING the store is the faithful fix as well as the safe one. The sign is still available
+internally via p_ctrl->calibrate.meas_current_1490_rssi_is_positive for callers that need it; it was
+never something stock put on the wire.
+⭐ FOUND BY THE COMPILER, NOT BY REVIEW. Narrowing the struct to the oracle's 2 bytes turned a latent
+overrun into a build error -- the two types disagreeing is exactly what had hidden it. The sibling
+mm_1490_optical_voltage_get was checked and is clean (optic_voltage_fine has a single uint16 member).
+
+SLOT 4 IS ONE uint32_t BOOLEAN, NOT A BITFIELD -- tested and refuted, not assumed.
+`cal_debug_status_get` @0x105a0 writes the whole word (`swl 0x0` @0x105b0 + `swr 0x3` @0x105b8, the swr
+in the delay slot). A displacement opcode census over the source field gives 76 `lw`, 3 `sw` and NOTHING
+NARROWER, so no sub-field can exist; every reader branches with beqz/bnez, and five apparent
+bit-manipulation hits were triaged as false positives (register reloaded in between). The value is only
+ever 0 or 1: optic_debug_switch's store @0xfad4 is guarded by `$5 == 1`, the other arm stores zero, and
+all five call sites pass a literal. Returns {0, -1} only.
+
+SLOT 48 IS ONE unsigned BIG-ENDIAN uint16_t AT OFFSET 0 and nothing else:
+  0x115cc sb $4,0x0($5)   high byte ($4 = $3>>8)
+  0x115d4 sb $3,0x1($5)   low byte, in the DELAY SLOT of `jr $ra`
+Name and unsignedness from the oracle's own usage[] (.rodata+0xd000, conversion `%hu`). No transform in
+the getter -- `lhu $3,0x5ae($2)` copied verbatim. Returns {0, -1}, no callees, no lock.
+⛔ THE SCALING IS ON THE WRITE SIDE AND MUST NOT BE SIMPLIFIED: optic_calc_current_offset
+@0x66c4-0x66dc is `optic_div_round_u32(x * 1000, 64)`. Substituting `>> 6` deletes the round-half-up.
+
+NARROWING A SHARED-LOOKING STRUCT WAS CHECKED, NOT ASSUMED. `sizeof(struct optic_current_fine)` appears
+in exactly ONE table row (slot 48). The two other functions that mention an `is_positive` take DIFFERENT
+structs that each have their own such member -- mm_laser_temperature_get takes optic_temperature,
+cal_tscalref_get takes optic_tscalref. A shared field NAME is not a shared struct, and grepping the name
+alone would have suggested three payloads were at risk.
+
+THE CLI SITES ARE IN THE SAME PATCH (#207: no gate compares a printer's conversions against its
+payload). Two of them are the SAME LINE OF TEXT, in cli_mm_1490_optical_current_get and
+cli_cal_current_offset_get, and BOTH need the identical change -- the generator says count=2.
+⚠ That is the mirror image of the trap 999zzzf hit hours earlier, where two textually identical printers
+needed DIFFERENT treatment and a unique-looking anchor silently picked the wrong verb. Uniqueness is not
+identity; when identity IS real, count=N is the honest way to say so.
+The third site is slot 4's usage text ("- bool debug_enable" -> uint32_t): operator-facing only, but a
+stale width in help text is how the next reader is misled.
+
+⚠ SCOPE: slot 41 (FIO_CAL_MPD_LEVEL_FIND, oracle 12/4 vs ours 3/4) is deliberately NOT here. It is not a
+width fix -- our fields 2 and 3 are `calibrate_p0`/`calibrate_p1` where the oracle has `tia_input` (a
+2-bit TIA mux, enum {0,1,2,3,0xFF}) and `burst` (enum {0,1,2}), i.e. DIFFERENT SEMANTICS. And its IN and
+OUT payloads ALIAS (optic_ll_copy passes p_entry2 a1 = a2 = ctx+8), which the oracle survives only by
+latching all three inputs before its first output store. A port that gets that wrong PASSES VIA CLI --
+the CLI path uses two buffers -- and corrupts offset_cancellation via ioctl only. Its own patch.
+
+diff -urN a/src/drv_optic_cli.c b/src/drv_optic_cli.c
+--- a/src/drv_optic_cli.c	2026-08-19 20:42:20.926811736 +0100
++++ b/src/drv_optic_cli.c	2026-08-19 20:42:20.928265027 +0100
+@@ -1889,7 +1889,13 @@
+ 		return ret;
+ 	}
+ 	fct_ret = mm_1490_optical_current_get(p_dev, &param);
+-	return sprintf(p_out, "errorcode=%d current_fine_val=%hu is_positive=%u " OPTIC_CRLF, (int)fct_ret, param.current_fine_val, param.is_positive);
++	/* #FAITHFUL-999zzzg: `is_positive` is gone from the payload, so it goes from the printer too.
++	   ⚠ THIS EXACT LINE OCCURS TWICE — in cli_mm_1490_optical_current_get and in
++	   cli_cal_current_offset_get — and BOTH need the identical change, so the generator uses
++	   count=2. That is the opposite of the trap 999zzzf hit, where two textually identical printers
++	   needed DIFFERENT treatment and a unique-looking anchor silently picked the wrong verb.
++	   Uniqueness is not identity; here identity is real and count=2 is the honest expression of it. */
++	return sprintf(p_out, "errorcode=%d current_fine_val=%hu " OPTIC_CRLF, (int)fct_ret, param.current_fine_val);
+ }
+ 
+ /** Handle command
+@@ -3608,7 +3614,7 @@
+ 		OPTIC_CRLF
+ 		"Output Parameter" OPTIC_CRLF
+ 		"- enum optic_errorcode errorcode" OPTIC_CRLF
+-		"- bool debug_enable \n   false = 0\n   true = 1" OPTIC_CRLF
++		"- uint32_t debug_enable \n   false = 0\n   true = 1" OPTIC_CRLF
+ 		OPTIC_CRLF;
+ #else
+ #undef usage
+@@ -6321,7 +6327,13 @@
+ 		return ret;
+ 	}
+ 	fct_ret = cal_current_offset_get(p_dev, &param);
+-	return sprintf(p_out, "errorcode=%d current_fine_val=%hu is_positive=%u " OPTIC_CRLF, (int)fct_ret, param.current_fine_val, param.is_positive);
++	/* #FAITHFUL-999zzzg: `is_positive` is gone from the payload, so it goes from the printer too.
++	   ⚠ THIS EXACT LINE OCCURS TWICE — in cli_mm_1490_optical_current_get and in
++	   cli_cal_current_offset_get — and BOTH need the identical change, so the generator uses
++	   count=2. That is the opposite of the trap 999zzzf hit, where two textually identical printers
++	   needed DIFFERENT treatment and a unique-looking anchor silently picked the wrong verb.
++	   Uniqueness is not identity; here identity is real and count=2 is the honest expression of it. */
++	return sprintf(p_out, "errorcode=%d current_fine_val=%hu " OPTIC_CRLF, (int)fct_ret, param.current_fine_val);
+ }
+ 
+ /** Handle command
+diff -urN a/src/drv_optic_mm.c b/src/drv_optic_mm.c
+--- a/src/drv_optic_mm.c	2026-08-19 20:42:20.926943889 +0100
++++ b/src/drv_optic_mm.c	2026-08-19 20:42:20.928390197 +0100
+@@ -241,8 +241,17 @@
+ 	memset(param, 0x00, sizeof(struct optic_current));
+ 
+ 	param->current_fine_val = p_ctrl->calibrate.meas_current_1490_rssi;
+-	param->is_positive =
+-			p_ctrl->calibrate.meas_current_1490_rssi_is_positive;
++	/* #FAITHFUL-999zzzg: the `is_positive` store is DELETED, and it was writing OUT OF BOUNDS.
++	   This handler's parameter is `struct optic_current_fine *` but its table row (mm slot 6)
++	   declares `sizeof(struct optic_current)` = 2, and the memset above uses that same 2 — so
++	   optic_ll_copy allocates and copies 2 bytes while the old code wrote 3. One byte past the
++	   ioctl buffer, on every call, silently.
++	   ⭐ FOUND BY THE COMPILER, not by review: narrowing optic_current_fine to the oracle's 2 bytes
++	   turned a latent overrun into a build error. The two types disagreeing is what hid it.
++	   ⚠ AND THE ORACLE HAS NO SUCH FIELD — its mm slot 6 is 0/2 with a single uint16 reply — so
++	   deleting the store is the faithful fix as well as the safe one. The sign is still available
++	   internally via p_ctrl->calibrate.meas_current_1490_rssi_is_positive for the callers that
++	   need it; it was never something stock put on the wire. */
+ 
+ 	return OPTIC_STATUS_OK;
+ }
+diff -urN a/src/include/drv_optic_cal_interface.h b/src/include/drv_optic_cal_interface.h
+--- a/src/include/drv_optic_cal_interface.h	2026-08-19 20:42:20.926639560 +0100
++++ b/src/include/drv_optic_cal_interface.h	2026-08-19 20:42:20.927174934 +0100
+@@ -55,11 +55,28 @@
+ };
+ 
+ /** Debug mode control and status. used by \ref FIO_CAL_DEBUG_STATUS_GET. */
++/* #FAITHFUL-999zzzg (cal slot 4) — WIDENED bool -> uint32_t. The oracle's
++   FIO_CAL_DEBUG_STATUS_GET declares size_out 4 and we declared 1.
++   Spec: port_scoping/a4_specs/W20_CAL_SLOTS_4_41_48_PAYLOADS.md.
++
++   ⭐ IT IS ONE uint32_t BOOLEAN, NOT A BITFIELD, and that hypothesis was tested and REFUTED rather
++      than assumed. `cal_debug_status_get` @0x105a0 stores the whole word with
++      `0x105b0 swl $3,0x0($5)` + `0x105b8 swr $3,0x3($5)` (the swr is in the DELAY SLOT). A
++      displacement opcode census over the source field found **76 `lw`, 3 `sw`, and nothing
++      narrower** — so no sub-field can exist — and every reader branches with `beqz`/`bnez`. Five
++      apparent bit-manipulation hits were triaged as false positives (the register is reloaded in
++      between).
++   ⭐ THE VALUE IS ONLY EVER 0 OR 1: `optic_debug_switch`'s store `sw $5,0x77c($4)` @0xfad4 is
++      reached only when `$5 == 1` (`bne $5,$2` @0xfac8 with `$2 = 1` @0xfaac) and the other arm
++      stores zero @0xfbb4; all five call sites pass a literal 0 or 1.
++   ⚠ NO TRANSFORM on the getter. Returns are exactly {0 @0x105ac, -1 @0x105c0} — no -5, no -0xbc3,
++      no -0xbc4 anywhere on this slot. */
+ struct optic_debug_status {
+ 	/** Debug mode status.
+-	- false: Debug mode is disabled
+-	- true:  Debug mode is enabled. */
+-	bool debug_enable;
++	- 0: Debug mode is disabled
++	- 1: Debug mode is enabled.
++	⚠ 32-bit on the wire; the oracle stores the full word. Only 0 and 1 occur. */
++	uint32_t debug_enable;
+ } __PACKED__;
+ 
+ /** Time stamp for laser age calculation. Used by \ref FIO_CAL_LASER_AGE_GET. */
+diff -urN a/src/include/drv_optic_interface.h b/src/include/drv_optic_interface.h
+--- a/src/include/drv_optic_interface.h	2026-08-19 20:42:20.926757717 +0100
++++ b/src/include/drv_optic_interface.h	2026-08-19 20:42:20.927337292 +0100
+@@ -569,11 +569,33 @@
+ } __PACKED__;
+ 
+ /** Optical transmit laser current value. */
++/* #FAITHFUL-999zzzg (cal slot 48) — the ours-only `is_positive` byte is DELETED, taking the payload
++   from 3 bytes to the oracle's 2.
++
++   THE ORACLE'S REPLY IS ONE unsigned uint16_t, BIG-ENDIAN, AT OFFSET 0, and nothing else:
++     0x115cc  sb $4, 0x0($5)      high byte   ($4 = $3 >> 8 @0x115c8)
++     0x115d4  sb $3, 0x1($5)      low byte    (in the DELAY SLOT of `jr $ra`)
++   Name and unsignedness from the oracle's own usage[] at .rodata+0xd000, whose conversion is `%hu`.
++   ⚠ NO TRANSFORM in the getter — `lhu $3, 0x5ae($2)` is copied out verbatim. Returns are exactly
++     {0 @0x115c4, -1 @0x115dc}; no callees and no lock.
++
++   ⛔ THE SCALING LIVES ON THE WRITE SIDE AND MUST NOT BE SIMPLIFIED. optic_calc_current_offset
++      @0x66c4-0x66dc computes `optic_div_round_u32(x * 1000, 64)` (its shifts compose x125 then x8).
++      Do NOT substitute `>> 6`: that discards the round-half-up and changes the reported value.
++
++   ⭐ SAFE TO NARROW BECAUSE THIS STRUCT BACKS EXACTLY ONE WIRE PAYLOAD, which was checked rather
++      than assumed: `sizeof(struct optic_current_fine)` appears in ONE table row (cal slot 48). The
++      two other functions that mention an `is_positive` take DIFFERENT structs with their own such
++      member (`mm_laser_temperature_get` takes optic_temperature, `cal_tscalref_get` takes
++      optic_tscalref) — a shared field NAME, not a shared struct.
++   ⚠ It is also used as a local by cli_mm_1490_optical_current_get, whose table row already declares
++      `sizeof(struct optic_current)` = 2. So this change makes that verb's local type AGREE with its
++      row instead of overrunning it by a byte — an incidental repair, and the reason both of its CLI
++      printers are updated in the same patch. */
+ struct optic_current_fine {
+-	/** Current, [mA] << OPTIC_FLOAT2INTSHIFT_CURRENT_FINE */
++	/** Current, [mA] << OPTIC_FLOAT2INTSHIFT_CURRENT_FINE
++	    ⚠ big-endian uint16 at offset 0, and the ENTIRE payload. */
+ 	uint16_t current_fine_val;
+-	/** sign flag */
+-	bool is_positive;
+ } __PACKED__;
+ 
+ /** Optical receiver power level. */

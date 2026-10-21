@@ -1,0 +1,138 @@
+ONU_EVENT_ALARM producer: the edge-triggered SF/SD alarm path (task #283)
+
+999zzzzhp added the wire constant (id 18). This adds the thing that raises it: until now
+`event_add' was called with TWELVE other ids in our tree and never with this one, so no
+alarm could reach userland at all. On a port whose strategy is running stock omcid against
+our drivers, that presents as "the daemon never reacts", not as an error.
+
+THE PRODUCER is the oracle's anon@0x213fc..0x21480 (132 B) -- the function immediately AFTER
+`onu_ploam_log' (32 B, ending 0x213fc). ⚠ BOUND IT YOURSELF: llvm-objdump labels the whole
+region `onu_ploam_log+0xNN' by nearest preceding symbol.
+
+    21400  sltiu $2,$5,0x2       alarm_id < 2 …
+    21408  beqz  $2,0x21470      … else return -5
+    2141c  lbu   $5,0x2f90($2)   old = flags[ctrl + 0x12f90 + alarm_id], one BYTE per id
+    21420/21428/21438            if (!!old == !!set) return 0 -- NO EVENT
+    21448  xori  $5,$5,0x1       flag ^= 1
+    2144c  sb    $5,0x2f90($7)
+    21454  addiu $5,$zero,0x12   a1 = 18 = ONU_EVENT_ALARM
+    21458  addiu $7,$zero,0x8    a3 = 8 (two words)
+    2145c  sw    $3,0x10($sp)    payload[0] = alarm_id
+    21460  jal   event_add
+    21464    sw  $8,0x14($sp)    payload[1] = set   <- DELAY SLOT
+
+⇒ It is EDGE-TRIGGERED: an event is posted only when the state actually CHANGES, which is the
+whole reason the flag array exists. The flag array becomes a FILE-STATIC on our side, per the
+standing rule that a divergent `ctrl+0x1xxxx' offset does; two entries, because the oracle's
+own `sltiu $5,0x2' bounds the id to {0,1}.
+
+THE CALLERS ARE EXACTLY TWO, and enumerating them is what the task said had to happen before
+wiring anything (posting under the wrong condition is worse than not posting). Both are inside
+`onu_gtc_ds_handle' @0x21544, in the BER-interval arm:
+
+    217ac  move  $5,$zero        alarm_id 0
+    217b0  jal   0x213fc
+    217b4    ext $6,$6,0xb,0x1   DELAY SLOT: bit 11 = GTC_DSSTAT_1_SD   (signal degrade)
+    217c8  addiu $5,$zero,0x1    alarm_id 1
+    217cc  jal   0x213fc
+    217d0    ext $6,$6,0xc,0x1   DELAY SLOT: bit 12 = GTC_DSSTAT_1_SF   (signal fail)
+
+THE GATE AND THE SAMPLED WORD, both resolved rather than assumed:
+ · the arm is `dsistat & dsimask & 0x8000' where 0x8000 = GTC_DSISTAT_1_BERINTV -- our own
+   comment in drv_onu_common.c already called these two calls "BER", and that was right;
+ · `sp+0x10' is `onu_register_read(gtc + 0x00)' = dsstat_1 (@0x21598/@0x215a0), and its
+   sibling @0x21588 reads gtc + 0x70 = dsimask_1 into sp+0x14. So the bits sampled are
+   DSSTAT's, not DSISTAT's.
+
+⚠ SD IS ALARM 0 AND SF IS ALARM 1, following the BIT ORDER (11 then 12). Getting them
+backwards would report a degrade as a failure and vice versa.
+
+⚠ WHAT THIS DOES NOT DO: the oracle branches on the setter's return (`bnez $2,0x218d8` with
+`move $18,$2' in the delay slot). With the literal ids 0 and 1 the -5 arm is unreachable, so
+that branch is provably not taken here and is not reproduced.
+
+⚠ UNEXERCISED FIBRE-LESS, and stated as such: SF/SD are downstream-light conditions, so this
+path cannot fire on the bench. That is a statement about EVIDENCE, not about the port.
+
+diff -urN a/src/drv_onu_common.c b/src/drv_onu_common.c
+--- a/src/drv_onu_common.c	2026-09-07 19:24:14.279310325 +0100
++++ b/src/drv_onu_common.c	2026-09-07 19:24:14.300787549 +0100
+@@ -415,6 +415,53 @@
+ 	event_add(&onu_control[0], id, data, size);
+ }
+ 
++/** #FAITHFUL-999zzzzhv THE ONU_EVENT_ALARM PRODUCER — oracle anon@0x213fc..0x21480 (132 B),
++    the function immediately AFTER onu_ploam_log (32 B, ends 0x213fc). ⚠ Bound it yourself:
++    llvm-objdump labels the whole region `onu_ploam_log+0xNN` by nearest preceding symbol.
++
++      21400  sltiu $2,$5,0x2       alarm_id < 2 …
++      21408  beqz  $2,0x21470      … else return -5 (@0x21470)
++      2141c  lbu   $5,0x2f90($2)   old = flags[ctrl + 0x12f90 + alarm_id]   (a BYTE each)
++      21420  bnez  $5,0x21438      \
++      21428  beqz  $6,0x21474       > if (!!old == !!set) return 0 — NO EVENT
++      21438  bnez  $6,0x21474      /
++      21448  xori  $5,$5,0x1       flag ^= 1
++      2144c  sb    $5,0x2f90($7)
++      21454  addiu $5,$zero,0x12   a1 = 18 = ONU_EVENT_ALARM
++      21458  addiu $7,$zero,0x8    a3 = 8 (two words)
++      2145c  sw    $3,0x10($sp)    payload[0] = alarm_id
++      21460  jal   event_add
++      21464    sw  $8,0x14($sp)    payload[1] = set   <- DELAY SLOT
++
++    ⇒ EDGE-TRIGGERED: an event is posted only when the state actually CHANGES, which is why
++    the flag array exists at all. Until now `event_add` was called with 12 other ids in our
++    tree and never with this one, so no alarm could reach userland — on a port whose whole
++    strategy is running stock omcid against our drivers, that presents as "the daemon never
++    reacts", not as an error.
++    ⚠ THE FLAG ARRAY IS A FILE-STATIC, per CLAUDE.md's standing rule that a divergent
++    `ctrl+0x1xxxx` offset becomes file-static on our side. Two entries, because the oracle's
++    own `sltiu $5,0x2` bounds the id to {0,1}. */
++static uint8_t onu_gtc_alarm_flag[2];   /* oracle ctrl+0x12f90, one byte per alarm id */
++
++STATIC enum onu_errorcode onu_gtc_alarm_set(struct onu_control *ctrl,
++                                            const uint32_t alarm_id,
++                                            const uint32_t set)
++{
++	uint32_t payload[2];
++
++	if (alarm_id >= 2)
++		return ONU751_VALUE_RANGE_ERR;      /* oracle -5 @0x21470 */
++
++	if (!!onu_gtc_alarm_flag[alarm_id] == !!set)
++		return ONU_STATUS_OK;               /* unchanged -> no event (@0x21428/@0x21438) */
++
++	onu_gtc_alarm_flag[alarm_id] ^= 1;      /* oracle xori 0x1 @0x21448 */
++
++	payload[0] = alarm_id;
++	payload[1] = set;
++	return event_add(ctrl, ONU_EVENT_ALARM, payload, sizeof(payload));
++}
++
+ /* #FAITHFUL-PORT (#156 fallout, patch 999zq) — the PSM events raised on every PLOAM
+    O5 boundary. ORACLE: the name-stripped static @0x21480 (196 B), which is what
+    `onu_ploam_state_change` corresponds to. Called from exactly two places, both of
+@@ -909,6 +956,24 @@
+ #endif
+ 		ploam_ctx->event |= PLOAM_BER_EXPIRED;
+ 		gtc_total_berr_update(ctrl);
++
++		/* #FAITHFUL-999zzzzhv The oracle posts the SF/SD alarms from THIS gate — its two
++		   calls to anon@0x213fc are @0x217b0 and @0x217cc, both inside the
++		   `dsistat & dsimask & GTC_DSISTAT_1_BERINTV(0x8000)` arm this block is:
++		     217ac  move  $5,$zero          alarm_id 0
++		     217b0  jal   0x213fc
++		     217b4    ext $6,$6,0xb,0x1     DELAY SLOT: bit 11 = GTC_DSSTAT_1_SD
++		     217c8  addiu $5,$zero,0x1      alarm_id 1
++		     217cc  jal   0x213fc
++		     217d0    ext $6,$6,0xc,0x1     DELAY SLOT: bit 12 = GTC_DSSTAT_1_SF
++		   The sampled word is `sp+0x10` = onu_register_read(gtc + 0x00) = dsstat_1, read at
++		   @0x21598/@0x215a0 (its sibling @0x21588 reads gtc+0x70 = dsimask_1 into sp+0x14).
++		   ⚠ SD IS ALARM 0 AND SF IS ALARM 1, not the other way round — the ids follow the
++		   BIT ORDER, and getting them backwards would report a degrade as a failure. */
++		(void)onu_gtc_alarm_set(ctrl, 0,
++			(downstr_gtc_dsstat_1 & GTC_DSSTAT_1_SD) ? 1u : 0u);
++		(void)onu_gtc_alarm_set(ctrl, 1,
++			(downstr_gtc_dsstat_1 & GTC_DSSTAT_1_SF) ? 1u : 0u);
+ 	}
+ 	switch (timer_no) {
+ 	case ONU_TIMER_TO1:

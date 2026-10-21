@@ -1,0 +1,94 @@
+#92 + #162: the 23rd ICTRLL init write, and gpe_scheduler_get's logical-vs-physical lane
+=========================================================================================
+Two one-line defects, both found by comparing TRANSITIVELY rather than symbol-to-symbol, and
+both invisible to every gate we have.
+
+1. #92 — ictrll_basic_init never zeroed `pdc` (ICTRLL offset 0x84).
+   ORACLE ictrll_init: 23 x onu_register_write. OURS: 22.
+   ⛔ THE RECORDED LEAD FOR THIS TASK WAS WRONG. It said "ictrll_init is ours 64 B vs oracle
+   556 B — 88% of the body unaccounted for". That is a DECOMPOSITION artefact: the oracle
+   inlines the whole register block, we call the static helper ictrll_basic_init, and the
+   transitive total is 64 + 496 = 560 B against 556 B — four bytes apart. octrll_init is
+   392-vs-388 for the mirror-image reason (we inline there). Size RANKS, it never PROVES; the
+   same lesson the callee-multiset magnitude filter taught earlier the same day.
+   The REAL defect only appears in the write COUNT, which ko_audit cannot see (it compares
+   callee SETS, not multisets — #163), on a helper the oracle inlined away so it has no
+   same-name symbol to compare against at all (#156's 36% blind spot).
+   Offsets written by the oracle: ctrl · dmaw_cfg(0x320) · rawda1 · rawda0 · maxsize(0x2706 =
+   9990) · rxbcnth · rxbcntl · ovrsize · dmawerr · macerr · **pdc(0x84)** · rxpcnt ·
+   rxp64/65/128/256/512/1024/1519cnt · undsize · 0x100 · 0x104 · 0x108. Both non-zero values
+   reconcile with our source (ALLOCQ|FREEQ|LSARLMT(0x20) = 0x320; MAX_ETHERNET_FRAME_LENGTH =
+   9990), so the one we lacked is a ZERO write in the counter-clearing block.
+   ⚠ NOT COSMETIC: ictrll_pdc_get() reads 0x84 and lan_total_counter_get sums it across all
+   four UNIs into out->errors_sent, an OMCI-reported field. Every sibling counter was cleared
+   at init and this one was not, so errors_sent carried residue across a LAN port re-init.
+
+2. #162 — gpe_scheduler_get queried the wrong lane.
+   ORACLE @0x23ce8 `subu $4,$18,$16` with $18 = 3 ⇒ octrll_port_get(3 - i): walk LOGICAL i,
+   query PHYSICAL block 3-i, and store the LOGICAL i into out->port_idx (@0x23d20).
+   Ours queried block i and reported i, so lct0 (logical UNI 0 = physical block 3, EPN 67)
+   came back as port_idx 3 where stock says 0. Same defect as #161, one function over, and
+   confirmed by the hardware evidence gathered for #161: OCTRLL[N].CFG.EPN = 64/65/66/67 for
+   N=0..3, and the traffic sits physically on block 3 on BOTH clone and stock.
+   🔴 DELAY-SLOT TRAP in the oracle, documented at the call site: `addiu $16,$16,0x1` @0x23d04
+   is the no-match `bne`'s delay slot so i++ is UNCONDITIONAL, and the match path undoes it
+   with `addiu $16,$16,-0x1` @0x23d08. The stored value is the ORIGINAL i. Reading only the
+   store would suggest an off-by-one that does not exist.
+
+⚠ BENCH-TESTABLE, both: `errors_sent` via lan_total_counter_get, and the scheduler getter's
+port_idx — each comparable clone-vs-stock fiber-less. Capture the stock reference BEFORE the boot.
+
+--- a/src/drv_onu_ll_ictrll.c
++++ b/src/drv_onu_ll_ictrll.c
+@@ -153,6 +153,24 @@
+ 	ictrll_w32_table(0, ovrsize, port_offset[i]);
+ 	ictrll_w32_table(0, dmawerr, port_offset[i]);
+ 	ictrll_w32_table(0, macerr, port_offset[i]);
++	/* #FAITHFUL-999s (#92): THE 23rd REGISTER WRITE, absent until now.
++	   ORACLE ictrll_init @0x59054 makes 23 onu_register_write calls; ours made 22. The offset
++	   diff named the missing one: 0x84 = pdc, and it sits exactly here, between macerr (0x80)
++	   and rxpcnt (0x90), in the counter-clearing block.
++	   ⚠ NOT COSMETIC: pdc is LIVE in our tree. ictrll_pdc_get() reads offset 0x84 and
++	   lan_total_counter_get (drv_onu_gpe.c) sums ictrll_pdc_get(i) over all four UNIs into
++	   out->errors_sent, an OMCI-reported field. Every other counter in this block was zeroed
++	   at init and this one was not, so errors_sent carried pre-init residue and survived a LAN
++	   port re-init. Invisible on a cold boot (hardware reset leaves it 0); visible after any
++	   re-init.
++	   ⭐ HOW IT HID: ictrll_init is 64 B in ours vs 556 B in the oracle, which ko_audit's
++	   SIZE dimension flagged as "88% of the body unaccounted for". That was a DECOMPOSITION
++	   artefact — the oracle inlines the register block, we call ictrll_basic_init, and the
++	   transitive total is 64 + 496 = 560 vs 556. Size RANKS, it never PROVES. The real defect
++	   was a call-COUNT difference (22 vs 23), which ko_audit cannot see because it compares
++	   callee SETS, not multisets (#163) — and ictrll_basic_init has no same-name oracle symbol
++	   at all (#156's blind spot), so nothing was ever going to compare it automatically. */
++	ictrll_w32_table(0, pdc, port_offset[i]);
+ 	ictrll_w32_table(0, rxpcnt, port_offset[i]);
+ 	ictrll_w32_table(0, rxp64cnt, port_offset[i]);
+ 	ictrll_w32_table(0, rxp65cnt, port_offset[i]);
+--- a/src/drv_onu_gpe.c
++++ b/src/drv_onu_gpe.c
+@@ -8093,8 +8093,23 @@
+ 		}
+ 
+ 		/* check 4 uni ports */
++		/* #FAITHFUL-999s (#162): QUERY THE PHYSICAL LANE, REPORT THE LOGICAL INDEX.
++		   ORACLE gpe_scheduler_get @0x23b94: `addiu $18,$zero,0x3` @0x23ce0 then
++		   `subu $4,$18,$16` @0x23ce8 ⇒ a0 = 3 - i, i.e. it walks LOGICAL i and queries
++		   PHYSICAL block 3-i. On a match it stores $16 — the LOGICAL i — into out->port_idx
++		   (`swl/swr $16,0x10($17)` @0x23d20).
++		   🔴 DELAY-SLOT TRAP, read carefully before touching this: `addiu $16,$16,0x1`
++		   @0x23d04 is the DELAY SLOT of the no-match `bne` @0x23d00, so i++ executes
++		   UNCONDITIONALLY — and the match path immediately undoes it with
++		   `addiu $16,$16,-0x1` @0x23d08. The value stored is therefore the ORIGINAL i, not
++		   i+1. Reading only the store would suggest an off-by-one that is not there.
++		   Ours queried block `i` and reported `i`, so for lct0 (logical UNI 0, physical
++		   block 3, EPN 67 = 0x43) it reported port_idx 3 where stock reports 0 — the SAME
++		   defect as #161, one function over. Confirmed against hardware there:
++		   OCTRLL[N].CFG.EPN reads 64/65/66/67 for N=0..3, exactly `octrll_init`'s
++		   `64 + port_id`, and the traffic is physically on block 3 on BOTH clone and stock. */
+ 		for (i = 0; i < ONU_GPE_MAX_ETH_UNI; i++) {
+-			ret = octrll_port_get(i, &epn);
++			ret = octrll_port_get(ONU_GPE_MAX_ETH_UNI - 1 - i, &epn);
+ 			if (ret)
+ 				continue;
+ 

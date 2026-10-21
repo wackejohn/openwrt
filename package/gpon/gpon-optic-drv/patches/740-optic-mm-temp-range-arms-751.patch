@@ -1,0 +1,139 @@
+#182 / dmesg spam — the two temperature arms in optic_mm_calculate, all three defects
+
+REPORTED: dmesg flooding with "eTemp overflow" at ~16 lines/second on r132.
+IT IS NOT A COSMETIC LOGGING BUG. Chasing it found what is very likely #182's root cause.
+
+THE ORACLE, decoded end to end. optic_mm_calculate has TWO identical-shaped arms:
+    int @0xa28c  jal optic_mm_temp_int_get
+         a294    addiu $2,$2,0xfa7 ; sltiu $2,$2,0x2   ; ret in {-4007,-4006}
+         a29c    beqz $2, 0xa2f4                        ; NOT an error -> normal path
+         a2a0    move $4, $zero    (delay slot)         ; level 0 = OPTIC_DBG_MSG
+         a2a4-ac lhu intnom_max / intnom_min / temperature_int
+         a2c0    jal optic_debug_print
+         a2cc    jal optic_dcdc_apd_set($4=ctrl, $5=0)
+         a2d4    bnez -> 0xa4d0 (function exit) on failure
+         a2e4    beqz -> 0xa380 (optic_temperature_store)  |  a2ec j 0xa344 (ext temp)
+    ext @0xa344  jal optic_mm_temp_ext_get
+         a34c    addiu $2,$2,0xfa9 ; sltiu $2,$2,0x2   ; ret in {-4009,-4008}
+         a354    beqz $2, 0xa380                        ; NOT an error -> store
+         a35c-64 lhu extnom_max / extnom_min / temperature_ext (ctrl+0x578)
+         a370    move $4, $zero                         ; level 0 = MSG
+         a378    jal optic_debug_print
+         a37c    sll $6,$6,0x4     (DELAY SLOT => arg3 = min<<4)
+         a380    jal optic_temperature_store            <-- BOTH PATHS ARRIVE HERE
+
+⭐ 0xa380 IS optic_temperature_store. The `beqz` skips ONLY the logging. The oracle logs the
+range error and CARRIES ON WITH THE MEASURE CYCLE.
+
+OUR THREE DEFECTS, per arm:
+  1. CONDITION — we tested OVERFLOW only. The oracle's `+0xfa7 / +0xfa9` then `sltiu ...,2`
+     accepts UNDERRUN too. On a cold/unmeasured bench UNDERRUN is the likely one, so half the
+     cases fell through unhandled.
+  2. LEVEL — the oracle passes level 0 = OPTIC_DBG_MSG, which is SILENT at the default
+     onu_debug_lvl (ERR). We used OPTIC_DEBUG_ERR, which always prints.
+     🔴 THE SPAM WAS A LEVEL MISMATCH, NOT A REAL ERROR. Lowering it to MSG is therefore the
+     FAITHFUL fix, not a suppression — stock prints nothing here either. (And the oracle's
+     text carries the VALUES: "eTemp range error (%d < %d < %d)". Ported verbatim, so when
+     someone does `onu dbgls 0` the message is actually useful.)
+  3. 🔴 CONTROL FLOW — we did `continue`, restarting the whole while-loop and abandoning
+     optic_temperature_store, optic_check_temperature_alarm and everything after. The oracle
+     falls through. **With an out-of-range temperature our measure cycle could never complete
+     even once**, which is the leading explanation for #182 (the FSM cycling 2->3->4->8 rather
+     than settling at 9=RUN): the tail of a completed measure cycle is what advances it.
+
+⛔ DELIBERATELY NOT PORTED, both stated rather than silently dropped:
+  * the int arm's closing `lw $2,0x688($16); sltiu $2,$2,0x2; beqz -> temperature_store`,
+    a branch on ctrl+0x688 choosing whether to SKIP the ext measurement. That offset is
+    unmapped in our struct and inventing a field is how a port acquires phantom state. Falling
+    through to the ext step is the oracle's OTHER arm (`j 0xa344`), so we take that one.
+  * the oracle RETURNS from optic_mm_calculate when optic_dcdc_apd_set fails. It cannot be
+    transcribed literally: the oracle's optic_mm_calculate is CALLED FROM a loop, ours
+    CONTAINS the loop. Structural, filed under #182, not papered over.
+  * ours calls optic_ll_dcdc_apd_set(OPTIC_DISABLE) where the oracle calls the higher-level
+    optic_dcdc_apd_set(ctrl, DISABLE). Left as-is here — one change per patch.
+
+ACCEPTANCE, PRE-REGISTERED:
+  PRIMARY   dmesg carries ZERO "eTemp" lines after boot (the message moves to MSG level, which
+            onu_debug_lvl=ERR suppresses). `dmesg | grep -c eTemp` == 0.
+  SECONDARY the measure cycle completes: `optic bosarsg` shows at least one NON-ZERO channel,
+            and/or `optic goiesg` state_history[0] reaches 9. ⚠ This is the REAL test and it
+            may still fail — the cycle has other steps that have never run. A silent dmesg with
+            still-zero measurements means the log fix worked and #182 has a second cause.
+  ⚠ DO NOT accept "dmesg is quiet" alone as success. Quiet is also what a suppressed message
+    looks like; the measurement is what distinguishes a fix from a mute button.
+
+--- a/src/drv_optic_common.c
++++ b/src/drv_optic_common.c
+@@ -1329,21 +1329,66 @@
+ 				continue;
+ 			}
+ 
++			/* #FAITHFUL-740: BOTH temperature arms below were wrong in the same
++			   three ways, and the third one STALLS THE MEASURE CYCLE.
++			   Oracle optic_mm_calculate, int arm @0xa28c-0xa2ec and ext arm
++			   @0xa344-0xa380:
++			     (1) CONDITION — `addiu $2,$2,0xfa7 / sltiu $2,$2,0x2` accepts
++			         ret in {-4007,-4006} = INTTEMP {OVERFLOW,UNDERRUN}; the ext
++			         arm's 0xfa9 accepts {-4009,-4008} = EXTTEMP {OVER,UNDER}.
++			         We tested OVERFLOW only, so an UNDERRUN fell through unhandled.
++			     (2) LEVEL — the oracle passes `$4 = 0` = OPTIC_DBG_MSG, which is
++			         SILENT at the default onu_debug_lvl (ERR). We used
++			         OPTIC_DEBUG_ERR, which always prints. On this bench the ext arm
++			         fires every measure tick, so dmesg took ~16 lines/second.
++			         🔴 The spam was a LEVEL MISMATCH, not a real error — and fixing
++			         it by lowering the level is the FAITHFUL fix, not a suppression.
++			     (3) 🔴 CONTROL FLOW, the one that matters — the oracle's `beqz`
++			         skips only the LOGGING. The ext arm falls straight into
++			         `optic_temperature_store` @0xa380: BOTH paths arrive there. Our
++			         `continue` restarted the whole while-loop, abandoning
++			         temperature_store, the alarm check and everything after it — so
++			         with a cold/uncalibrated temperature the measure cycle could
++			         never complete even once. Prime suspect for #182 (the FSM
++			         cycling 2->3->4->8 instead of settling at 9=RUN).
++			   Message text is the oracle's own ($LC at @0xa374 / @0xa2b4), with both
++			   bounds shifted <<4 to match the fixed-point temperature — note the
++			   `sll $6,$6,0x4` sits in the jal's DELAY SLOT, so it applies to arg3.
++			   ⛔ NOT PORTED, deliberately: the oracle's int arm ends with
++			   `lw $2,0x688($16); sltiu $2,$2,0x2; beqz -> temperature_store` — a
++			   branch on ctrl+0x688 choosing whether to skip the ext measurement.
++			   That offset is unmapped in our struct and inventing a field is how a
++			   port acquires phantom state; falling through to the ext step is the
++			   oracle's other arm, so we take that one. Also not ported: the oracle
++			   RETURNS from optic_mm_calculate when optic_dcdc_apd_set fails
++			   (`bnez $2, 0xa4d0`), which cannot be transcribed literally because our
++			   optic_mm_calculate CONTAINS the loop where the oracle's is called from
++			   one. Both filed under #182. */
+ 			/* get (new) internal temperature */
+ 			ret = optic_mm_temp_int_get ( p_ctrl );
+ #if (OPTIC_INT_TEMP_REACTION == ACTIVE)
+-			if (ret == OPTIC_STATUS_INTTEMP_OVERFLOW) {
+-
++			if ((ret == OPTIC_STATUS_INTTEMP_OVERFLOW) ||
++			    (ret == OPTIC_STATUS_INTTEMP_UNDERRUN)) {
++				OPTIC_DEBUG_MSG("iTemp range error (%d < %d < %d)",
++					p_ctrl->config.range.tabletemp_intnom_min <<
++						OPTIC_FLOAT2INTSHIFT_TEMPERATURE,
++					p_ctrl->calibrate.temperature_int,
++					p_ctrl->config.range.tabletemp_intnom_max <<
++						OPTIC_FLOAT2INTSHIFT_TEMPERATURE);
+ 				ret = optic_ll_dcdc_apd_set (OPTIC_DISABLE);
+-				continue;
+ 			}
+ #endif
+ 			/* get external temperature */
+ 			ret = optic_mm_temp_ext_get ( p_ctrl );
+ #if (OPTIC_EXT_TEMP_REACTION == ACTIVE)
+-			if (ret == OPTIC_STATUS_EXTTEMP_OVERFLOW) {
+-				OPTIC_DEBUG_ERR("eTemp overflow");
+-				continue;
++			if ((ret == OPTIC_STATUS_EXTTEMP_OVERFLOW) ||
++			    (ret == OPTIC_STATUS_EXTTEMP_UNDERRUN)) {
++				OPTIC_DEBUG_MSG("eTemp range error (%d < %d < %d)",
++					p_ctrl->config.range.tabletemp_extnom_min <<
++						OPTIC_FLOAT2INTSHIFT_TEMPERATURE,
++					p_ctrl->calibrate.temperature_ext,
++					p_ctrl->config.range.tabletemp_extnom_max <<
++						OPTIC_FLOAT2INTSHIFT_TEMPERATURE);
+ 			}
+ #endif
+ 			ret = optic_temperature_store ( p_ctrl );

@@ -1,0 +1,95 @@
+Faithful 7.5.1: the external-temperature Vref argument comes from config.measurement.t_src,
+not from a hardcoded OPTIC_VREF_0MV — a live +500 mV error on this unit's every reading
+
+⭐ THE DEFECT, in one line: `optic_mm_temp_ext_get` passed the literal `OPTIC_VREF_0MV` as
+argument 2 of `optic_calc_voltage`. The oracle computes that argument from the measurement
+configuration, and on THIS unit the configuration selects the non-zero reference.
+
+⭐ THE ORACLE'S OWN ARITHMETIC, at the call @0x9efc:
+    9ec4  lw    $5, 0x688($4)     ; config.measurement.t_src — a 32-bit load
+    9ee4  xori  $5, $5, 0x1
+    9ef8  sltiu $5, $5, 0x1       ; DELAY SLOT of the jal — $5 = ((t_src ^ 1) unsigned< 1)
+    9efc  jal   optic_calc_voltage           [R_MIPS_26]
+`(x ^ 1) < 1` is `(x ^ 1) == 0` is `x == 1`. Nothing writes $5 between 0x9ef8 and the jal, and
+$5 is o32 argument 2 by POSITION — not by an inferred role.
+
+⭐ THE SIBLING CHANNEL PROVES IT IS A REAL CHOICE, not always-1: `optic_mm_temp_int_get` passes
+a LITERAL `addiu $5,$zero,0x1` unconditionally for its three channels. The oracle spells
+"always 500 mV" differently from "whatever t_src says", so this site genuinely reads the field.
+
+⭐ THE FIELD IS POPULATED, AND WE ALREADY PARSE IT CORRECTLY — measured, not assumed. Our own
+clone at r140 read back `t_src=1 vdd_scal=1024 v0k_tref=1255` from `optic mmcg`, all 19 fields
+byte-identical to stock (port_scoping/stock_bench_baseline/clone_r140_optic_state.txt). The
+54-byte mm_cfg wire parse landed these three fields two images ago; only the CONSUMER was
+missing, which is exactly what patch 830's own header predicted ("No consumer in our tree yet").
+
+⭐ AND THE OFFSET IDENTIFICATION IS NOW DATA ON BOTH SIDES. W40 §10.1 left `ctrl+0x688 == t_src`
+resting on a layout inference because nothing could measure the OURS side of the equation. Our
+modules carry full DWARF, so `struct_offset.py` reads it directly: our kernel struct places
+t_src / vdd_scal / v0k_tref at tscal_ref +0x30 / +0x34 / +0x36, which is exactly the oracle's
+0x688 / 0x68c / 0x68e from its 0x658 anchor. Three consecutive fields, matching widths (4/2/2),
+matching order.
+⚠ RELATIVE, NOT ABSOLUTE, and this matters: `optic_control` is kernel-private and our absolute
+offsets run a uniform +0x1f8 higher (t_src is at 0x880 for us). An absolute-offset assertion
+here would FAIL on a correct port — which is why one is deliberately NOT added.
+
+⭐ THE MAGNITUDE, because it explains the whole -4006 episode. For type != 12 `optic_calc_voltage`
+adds `arg2 << 13` to its result, and OPTIC_FLOAT2INTSHIFT_VOLTAGE_FINE is 14, so arg2 == 1 is
++8192 fine-volt units = +500 mV. That offset enters `optic_calc_temperature_ext`'s bracket with a
+MINUS sign and is then scaled by tscal_ref/2048 * 1000/1024. At this unit's measured
+tscal_ref == 1004 that is 8192 * 0.478745 = 3922 in K×16 — our reading sat ~245 K HIGH, far
+outside any extnom table range, so no corrected value was ever publishable.
+
+⚠ THIS PATCH ALONE DOES NOT LAND THE VALUE, BY CONSTRUCTION. It moves the reading ~245 K down;
+the companion 999zzzza (W40 D6, v0k_tref) moves it ~27 K up. The two defects push in OPPOSITE
+directions, which is precisely why neither was diagnosable from the reported number while the
+other stood, and why they are landed together and predicted together rather than one per boot.
+
+diff -urN a/src/drv_optic_mm.c b/src/drv_optic_mm.c
+--- a/src/drv_optic_mm.c	2026-08-21 13:57:51.081285812 +0100
++++ b/src/drv_optic_mm.c	2026-08-21 13:57:51.081556321 +0100
+@@ -1555,8 +1555,43 @@
+ 	*/
+ 
+ 	/* automatic gain correction in optic_calc_voltage() */
++	/* 🔴 #FAITHFUL (W40 D4): THE Vref ARGUMENT IS NOT A CONSTANT IN 7.5.1 -- it is
++	   derived from the measurement config, and on THIS unit the config selects the
++	   non-zero reference, so hardcoding OPTIC_VREF_0MV was a live 500 mV error in every
++	   external-temperature reading.
++	     ORACLE optic_mm_temp_ext_get, the optic_calc_voltage call @0x9efc:
++	       9ec4  lw    $5, 0x688($4)     ; config.measurement.t_src, a 32-bit load
++	       9ee4  xori  $5, $5, 0x1
++	       9ef8  sltiu $5, $5, 0x1       ; DELAY SLOT of the jal -- $5 = ((t_src ^ 1) < 1)
++	       9efc  jal   optic_calc_voltage   [R_MIPS_26]
++	   `(x ^ 1) unsigned< 1' is `(x ^ 1) == 0' is `x == 1', so arg 2 is exactly (t_src == 1).
++	   OPTIC_VREF_500MV == 1 and OPTIC_VREF_0MV == 0 (drv_optic_interface.h:396-398), so the
++	   oracle's boolean IS the enumerator; the ternary below is that boolean spelled with the
++	   names rather than relying on the numeric coincidence.
++	   ⚠ ARGUMENT POSITION, NOT AN INFERRED ROLE: $5 is o32 arg 2 and nothing else writes
++	   $5 between 0x9ef8 and the jal. The sibling channel proves the value is a real choice
++	   rather than always-1: optic_mm_temp_int_get passes a LITERAL `addiu $5,$zero,0x1'
++	   unconditionally for its three channels, i.e. the oracle spells "always 500 mV"
++	   differently from "whatever t_src says" -- so this site genuinely reads the field.
++	   ⭐ WHY IT MATTERS, IN UNITS: for type != 12 optic_calc_voltage adds arg2 << 13 to its
++	   result, and OPTIC_FLOAT2INTSHIFT_VOLTAGE_FINE == 14, so arg2 == 1 is +8192 fine-volt
++	   units == +500 mV. That offset then enters optic_calc_temperature_ext's bracket with a
++	   MINUS sign, and the bracket is scaled by tscal_ref/2048 * 1000/1024. With this unit's
++	   measured tscal_ref == 1004 that is 8192 * 0.478745 == 3922 in K x 16, i.e. our reading
++	   sat ~245 K HIGH -- far outside any extnom table range, which is why the corrected
++	   value was never publishable and calibrate.temperature_ext stayed at its init value.
++	   ⭐ THE FIELD IS REAL AND POPULATED, MEASURED NOT ASSUMED: our own clone at r140 read
++	   back `t_src=1 vdd_scal=1024 v0k_tref=1255' from `optic mmcg', byte-identical to stock
++	   across all 19 fields (port_scoping/stock_bench_baseline/clone_r140_optic_state.txt).
++	   So the 54-byte mm_cfg wire parse already lands this field correctly; only the CONSUMER
++	   was missing. And struct_offset.py measures our kernel struct's own layout as
++	   tscal_ref+0x30/+0x34/+0x36 for t_src/vdd_scal/v0k_tref -- the SAME three relative
++	   offsets the oracle uses from its 0x658 anchor (0x688/0x68c/0x68e). Relative, because
++	   optic_control is kernel-private and our absolute offsets differ by a uniform +0x1f8;
++	   an absolute-offset assertion here would be WRONG. */
+ 	ret = optic_calc_voltage ( OPTIC_MEASURE_VOLTAGE_PN,
+-					OPTIC_VREF_0MV,
++					(config->measurement.t_src == 1) ?
++						OPTIC_VREF_500MV : OPTIC_VREF_0MV,
+ 					&(meas->gain[meas->gain_selector_pn]),
+ 					meas->average[OPTIC_MEASURE_VOLTAGE_PN],
+ 					&(meas->gain_selector_pn),

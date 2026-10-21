@@ -1,0 +1,168 @@
+W318 — align the downstream PLOAM ring so a merged halfword load is legal.
+
+SYMPTOM (tester's RAM boot, wake_logs/bootlog_ram.txt): six identical MIPS address-error
+traces, one every ~18 s, out of the irq/101-gtc_ds thread.
+
+  epc   : ploam_fsm_state_set+0x560   (the nearest preceding GLOBAL; the function is
+                                       fsm_o2_us_oh_handle)
+  Cause : 00800010 (ExcCode 04 = AdEL)      BadVA : 82897ab1   ($17 = 82897aa7, +0xa)
+  Code  : ... 10400002 00000000 <9622000a> a6020032 ...
+                                  ^^^^^^^^ lhu $2, 0xa($17)
+
+CAUSE, and it is the DATA not the code. ploam_fsm hands each ring slot to the handlers as
+a `union ploam_dn_msg *` (drv_onu_ploam.c, the single cast). That union's alignment is 4,
+because it carries `uint32_t data[3]` — so GCC is entitled to reach a message field with a
+halfword load, and at -O2 it merges `x[0] << 8 | x[1]` into one `lhu` wherever the pair
+starts at an EVEN offset in the message. But the ring's element type, `struct ploam_msg`,
+is all-uint8_t (alignment 1), and `ds_repeat_count` sits immediately in front of it, so the
+array landed at ploam_context+0x5B — ODD — and with a 12-byte stride EVERY entry was odd.
+The cast therefore promised an alignment the storage never had.
+
+MEASURED in our own r517 snapshot — TWO merged sites, not one:
+  0x64118  lhu $2, 0xa($17)   fsm_o2_us_oh_handle          up_overhead.eql_delay[0..1]
+  0x632f4  lhu $16, 0x2($17)  fsm_o5_assign_alloc_id_handle assign_alloc_id.alloc_id[0..1]
+($17 = the msg argument in both: `move $17,$5` at 0x64074 and at 0x632e4.) The bytes at
+0x64118 are identical to the boot log's Code window, so the tester's GCC 15.3 and our GCC
+14.4 produce the same instruction here. The second site has never faulted only because the
+ONU has never reached O5.
+
+Everything else that touches a message is already unaligned-safe (lwl/lwr, swl/swr or byte
+ops) — nine sites across ploam_state_get/set, fsm_pon_id_handle, ploam_ack_send,
+fsm_o5_rng_adj/_rng_time/_key_switch_time/_ber_interval, fsm_o4_rng_time — and gtc_ploam_rd
+is entirely clean, because its parameters are `struct ploam_msg *` (alignment 1) rather than
+the union. The alignment of the pointer type AT THE USE SITE is the whole mechanism.
+
+NOT A USE-SITE BUG. The same `[0] << 8 | [1]` idiom appears twice more (enc_portid.port_id,
+config_port_id.port_id) and GCC 14.4 did not merge those — only because those fields start
+at offset 3, which straddles a halfword boundary. Which sites merge is a property of the
+compiler and of the field offsets, not of our code, so a get_unaligned_be16() at one site
+would move the problem rather than remove it.
+
+ORACLE. 7.5.1 puts the ring at ploam_ctx+0x3A — `addiu $17,$17,0x3a` at 0x69b30, the delay
+slot of the ring-peek `j`, after `sll 4`/`sll 2`/`subu` computes 12*idx. 0x3A is 2 (mod 4),
+so every oracle entry is halfword-aligned and a merged `lhu` at offset 2 or 0xa would have
+been legal there. 7.5.1 happens to emit two `lbu` at both sites anyway (0x6afb4/0x6afb8 and
+0x68c14/0x68c18) — an artefact of ITS compiler, not a guard it installed. The real
+divergence is that ours was the only one of the two rings that was ODD.
+
+FIX. Align the ring to 4. sizeof(struct ploam_msg) == 12 and 12 % 4 == 0, so aligning the
+array aligns EVERY entry, which is exactly what the cast asserts. No emitted instruction
+changes — GCC already believed the message was 4-aligned, which is why it merged; the patch
+changes the data, not the compiler's model. ploam_context is driver-internal (reached only
+as onu_device->ploam_ctx, absent from every interface header), so no ioctl payload and no
+gated wire layout depends on its offsets; the array moves 0x5B -> 0x5C and the pad byte that
+sat after ds_msg_repeat simply moves in front of the ring, leaving sizeof() unchanged at
+1884. `struct ploam_msg` and `union ploam_dn_msg` are NOT touched — struct ploam_msg is
+wire-visible through the event payload.
+
+Plus three _Static_asserts, because "do not put a member in front of the ring" needs no
+judgement and therefore must not be prose. Clause 3 (stride % 4) is the one that
+generalises: the other two place only entry 0 and would both pass with an 11-byte element.
+
+GATE: ./struct_offset.py --ko <our unstripped mod_onu.ko> \
+          --path 'ploam_context.ds_ring' --expect 0x5c        (rc 1 if it drifts)
+
+Spec: port_scoping/a4_specs/W318_PLOAM_RING_ALIGNMENT_MERGED_LOADS.md
+
+diff -urN a/src/drv_onu_api.h b/src/drv_onu_api.h
+--- a/src/drv_onu_api.h	2026-09-15 08:53:09.779553295 +0100
++++ b/src/drv_onu_api.h	2026-09-15 08:53:09.781866011 +0100
+@@ -309,8 +309,50 @@
+ 	   (oracle: `lbu`/`addiu 1`/`andi 0x7f` on both sides). Getting this
+ 	   backwards silently drops the first message and reads one stale slot
+ 	   forever, which no boot test could distinguish from "no fiber". */
+-	/** oracle ploam_ctx+0x03A: downstream PLOAM message ring */
+-	struct ploam_msg ds_ring[PLOAM_DS_RING_SIZE];
++	/** oracle ploam_ctx+0x03A: downstream PLOAM message ring.
++
++	    🔴 #FAITHFUL-999zzzzs6 (W318, 2026-09-15): THE `aligned` IS LOAD-BEARING —
++	    WITHOUT IT THIS RING SITS AT AN ODD OFFSET AND THE PLOAM HANDLERS TAKE
++	    MIPS ADDRESS ERRORS.
++	    `ds_repeat_count` above is a uint8_t and `struct ploam_msg` has alignment
++	    1, so the ring used to land at ploam_context+0x5B — ODD — and with a
++	    12-byte stride EVERY entry was odd. ploam_fsm then casts a slot to
++	    `union ploam_dn_msg *`, whose alignment is 4 (`uint32_t data[3]`), and
++	    GCC acts on that promise: it merged
++	        msg->up_overhead.eql_delay[0] << 8 | eql_delay[1]      (offsets a,b)
++	        msg->assign_alloc_id.alloc_id[0] << 8 | alloc_id[1]    (offsets 2,3)
++	    into a single `lhu` each — both at EVEN offsets in the message, hence
++	    ODD absolute addresses. MEASURED in r517: `lhu $2,0xa($17)` at 0x64118
++	    (fsm_o2_us_oh_handle) and `lhu $16,0x2($17)` at 0x632f4
++	    (fsm_o5_assign_alloc_id_handle). The first is the six
++	    `Cause 00800010 / BadVA 82897ab1` traces in the tester's boot log, out of
++	    the irq/101-gtc_ds thread; the second has simply never run, because the
++	    ONU has never reached O5.
++	    ⚠ THIS IS NOT A USE-SITE BUG, SO DO NOT "FIX" IT AT THE USE SITE. The
++	    same `[0] << 8 | [1]` idiom appears twice more (enc_portid.port_id and
++	    config_port_id.port_id, both at offset 3) and GCC 14.4 did NOT merge those
++	    only because offset 3 straddles a halfword boundary. Which sites merge is
++	    a property of the compiler and of the field offsets, not of our code — a
++	    get_unaligned_be16() at one site moves the problem instead of removing it.
++	    ⭐ THE ORACLE'S RING IS ALREADY SAFE and that is the actual divergence:
++	    7.5.1 puts it at ploam_ctx+0x3A (`addiu $17,$17,0x3a` @0x69b30, the delay
++	    slot of the ring-peek `j`), which is 2 (mod 4), so every oracle entry is
++	    halfword-aligned and a merged `lhu` there would have been legal. 7.5.1
++	    happens to emit two `lbu` at both sites (@0x6afb4/0x6afb8 and
++	    @0x68c14/0x68c18) — an artefact of ITS compiler, not a guard it installed.
++	    Ours was the only one of the two that was ODD.
++	    ⚠ The offsets are ours to choose (this struct is driver-internal — it is
++	    reached only as onu_device->ploam_ctx and appears in no interface header,
++	    so no ioctl payload and no gated wire layout depends on it). The array
++	    moves 0x5B -> 0x5C; the pad byte that used to sit after ds_msg_repeat
++	    simply moves in front of the ring, so sizeof(struct ploam_context) is
++	    unchanged and no emitted instruction changes — GCC already believed the
++	    message was 4-aligned, which is exactly why it merged.
++	    ⛔ DO NOT drop the attribute, and do not insert a member in front of the
++	    ring assuming the compiler will sort it out: the _Static_asserts below
++	    are what stop that, and clause 3 is the one that matters. */
++	struct ploam_msg ds_ring[PLOAM_DS_RING_SIZE]
++		__attribute__ ((aligned(PLOAM_DS_RING_ALIGN)));
+ 	/** ⭐ oracle ploam_ctx+0x63A: THE PER-SLOT REPEAT COUNT.
+ 
+ 	    Decoded, not guessed, from `onu_gtc_ds_ploam_handle`'s call into
+@@ -451,6 +493,25 @@
+ 	void *ctrl;
+ };
+ 
++/* #FAITHFUL-999zzzzs6 (W318): the ring-alignment invariant, asserted rather than
++   written down. A member added in front of ds_ring, or an element type whose size
++   stops being a multiple of PLOAM_DS_RING_ALIGN, silently re-creates the MIPS
++   address-error class documented at the member. That decision needs no judgement,
++   so it is a build failure, not a comment.
++   Clause 3 is the one that generalises: clauses 1+2 only place ENTRY 0, and would
++   both pass with an 11-byte element type while entries 1..127 went back to odd.
++   __builtin_offsetof, not the offsetof fallback this header defines above — that
++   fallback is `((size_t)&((S*)0)->M)`, which is not a constant expression. */
++_Static_assert(__alignof__(struct ploam_context) >= PLOAM_DS_RING_ALIGN,
++	       "ploam_context must be at least as aligned as its DS PLOAM ring");
++_Static_assert(__builtin_offsetof(struct ploam_context, ds_ring)
++	       % PLOAM_DS_RING_ALIGN == 0,
++	       "ds_ring[0] must be PLOAM_DS_RING_ALIGN-aligned: ploam_fsm casts a slot "
++	       "to union ploam_dn_msg *, whose alignment is 4");
++_Static_assert(sizeof(struct ploam_msg) % PLOAM_DS_RING_ALIGN == 0,
++	       "every ds_ring entry must be PLOAM_DS_RING_ALIGN-aligned, not just "
++	       "entry 0 -- the element stride is what carries the alignment forward");
++
+ enum gpe_chip {
+ 	GPE_CHIP_UNKNOWN = 0,
+ 	GPE_CHIP_A11 = 0xA11,
+diff -urN a/src/include/drv_onu_ploam_interface.h b/src/include/drv_onu_ploam_interface.h
+--- a/src/include/drv_onu_ploam_interface.h	2026-09-15 08:53:09.779426888 +0100
++++ b/src/include/drv_onu_ploam_interface.h	2026-09-15 08:53:09.779688279 +0100
+@@ -783,6 +783,16 @@
+    modulo the oracle actually performs. */
+ #define PLOAM_DS_RING_SIZE                  128
+ #define PLOAM_DS_RING_MASK                  (PLOAM_DS_RING_SIZE - 1)
++/* #FAITHFUL-999zzzzs6 (W318): THE RING'S ALIGNMENT IS PART OF ITS GEOMETRY.
++   ploam_fsm hands each slot to the handlers as a `union ploam_dn_msg *`
++   (drv_onu_ploam.c, the one cast), and that union's alignment is 4 because it
++   carries `uint32_t data[3]`. So the compiler is entitled to reach a message
++   field with a HALFWORD or WORD load, and GCC does: at -O2 it merges
++   `x[0] << 8 | x[1]` into one `lhu` wherever the pair starts at an EVEN offset
++   in the message. `struct ploam_msg` itself is all-uint8_t (alignment 1), so
++   nothing makes the ARRAY honour the alignment the cast promises unless it is
++   stated here. 12 % 4 == 0, so aligning the array aligns EVERY entry. */
++#define PLOAM_DS_RING_ALIGN                 4
+ 
+ /** PLOAM message. */
+ struct ploam_msg {

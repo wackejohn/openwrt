@@ -1,0 +1,104 @@
+#69 counters/meter/enqueue: fix the rate==0 meter INVERSION and the missing third enqueue QID
+
+Two independent faithful-port fixes from port_scoping/PORT_SPEC_69_COUNTERS_ENQUEUE.md.
+⭐ BOTH were re-verified BY ME against the oracle disassembly before being written — the standing
+rule is that agent sketches oversimplify and every value must be personally .ko-checked. The
+disassembly excerpts quoted inline are from that check, not from the spec.
+
+1. 🔴 M1 — `tbm_meter_cfg_set` rate == 0 is INVERTED, and the inversion is the dangerous direction.
+   The oracle treats rate 0 as the UNLIMITED sentinel and branches BEFORE converting
+   (@0x61934 `bnez $2, 0x61950`; @0x6193c `addiu $2,$zero,0xfff`; @0x61944 `addiu $2,$zero,0x1f`)
+   ⇒ MRM = 4095, MRE = 31 = maximum refill = no policing.
+   Our 4.5.0 carry dropped that branch, so byterate 0 fell through the arithmetic to mrm = 0 with
+   mre = 26 — a token bucket with ZERO refill. That does not mean "unlimited", it means **every
+   packet through that meter is discarded**.
+   ⭐ Corroboration that this is a DROPPED BRANCH and not an oracle quirk: `TBM_MRM_MAX` (4095)
+   and `TBM_MRE_MAX` (31) are already #defined at the top of drv_onu_ll_tbm.c and were, before
+   this patch, referenced NOWHERE — the constants outlived the code that used them.
+   ⚠ Placement divergence, stated deliberately: the oracle tests in `tbm_meter_cfg_set`, we test
+   one frame deeper in `tbm_mrm_conversion`. Same behaviour (that is the only caller supplying a
+   rate) and it keeps the conversion self-consistent.
+   ⬜ UNRESOLVED and NOT claimed: whether stock omcid ever programs rate 0 on this hardware —
+   that needs a fiber OMCI Traffic-Descriptor trace. The fix stands on fidelity alone.
+
+2. E4 — `gpe_enqueue_table_init` enables THREE queues in the oracle, we enabled two.
+   @0x3b4d0 (0x54 B), three identical `gpe_enqueue_modify(ctrl, qid, 1)` calls with the qid in $5
+   and the `1` in the delay slot: 0xff, 0xfe, **0xfa**. Then `move $2,$zero; jr $ra`, so there is
+   no fourth call past the epilogue and the return is unconditional OK.
+   ⬜ UNRESOLVED — I do NOT know what queue 250 IS. No named constant exists in either tree
+   (250 == ONU_GPE_MAX_QUEUE - 5, which may be coincidence). It is enabled solely because the
+   oracle enables it. To settle: `onu gpeeeg 248..255` on STOCK vs clone (stock is one
+   `reboot -f` away, no physical re-seat) and diff the enable bits. Do not name it before then.
+
+⚠ THIS WAVE TOUCHES THE BOOT DATAPATH (E4 runs in GPE init), unlike patch 810 which was inert.
+ACCEPTANCE: the full regression bar — both ping directions, SSH, rx_dropped=0, IRQ-92 delta 0,
+carrier=1, no panic — plus all build gates 0 NEW. If anything regresses, E4 is the first suspect
+and is trivially bisectable by dropping the single added line.
+
+NOT IN THIS PATCH (deferred from the same spec, needs more digging): C1 `lan_cnt_update` never
+filling the 46th counter (tx_drop_events); E1/E2/E3/E5/E6 the enqueue row-write/rc-propagation
+cluster; E8 the `gpe_egress_queue_cfg_set` QEMT wrapper. ⛔ Note for E8 when it is done: do NOT
+add a spin_lock_irqsave around it — the oracle's `onu_spin_lock_get(id, 1)` there is a NO-OP
+(type 1 does nothing, #124) and the body issues 257 `tmu_qemt_read` calls each polling a hardware
+done-bit.
+diff -ur a/src/drv_onu_gpe.c b/src/drv_onu_gpe.c
+--- a/src/drv_onu_gpe.c
++++ b/src/drv_onu_gpe.c
+@@ -370,8 +370,22 @@
+ {
+ 	enum onu_errorcode ret = ONU_STATUS_OK;
+ 
+-	gpe_enqueue_modify(p_dev->ctrl, ONU_GPE_MAX_QUEUE, true);
+-	gpe_enqueue_modify(p_dev->ctrl, ONU_GPE_QUEUE_INDEX_OMCI_HI_US, true);
++	/* #FAITHFUL task #69 (E4): the oracle enables THREE queues here, we enabled two.
++	   gpe_enqueue_table_init@0x3b4d0 (0x54 B), personally disassembled — three identical
++	   gpe_enqueue_modify(ctrl, qid, 1) calls, qid in $5 and the `1` in $6 (delay slot):
++	       3b4e4: addiu $5,$zero,0xff  ; 3b4e8 jal gpe_enqueue_modify ; 3b4ec addiu $6,$zero,1
++	       3b4f4: addiu $5,$zero,0xfe  ; 3b4f8 jal gpe_enqueue_modify ; 3b4fc addiu $6,$zero,1
++	       3b504: addiu $5,$zero,0xfa  ; 3b508 jal gpe_enqueue_modify ; 3b50c addiu $6,$zero,1
++	   then `move $2,$zero; jr $ra` — so it returns OK unconditionally and there is no fourth
++	   call hiding past the epilogue.
++	   ⬜ UNRESOLVED — I do NOT know what queue 250 IS. No named constant exists for it in either
++	   tree; 250 == ONU_GPE_MAX_QUEUE - 5, which may or may not be meaningful. It is enabled here
++	   purely because the oracle enables it, which is the standing rule. To settle the meaning:
++	   `onu gpeeeg 248..255` on STOCK versus the clone (stock is one `reboot -f` away, no re-seat
++	   needed) and compare which enable bits differ. Do not invent a name for it before then. */
++	gpe_enqueue_modify(p_dev->ctrl, ONU_GPE_MAX_QUEUE, true);		/* 255 */
++	gpe_enqueue_modify(p_dev->ctrl, ONU_GPE_QUEUE_INDEX_OMCI_HI_US, true);	/* 254 */
++	gpe_enqueue_modify(p_dev->ctrl, 250, true);				/* oracle @0x3b504 */
+ 
+ 	return ret;
+ }
+diff -ur a/src/drv_onu_ll_tbm.c b/src/drv_onu_ll_tbm.c
+--- a/src/drv_onu_ll_tbm.c
++++ b/src/drv_onu_ll_tbm.c
+@@ -55,6 +55,29 @@
+ 	uint64_t mrm_temp;
+ 
+ 
++	/* #FAITHFUL task #69 (M1): rate == 0 is the "UNLIMITED" SENTINEL, not "compute with zero".
++	   The oracle tbm_meter_cfg_set@0x618e4 branches on it BEFORE converting:
++	       61934: bnez  $2, 0x61950      ; rate != 0 -> normal conversion
++	       6193c: addiu $2, $zero, 0xfff ;   rate == 0 -> MRM = 4095 (TBM_MRM_MAX)
++	       61944: addiu $2, $zero, 0x1f  ;                MRE =   31 (TBM_MRE_MAX)
++	   i.e. maximum refill = no policing. The 4.5.0 carry DROPPED that branch, so byterate 0 fell
++	   through this arithmetic to mrm_temp = 0 with mre_temp = 26 — a token bucket with ZERO
++	   refill, which does not mean "unlimited", it means **every packet through that meter is
++	   discarded**. Exactly inverted.
++	   ⭐ Corroboration that this is a dropped branch and not an oracle quirk: TBM_MRM_MAX (4095)
++	   and TBM_MRE_MAX (31) are already #defined at the top of this very file and, before this
++	   patch, were referenced NOWHERE — the constants outlived the code that used them.
++	   ⚠ Placement note: the oracle tests in tbm_meter_cfg_set, we test one frame deeper in the
++	   conversion it calls. Behaviour is identical (this is the only caller that supplies a rate)
++	   and it keeps the conversion self-consistent, but it IS a deliberate placement divergence.
++	   ⬜ UNRESOLVED, and NOT claimed either way: whether stock omcid ever programs rate 0 on this
++	   hardware. That needs a fiber OMCI Traffic-Descriptor trace. The fix stands on fidelity. */
++	if (byterate == 0) {
++		tbmt->mrm = (uint16_t)TBM_MRM_MAX;
++		tbmt->mre = (uint16_t)TBM_MRE_MAX;
++		return;
++	}
++
+ 	mre_temp = 26;
+ 	mrm_temp = (uint64_t)byterate << (tsprescale + TS_SCALING + mre_temp);
+ 

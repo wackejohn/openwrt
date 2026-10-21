@@ -1,0 +1,267 @@
+The LONG mc delete worker's CONFIG_MISMATCH test is on the row's `igmp' bit, and the worker
+takes five arguments, not four
+
+TASK #353 — W261 §4.1 decoded the `bne' and filed it as needing "the provenance of $20 from the
+worker's HEAD (which caller argument it is)". The head is decoded here and it settles three
+things at once, because $20's provenance cannot be established without also establishing a1's
+and a2's.
+
+WHAT THE ORACLE DOES (port_scoping/oracle_751/ko/mod_onu.ko, anon@0x38594, 540 B, the single
+unresolved local callee of gpe_long_fwd_ipv6_mc_port_delete @0x387b0.  Disassembled with
+llvm-objdump-18 -d -r --start-address=0x38594 --stop-address=0x38700 and, for the caller,
+--start-address=0x387b0 --stop-address=0x38838.)
+
+  CALLER, @0x387e8-0x38808
+    lwl/lwr $5,buf+0x4 · $6,buf+0x8 · $7,buf+0xc   ;  $16 = buf+0x10, `sw $16,0x10($sp)'
+    jal 0x38594 with $4 = p_dev                    ;  so the worker has FIVE arguments
+  WORKER HEAD
+    38598 sltiu $2,$6,0x4 / 385b8 bnez -> body     ;  A2 is the bounded one, and the ERR text
+    385c0 onu_debug_print(2,"%s [%d] : %s","long_fwd_mc_port_delete",0x129d,
+          "lport >= ONU_LAN_LPORT_MAX") ; 385ec return -5      ;  names A2 "lport"
+    385f0 move $19,$5   a1 kept -> 386b8 `sb $19,0x2d($sp)' = the probe key's `fid'
+    385f8 move $5,$6    a2      -> anon@0x367c0(ctrl, lport, &gate)
+    38604 move $20,$7   a3 kept -> 386f8 the CONFIG_MISMATCH comparand
+    38610 lw $5,0xf0($sp)  the incoming 5th-arg stack slot -> ipv6_reduction_lookup's key16
+  PROBE KEY, @0x38664-0x386b8
+    memset(entry,0,0x54) · ins key_code=6 @31..28 · ins bridge_index=gate[1] @26..24 ·
+    sb fid @23..16 · data[0] = ipv6_row.index (`lw $2,0x74($sp)', +0x08 of gpe_table_entry) ·
+    entry.id = 10 · jal 0x359e4 (0xb, 9, 10) then jal 0x309d4 (a1 = 3)
+  THE TWO RETURN CODES
+    386bc/386c0  probe rc == -0x1020 (COP_ENTRY_NOT_FOUND) -> 0x38784 -> -0xbc3 NOT_AVAILABLE
+    386f0/386f4  lw $6,0x30($sp) = data[2] ; ext $2,$6,0x15,0x1 = bit 21 = `igmp'
+    386f8        bne $2,$20,0x3878c -> -0xbc4 CONFIG_MISMATCH
+
+WHAT OURS DID (snapshot port_scoping/snapshots/src_r490, drv_onu_gpe.c:3898-3952, 4328-4340)
+  (i)   bounded and gate-looked-up b[0x4] (the oracle's FID) and compared b[0x8] (the oracle's
+        LPORT); b[0xc] was never read — its own caller note called it "a possible dropped
+        field" and could not resolve it.
+  (ii)  compared `port_map != a3_check' for -0xbc4.  A different field of a different word.
+  (iii) invented `(port_map & gate[0]) == 0' as the source of -0xbc3.  gate[0] is read exactly
+        ONCE in the oracle, @0x386fc, and only to clear the port map; -0xbc3 has exactly one
+        producer, the probe miss.
+  (iv)  built the (9,10) probe key from `ipv6_row.data.message.data[0]'.  The in-source note
+        above that line already said "likely wrong, not fixed, this pass; flag for a future
+        pass that traces anon@0x38594 ... directly".  This is that pass.
+
+WHY THIS IS FAITHFUL
+  Rule 2.  Every changed line has an address.  The argument order is additionally corroborated
+  by an ALREADY-PORTED sibling that this patch does not touch: 2.4's
+  gpe_long_fwd_ipv6_mc_port_activity_get_nolock reads `port = mc_be32_at(&i[0x8])' behind the
+  same `>= 4' gate and passes `mc_be32_at(&i[0x4])' as mc_activity_probe's fid — two
+  independent witnesses to the same buf[] layout.  The key packing is byte-for-byte the one
+  mc_fwd_row_lookup (#FAITHFUL-999zzzzi3) already carries for oracle anon@0x36518.
+  999zzzzk8's tail (the 4-bit port-map mask, the unconditional A-then-B teardown, the
+  msf_enable release and its rc propagation) is untouched.
+
+GATE CLAUSE PROPOSED — extend gate 2ez (the mc long/short worker clauses), two-binary:
+  (a) OURS, emission: in the compiled `gpe_long_fwd_ipv6_mc_port_delete' family there is
+      exactly one `ext' with the operand triple (_, 0x15, 0x1) — i.e. bit 21 — and it feeds a
+      `bne'/`beq' whose other operand is a register the function did not mask.  Assert the
+      PROPERTY: an extract of width 1 at position 21 exists, and no comparison of a 16-bit
+      port_map field feeds a -3012 return.  (`ext' may become `srl`+`andi` — accept either
+      encoding, match on the position/width pair, per METHOD 9.)
+  (b) TWO-BINARY: `./ret_set.py --diff --strong` on this handler must show ours and the oracle
+      both producing {-5, -3011, -3012} plus the callees' codes, and -3011 must NOT be
+      produced by any site that also reads the port map.  Today ours produces -3011 from a
+      port-map test; the oracle never does.
+  (c) `./arg_diff.py` (gate 6ap) is the axis that would have caught (i) directly: the worker's
+      arity and per-argument use. Register the 5-argument shape.
+
+BLAST RADIUS
+  · One function plus its single caller, both in drv_onu_gpe.c; no MMIO, so `reg_effect' (6t)
+    does not move.  No new symbol, no symbol removed: `mc_port_lookup_insert_age_commit' stays
+    a file-static with one caller, so `ko_audit'/`static_audit'/`byte_account' see a body-size
+    change only.
+  · `ret_set' (6u) MOVES for this handler: -3011 changes producer (port-map test -> probe
+    miss) and -3012 changes operand.  The SET is unchanged, so a set-keyed clause will not
+    notice — that is why clause (b) above is written on the producer, not the set.
+  · `wire_layout_check' (6p), `ioc_size_check' (6z), `cli_fmt_check' (6y): unchanged, no wire
+    struct is touched (the ioctl buffer is read, not redefined).
+  · `caller_diff' (6af): unchanged edge set.
+  · NOT a build: this draft was generated and validated against the snapshot only.
+
+RISKS / WHAT THIS DOES NOT FIX
+  · Helper B (anon@0x35ea8) is still modelled as `sub359e4_probe(...key8...) + intcmd(EXEC)'.
+    The key it now uses is the corrected one, which makes that model strictly better founded
+    than before, but the model itself is unchanged and unverified (W261 §4.2).
+  · The oracle's 0x309d4 call (`entry.id = 10; entry.instance = 1; entry+0x50 = 0;
+    anon@0x309d4(&entry, 3)') between the hash search and the igmp test is folded into our
+    `sub359e4_probe', which does the COP READ internally.  Equivalent by construction for the
+    row content this function reads; not separately gated.
+  · The three ERR/WRN prints the oracle emits in this function are still absent on our side —
+    see the spec's §4, they belong to the module-wide "%s [%d] : %s" adjudication.
+diff -urN a/src/drv_onu_gpe.c b/src/drv_onu_gpe.c
+--- a/src/drv_onu_gpe.c	2026-09-08 22:48:12.780394047 +0100
++++ b/src/drv_onu_gpe.c	2026-09-08 22:48:12.786194339 +0100
+@@ -3887,17 +3887,34 @@
+  * ======================================================================= */
+ 
+ /**
+- * mc_port_lookup_insert_age_commit — port of anon@0x38594. Per PORT_SPEC.md
+- * §2.5 (all three unknowns this function depended on — §1.4, §1.5, §1.10 —
+- * are now traced, per that document, making this "fully resolvable with zero
+- * remaining unknowns" on the CALL-GRAPH level; the bit-level gate checks
+- * below are this porter's best-effort translation of that call graph and
+- * carry the same general caveats as everything else derived from the map's
+- * un-re-verified "data[N]" citations, note (C)).
++ * mc_port_lookup_insert_age_commit — port of anon@0x38594.
++ *
++ * #FAITHFUL-999zzzzl8 (W267, task #353).  THE ORACLE WORKER TAKES FIVE ARGUMENTS; WE HAD TWO
++ * OF THEM SWAPPED AND A THIRD DROPPED.  Head disassembled for this patch (llvm-objdump-18
++ * -d -r --start-address=0x38594 --stop-address=0x38700) and its ONLY caller,
++ * gpe_long_fwd_ipv6_mc_port_delete @0x387b0, with --start-address=0x387b0:
++ *     387e8-387fc  lwl/lwr $5,buf+0x4 · $6,buf+0x8 · $7,buf+0xc      a1 · a2 · a3
++ *     38800-38804  $16 = buf+0x10 ; `sw $16,0x10($sp)'               arg5 = the 16-byte key
++ *     38598  sltiu $2,$6,0x4 / 385b8 bnez -> body                    A2 is the bounded value
++ *     385c0-385ec  else onu_debug_print(ERR, "%s [%d] : %s", "long_fwd_mc_port_delete",
++ *                  0x129d, "lport >= ONU_LAN_LPORT_MAX") and return -5
++ *     385f0  move $19,$5   a1 kept -> 386b8 `sb $19,0x2d($sp)' = the probe key's `fid'
++ *     385f8  move $5,$6    a2      -> anon@0x367c0(ctrl, lport, &gate)
++ *     38604  move $20,$7   a3 kept -> 386f8 `bne $2,$20' against the resolved row's igmp bit
++ *     38610  lw $5,0xf0($sp)  the incoming 5th-argument stack slot -> ipv6_reduction_lookup
++ * ⇒ a1 = buf[0x4] is the FID, a2 = buf[0x8] is the LPORT (bounded at 4, fed to the PE gate
++ *   lookup), a3 = buf[0xc] is the CONFIG_MISMATCH operand.  Ours passed buf[0x4] as the
++ *   bounded port and buf[0x8] as the compare value, and never read buf[0xc] at all — the
++ *   "possible dropped field" this function's own caller note flagged and could not resolve.
++ * ⭐ CORROBORATED BY AN ALREADY-PORTED SIBLING, not only by this decode:
++ *   gpe_long_fwd_ipv6_mc_port_activity_get_nolock in this file (oracle 2.4, anon@0x36640's
++ *   caller) reads `port = mc_be32_at(&i[0x8])' behind the same `>= 4' gate and passes
++ *   `mc_be32_at(&i[0x4])' as mc_activity_probe's `fid'.  Two witnesses, one argument order.
+  */
+ static enum onu_errorcode mc_port_lookup_insert_age_commit(struct onu_device *p_dev,
+-							   uint32_t port_index,
+-							   uint32_t a3_check,
++							   uint32_t fid /* a1 = buf[0x4] */,
++							   uint32_t lport /* a2 = buf[0x8] */,
++							   uint32_t igmp_check /* a3 = buf[0xc] */,
+ 							   const uint8_t key16[16])
+ {
+ 	struct onu_control *ctrl = p_dev->ctrl;
+@@ -3906,10 +3923,10 @@
+ 	enum onu_errorcode ret;
+ 	uint8_t key8[8];
+ 
+-	if (port_index >= 4)
++	if (lport >= 4)				/* oracle @0x38598 `sltiu $2,$6,0x4' */
+ 		return ONU751_VALUE_RANGE_ERR;
+ 
+-	ret = sub367c0_lookup(p_dev, port_index, gate);
++	ret = sub367c0_lookup(p_dev, lport, gate);
+ 	if (ret != ONU_STATUS_OK)
+ 		return ret;
+ 
+@@ -3917,39 +3934,54 @@
+ 	if (ret != ONU_STATUS_OK)
+ 		return ret;			/* GPE_STATUS_COP_ENTRY_NOT_FOUND if absent */
+ 
+-	/* ⚠ FLAGGED (found, NOT fixed, while resolving item 1 elsewhere in this
+-	 * file — anon@0x38594 itself was NOT one of this pass's 5 assigned
+-	 * items and was not independently re-disassembled): item 1(a)'s
+-	 * .ko-verified finding is that the mode=6 chain's (9,10) probe key is
+-	 * built from the ipv6-reduction row's INDEX (`ipv6_row.index`, BE32,
+-	 * packed with mode/bridge_index/fid into data[0]/data[1] — see
+-	 * sub36c24_full's key-packing in §5), NOT from the row's own stored
+-	 * key bytes (`ipv6_row.data.message.data[0]`, i.e. the LAST 4 bytes of
+-	 * the original 16-byte address, per ipv6_reduction_lookup's word-
+-	 * reversal). The line below still does the OLD (data[0]) thing, which
+-	 * is now INCONSISTENT with §5/§8's corrected model and is very likely
+-	 * ALSO wrong here for the same reason — but this function's own
+-	 * bridge_index/fid inputs (2.5's OWN buf[] layout only threads
+-	 * port_index/a3_check/key16 through today, per this stub's own
+-	 * "possible dropped field" note below) are not established, so
+-	 * fixing this blind would be a GUESS, not a resolution. Left AS-IS
+-	 * deliberately rather than guessed; flag for a future pass that
+-	 * traces anon@0x38594 (and 2.5's own body) directly. */
++	/* #FAITHFUL-999zzzzl8: THE (9,10) PROBE KEY, DECODED.  This replaces a block that said in
++	   as many words "likely wrong, not fixed, this pass" and asked for a pass that traces
++	   anon@0x38594 directly.  ORACLE @0x38664-0x386b8:
++	       38664  memset(&entry, 0, 0x54)
++	       38680  ins $2,$3,0x1c,0x4    data[1] bits 31..28 = key_code = 6
++	       38690  ins $2,$3,0x18,0x3    data[1] bits 26..24 = bridge_index = gate[1]
++	       386b8  sb  $19,0x2d($sp)     data[1] bits 23..16 = fid  (a1 = buf[0x4]), DELAY SLOT
++	       38698  lw  $2,0x74($sp)      ipv6_row + 0x08, and gpe_table_entry's +0x08 IS .index
++	       386a8  sw  $2,0x28($sp)      data[0] = that index, MSB-first
++	       386ac  sw  $18,0x18($sp)     entry.id = 10 · 386b0 `sw $zero,0x20($sp)' index = 0
++	       386b4  jal 0x359e4 (a2=0xb, a3=9, arg5=10)  then  386e4 jal 0x309d4 (a1=3)
++	   That packing is byte-for-byte what mc_fwd_row_lookup (#FAITHFUL-999zzzzi3, oracle
++	   anon@0x36518) already implements, and `ipv6_row.index' is exactly the key the 2.4
++	   sibling already hands mc_activity_probe.  It is NOT `ipv6_row.data.message.data[0]'
++	   (the last 4 bytes of the address), which is what this line used to pass. */
+ 	memset(key8, 0, sizeof(key8));
+-	memcpy(key8, &ipv6_row.data.message.data[0], 4);	/* best-effort: reuse the resolved
+-								   ipv6-reduction row's own key/handle
+-								   material as the (9,10) probe key;
+-								   NOT independently verified, flagged;
+-								   SEE THE ⚠ NOTE ABOVE — likely wrong,
+-								   not fixed, this pass */
++	memcpy(key8, (const uint8_t *)&ipv6_row.index, 4);	/* data[0], MSB-first (big-endian) */
++	key8[4] = (uint8_t)((6u << 4) | (gate[1] & 0x7u));	/* key_code 6 | bridge_index */
++	key8[5] = (uint8_t)(fid & 0xffu);			/* an 8-bit store into a 6-bit field,
++								   reproduced — see mc_fwd_row_lookup */
++
+ 	ret = sub359e4_probe(p_dev, MC_SHORT_FWD_HASH_ID, MC_SHORT_FWD_LIST_ID, key8, 64, &mac_row);
++	/* #FAITHFUL-999zzzzl8: -3011 COMES FROM THE PROBE MISSING, not from a port-map test.
++	   ORACLE @0x386bc `addiu $3,$zero,-0x1020' / @0x386c0 `beq $2,$3,0x38784' -> @0x38788
++	   `addiu $2,$zero,-0xbc3'; every OTHER non-zero rc falls out raw at @0x386c8 `bnez $2'.
++	   -0xbc3 is reached from NOWHERE else: over the full 540-byte disassembly exactly one
++	   branch targets 0x38784.  Ours invented `(port_map & gate[0]) == 0' as the source of
++	   this code — but gate[0] (`lw $2,0xc0($sp)') is read exactly ONCE in the whole oracle
++	   function, @0x386fc, and only to CLEAR the port map in the tail below. */
++	if (ret == GPE_STATUS_COP_ENTRY_NOT_FOUND)
++		return GPE_STATUS_NOT_AVAILABLE;
+ 	if (ret != ONU_STATUS_OK)
+ 		return ret;
+ 
+-	if (mac_row.data.short_fwd_table_mac_mc.port_map != a3_check)		/* bit-field check vs a3 */
++	/* #FAITHFUL-999zzzzl8 (task #353): THE CONFIG_MISMATCH TEST IS ON THE ROW'S `igmp' BIT,
++	   NOT ON ITS PORT MAP.  ORACLE @0x386f0 `lw $6,0x30($sp)' (entry+0x18 = data[2]),
++	   @0x386f4 `ext $2,$6,0x15,0x1' = bit 21, @0x386f8 `bne $2,$20,0x3878c' ->
++	   `addiu $2,$zero,-0xbc4'.  data[2]'s bitfield sequence is dummy_learning_time_stamp:8
++	   (31..24), unused2:2 (23..22), igmp:1 (21), source_filter_pointer:9 (20..12),
++	   msf_enable:1 (11) — struct gpe_short_fwd_table_mac_mc, drv_onu_gpe_tables.h:2277 — so
++	   bit 21 IS `igmp', and the SAME word's bit 11 is the msf_enable that 999zzzzi8 already
++	   reads two arms below (`lbu $2,0x32($sp)' / `andi 0x8').  W261 §4.1 decoded this bne but
++	   could not close it without the head; the head is above.
++	   ⚠ `ext' yields 0 or 1 while $20 is the RAW argument, so the comparison is against the
++	   full u32: a caller passing 2 mismatches even when the bit is set.  Reproduced, not
++	   normalised — there is no `sltu'/`andi' on $20 anywhere in the function. */
++	if (mac_row.data.short_fwd_table_mac_mc.igmp != igmp_check)
+ 		return GPE_STATUS_CONFIG_MISMATCH;
+-	if ((mac_row.data.short_fwd_table_mac_mc.port_map & gate[0]) == 0)	/* second bit check */
+-		return GPE_STATUS_NOT_AVAILABLE;
+ 
+ 	/* #FAITHFUL-999zzzzk8 (W261, task #351(a)).  THE TAIL IS TWO-WAY, NOT THREE-WAY, AND THE
+ 	 * PORT-MAP TEST IS FOUR BITS WIDE.  This block used to read "3-way tail (PORT_SPEC.md
+@@ -4325,19 +4357,22 @@
+ 	/* #FAITHFUL-999zzzza4: the mc_engine_lock nest is GONE. It was THE SAME ORACLE
+ 	   OBJECT as ctrl->gpe_fwd_lock, which this function's wrapper already holds --
+ 	   see the note at the mc_engine_lock declaration. */
+-	ret = mc_port_lookup_insert_age_commit(p_dev, b[0x4 / 4], b[0x8 / 4],
++	/* #FAITHFUL-999zzzzl8 (W267, task #353): buf[0xc] IS THREADED NOW, and buf[0x4]/buf[0x8]
++	   swap roles.  ORACLE @0x387e8-0x38804 loads buf+0x4, buf+0x8 and buf+0xc into a1/a2/a3
++	   with `lwl/lwr' and puts buf+0x10 into the 5th (stack) argument slot; the worker bounds
++	   a2 ("lport >= ONU_LAN_LPORT_MAX") and compares a3 against the resolved row's igmp bit.
++	   The note that used to sit below this call said b[0xc] was "read by the map's card but
++	   not threaded through ... flagged as a possible dropped field" — it was a real dropped
++	   field, and it is the CONFIG_MISMATCH operand. */
++	ret = mc_port_lookup_insert_age_commit(p_dev, b[0x4 / 4], b[0x8 / 4], b[0xc / 4],
+ 					       (const uint8_t *)buf + 0x10);
+ 	return ret;
+ }
+-/* NOTE: b[0xc/4] (per the map card: "read in+{0x4,0x8,0xc}") is not
+- * separately consumed above — mc_port_lookup_insert_age_commit's own a3_check
+- * parameter absorbs b[0x8], and the key16 pointer is taken at buf+0x10
+- * (ioctl size_in=32, per drv_onu_abi751_tables.c: "FIO_GPE_LONG_FWD_IPV6_MC_
+- * PORT_DELETE", 32, 0 — leaves exactly 16 bytes at +0x10..+0x1f for the key,
+- * a clean fit). b[0xc] (buf+0xc) is read by the map's card but not threaded
+- * through in this draft — flagged as a possible dropped field, likely a
+- * refinement to a3_check's exact bit width rather than a wholly separate
+- * value, given the buffer has no room left for a 4th independent field. */
++/* NOTE: the ioctl buffer is 32 bytes (drv_onu_abi751_tables.c: "FIO_GPE_LONG_FWD_IPV6_MC_
++ * PORT_DELETE", 32, 0), so buf+0x10..0x1f is exactly the 16-byte key and buf[0x0] is the only
++ * word neither side reads.  ⚠ The oracle uses UNALIGNED `lwl/lwr' loads for all three words;
++ * ours indexes b[], which is equivalent for the aligned ioctl buffer this handler is always
++ * given and is this file's existing idiom (see the 2.4 sibling's mc_be32_at). */
+ 
+ /* ---- 2.6 gpe_long_fwd_ipv6_mc_port_modify — oracle @0x38188, sz 0x124.
+  * REWIRED this revision from a full disassembly of the function's own body

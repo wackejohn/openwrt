@@ -1,0 +1,97 @@
+optic_probe: 7.5.1 maps the window anyway when request_mem_region collides, and
+ours gave up.
+
+    1b978  lui/ori $17,0x5fffffff    the KSEG1 mask, applied ONCE
+    1b994  and   $17,$4,$17          $17 = addr & ~KSEG1, used EVERYWHERE below
+    1b9b4  jal   __request_region    a1 = $17
+    1b9bc  bnez  $2,0x1ba08          success -> ioremap(ioarea->start, len)
+    1b9c4  $LC17 '[optic] Requesting mem reqion failed (%s at 0x%08lX), try anyway'
+    1b9d0  jal   printk              a1 = name, a2 = $17
+    1b9f8  jal   __ioremap           a0 = $17, a1 = size  -- MAPS IT ANYWAY
+    1ba40  bnez  $16,0x1ba6c         both paths join on the mapping result
+
+Ours returned NULL on the collision, so a register window claimed by anything
+else was simply unavailable to the driver where stock warns once and carries on.
+(The vendor's "reqion" spelling is in the oracle's .rodata; it is reproduced.)
+
+TWO BUGS IN THE ERROR TAIL, and the second is why this carries a deviation tag:
+
+  (a) Ours called `release_mem_region(addr, size)' with the UNMASKED address
+      while it had requested `addr & ~KSEG1' — a release that could never match
+      its own request.  The oracle uses its single masked $17 for the request,
+      the failure-path ioremap and the release alike.  Hoisting `phys' fixes it.
+
+  (b) The oracle reaches __release_region @0x1ba50 from BOTH joins, so on the
+      collision path it releases a range it never acquired.  `__release_region'
+      matches on (start, n), and on that path the range is by definition owned by
+      another driver: 6.12 would either warn "Trying to free nonexistent
+      resource" or, when the extents match exactly, free THAT driver's region.
+      #FAITHFUL-DEVIATION(probe release) — we release only what we took.  A
+      successful request always releases, so in-range behaviour is identical.
+
+#FAITHFUL-999zzzzzzzzzzd1
+
+diff -urN a/src/drv_optic_linux.c b/src/drv_optic_linux.c
+--- a/src/drv_optic_linux.c	2026-09-06 04:18:49.895097283 +0100
++++ b/src/drv_optic_linux.c	2026-09-06 04:18:49.895424909 +0100
+@@ -2142,22 +2142,50 @@
+ void * optic_probe(const unsigned long addr, const unsigned long size,
+ 		 const char *name)
+ {
++	const unsigned long phys = addr & ~KSEG1;
+ 	struct resource *ioarea;
+ 	void *ptr;
+ 
+-	ioarea = request_mem_region(addr & ~KSEG1, size, name);
+-	if (ioarea == NULL)
+-		return NULL;
+-	ptr = ioremap(ioarea->start, resource_size(ioarea));
++	/* #FAITHFUL-999zzzzzzzzzzd1 — 7.5.1 DOES NOT GIVE UP WHEN THE REGION IS
++	   ALREADY CLAIMED, and ours did.  optic_probe @0x1b970 (284 B):
++	     1b978  lui/ori $17,0x5fffffff      the KSEG1 mask, applied ONCE
++	     1b994  and   $17,$4,$17            $17 = addr & ~KSEG1, used EVERYWHERE
++	     1b9b4  jal   __request_region      a1 = $17
++	     1b9bc  bnez  $2,0x1ba08            success -> ioremap(ioarea->start, len)
++	     1b9d0  jal   printk                FAIL -> $LC17, a1 = name, a2 = $17
++	     1b9f8  jal   __ioremap             ... AND MAPS IT ANYWAY, a0 = $17, a1 = size
++	     1ba40  bnez  $16,0x1ba6c           both paths join here on the mapping
++	   ⇒ a request_mem_region collision cost us the WHOLE register window where
++	   stock warns once and carries on. */
++	ioarea = request_mem_region(phys, size, name);
++	if (ioarea == NULL) {
++		printk(KERN_ERR DEBUG_PREFIX " Requesting mem reqion failed"
++		       " (%s at 0x%08lX), try anyway\n", name, phys);
++		ptr = ioremap(phys, size);
++	} else {
++		ptr = ioremap(ioarea->start, resource_size(ioarea));
++	}
+ 	if (ptr == NULL) {
+-		goto err_release_mem_region;
++		/* 🔴 #FAITHFUL-DEVIATION(probe release) — TWO BUGS FIXED IN ONE LINE, and
++		   the second is why this is a deviation rather than a correction.
++		   (a) Ours released `addr', UNMASKED, while it had requested
++		       `addr & ~KSEG1' — so the release could never match its own request.
++		       Using `phys' is a pure fix and matches the oracle's single $17.
++		   (b) The oracle reaches __release_region @0x1ba50 on BOTH joins, so on the
++		       collision path it releases a range it never acquired. __release_region
++		       matches on (start, n): the range is by definition owned by ANOTHER
++		       driver there, and 6.12 would either warn "Trying to free nonexistent
++		       resource" or, if the extents match exactly, FREE THAT DRIVER'S REGION.
++		       We therefore release only what we actually took.
++		   ⛔ Do NOT "restore faithfulness" by dropping the guard: in-range behaviour
++		   is identical (a successful request always releases), and the only change is
++		   that we no longer free a resource belonging to someone else. */
++		if (ioarea != NULL)
++			release_mem_region(phys, size);
++		printk(KERN_ERR DEBUG_PREFIX " Error probing mem reqion (%s)\n", name);
++		return NULL;
+ 	}
+ 	return ptr;
+-
+-err_release_mem_region:
+-	release_mem_region(addr, size);
+-	printk(KERN_ERR DEBUG_PREFIX " Error probing mem reqion (%s)\n", name);
+-	return NULL;
+ }
+ 
+ STATIC inline void optic_message_add ( struct sk_buff *skb, char *msg )

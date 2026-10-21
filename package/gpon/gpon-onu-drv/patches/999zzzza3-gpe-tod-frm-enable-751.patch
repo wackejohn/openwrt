@@ -1,0 +1,51 @@
+ORACLE FIDELITY: gpe_tod_init never enabled ToD framing.
+
+The oracle's gpe_tod_init @0x24A38 calls tod_frm_enable(param->frm_enable != 0)
+between tod_init and onu_irq_add.  We had every other call in that sequence and
+not this one, so TOD_CFG bit 31 (TOD_CFG_FRM_EN, tod+0x00) stayed clear.
+
+The struct field already existed at offset 8, with a comment naming this exact
+call, and the CLI already fills it in -- so the ABI was complete and the handler
+was missing.  Found by the CALL-ORDER axis (FINISH_PLAN §0 row 6, instrument A3
+= reg_effect --diff --calls --init-only), which is the only instrument that can
+see it: tod_frm_enable IS called in our build, from tod_reload_update, so a
+module-wide register union reports the register as touched.
+diff -urN a/src/drv_onu_gpe.c b/src/drv_onu_gpe.c
+--- a/src/drv_onu_gpe.c	2026-08-29 21:09:37.152567986 +0100
++++ b/src/drv_onu_gpe.c	2026-08-29 21:09:37.154358890 +0100
+@@ -11486,6 +11486,35 @@
+ 	/* init low level part*/
+ 	tod_init(param->interrupt_delay, param->pps_pulse_width);
+ 
++	/* #FAITHFUL-PORT(999zzzza3): ORACLE gpe_tod_init @0x24A38 calls tod_frm_enable
++	   IMMEDIATELY after tod_init and BEFORE onu_irq_add.  Ordered callees, oracle
++	   side: onu_debug_print -> tod_init -> **tod_frm_enable** -> onu_irq_add ->
++	   IFXOS_EventInit -> IFXOS_ThreadInit.  We had every one of those but this.
++
++	       24aa4  jal   tod_init
++	       24aa8    move  $4,$2            ; (delay slot)
++	       24aac  lwl   $4,0x8($16)        ; param->frm_enable, unaligned pair
++	       24ab0  lwr   $4,0xb($16)        ;   because the struct is __PACKED__
++	       24ab8  jal   tod_frm_enable
++	       24abc    sltu  $4,$zero,$4      ; (delay slot) -> $4 = (frm_enable != 0)
++	       24ac4  jal   onu_irq_add
++
++	   `tod_frm_enable` sets or clears TOD_CFG_FRM_EN -- bit 31 of tod+0x00, emitted
++	   as `lui $5,0x8000` with `movz $5,$zero,$17` for the false arm @0x66C84-0x66C88,
++	   which is byte-for-byte what our own one-line implementation does.
++
++	   🔴 THE FIELD WAS ALREADY HERE AND NOTHING CONSUMED IT.  `gpe_tod_init_data`
++	   carries `frm_enable` at offset 8 with a comment naming this exact call, and
++	   `drv_onu_cli.c` already fills it in from the command line -- so userland could
++	   ask for ToD framing and the driver silently ignored it, leaving TOD_CFG bit 31
++	   clear forever.  That is the producer/consumer split CLAUDE.md warns about,
++	   arriving from the other side: the DATA landed and the HANDLER did not.
++	   ⛔ Only the CALL-ORDER axis could see this.  A module-wide register union
++	   cannot: `tod_frm_enable` exists in our build and IS called -- from
++	   `tod_reload_update` -- so the register reads as "touched" while never being
++	   touched at init.  Exactly the blind spot that hid the TMU LPI gap (999zzzy7). */
++	tod_frm_enable(param->frm_enable != 0);
++
+ 	/* add IRQ to list*/
+ 	onu_irq_add(ctrl, IRQ_TOD_FLAG);
+ 

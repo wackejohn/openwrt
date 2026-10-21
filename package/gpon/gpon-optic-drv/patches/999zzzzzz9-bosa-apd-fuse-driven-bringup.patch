@@ -1,0 +1,97 @@
+diff -urN a/src/drv_optic_bosa.c b/src/drv_optic_bosa.c
+--- a/src/drv_optic_bosa.c	2026-08-26 15:55:09.579486242 +0100
++++ b/src/drv_optic_bosa.c	2026-08-26 15:55:09.579797206 +0100
+@@ -1161,20 +1161,83 @@
+ 				return OPTIC_STATUS_INIT_FAIL;
+ 		}
+ 
+-		ret = optic_dcdc_apd_update ( p_ctrl );
+-		if (ret != OPTIC_STATUS_OK) {
+-		 	OPTIC_DEBUG_ERR("optic_bosa_init/optic_dcdc_apd_update: %d",
+-		 			ret);
+-			if (!ignore_error)
+-				return OPTIC_STATUS_INIT_FAIL;
++		/* ⭐⭐ 999zzzzzz9 (W94 §5.2 + W101) — THE APD BRING-UP IS FUSE-DRIVEN, NOT TABLE-DRIVEN,
++		   AND IT STARTS AT THE CONFIGURED MINIMUM. We ran `optic_dcdc_apd_update' (a VAPD-TABLE
++		   lookup, `tab->vapd.vref`/`tab->vapd.sat`) followed by the LOW-level
++		   `optic_ll_dcdc_apd_set(ENABLE)'. 7.5.1 does neither here.
++		   ORACLE, `optic_bosa_init' @0xf758-0xf78c, the THEN arm in full:
++		       f758  jal optic_ll_dcdc_apd_saturation_set
++		       f75c  lbu $4, 0x62e($16)   DELAY SLOT = the only argument   [rc DISCARDED]
++		       f760  lhu $7, 0x62a($16)   a3
++		       f764  lb  $4, 0x60e($16)   a0  <-- SIGNED load
++		       f768  lbu $5, 0x60f($16)   a1
++		       f76c  lhu $6, 0x648($16)   a2
++		       f770  jal optic_ll_dcdc_apd_voltage_set                     [rc DISCARDED]
++		       f774  sh  $7, 0x5ac($16)   DELAY SLOT is a STORE, not an arg
++		       f778  sw  $19, 0x5d8($16)  the APD shadow := 1 (this arm's $19)
++		       f780  jal optic_dcdc_apd_set  / f784 addiu $5,$zero,0x1
++		       f788  bnez $2, …           FAIL -> -4002, SILENTLY (no print)
++		   ⭐ ALL SIX FIELDS ARE `abi_string`-GRADE, NOT INFERRED (W101), which is the only reason
++		     this was safe to write — a mis-identified field here programs a wrong bias onto an
++		     avalanche photodiode. Names came from three EXACT wire tiles (`goi_range_cfg_get` 40 B,
++		     `cal_fusing_get` 17 B, `dcdc_apd_status_get` 11 B), each string resolved through the
++		     relocation's SYMBOL INDEX:
++		       0x62e u8   = `sat_min`            -> config.p_ctrl->config.range.sat_min
++		       0x60e int8 = `offset_dcdc_apd`    -> config.fuses.offset_dcdc_apd   (SIGNED both sides)
++		       0x60f u8   = `gain_dcdc_apd`      -> config.fuses.gain_dcdc_apd     (6-bit, 0..63)
++		       0x648 u16  = <NO NAME EXISTS>     -> config.dcdc_apd.ext_att
++		       0x62a u16  = `vapd_min`           -> config.p_ctrl->config.range.vapd_min
++		       0x5ac u16  = `target_voltage`     -> calibrate.vapd_target
++		     Our `optic_ll_dcdc_apd_voltage_set' parameter names match one-for-one and so do the
++		     widths and the signedness — checked, not assumed.
++		   ⚠ `ctrl+0x648` IS DERIVED, NOT CONFIG. W101 proves no wire name exists for it and
++		     `dcdc_apd_cfg_get`'s 16-byte payload skips it: it is
++		     `round(((r_diff0 + r_diff1) << 9) / r_diff0)`, a Q9 divider ratio, and it is the
++		     DIVISOR in the codeword chain. Our `ext_att` carries exactly that (its own header
++		     comment says `ext_att = (r_diff[1] + r_diff[0]) / r_diff[0]`).
++		   ⚠ THE ORACLE PASSES `vapd_min` AS THE DESIRED VOLTAGE. That is not a typo in the decode:
++		     a3 is `lhu 0x62a` and the delay-slot store puts the SAME value into `target_voltage`.
++		     Stock brings the rail up at its configured MINIMUM and lets the 10 ms adaptation loop
++		     ramp it — and our loop is still wired (`optic_dcdc_apd_update' remains the timer's
++		     callee), so what changes here is the INITIAL value, not the steady state. Starting an
++		     APD low is also the conservative direction.
++		   ⚠ BOTH LL RETURNS ARE DISCARDED, deliberately, because the oracle discards them — and
++		     `optic_ll_dcdc_apd_voltage_set' CAN fail (it calls `optic_shift_u32'). Only
++		     `optic_dcdc_apd_set' is checked, and its failure is SILENT: -4002 with no print,
++		     unlike the `apd_init' failure just above which does print at level 2. Do not
++		     regularise that asymmetry.
++		   ⚠ Our `voltage_set' is OURS-WIDER (6 params against the oracle's 4): the extra
++		     `vapd_min' and the `*vapd_actual' out-param are ours. `vapd_min` gets the same value
++		     as `vapd_desired` here, which is what the oracle's single a3 means.
++		   🔴 ONE HAZARD W101 FOUND AND IT IS STOCK'S, so we inherit it rather than fix it here:
++		     if `r_diff[0] == 0`, `dcdc_apd_cfg_set` still commits `enable = 1` but never writes
++		     `ext_att`, so this path divides by zero and the oracle DISCARDS the resulting error.
++		     Filed, not smuggled — fixing it means validating `r_diff[0]` in the cfg setter, which
++		     is a separate ours-only guard decision. */
++		(void) optic_ll_dcdc_apd_saturation_set ( p_ctrl->config.range.sat_min );
++
++		{
++			uint16_t vapd_actual = 0;
++
++			(void) optic_ll_dcdc_apd_voltage_set (
++					p_ctrl->config.fuses.offset_dcdc_apd,
++					p_ctrl->config.fuses.gain_dcdc_apd,
++					p_ctrl->config.dcdc_apd.ext_att,
++					p_ctrl->config.range.vapd_min,
++					p_ctrl->config.range.vapd_min,
++					&vapd_actual );
+ 		}
+ 
+-		/* activate APD DCDC */
+-		ret = optic_ll_dcdc_apd_set ( OPTIC_ENABLE );
++		/* @0xf774 — the delay-slot store: target := vapd_min */
++		p_ctrl->calibrate.vapd_target = p_ctrl->config.range.vapd_min;
++
++		/* @0xf778 — the shadow, then the HIGH-level enable (@0xf780, a1 = 1) */
++		p_ctrl->dcdc_apd_shadow = 1;
++
++		ret = optic_dcdc_apd_set ( p_ctrl, OPTIC_ENABLE );
+ 		if (ret != OPTIC_STATUS_OK) {
+-		 	OPTIC_DEBUG_ERR("optic_bosa_init/optic_ll_apd_start: %d", ret);
+ 			if (!ignore_error)
+-				return OPTIC_STATUS_INIT_FAIL;
++				return OPTIC_STATUS_INIT_FAIL;	/* -4002, SILENT @0xf788 */
+ 		}
+ 	} else {
+ 		/* oracle @0xf7bc — NO ARGUMENTS, and the failure is SILENT. */

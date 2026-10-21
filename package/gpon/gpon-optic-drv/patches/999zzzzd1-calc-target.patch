@@ -1,0 +1,239 @@
+Faithful 7.5.1: port `optic_calc_target` (@0x56d8, 396 B) — the ROOT of the MPD calibration chain.
+
+WHY THIS ONE FIRST. Its only oracle caller is `optic_mpd_p_calibration` (2x jal, measured), which is
+called by `optic_mpd_ota_calibration`, which is blocker (a) of `optic_debug_switch`, which is called
+by `optic_target_level_find`. One chain, EIGHT of the eleven remaining mod_optic rows, and this is its
+root. Graph: `port_scoping/MOD_OPTIC_CLOSEOUT_GRAPH_2026-08-22.md`.
+
+🔴 ITS FILED BLOCKER WAS STALE — the 8th stale PORT-PENDING row found in one session.
+The ledger said "BLOCKED on the whole calibration-debug block … optic_debug_switch,
+cal_mpd_trimming_* and cal_dbg_mpdxt_* are ALL absent". Re-measured: `cal_mpd_trimming_get/set`
+(84 B each) and `cal_dbg_mpdxt_get/set` (48/64 B) are ALL PRESENT with their `cli_*` wrappers
+(patch 999y), and `p0_mpdxt_cal` is present, SEEDED TO 1 at `drv_optic_common.c:2796`, with a full
+ioctl path whose own comment cites the oracle offset `0x5cc` — this function's gate. Only
+`optic_debug_switch` is genuinely absent, and the row's own words ("Every callee exists otherwise")
+say it is not a callee. ⇒ What was left was a FIELD MAP, not a blocker.
+
+THE FIELD MAP IS DATA, NOT ARITHMETIC — and that distinction is the whole reason this took a
+reconcile pass. Produced by W62 (a stage-C FED agent reading our DWARF) and re-verified here with
+`./struct_offset.py`, rc 0 on all six:
+
+    oracle          ours                                      our offset
+    ctrl+0x558  ->  calibrate.powerlevel                      0x748
+    ctrl+0x77c  ->  config.debug_mode                         0x9bc
+    ctrl+0x720  ->  config.debug.mpd_xt        (int16)         0x974
+    ctrl+0x708  ->  config.monitor.mpd_xt[pl]  (int16[3])      0x928
+    ctrl+0x70e  ->  config.monitor.imodref[pl] (int16[3])      0x92e
+    ctrl+0x5cc  ->  calibrate.p0_mpdxt_cal                     0x7b8
+
+⛔ NOT DERIVED BY ADDING A CONSTANT, and W63 measured why that would have failed: our
+optic_control bias is NON-MONOTONIC and even REORDERS fields — `calibrate.measurement` runs +0x1fc,
+`config.mode` +0x1ec, `intcoeff` +0x1f2, `gain_correct_*` +0x266, and `optic_device.p_ctrl` is
+**-0x204**; inside `calibrate` the oracle's `p0 < p1 < intcoeff` becomes ours' `intcoeff < p0 < p1`.
+Interpolating between two anchors is not merely imprecise here, it is wrong.
+
+⭐ THE TWO ARRAYS ARE THE PART A NAIVE PORT BREAKS. The oracle forms ONE pointer
+`row = ctrl + 0x708 + 2*pl` and reads `row[0]` and `row[3]` — which is only meaningful because
+`mpd_xt[3]` (0x708..0x70d) and `imodref[3]` (0x70e..0x713) are ADJACENT. Ours are adjacent too
+(0x928 + 6 == 0x92e, verified), and both are `int16_t[3]` — **width matches on both**. Indexing the
+two NAMED arrays is exactly equivalent and cannot silently walk from one array into the other.
+⚠ W62 also confirmed the spec's oracle ASYMMETRY from our side: `config.debug` has an `mpd_xt` twin
+but **no `imodref` member at all**, which is why the reference cell is read INDEXED even on the debug
+path (the spec grepped for a `0x726` twin and found none). Do not "complete" that pairing.
+⚠ And both arrays have ZERO functional readers in our tree today — this function is their consumer,
+which independently corroborates that the row was stale rather than blocked.
+
+FOUR TRANSCRIPTION TRAPS, all from the spec's own DATA and all handled at the function:
+1. `optic_mpd_mod_get`'s RETURN IS DISCARDED (oracle 0x5744; no test of $2 before it is overwritten
+   at 0x5758). The spec calls the uninitialised-stack risk real and the behaviour the oracle's — we
+   seed `mod = 0` so we do not inherit it. ⚠ Ours takes an extra 4.5.0 `init` parameter (#182):
+   pass **false**, the runtime path, exactly as `bosa_avg_current_limit` does.
+2. `*out` IS WRITTEN BEFORE THE ERROR IS TESTED — `sh $7,0x0($4)` @0x5810 is in the DELAY SLOT of
+   `bnez $2,0x5844`, so it executes on both sides. Storing only on success would diverge.
+3. THE RANGE TEST IS UNSIGNED-WRAPPING, which is what makes it symmetric: `(uint16_t)(r + 5355) <
+   10711` accepts exactly [-5355, +5355]. Both endpoints verified in the spec (-5356 -> 0xFFFF
+   rejected; +5356 -> 10711 rejected). The identical constant triple appears in
+   `optic_calc_reference` @0x59a0 — a second independent witness.
+4. THE FAILURE LITERAL IS **-1**, not -5 and not -0xbc3/-0xbc4; the spec grepped the span for those
+   and found zero hits.
+
+⚠ AND ONE I ALMOST GOT WRONG: the oracle's `optic_debug_print(2, …)` is **OPTIC_DEBUG_ERR**, not WRN.
+`enum optic_debug_levels` is MSG=0, WRN=1, ERR=2, OFF=3 (`drv_optic_debug.h`). Since `mod_optic` sets
+its own level and its WRN lines DO print, getting this backwards would have changed both faithfulness
+and visibility. Verified from the enum, not assumed from the name.
+
+⛔ THE DIVISORS ARE NOT SHIFTS. `optic_div_round_i32(p, 65536)` is not `p >> 16` and `(p, 2048)` is
+not `p >> 11`: both divisors are powers of two so the substitution looks free, but `>>` rounds toward
+-inf on negatives while the helper rounds half-away-from-zero with the sign applied last — and the
+substitution silently deletes the -4701/-4702/-4703 reporting.
+⚠ The oracle reaches `optic_mult_i32` through its shared body (`anon@0x3ec8`) rather than the named
+stub. Per W53 a port calling the plain named helper is behaviourally identical, so the stub/body
+split is deliberately NOT reproduced.
+
+⬜ NO CALL SITE YET, deliberately. `optic_mpd_p_calibration` is the next patch in the chain.
+Declared in `drv_optic_calc.h` (not static) so GCC cannot drop it in the meantime — the same reason
+`optic_tiagain_to_cfratio` had to travel with its caller.
+
+diff -urN a/src/drv_optic_calc.c b/src/drv_optic_calc.c
+--- a/src/drv_optic_calc.c	2026-08-22 23:28:55.122426741 +0100
++++ b/src/drv_optic_calc.c	2026-08-22 23:28:55.123339847 +0100
+@@ -4437,6 +4437,141 @@
+ 	return ret;
+ }
+ 
++/**
++	Calculate a target level, applying the modulation-crosstalk correction and the gain scale.
++
++	#FAITHFUL-PORT 7.5.1 `optic_calc_target` @0x56d8 (396 B), decoded in
++	OPTIC_TARGET_LEVEL_CALC_ORACLE_SPEC_2026-08-11.md §3.  Field map from W62 (a FED
++	reconcile against our own DWARF), every row re-verified here at struct_offset rc 0:
++
++	  oracle           ours                                  our offset
++	  ctrl+0x558  ->   calibrate.powerlevel                   0x748
++	  ctrl+0x77c  ->   config.debug_mode                      0x9bc
++	  ctrl+0x720  ->   config.debug.mpd_xt      (int16)       0x974
++	  ctrl+0x708  ->   config.monitor.mpd_xt[pl]  (int16[3])  0x928
++	  ctrl+0x70e  ->   config.monitor.imodref[pl] (int16[3])  0x92e
++	  ctrl+0x5cc  ->   calibrate.p0_mpdxt_cal                 0x7b8
++
++	⚠ THE ORACLE USES ONE POINTER FOR TWO ARRAYS.  It forms
++	`row = ctrl + 0x708 + 2*pl` and reads `row[0]` and `row[3]`; that works only because
++	`mpd_xt[3]` (0x708..0x70d) and `imodref[3]` (0x70e..0x713) are ADJACENT.  Ours are
++	adjacent too (0x928 + 6 == 0x92e, verified), so indexing the two NAMED arrays is
++	exactly equivalent and cannot silently walk from one into the other.
++
++	⚠ FOUR THINGS A LITERAL TRANSCRIPTION GETS WRONG, all from the spec's own DATA:
++	1. `optic_mpd_mod_get`'s RETURN IS DISCARDED (oracle 0x5744: no `beqz`/`bnez` on $2
++	   before it is overwritten at 0x5758).  The spec flags the uninitialised-stack risk as
++	   real and the behaviour as the oracle's; `mod` is seeded here so we do not inherit it.
++	   ⚠ Ours takes an extra 4.5.0 `init` parameter (#182) -- pass **false**, the runtime
++	   path, exactly as bosa_avg_current_limit does.
++	2. `*out` IS WRITTEN BEFORE THE ERROR IS TESTED (oracle `sh $7,0x0($4)` @0x5810 sits in
++	   the DELAY SLOT of `bnez $2,0x5844`, so it executes on BOTH sides).  A port that
++	   stores only on success diverges.
++	3. THE RANGE TEST IS UNSIGNED-WRAPPING, and that is what makes it a symmetric bound:
++	   `(uint16_t)(r + 5355) < 10711` accepts exactly [-5355, +5355].  Both endpoints
++	   checked in the spec: -5356 gives 0xFFFF (rejected), +5356 gives 10711 (rejected).
++	   The identical triple appears in optic_calc_reference @0x59a0 -- a second witness.
++	4. THE FAILURE LITERAL IS -1, NOT -5 and not -0xbc3/-0xbc4.  The spec grepped the span
++	   for those and found zero hits.
++
++	⛔ `optic_div_round_i32(p, 65536)` IS NOT `p >> 16`, and `(p, 2048)` is NOT `p >> 11`.
++	Both divisors are powers of two so the substitution looks free, but `>>` rounds toward
++	-inf on negatives while the helper rounds half-away-from-zero with the sign applied
++	last -- AND the substitution deletes the -4701/-4702/-4703 reporting.
++	⚠ The oracle reaches optic_mult_i32 through its shared body (anon@0x3ec8) rather than
++	the named stub; per W53 a port calling the plain named helper is behaviourally
++	identical, so do NOT reproduce the stub/body split.
++
++	⬜ NO CALL SITE YET.  Its only oracle caller is optic_mpd_p_calibration (2x jal), which
++	is the next patch in this chain.  Declared in the header (not static) so GCC cannot
++	drop it in the meantime.
++
++	\param p_ctrl         Pointer to the optic control structure
++	\param base           the un-corrected target level
++	\param apply_mod_corr apply the modulation-crosstalk correction (a 0/1 flag)
++	\param scale          gain scale, Q11
++	\param out            the calculated target level
++	\return
++	- OPTIC_STATUS_OK if the result is within +-5355
++	- OPTIC_STATUS_ERR (-1) if it is not
++	- a checked-arithmetic error otherwise
++*/
++enum optic_errorcode optic_calc_target ( struct optic_control *p_ctrl,
++					 const int16_t base,
++					 const uint32_t apply_mod_corr,
++					 const int16_t scale,
++					 int16_t *out )
++{
++	enum optic_errorcode err = OPTIC_STATUS_OK;
++	struct optic_config *cfg = &(p_ctrl->config);
++	uint32_t pl = p_ctrl->calibrate.powerlevel;
++	int16_t coef;
++	int32_t v, p, r;
++
++	/* oracle 0x5710 (DELAY SLOT) vs 0x5720: the debug path takes the SCALAR, the
++	   normal path the powerlevel-indexed cell. */
++	if (cfg->debug_mode)
++		coef = cfg->debug.mpd_xt;
++	else
++		coef = cfg->monitor.mpd_xt[pl];
++
++	v = base;
++
++	/* oracle 0x5728 / 0x5730 -- BOTH must hold. */
++	if ((p_ctrl->calibrate.p0_mpdxt_cal != 0) && (apply_mod_corr != 0)) {
++		uint16_t mod = 0;
++		int32_t d;
++
++		/* return DISCARDED by 7.5.1 -- see note 1 above. */
++		(void) optic_mpd_mod_get ( p_ctrl, false, &mod );
++
++		/* ⚠ the reference cell is read INDEXED on both paths, even in debug
++		   mode: the oracle has no `0x726' twin for it (spec §3, grepped). */
++		d = (int32_t) mod - (int32_t) cfg->monitor.imodref[pl];
++
++		if ((coef == 0) || (d == 0)) {
++			p = 0;
++		} else {
++			p = optic_mult_i32 ( coef, d, &err );
++			if (err != OPTIC_STATUS_OK)
++				return err;
++		}
++
++		v = base + optic_div_round_i32 ( p, 65536, &err );
++		if (err != OPTIC_STATUS_OK)
++			return err;
++	}
++
++	if ((v == 0) || (scale == 0)) {
++		p = 0;
++	} else {
++		p = optic_mult_i32 ( v, scale, &err );
++		if (err != OPTIC_STATUS_OK)
++			return err;
++	}
++
++	r = optic_div_round_i32 ( p, 2048, &err );
++
++	/* UNCONDITIONAL -- see note 2 above. */
++	*out = (int16_t) r;
++
++	if (err != OPTIC_STATUS_OK)
++		return err;
++
++	/* unsigned-wrapping symmetric bound, exactly [-5355, +5355] -- note 3. */
++	if ((uint16_t) ((int16_t) r + 5355) < 10711)
++		return OPTIC_STATUS_OK;
++
++	/* ⚠ LEVEL 2 IS *ERR*, NOT WRN.  enum optic_debug_levels is
++	   MSG=0, WRN=1, ERR=2, OFF=3 (drv_optic_debug.h), so the oracle's
++	   optic_debug_print(2, ...) @0x5828 is OPTIC_DEBUG_ERR.  Getting this wrong
++	   would also change VISIBILITY, not just faithfulness. */
++	OPTIC_DEBUG_ERR("%s: calculated target value too high! (%d)",
++			"optic_calc_target", (int16_t) r);
++
++	return OPTIC_STATUS_ERR;
++}
++
+ /*! @} */
+ 
+ /*! @} */
+diff -urN a/src/drv_optic_calc.h b/src/drv_optic_calc.h
+--- a/src/drv_optic_calc.h	2026-08-22 23:28:55.122698382 +0100
++++ b/src/drv_optic_calc.h	2026-08-22 23:28:55.122790344 +0100
+@@ -279,6 +279,14 @@
+ uint32_t optic_ld_arithmentic ( uint32_t value );
+ uint32_t optic_ln_arithmentic ( uint32_t value );
+ int32_t optic_ln_lookuptable ( uint32_t value );
++/** #FAITHFUL-PORT 7.5.1 optic_calc_target @0x56d8 (396 B).  Scales a target level by the
++    modulation-crosstalk correction and the gain scale, and range-checks the result.
++    Returns 0, -1 (result outside +-5355), or a checked-arithmetic error. */
++enum optic_errorcode optic_calc_target ( struct optic_control *p_ctrl,
++					 const int16_t base,
++					 const uint32_t apply_mod_corr,
++					 const int16_t scale,
++					 int16_t *out );
+ 
+ 
+ /*! @} */

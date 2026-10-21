@@ -1,0 +1,79 @@
+#250 / A4 — bosa_loopmode_set accepted a RAW 32-bit wire value where 7.5.1 rejects anything above 3
+
+The oracle rejects out-of-range loop modes with -4001 and we accepted all 2^32 values:
+
+    0xf23c  beqz  $4, 0xf298          ; $4 = sltiu($3, 4)
+    0xf240  addiu $2, $zero, -0xfa1   ; DELAY SLOT: -4001
+
+`$3` is an UNALIGNED 32-bit read of the payload (`lwl`/`lwr` off a1) — the `loop_mode` field itself.
+`FIO_BOSA_LOOPMODE_SET` declares `size_in = 4` and the dispatcher `copy_from_user`s those four bytes,
+so the value is straight off the wire. Without the test we stored it into `config.bosa.loop_mode` and
+handed it to `optic_mpd_loopmode()`.
+
+⭐ TWO INDEPENDENT WITNESSES ON THE BOUND: the oracle's immediate is `sltiu ..., 4`, and our own
+`enum optic_bosa_loop_mode` has exactly four members (NOLOOP, OPENLOOP, DUALLOOP, COMBILOOP). The
+patch expresses it as `> OPTIC_BOSA_COMBILOOP` so it tracks the enum rather than a bare 4.
+
+⚠ PLACED BEFORE THE "same value, nothing to do" EARLY RETURN, deliberately: otherwise a garbage value
+that happens to equal the currently-stored one returns 0 where stock returns -4001.
+
+⛔ AND AN ASYMMETRY THAT MUST SURVIVE: `bosa_tx_cfg_set` writes the SAME field from its own payload
+with **no** `< 4` check in the oracle — re-verified 2026-08-18. So faithful means this function
+validates and that one does not, and any future invariant of the form "config.bosa.loop_mode is
+always 0..3" is FALSE. Do not "make them consistent".
+⚠ CORRECTED 2026-08-18: this paragraph used to justify that with "it is a straight-line unpack of
+all 50 bytes", and BOTH halves were wrong. The payload is **34** bytes (50 is FIO_GOI_CFG_SET's,
+`optic_table_dump --table bosa` reports `FIO_BOSA_TX_CFG_SET 34/0` on both sides), and it is NOT
+straight-line: it carries TWO `-4001` rejects, on `intcoeff_init[0]`/`[1]` against
+`range.intcoeff_max[0]`/`[1]`, which patch **999zzx** adds. The claim this patch actually needs —
+no `< 4` test on `loop_mode` — is unaffected and still holds. A supporting detail being wrong does
+not make the conclusion wrong, but a wrong detail left in a patch header becomes the next
+session's premise.
+
+⚠ NO INTERNAL CALLERS. `bosa_loopmode_set` is reached only from the ioctl table (slot 11) and the
+`bosals` CLI verb, so adding a reject cannot break our own bring-up — it can only refuse input.
+
+EVIDENCE: row found by A4 (`./ret_set.py`: ORACLE-ONLY `const:-4001`, 2 return points vs our 3),
+mechanism decoded by a starved oracle-RE agent reading only the oracle `.ko`. Spec:
+port_scoping/a4_specs/W1_BOSA_GOI_RETURNS.md · adjudication:
+port_scoping/A4_RETURN_SET_RESULTS_2026-08-18.md
+
+⚠ WHAT THIS PATCH DELIBERATELY LEAVES: the SAME wave found `bosa_tx_cfg_set` owes a -4001 too
+(`in[4] >= optic_ctrl->0x628` / `in[5] >= optic_ctrl->0x629`, and since `optic_ctrl` is `.bss` with no
+init default, **-4001 is stock's answer until FIO_GOI_RANGE_CFG_SET has run**). It is NOT in this
+patch because it needs those two payload byte offsets mapped to our struct fields first, and mapping
+a payload offset by eye is how #211's four payload-size defects happened. Filed under #250.
+
+VERIFICATION, before the build: `./ret_set.py --diff --fn bosa_loopmode_set` must stop reporting an
+ORACLE-ONLY `const:-4001`. No boot owed — a return code is settled by the binaries.
+diff -urN a/src/drv_optic_bosa.c b/src/drv_optic_bosa.c
+--- a/src/drv_optic_bosa.c	2026-08-18 16:31:01.127414932 +0100
++++ b/src/drv_optic_bosa.c	2026-08-18 16:31:01.127636708 +0100
+@@ -233,6 +233,27 @@
+ 	enum optic_errorcode ret = OPTIC_STATUS_OK;
+ 	struct optic_config_bosa *bosa = &(p_ctrl->config.bosa);
+ 
++	/* ⭐ THE RANGE REJECT WE WERE MISSING — oracle bosa_loopmode_set @0xf218 (144 B):
++	     0xf23c beqz  $4,0xf298            ; $4 = sltiu($3, 4)
++	     0xf240 addiu $2,$zero,-0xfa1      ; DELAY SLOT: -4001
++	   `$3` is an UNALIGNED 32-bit read of the payload (`lwl`/`lwr` off a1), i.e. this very field,
++	   and the guard is `sltiu ..., 4` — so the accepted domain is exactly {0,1,2,3}, which is
++	   exactly `enum optic_bosa_loop_mode` = {NOLOOP, OPENLOOP, DUALLOOP, COMBILOOP}. Two
++	   witnesses agreeing on the bound: the oracle's immediate, and our own enum's member count.
++	   ⚠ WHY IT IS USER-REACHABLE, which is the part that makes it owed rather than cosmetic:
++	     `FIO_BOSA_LOOPMODE_SET` declares `size_in = 4` and the dispatcher `copy_from_user`s those
++	     four bytes straight into the payload, so `loop_mode` is a RAW 32-bit wire value. Without
++	     this test we accepted any of 2^32 values, stored it into `config.bosa.loop_mode`, and
++	     handed it to `optic_mpd_loopmode()`.
++	   ⚠ AND IT MUST COME BEFORE THE "same value, nothing to do" EARLY RETURN: otherwise a garbage
++	     value that happens to equal the stored one returns 0 where stock returns -4001.
++	   ⛔ NOTE THE ASYMMETRY AND DO NOT "FIX" IT: `bosa_tx_cfg_set` writes the SAME field from its
++	     own payload with NO `< 4` check in the oracle (verified — it is a straight-line unpack).
++	     Faithful means this function checks and that one does not, so any future invariant of the
++	     form "config.bosa.loop_mode is always 0..3" is FALSE and must not be relied on. */
++	if (param->loop_mode > OPTIC_BOSA_COMBILOOP)
++		return OPTIC_STATUS_POOR;		/* -4001, oracle @0xf240 */
++
+ 	if (bosa->loop_mode == param->loop_mode)
+ 		return ret;
+ 

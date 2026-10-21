@@ -1,0 +1,173 @@
+Fix lan_tca_get: it wrote the counter block at out+0, 4 bytes early, and never
+echoed pport
+
+FIO_LAN_TCA_GET declares out = 372 in the LIVE dispatch table (id 0xc174070e,
+0x174 = 372) and the 7.5.1 oracle's own CLI help lists the output as
+
+    - enum onu_errorcode errorcode
+    - uint32_t pport
+    - uint64_t rx_frames ... (46 counters)
+
+i.e. a 4-byte port echo at out+0 followed by the 368-byte counter block at out+4.
+Our lan_tca_get took a BARE `struct lan_cnt_val *out` and memcpy'd 368 bytes to
+out+0. Consequences for stock omcid: pport is never written (it reads the low word
+of rx_frames as the port number) and every one of the 46 counters lands four bytes
+earlier than the wire expects.
+
+The sibling lan_counter_threshold_get was ALREADY correct — it takes
+`struct lan_cnt_threshold` (uint32_t index + struct lan_cnt_val = 372) and copies
+into &out->threshold. This change restores the symmetry rather than inventing a
+convention: new `struct lan_tca { uint32_t pport; struct lan_cnt_val tca; }`.
+
+Found while checking whether lan_tca_get's leftover "372 vs 368" row in
+abi_wire_check.py was a real defect or just the checker being structurally blind
+to the echo. It is a real defect; the checker was right to keep flagging it.
+
+ALSO FIXED, same family: both handlers' range-error paths did
+memset(out, 0, sizeof(struct lan_cnt_val)) — 368 into a 372-byte payload, leaving
+the port echo as stale p_dev->io_buf on a rejected request. Now sized to the
+wrapper.
+
+The ioctl macro had to change too, not just the handler: _IOC_SIZE is encoded into
+the command number, so `_IOWR(LAN_MAGIC, 0x0E, struct lan_cnt_val)` computed
+0xc170070e while the live table and stock omcid both use 0xc174070e. Dispatch went
+through the table, which is why the mismatch reached our handler instead of being
+rejected.
+
+Two more compile-time asserts pin both 372-byte wrappers.
+
+--- a/src/include/drv_onu_lan_interface.h	2026-07-30 03:46:29.836016499 +0100
++++ b/src/include/drv_onu_lan_interface.h	2026-07-30 03:47:01.093678724 +0100
+@@ -354,6 +354,26 @@
+ 	struct lan_cnt_val threshold;
+ } __PACKED__;
+ 
++/** LAN threshold-crossing-alert counters.
++    Used by \ref FIO_LAN_TCA_GET.
++
++    ⚠ The pport echo at offset 0 is NOT optional. The 7.5.1 oracle's own
++    `lan_tca_get` CLI help lists the output as "uint32_t pport" followed by the 46
++    u64 counters, and the LIVE table entry declares out = 372 = 4 + 368
++    (drv_onu_abi751_tables.c, FIO_LAN_TCA_GET id 0xc174070e -> 0x174 = 372).
++    Before this struct existed, lan_tca_get took a BARE struct lan_cnt_val and
++    wrote 368 bytes at out+0: the echo was never written and every counter landed
++    four bytes early, so omcid read pport out of rx_frames' low word. Its sibling
++    lan_counter_threshold_get already had the equivalent wrapper
++    (struct lan_cnt_threshold) and was correct — this restores the symmetry. */
++struct lan_tca {
++	/** Physical port selection, echoed back from the request.
++	    Valid from 0 to ONU_GPE_MAX_ETH_UNI - 1. */
++	uint32_t pport;
++	/** Threshold-crossing counters. */
++	struct lan_cnt_val tca;
++} __PACKED__;
++
+ /** Union to retrieve LAN port thresholds.
+     Used by \ref FIO_LAN_COUNTER_THRESHOLD_GET.
+ */
+@@ -883,7 +903,11 @@
+    - 0: if successful
+    - GPE_STATUS_NO_SUPPORT: if the UNI port ID is invalid
+ */
+-#define FIO_LAN_TCA_GET _IOWR(LAN_MAGIC, 0x0E, struct lan_cnt_val)
++/* struct lan_tca (372 B), NOT struct lan_cnt_val (368 B): _IOC_SIZE is encoded
++   into the command number, so the old macro computed 0xc170070e while the live
++   dispatch table — and stock omcid, compiled against the real 7.5.1 header —
++   both use 0xc174070e. */
++#define FIO_LAN_TCA_GET _IOWR(LAN_MAGIC, 0x0E, struct lan_tca)
+ 
+ /**
+   Configure the Wake-on-LAN function.
+--- a/src/drv_onu_lan_api.h	2026-07-30 03:46:29.839516502 +0100
++++ b/src/drv_onu_lan_api.h	2026-07-30 03:47:01.093880353 +0100
+@@ -85,7 +85,7 @@
+ 					     struct lan_cnt_threshold *out);
+ enum onu_errorcode lan_tca_get(struct onu_device *p_dev,
+ 			       const struct uni_port_id *in,
+-			       struct lan_cnt_val *out);
++			       struct lan_tca *out);
+ 
+ enum onu_errorcode wol_cfg_set(struct onu_device *p_dev,
+ 			       const struct wol_cfg *param);
+--- a/src/drv_onu_lan.c	2026-07-30 03:46:29.837582124 +0100
++++ b/src/drv_onu_lan.c	2026-07-30 03:47:01.106187890 +0100
+@@ -2380,7 +2380,8 @@
+ 	struct onu_control *ctrl = (struct onu_control *)p_dev->ctrl;
+ 
+ 	if (in->index >= ONU_GPE_MAX_ETH_UNI) {
+-		memset(out, 0x00, sizeof(struct lan_cnt_val));
++		/* 372, not 368 — the index echo at out+0 must be cleared too */
++		memset(out, 0x00, sizeof(struct lan_cnt_threshold));
+ 		return LAN_STATUS_VALUE_RANGE_ERR;
+ 	}
+ 
+@@ -2417,17 +2418,22 @@
+ */
+ enum onu_errorcode lan_tca_get(	struct onu_device *p_dev,
+ 				const struct uni_port_id *in,
+-				struct lan_cnt_val *out)
++				struct lan_tca *out)
+ {
+ 	struct onu_control *ctrl = (struct onu_control *)p_dev->ctrl;
+ 
+ 	if (in->uni_port_id >= ONU_GPE_MAX_ETH_UNI) {
+-		memset(out, 0x00, sizeof(struct lan_cnt_val));
++		/* clear the WHOLE 372-byte payload, echo included — the old
++		   sizeof(struct lan_cnt_val) left the pport slot as stale io_buf */
++		memset(out, 0x00, sizeof(struct lan_tca));
+ 		return LAN_STATUS_VALUE_RANGE_ERR;
+ 	}
+ 
++	/* echo the requested port at out+0, then the counter block at out+4 */
++	out->pport = in->uni_port_id;
++
+ 	onu_locked_memcpy(&ctrl->cnt_lock,
+-	     out,
++	     &out->tca,
+ 	     &ctrl->lan_cnt[1][ONU_COUNTER_THRESHOLD][in->uni_port_id],
+ 	     sizeof(struct lan_cnt_val));
+ 
+--- a/src/drv_onu_cli.c	2026-07-30 03:46:29.840732168 +0100
++++ b/src/drv_onu_cli.c	2026-07-30 03:47:19.621700779 +0100
+@@ -9304,7 +9304,7 @@
+ 	int ret = 0;
+ 	enum onu_errorcode fct_ret = (enum onu_errorcode) 0;
+ 	struct uni_port_id in;
+-	struct lan_cnt_val out;
++	struct lan_tca out;
+ 
+ #ifndef ONU_DEBUG_DISABLE
+ 	static const char usage[] =
+@@ -9316,6 +9316,7 @@
+ 		ONU_CRLF
+ 		"Output Parameter" ONU_CRLF
+ 		"- enum onu_errorcode errorcode" ONU_CRLF
++		"- uint32_t pport" ONU_CRLF
+ 		"- uint64_t rx_frames" ONU_CRLF
+ 		"- uint64_t rx_bytes" ONU_CRLF
+ 		"- uint64_t rx_undersized_frames" ONU_CRLF
+@@ -9376,7 +9377,7 @@
+ 		return onu_cli_check_help("-h", usage, bufsize_max, p_out);
+ 	}
+ 	fct_ret = lan_tca_get(p_dev, &in, &out);
+-	return sprintf(p_out, "errorcode=%d rx_frames=%llu rx_bytes=%llu rx_undersized_frames=%llu rx_oversized_frames=%llu rx64=%llu rx65=%llu rx128=%llu rx256=%llu rx512=%llu rx1024=%llu rx1519=%llu buffer_overflow=%llu dma_write_error=%llu mac_error=%llu rx_bc_frames=%llu rx_mc_frames=%llu rx_uc_frames=%llu rx_non_pppoe_frames=%llu tx_egruni_mc=%llu tx_egruni_bc=%llu tx_egruni_uc=%llu tx_frames=%llu tx_bytes=%llu tx64=%llu tx65=%llu tx128=%llu tx256=%llu tx512=%llu tx1024=%llu tx1519=%llu rx_fcs_err=%llu algn_err=%llu rx_frag=%llu tx_frag=%llu tx_jabber_frames=%llu tx_buff_overflow_events=%llu tx_mac_err=%llu delay_exceeded=%llu exc_col=%llu late_col=%llu sgl_col=%llu mul_col=%llu def_trans=%llu carrier_sense_err=%llu sqe_test=%llu tx_drop_events=%llu " ONU_CRLF, (int)fct_ret, out.rx.rx_frames, out.rx.rx_bytes, out.rx.rx_undersized_frames, out.rx.rx_oversized_frames, out.rx.rx64, out.rx.rx65, out.rx.rx128, out.rx.rx256, out.rx.rx512, out.rx.rx1024, out.rx.rx1519, out.rx.buffer_overflow, out.rx.dma_write_error, out.rx.mac_error, out.sce.rx_bc_frames, out.sce.rx_mc_frames, out.sce.rx_uc_frames, out.sce.rx_non_pppoe_frames, out.sce.tx_egruni_mc, out.sce.tx_egruni_bc, out.sce.tx_egruni_uc, out.tx.tx_frames, out.tx.tx_bytes, out.tx.tx64, out.tx.tx65, out.tx.tx128, out.tx.tx256, out.tx.tx512, out.tx.tx1024, out.tx.tx1519, out.mac.rx_fcs_err, out.mac.algn_err, out.mac.rx_frag, out.mac.tx_frag, out.mac.tx_jabber_frames, out.mac.tx_buff_overflow_events, out.mac.tx_mac_err, out.mac.delay_exceeded, out.mac.exc_col, out.mac.late_col, out.mac.sgl_col, out.mac.mul_col, out.mac.def_trans, out.mac.carrier_sense_err, out.mac.sqe_test, out.tx_drop_events);
++	return sprintf(p_out, "errorcode=%d pport=%u rx_frames=%llu rx_bytes=%llu rx_undersized_frames=%llu rx_oversized_frames=%llu rx64=%llu rx65=%llu rx128=%llu rx256=%llu rx512=%llu rx1024=%llu rx1519=%llu buffer_overflow=%llu dma_write_error=%llu mac_error=%llu rx_bc_frames=%llu rx_mc_frames=%llu rx_uc_frames=%llu rx_non_pppoe_frames=%llu tx_egruni_mc=%llu tx_egruni_bc=%llu tx_egruni_uc=%llu tx_frames=%llu tx_bytes=%llu tx64=%llu tx65=%llu tx128=%llu tx256=%llu tx512=%llu tx1024=%llu tx1519=%llu rx_fcs_err=%llu algn_err=%llu rx_frag=%llu tx_frag=%llu tx_jabber_frames=%llu tx_buff_overflow_events=%llu tx_mac_err=%llu delay_exceeded=%llu exc_col=%llu late_col=%llu sgl_col=%llu mul_col=%llu def_trans=%llu carrier_sense_err=%llu sqe_test=%llu tx_drop_events=%llu " ONU_CRLF, (int)fct_ret, out.pport, out.tca.rx.rx_frames, out.tca.rx.rx_bytes, out.tca.rx.rx_undersized_frames, out.tca.rx.rx_oversized_frames, out.tca.rx.rx64, out.tca.rx.rx65, out.tca.rx.rx128, out.tca.rx.rx256, out.tca.rx.rx512, out.tca.rx.rx1024, out.tca.rx.rx1519, out.tca.rx.buffer_overflow, out.tca.rx.dma_write_error, out.tca.rx.mac_error, out.tca.sce.rx_bc_frames, out.tca.sce.rx_mc_frames, out.tca.sce.rx_uc_frames, out.tca.sce.rx_non_pppoe_frames, out.tca.sce.tx_egruni_mc, out.tca.sce.tx_egruni_bc, out.tca.sce.tx_egruni_uc, out.tca.tx.tx_frames, out.tca.tx.tx_bytes, out.tca.tx.tx64, out.tca.tx.tx65, out.tca.tx.tx128, out.tca.tx.tx256, out.tca.tx.tx512, out.tca.tx.tx1024, out.tca.tx.tx1519, out.tca.mac.rx_fcs_err, out.tca.mac.algn_err, out.tca.mac.rx_frag, out.tca.mac.tx_frag, out.tca.mac.tx_jabber_frames, out.tca.mac.tx_buff_overflow_events, out.tca.mac.tx_mac_err, out.tca.mac.delay_exceeded, out.tca.mac.exc_col, out.tca.mac.late_col, out.tca.mac.sgl_col, out.tca.mac.mul_col, out.tca.mac.def_trans, out.tca.mac.carrier_sense_err, out.tca.mac.sqe_test, out.tca.tx_drop_events);
+ }
+ 
+ /** Handle command
+--- a/src/drv_onu_gpe.c	2026-07-30 03:46:29.842506164 +0100
++++ b/src/drv_onu_gpe.c	2026-07-30 03:47:43.492122807 +0100
+@@ -52,6 +52,13 @@
+ 	(sizeof(struct octrll_counter) == 72) ? 1 : -1];
+ typedef char onu_mac_counter_is_120[
+ 	(sizeof(struct mac_counter) == 120) ? 1 : -1];
++/* The two wrapper payloads that carry a 4-byte port echo ahead of the block.
++   FIO_LAN_TCA_GET and FIO_LAN_COUNTER_THRESHOLD_GET both declare out = 372 in the
++   LIVE table (id 0xc174070e / 0xc174070d, 0x174 = 372). */
++typedef char onu_lan_tca_is_372[
++	(sizeof(struct lan_tca) == 372) ? 1 : -1];
++typedef char onu_lan_cnt_threshold_is_372[
++	(sizeof(struct lan_cnt_threshold) == 372) ? 1 : -1];
+ #include "drv_onu_ll_ssb.h"
+ #include "drv_onu_gpe_interface.h"
+ #include "drv_onu_gtc_interface.h"

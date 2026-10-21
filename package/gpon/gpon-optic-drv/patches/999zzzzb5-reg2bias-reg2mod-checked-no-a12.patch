@@ -1,0 +1,208 @@
+Faithful 7.5.1: optic_calc_reg2bias + optic_calc_reg2mod — 9 checked calls, the ours-only A12 chip
+arm DELETED, an ours-only zero-guard removed, and the oracle's store-on-failure preserved
+
+⭐ THE FORMULAS WERE ALREADY EXACT, and establishing that first is what made the rest safe to change.
+Every constant, verified against the binary before a line was written:
+    reg2bias  0x5eec 0x4e = 78 == OPTIC_CALC_BIASMAX  ·  0x5f04 0x8 == 1 << (11-CURRENT(8))
+              0x5f20 0x50 = 80                        ·  0x5f48 `addiu $5,$18,0x40` = gain+64
+              0x5f64 0x28d = +653 == LD_BIAS_DAC_OFFSET
+    reg2mod   0x6104 0x5f = 95 == OPTIC_CALC_MODMAX   ·  0x6120 0x8 == CORRFACTOR+CURRENT-11
+              0x6158 0x50 = 80                        ·  0x6180 `addiu $5,$19,0x40` = gain+64
+              0x619c 0x2d7 = +727 == LD_MOD_DAC_OFFSET
+Both callers of each function pass exactly the oracle's literal as the `*_max` parameter
+(drv_optic_goi.c:1058/1063, drv_optic_mpd.c:2884/2963), so our extra parameter is harmless.
+
+⚠ ONE ASYMMETRY THAT MUST BE PRESERVED: reg2mod has FIVE checked calls, not four, because its `<< 8`
+goes through `optic_shift_u32` (0x6128) while reg2bias's factor of 8 is a DIVISOR
+(`div_round_u32(·, 8)`, 0x5f08). Same numeric 8, different operation, different helper. Do not
+"simplify" reg2mod's shift back to a bare `<<`.
+
+🔴 THREE BEHAVIOURAL CHANGES, all oracle-sourced:
+1. **The store happens EVEN ON FAILURE.** Both oracles mask to 16 bits and store in the DELAY SLOT of
+   the error `bnez` (0x5f58/0x5f60 and 0x6190/0x6198), so `*out` is written on the error path with
+   the UN-OFFSET value; only the success path adds the offset (0x5f64/0x5f6c, 0x619c/0x61a4). An
+   `if (ret) return ret;` before the store would be a different function.
+   ⚠ And the mask lands BEFORE the offset add, so the add operates on the already-truncated value.
+   `(uint16_t)(x + 653)` and `(uint16_t)((uint16_t)x + 653)` differ once x exceeds 65535; the oracle
+   does the latter.
+2. **reg2mod's `if (scalefactor_mod == 0) return OPTIC_STATUS_ERR;` is OURS-ONLY and is deleted.**
+   The oracle passes the value straight to `optic_div_round_u32` (0x6140) and lets it report
+   **-4701**. We returned **-1** for the same input, so a zeroed calibration produced the wrong code
+   in userland. Removing the guard is what makes the helper's own arm reachable.
+3. **The A12 chip arm is OURS-ONLY 4.5.0 SCAFFOLDING and is deleted** from both functions. Its
+   constants 160 (0xa0) and 152 (0x98) appear NOWHERE in either oracle function. Method and span: a
+   full both-sides `addiu`/`ori` immediate diff over each function's whole body — ours-only is
+   {0x0, 0x18, 0x2, 0x28e, 0x98} for reg2bias and {0x0, 0x18, 0x2, 0x2d8, 0x98} for reg2mod, and
+   every oracle-only entry is either a constant named above or frame arithmetic (0x28/0x30 the frame
+   size, 0x10 the err-slot pointer). This is the same shape as the `a1x/`/`a2x/` firmware prefix: a
+   chip predicate our 4.5.0 tree carries and 7.5.1 does not.
+   ⚠ It was DEAD ON THIS HARDWARE ANYWAY (`is_falcon_chip_a2x()` is `chip_version >= OPTIC_CHIP_A21`
+   and this is an A2x part) but it was NOT compiled out — 0x98 is present in our emitted `.text`, so
+   this deletes real code rather than tidying a folded branch.
+
+🔴🔴 A PROBE OF MINE WAS BROKEN WHILE MEASURING THIS, and the conclusion survived only by luck.
+The immediate-diff regex used `\w` inside `grep -oE`, which does not reliably match there, so `$2`-
+based instructions were silently dropped — including the `addiu $2,$2,0x2d7` that carries reg2mod's
++727. The DIFFERENCES were unaffected because every dropped immediate happened to be present on both
+sides, but I only know that because I re-ran it with `[0-9a-z]+` and a positive control asserting
+0x2d7 was found. ⇒ Use an explicit character class, and put a positive control on any
+constant-absence claim: three probes in this family failed today and all three failed toward
+"nothing to see here".
+
+diff -urN a/src/drv_optic_calc.c b/src/drv_optic_calc.c
+--- a/src/drv_optic_calc.c	2026-08-22 13:36:58.938968162 +0100
++++ b/src/drv_optic_calc.c	2026-08-22 13:36:58.974483025 +0100
+@@ -2271,6 +2271,7 @@
+                        const uint16_t dbias,
+ 					   uint16_t *bias )
+ {
++	enum optic_errorcode ret = OPTIC_STATUS_OK;
+ 	uint32_t bias_int;
+ 	uint8_t shift = 11-OPTIC_FLOAT2INTSHIFT_CURRENT;
+ 
+@@ -2297,20 +2298,57 @@
+ 
+ 	*/
+ 
+-	bias_int = optic_uint_div_rounded ( dbias * bias_max, 1 << shift );
++	/* #FAITHFUL (oracle optic_calc_reg2bias @0x5eb8, 4 checked calls). Every constant on our
++	   side already matched the oracle, verified before converting:
++	     0x5eec `addiu $5,$zero,0x4e` = 78  == OPTIC_CALC_BIASMAX, which is what both callers
++	                                          pass as `bias_max` (drv_optic_goi.c:1058,
++	                                          drv_optic_mpd.c:2884) -- the oracle takes it as a
++	                                          literal, so our extra parameter is harmless
++	     0x5f04 `addiu $5,$zero,0x8`  = 8   == 1 << (11 - CURRENT(8)) = 1 << 3
++	     0x5f20 `addiu $5,$zero,0x50` = 80
++	     0x5f48 `addiu $5,$18,0x40`   = gain_dac_bias + 64   <- a REGISTER add, which is why a
++	                                     grep for `$5,$zero` literals reported it "absent"
++	     0x5f64 `addiu $2,$2,0x28d`   = +653 == LD_BIAS_DAC_OFFSET
++	   ⇒ The formula was already exact. This patch changes CALL SHAPES and two behaviours.
++	   🔴 BEHAVIOUR 1 — THE STORE HAPPENS EVEN ON FAILURE, and that is the oracle's shape:
++	   oracle 0x5f58/0x5f60 masks to 16 bits and then stores in the DELAY SLOT of the error
++	   `bnez`, so *bias is written on the error path with the UN-OFFSET value; only the success
++	   path adds 653 (0x5f64 + the store in the `j`'s delay slot at 0x5f6c). Do not "fix" this
++	   by returning before the store.
++	   ⚠ The mask lands BEFORE the +653 on both sides, so the add is on the already-truncated
++	   value -- `(uint16_t)(x + 653)` and `(uint16_t)((uint16_t)x + 653)` differ whenever x
++	   exceeds 65535, and the oracle does the latter.
++	   🔴 BEHAVIOUR 2 — THE A12 ARM IS OURS-ONLY 4.5.0 SCAFFOLDING AND IS DELETED. Its two
++	   constants, 160 (0xa0) and 152 (0x98), appear NOWHERE in the oracle's version: a full
++	   both-sides `addiu`/`ori` immediate diff gives ours-only {0x0, 0x18, 0x2, 0x28e, 0x98} and
++	   oracle-only {0x10, 0x28, 0x4e, 0x50, 0x8}, where the oracle-only entries are all
++	   explained above or are frame arithmetic (0x28 is the frame size, 0x10 the err-slot
++	   pointer). Same shape as the `a1x/`/`a2x/` firmware prefix, which was also a chip
++	   predicate our 4.5.0 tree carried and the oracle did not.
++	   ⚠ It was DEAD ON OUR HARDWARE ANYWAY -- `is_falcon_chip_a2x()` is
++	   `chip_version >= OPTIC_CHIP_A21` and this is an A2x part -- but it was NOT compiled out
++	   (0x98 is present in our .text), so deleting it removes real emitted code. */
++	bias_int = optic_mult_u32 ( dbias, bias_max, &ret );
++	if (ret != OPTIC_STATUS_OK)
++		return ret;
++
++	bias_int = optic_div_round_u32 ( bias_int, 1 << shift, &ret );
++	if (ret != OPTIC_STATUS_OK)
++		return ret;
++
++	bias_int = optic_mult_u32 ( bias_int, 80, &ret );
++	if (ret != OPTIC_STATUS_OK)
++		return ret;
++
++	bias_int = optic_div_round_u32 ( bias_int, gain_dac_bias + 64, &ret );
++
++	*bias = (uint16_t) bias_int;
++	if (ret != OPTIC_STATUS_OK)
++		return ret;
+ 
+-	if(is_falcon_chip_a2x()) {
+-		*bias = (uint16_t) optic_uint_div_rounded ( bias_int * 80,
+-				gain_dac_bias + 64 );
+-
+-		*bias += LD_BIAS_DAC_OFFSET;
+-	}
+-	else { /* A12 calculates with 4 bit only */
+-		*bias = (uint16_t) optic_uint_div_rounded ( bias_int * 160,
+-			    gain_dac_bias + 152 );
+-	}
++	*bias = (uint16_t) (*bias + LD_BIAS_DAC_OFFSET);
+ 
+-	return OPTIC_STATUS_OK;
++	return ret;
+ }
+ 
+ enum optic_errorcode optic_calc_mod2reg ( const uint8_t gain_dac_drive,
+@@ -2390,6 +2428,7 @@
+                       const uint16_t dmod,
+ 					  uint16_t *mod )
+ {
++	enum optic_errorcode ret = OPTIC_STATUS_OK;
+ 	uint32_t temp, mod_int;
+ 	uint8_t shift = OPTIC_FLOAT2INTSHIFT_CORRFACTOR +
+ 	                OPTIC_FLOAT2INTSHIFT_CURRENT - 11;
+@@ -2423,25 +2462,50 @@
+ 
+ 	*/
+ 
+-	temp = (dmod * mod_max) << shift;
+-
+- 	if (scalefactor_mod == 0)
+-		return OPTIC_STATUS_ERR;
++	/* #FAITHFUL (oracle optic_calc_reg2mod @0x60c0, 5 checked calls -- one MORE than reg2bias
++	   because the shift is checked too). Constants verified first, all already matching:
++	     0x6104 `addiu $5,$zero,0x5f` = 95 == OPTIC_CALC_MODMAX (what both callers pass)
++	     0x6120 `addiu $5,$zero,0x8`  = 8  == CORRFACTOR(11) + CURRENT(8) - 11
++	     0x6158 `addiu $5,$zero,0x50` = 80
++	     0x6180 `addiu $5,$19,0x40`   = gain_dac_drive + 64   (a REGISTER add)
++	     0x619c `addiu $2,$2,0x2d7`   = +727 == LD_MOD_DAC_OFFSET
++	   ⚠ THE SHIFT GOES THROUGH optic_shift_u32 HERE (0x6128 `jal 0x3e14`), unlike reg2bias
++	   where the same factor is a DIVISOR. So `<< shift` becomes a checked call in this function
++	   and must NOT be "simplified" back to a bare shift.
++	   🔴 THE `scalefactor_mod == 0` GUARD IS OURS-ONLY AND IS DELETED. The oracle has no such
++	   test: it passes scalefactor_mod straight to optic_div_round_u32 (0x6140, divisor in $5
++	   from `move $5,$18`) and lets the helper report **-4701**. Ours returned
++	   OPTIC_STATUS_ERR = **-1** for the same input, so userland saw the wrong code for a
++	   zeroed calibration. Deleting the guard is what makes the helper reachable.
++	   🔴 SAME TWO BEHAVIOURS AS reg2bias: the store happens even on failure (0x6190/0x6198
++	   mask-then-store in the error `bnez`'s delay slot, +727 only on the success path at
++	   0x619c/0x61a4), and the A12 arm is ours-only 4.5.0 scaffolding -- its 160/152 are absent
++	   from the oracle (ours-only immediates {0x0, 0x18, 0x2, 0x2d8, 0x98}). */
++	temp = optic_mult_u32 ( dmod, mod_max, &ret );
++	if (ret != OPTIC_STATUS_OK)
++		return ret;
++
++	temp = optic_shift_u32 ( temp, (int8_t) shift, &ret );
++	if (ret != OPTIC_STATUS_OK)
++		return ret;
++
++	mod_int = optic_div_round_u32 ( temp, scalefactor_mod, &ret );
++	if (ret != OPTIC_STATUS_OK)
++		return ret;
++
++	mod_int = optic_mult_u32 ( mod_int, 80, &ret );
++	if (ret != OPTIC_STATUS_OK)
++		return ret;
++
++	mod_int = optic_div_round_u32 ( mod_int, gain_dac_drive + 64, &ret );
++
++	*mod = (uint16_t) mod_int;
++	if (ret != OPTIC_STATUS_OK)
++		return ret;
+ 
+- 	mod_int = optic_uint_div_rounded ( temp, scalefactor_mod );
++	*mod = (uint16_t) (*mod + LD_MOD_DAC_OFFSET);
+ 
+-	if(is_falcon_chip_a2x()) {
+-		*mod = (uint16_t) optic_uint_div_rounded ( mod_int * 80,
+-				gain_dac_drive + 64 );
+-	
+-		*mod += LD_MOD_DAC_OFFSET;
+-	}
+-	else {
+-		*mod = (uint16_t) optic_uint_div_rounded ( mod_int * 160,
+-				gain_dac_drive + 152 );
+-	}
+-
+-	return OPTIC_STATUS_OK;
++	return ret;
+ }
+ 
+ /**

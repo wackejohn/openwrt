@@ -1,0 +1,142 @@
+From: MA5671A port
+Subject: [PATCH] pinctrl: falcon: support the `lantiq,mux` pinconf property (fixes 4 dead DT states)
+
+pinctrl-falcon accepts exactly three pinconf properties -- lantiq,pull,
+lantiq,drive-current and lantiq,slew-rate (falcon_cfg_params[]) -- but the
+FALC-ON device trees in tree have always ALSO used `lantiq,mux` on
+`lantiq,pins` nodes to select a pad's alternate function per pin. Nothing
+consumes it, so those nodes produce NO pinctrl maps at all and selecting
+their state fails:
+
+    pinselect-asc0: there is not valid maps for state func1
+    pinselect-asc0: there is not valid maps for state func2
+    pinselect-asc0: there is not valid maps for state func3
+    pinselect-ntr:  there is not valid maps for state gpio
+
+(each printed twice -- once by the driver core's pinctrl_bind_pins() and once
+by the consumer's own devm_pinctrl_get(); both come from
+drivers/pinctrl/devicetree.c:178 inside pinctrl_dt_to_map(), i.e. at PARSE
+time, not at select time.)
+
+`ltq_pinctrl_dt_subnode_to_map()` emits MUX maps only for a node carrying
+lantiq,groups + lantiq,function; for a lantiq,pins node it collects pinconf
+params and, with num_configs == 0, returns early having emitted nothing
+(pinctrl-lantiq.c:112). So the states exist by NAME and resolve to nothing.
+
+The mux write itself is already implemented: falcon_mux_apply() does exactly
+
+    pad_w32(info->membase[port], mux, LTQ_PADC_MUX(PORT_PIN(pin)));
+
+it is simply unreachable from the per-pin pinconf path. This adds
+LTQ_PINCONF_PARAM_MUX, maps `lantiq,mux` onto it, and performs that same
+single-register write from falcon_pinconf_set(), with a read-back check in the
+style of the neighbouring cases.
+
+The value is the INDEX into the pin's mfp function list (MFPR_FUNC_MASK is
+0x3, so 0..3), which is the same encoding falcon_mux_apply() writes and the
+same one ltq_pmx_gpio_request_enable() computes via match_mux(). e.g. for
+    MFP_FALCON(GPIO5,  NTR, GPIO, PPS, NONE)
+    MFP_FALCON(GPIO32, ASC, GPIO, NONE, NONE)
+`lantiq,mux = <1>` selects GPIO on either pin.
+
+Two things deliberately NOT done:
+
+* `lantiq,output` / `lantiq,input`, which appear alongside lantiq,mux on some
+  of those nodes, are left unimplemented. LTQ_PINCONF_PARAM_OUTPUT exists in
+  the enum, but the FALC-ON PAD control block has no direction register at all
+  -- its map is MUX(x) at x*4, then PUEN/PDEN/SRC/DCC/AVAIL. Direction lives in
+  the GPIO block (gpio-falcon.c), and drivers set it there explicitly, so
+  honouring these in pinconf would mean inventing a register. The DT parser
+  silently ignores properties it has no param for, so they stay inert.
+
+* No new pin groups or functions. The four failing states need per-pin mux
+  values that no existing group expresses (there is no group for "io5 as GPIO",
+  and io32/io33 only appear together in the "asc0" group), so expressing them
+  the groups+function way would require new kernel tables and buy nothing over
+  the property the DTs already use.
+
+Also fixes a latent stack overflow next door: ltq_pinctrl_dt_subnode_to_map()
+declares `unsigned long configs[3]`, sized to the three params falcon happens
+to have today, while the loop is bounded only by info->num_params. A fourth
+param would let a node carrying four known properties write past the array.
+The bound is now the array itself.
+
+--- a/drivers/pinctrl/pinctrl-lantiq.h
++++ b/drivers/pinctrl/pinctrl-lantiq.h
+@@ -30,10 +30,13 @@
+ 
+ enum ltq_pinconf_param {
+ 	LTQ_PINCONF_PARAM_PULL,
++	LTQ_PINCONF_PARAM_MUX,
+ 	LTQ_PINCONF_PARAM_OPEN_DRAIN,
+ 	LTQ_PINCONF_PARAM_DRIVE_CURRENT,
+ 	LTQ_PINCONF_PARAM_SLEW_RATE,
+ 	LTQ_PINCONF_PARAM_OUTPUT,
++	/* Upper bound for a per-node config array; keep last. */
++	LTQ_PINCONF_PARAM_MAX,
+ };
+ 
+ struct ltq_cfg_param {
+--- a/drivers/pinctrl/pinctrl-lantiq.c
++++ b/drivers/pinctrl/pinctrl-lantiq.c
+@@ -70,7 +70,12 @@
+ 	struct ltq_pinmux_info *info = pinctrl_dev_get_drvdata(pctldev);
+ 	struct property *pins = of_find_property(np, "lantiq,pins", NULL);
+ 	struct property *groups = of_find_property(np, "lantiq,groups", NULL);
+-	unsigned long configs[3];
++	/* One slot per pinconf param a driver can register. This used to be [3],
++	 * sized to the three params falcon happened to have, while the loop below
++	 * is bounded by info->num_params -- so registering a fourth param let a
++	 * node carrying four known properties write past the end of the array.
++	 */
++	unsigned long configs[LTQ_PINCONF_PARAM_MAX];
+ 	unsigned num_configs = 0;
+ 	struct property *prop;
+ 	const char *group, *pin;
+@@ -100,7 +105,8 @@
+ 		}
+ 	}
+ 
+-	for (i = 0; i < info->num_params; i++) {
++	for (i = 0; i < info->num_params &&
++		    num_configs < ARRAY_SIZE(configs); i++) {
+ 		u32 val;
+ 		int ret = of_property_read_u32(np,
+ 				info->params[i].property, &val);
+--- a/drivers/pinctrl/pinctrl-falcon.c
++++ b/drivers/pinctrl/pinctrl-falcon.c
+@@ -289,6 +289,26 @@
+ 		arg = LTQ_PINCONF_UNPACK_ARG(configs[i]);
+ 
+ 		switch (param) {
++		case LTQ_PINCONF_PARAM_MUX:
++			/* Per-pin pad-mux select. `arg` is the index into this
++			 * pin's mfp function list (MFPR_FUNC_MASK == 0x3), the
++			 * same encoding falcon_mux_apply() writes for the
++			 * groups+function path and match_mux() computes for
++			 * gpio_request_enable. Unlike every other case here this
++			 * is a VALUE write to its own register rather than a bit
++			 * set in a shared one, so it does its own write and
++			 * read-back and skips the common tail.
++			 */
++			if (arg > MFPR_FUNC_MASK) {
++				pr_err("%s: mux %d out of range for pin %d\n",
++					pinctrl_dev_get_name(pctrldev), arg, pin);
++				return -EINVAL;
++			}
++			pad_w32(mem, arg, LTQ_PADC_MUX(PORT_PIN(pin)));
++			if (pad_r32(mem, LTQ_PADC_MUX(PORT_PIN(pin))) != arg)
++				return -ENOTSUPP;
++			continue;
++
+ 		case LTQ_PINCONF_PARAM_DRIVE_CURRENT:
+ 			reg = LTQ_PADC_DCC;
+ 			break;
+@@ -390,6 +410,7 @@
+ 
+ static const struct ltq_cfg_param falcon_cfg_params[] = {
+ 	{"lantiq,pull",			LTQ_PINCONF_PARAM_PULL},
++	{"lantiq,mux",			LTQ_PINCONF_PARAM_MUX},
+ 	{"lantiq,drive-current",	LTQ_PINCONF_PARAM_DRIVE_CURRENT},
+ 	{"lantiq,slew-rate",		LTQ_PINCONF_PARAM_SLEW_RATE},
+ };

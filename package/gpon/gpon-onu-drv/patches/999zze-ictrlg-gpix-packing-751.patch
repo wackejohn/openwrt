@@ -1,0 +1,126 @@
+#222 — free_gpix[] is a PACKED u16 in the oracle; we stored a bare direction and read it unmasked.
+
+THE LAYOUT, proven at THREE independent oracle sites that agree (llvm-objdump -d -r):
+    bits[1:0]  data direction   `andi $2,$2,0x3`      ictrlg_gem_port_get     @0x58868
+    bits[13:2] gem_port_id      `ext $2,$2,0x2,0xc`   ictrlg_gem_port_id_get  @0x5877c
+    writer     `andi $3,$4,0xfff` @0x588fc / `sll $3,$3,0x2` @0x58914 /
+               `andi $7,$17,0x3`  @0x58918 / `or $3,$3,$7` @0x5892c /
+               `sh $3,0x0($2)`    @0x58950            ictrlg_gem_port_set
+  ⇒ free_gpix[gpix] = ((gem_port_id & 0xFFF) << 2) | (direction & 3)
+  Array base .bss+0x2c8b0 on both the getter and the setter; index is `gpix << 1` (u16).
+  ⚠ The store @0x58950 is in the DELAY SLOT of `jal onu_register_write` — unconditional, and the
+    kind of thing a straight read-down would mis-attribute to the call's success path.
+
+WHAT WE HAD, and it was self-consistent — which is exactly why nothing caught it:
+    free_gpix[gem_port_index] = (uint16_t)data_direction;   /* whole word = direction */
+    *data_direction = free_gpix[gpix];                      /* unmasked read */
+  Correct together, and it SILENTLY DISCARDED the gem_port_id half. That is why
+  ictrlg_gem_port_id_get had nothing to read and sat unportable in the coverage ledger.
+
+⛔ THE MASK AND THE PACKING ARE ONE ATOMIC CHANGE. Landing the packing while the reader stays
+  unmasked makes every direction comparison see (gem_port_id << 2 | direction) — a silent
+  wrong-direction bug with no compile error and no gate that could see it. Both are in this patch.
+
+⭐ AND MEASURING IT FOUND A THIRD DIVERGENCE THE TASK DID NOT HAVE: THE ORACLE RESERVES **TWO**
+  gpix ENTRIES, NOT ONE.
+      @0x58374 `addiu $2,$zero,0x3` / @0x58378 `sh $2,0x1fe($20)` -> free_gpix[255]
+                                     @0x5837c `sh $2,0x1fc($20)` -> free_gpix[254]
+  We seeded only OMCI_GPIX (= ONU_GPE_MAX_GPIX-1 = 255). Index 254 therefore read as FREE, and
+  ictrlg_gpix_free_get is an ASCENDING scan for the first zero — so it would hand 254 to a real
+  GEM port that stock keeps reserved. Fixed here.
+
+WHAT IS DELIBERATELY *NOT* IN THIS PATCH, and why:
+  · ictrlg_gem_port_id_get (64 B) is now UNBLOCKED by the packing — but its callers live in the
+    PSM translation unit (#122), so porting it today adds a function with no caller. It lands with
+    #122, and the coverage ledger says so.
+  · ictrlg_gem_port_is_valid (68 B) was filed as blocked on this packing. MEASURED: IT IS NOT.
+    It never touches the array — it reads a HARDWARE register,
+    `onu_register_read(ictrlg + (gem_port_id + 0x1000) * 4)` @0x587bc, and returns bit 8
+    (`ext $2,$2,0x8,0x1`). Its only blocker is the same #122 caller set. Task corrected.
+
+NOT BENCH-OBSERVABLE FIBER-LESS: no GEM port is allocated without a PON, so ictrlg_gem_port_set is
+not exercised. Evidence is the oracle, per the standing rule that the oracle must be sufficient.
+⚠ The procfs `free_gpix table` dump (`%01x`) will now print packed values rather than bare
+  directions once GEM ports exist. `%01x` is a MINIMUM width so it widens on its own; the change in
+  what that column MEANS is intended and is documented at the array.
+
+Generated with ./patch_gen.py (guard needle ICTRLG_GPIX_DIR_MASK — an identifier this patch adds).
+
+diff -urN a/src/drv_onu_ll_ictrlg.c b/src/drv_onu_ll_ictrlg.c
+--- a/src/drv_onu_ll_ictrlg.c	2026-08-13 23:25:39.352314555 +0100
++++ b/src/drv_onu_ll_ictrlg.c	2026-08-13 23:25:39.366484064 +0100
+@@ -19,6 +19,26 @@
+ static void ictrlg_basic_init(void);
+ static void ictrlg_gpt_init(void);
+ 
++/** The oracle's gpix allocation table — .bss+0x2c8b0, a PACKED uint16 per gpix (#222).
++
++    LAYOUT, proven at three independent sites in the oracle and they agree:
++        bits[1:0]   data direction   `andi $2,$2,0x3`  in ictrlg_gem_port_get   @0x58868
++        bits[13:2]  gem_port_id      `ext $2,$2,0x2,0xc` in ictrlg_gem_port_id_get @0x5877c
++        composition `or ((gem_port_id & 0xFFF) << 2), (direction & 3)` in
++                    ictrlg_gem_port_set @0x588fc/0x58914/0x58918/0x5892c, stored by
++                    `sh $3,0x0($2)` @0x58950 — which sits in the DELAY SLOT of a jal and is
++                    therefore unconditional.
++    ⚠ A WHOLE-WORD ZERO IS THE "FREE" SENTINEL. The oracle tests it with a bare `beqz` in
++    ictrlg_gem_port_id_get @0x58774, and ictrlg_gpix_free_get scans for it. That still holds
++    under the packing, because an allocated entry always carries a non-zero direction.
++
++    🔴 BEFORE #222 WE STORED THE BARE DIRECTION IN THE WHOLE WORD and read it back unmasked.
++    That was self-consistent — and it silently discarded the gem_port_id half, so
++    ictrlg_gem_port_id_get had nothing to read and could not be ported. */
++#define ICTRLG_GPIX_DIR_MASK		0x3	/* bits[1:0] */
++#define ICTRLG_GPIX_GEM_ID_SHIFT	2
++#define ICTRLG_GPIX_GEM_ID_MASK		0xFFF	/* 12 bits -> bits[13:2] */
++
+ static uint16_t free_gpix[ONU_GPE_MAX_GPIX];
+ 
+ void ictrlg_init(void)
+@@ -43,8 +63,17 @@
+ 		/* Received good bytes counter (lower half) = 0 */
+ 		ictrlg_w32(0, gpix_rxbcntl[i]);
+ 	}
+-	/* reserved for OMCI */
++	/* reserved for OMCI.
++	   #FAITHFUL-PORT (#222): the oracle reserves TWO gpix entries, not one —
++	       @0x58374 `addiu $2,$zero,0x3`
++	       @0x58378 `sh $2,0x1fe($20)`   -> free_gpix[255]
++	       @0x5837c `sh $2,0x1fc($20)`   -> free_gpix[254]
++	   Both get the literal 3, which under the packing above is gem_port_id 0 with direction 3
++	   (US|DS) — i.e. "occupied, no GEM port", exactly what a reservation needs.
++	   🔴 WE SEEDED ONLY 255, so 254 read as FREE and ictrlg_gpix_free_get (an ascending scan
++	   for the first zero) would hand it out to a real GEM port that stock keeps reserved. */
+ 	free_gpix[OMCI_GPIX] = 3;
++	free_gpix[OMCI_GPIX - 1] = 3;
+ 
+ 	ictrlg_gpt_init();
+ 
+@@ -200,7 +229,11 @@
+ 
+ 	*gem_port_enable = true;
+ 	*gem_port_index = gpix;
+-	*data_direction = free_gpix[gpix];
++	/* #FAITHFUL-PORT (#222): MUST be masked — the oracle does `andi $2,$2,0x3` at
++	   ictrlg_gem_port_get @0x58868. Unmasked this returns (gem_port_id << 2 | direction)
++	   the moment the packing above lands, and every direction comparison starts matching
++	   garbage. THE MASK AND THE PACKING ARE ONE CHANGE; neither is correct alone. */
++	*data_direction = free_gpix[gpix] & ICTRLG_GPIX_DIR_MASK;
+ 
+ 	ictrlg_gpix_config_get(gpix, &iqn, &pdu_type);
+ 	if (pdu_type == GPE_PDU_TYPE_IP || pdu_type == GPE_PDU_TYPE_OMCI) {
+@@ -219,7 +252,14 @@
+ 			const uint32_t gem_port_index,
+ 			const enum gpe_direction data_direction)
+ {
+-	free_gpix[gem_port_index] = (uint16_t)data_direction;
++	/* #FAITHFUL-PORT (#222): the oracle packs BOTH fields into the one u16 —
++	   ictrlg_gem_port_set @0x588fc `andi $3,$4,0xfff` / @0x58914 `sll $3,$3,0x2` /
++	   @0x58918 `andi $7,$17,0x3` / @0x5892c `or $3,$3,$7` / @0x58950 `sh $3,0x0($2)`.
++	   gem_port_id was ALREADY a parameter here and we were discarding it. */
++	free_gpix[gem_port_index] =
++		(uint16_t)(((gem_port_id & ICTRLG_GPIX_GEM_ID_MASK)
++			    << ICTRLG_GPIX_GEM_ID_SHIFT)
++			   | ((uint32_t)data_direction & ICTRLG_GPIX_DIR_MASK));
+ 
+ 	if (((uint8_t)data_direction &
+ 				(uint8_t)GPE_DIRECTION_DOWNSTREAM) == 0)

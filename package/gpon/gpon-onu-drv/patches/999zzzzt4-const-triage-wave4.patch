@@ -1,0 +1,174 @@
+W325 wave 4 — four Opus-confirmed oracle divergences on the LAN side (298 non-OMCI driver functions
+Sonnet-triaged; 6 claims verified before the wave was PAUSED for a usage check, 4 confirmed, 2 refuted;
+38 claims remain unverified, 19 of them our own sanctioned TMU poll bounds).
+
+  1. ONU_GPE_MAX_ETHERNET_FRAME_LENGTH = 9990, not 2047. Both functional uses were measured this time:
+     lan_port_cfg_set @0x44850 accepts max_frame_size <= 9990 (`sltiu $2,$20,0x2707' @0x44a78/@0x44ab0,
+     -5 otherwise) and ictrlg_init @0x581f4 writes 0x2706 into ICTRLG MAXSIZE0. 999zzzzx8 had given
+     ICTRLL its own 9990 and recorded these two as unmeasured. With 2047 every port configuration
+     asking for 2048..9990 was refused, and the GPE ingress dropped LAN frames above 2047 bytes that
+     stock forwards — the one datapath change in this wave.
+  2. lan_port_common_led_cfg_set  a failing phy_led_c_set is reported as +6001 (`addiu $3,$zero,0x1771'
+     @0x440c8, `movz' @0x440cc); ours returned the leaf's own -1. The file's own header already stated
+     the rule; the code did not follow it.
+  3. lan_port_802_1x_auth_cfg_get  out->pport is written BEFORE the table read (@0x478ac, unconditional
+     on the in-range path); ours wrote it only after a successful read.
+  4. lan_port_802_1x_auth_cfg_set  table bit 28 = (state != 1) and the SCE master flag = (state == 1)
+     (@0x45a10-0x45a18, @0x45a74/@0x45a84) — ours tested `state != 0', so states >= 2 wrote the opposite
+     values (stock fails toward OPEN, ours BLOCKED); the lock is released after the table write
+     (@0x45a38), before the SCE read-modify-write; gpe_sce_constant_get/_set codes propagate to userland
+     (@0x45a58, @0x45a90) where ours returned 0 regardless.
+
+Refuted in the same wave, unchanged: eim_mac_lpi_enable, tse_createheader.
+
+Generator: port_scoping/patch_scripts/gen_999zzzzt4_const_triage_wave4.py (patch_gen.py; anchors from
+build_dir with 999zzzzt3 applied; dry-run --fuzz=0 clean).
+
+diff -urN a/src/drv_onu_gpe.c b/src/drv_onu_gpe.c
+--- a/src/drv_onu_gpe.c	2026-09-16 00:26:41.599561703 +0100
++++ b/src/drv_onu_gpe.c	2026-09-16 00:26:41.608819422 +0100
+@@ -7354,10 +7354,11 @@
+ 	tbl.id = ONU_GPE_LAN_PORT_TABLE_ID;	/* 0x43 */
+ 	tbl.instance = ONU_GPE_ALL_PE_MASK;	/* 0x3f */
+ 	tbl.index = lport;
++	o[0] = lport;		/* #FAITHFUL-999zzzzt4: oracle @0x478ac swl/swr BEFORE the table read @0x478d4; only the
++				   state store @0x478ec is behind its `bnez $2' @0x478dc */
+ 	ret = gpe_table_entry_get(p_dev, &tbl, &entry);
+ 	if (ret != ONU_STATUS_OK)
+ 		return ret;
+-	o[0] = lport;
+ 	o[1] = !((entry.data.message.data[4] >> 28) & 1);	/* auth-enable = inverted bit28 */
+ 	return ONU_STATUS_OK;
+ }
+@@ -7365,7 +7366,7 @@
+ enum onu_errorcode lan_port_802_1x_auth_cfg_set(struct onu_device *p_dev, void *buf)
+ {
+ 	const uint32_t *i = (const uint32_t *)buf;
+-	uint32_t lport = i[0], en = i[1] ? 1 : 0, c;
++	uint32_t lport = i[0], state = i[1], c;	/* #FAITHFUL-999zzzzt4: the RAW state, tested `== 1' below */
+ 	struct gpe_table tbl;
+ 	struct gpe_table_entry entry;
+ 	enum onu_errorcode ret;
+@@ -7388,21 +7389,28 @@
+ 					"lan_port_802_1x_auth_cfg_set");
+ 		return ret;
+ 	}
++	/* #FAITHFUL-999zzzzt4 (W325 wave 4): ORACLE @0x45a10-0x45a18 -- `xori $2,$2,1; sltu $2,$0,$2; ins $3,$2,
++	   0x1c,1': table bit 28 = (state != 1). Ours tested `state != 0', so every state >= 2 wrote
++	   the opposite value (stock fails toward OPEN, ours BLOCKED). States 0 and 1 were identical. */
+ 	entry.data.message.data[4] = (entry.data.message.data[4] & ~(1u << 28)) |
+-				     ((en ? 0u : 1u) << 28);	/* bit28 = inverted enable */
++				     ((state != 1u ? 1u : 0u) << 28);
+ 	ret = gpe_table_entry_set(p_dev, &entry);
+-	if (ret != ONU_STATUS_OK) {
+-		(onu_spin_lock_release)(&gpe_cfg_lock, ONU_LOCK_MODE_NONE, flags,
+-					"lan_port_802_1x_auth_cfg_set");
+-		return ret;
+-	}
+-	if (gpe_sce_constant_get(p_dev->ctrl, 1, &c) == ONU_STATUS_OK) {	/* master 802.1x-active flag */
+-		c = (c & ~1u) | en;
+-		gpe_sce_constant_set(p_dev->ctrl, 1, c);
+-	}
++	/* the oracle releases the lock right after the table write (@0x45a38), BEFORE the SCE
++	   constant read-modify-write, and returns gpe_sce_constant_get's code on failure (@0x45a58)
++	   and gpe_sce_constant_set's code otherwise (@0x45a90 falls through with $2 live). Ours held
++	   the lock across the RMW and swallowed both codes into ONU_STATUS_OK. */
+ 	(onu_spin_lock_release)(&gpe_cfg_lock, ONU_LOCK_MODE_NONE, flags,
+ 				"lan_port_802_1x_auth_cfg_set");
+-	return ONU_STATUS_OK;
++	if (ret != ONU_STATUS_OK)
++		return ret;
++	ret = gpe_sce_constant_get(p_dev->ctrl, 1, &c);	/* master 802.1x-active flag */
++	if (ret != ONU_STATUS_OK)
++		return ret;					/* @0x45a58 */
++	if (state == 1u)
++		c |= 1u;					/* @0x45a74 ori 1 */
++	else
++		c &= ~1u;					/* @0x45a84 and -2 */
++	return gpe_sce_constant_set(p_dev->ctrl, 1, c);	/* @0x45a90 */
+ }
+ 
+ /**
+@@ -7498,7 +7506,11 @@
+ 	ret = lan_phy_led_c_set(ctrl, phy_addr, in[1], in[2], in[3], in[4], in[5]);
+ 	memcpy(lan_common_led_cfg[pport], in,
+ 	       sizeof(lan_common_led_cfg[pport]));	/* 24 B, oracle @0x44098-0x440c4 */
+-	return ret;
++	/* #FAITHFUL-999zzzzt4 (W325 wave 4): the header above already states the oracle rule -- `addiu $3,$zero,
++	   0x1771' @0x440c8 + `movz $3,$zero,$2' @0x440cc + `move $2,$3' @0x440d0: the leaf's own code
++	   is DISCARDED and any failure is reported as the POSITIVE +6001. We returned the leaf's -1 /
++	   lan_mmd_access code. Success and every pre-leaf rejection were already identical. */
++	return (ret == ONU_STATUS_OK) ? ONU_STATUS_OK : (enum onu_errorcode)0x1771;
+ }
+ 
+ /** #FAITHFUL-PORT lan_port_individual_led_cfg_set — oracle @0x440e8. Spec: a4_specs/W111 §8.3.
+diff -urN a/src/drv_onu_ll_ictrlg.c b/src/drv_onu_ll_ictrlg.c
+--- a/src/drv_onu_ll_ictrlg.c	2026-09-16 00:26:41.599502142 +0100
++++ b/src/drv_onu_ll_ictrlg.c	2026-09-16 00:26:41.600814474 +0100
+@@ -450,6 +450,9 @@
+ }
+ 
+ /*
++   #FAITHFUL-999zzzzt4: the oracle's ictrlg_init @0x581c0 writes MAXSIZE0 = 0x2706 (9990) -- `addiu
++   $3,$zero,0x2706' @0x581f4 into pdu_size_max[0], written by ictrlg_pdu_size_set @0x58158 to
++   base+0x30 -- so the macro below is 9990 (drv_onu_resource.h). The other seven words match.
+    ICTRLG.MAXSIZE0             = ONU_GPE_MAX_ETHERNET_FRAME_LENGTH
+    ICTRLG.MAXSIZE1             = ONU_GPE_MAX_IP_FRAME_LENGTH
+    ICTRLG.MAXSIZE2             = ONU_GPE_MAX_MPLS_FRAME_LENGTH
+diff -urN a/src/drv_onu_ll_ictrll.c b/src/drv_onu_ll_ictrll.c
+--- a/src/drv_onu_ll_ictrll.c	2026-09-16 00:26:41.599449423 +0100
++++ b/src/drv_onu_ll_ictrll.c	2026-09-16 00:26:41.600710229 +0100
+@@ -159,18 +159,21 @@
+ 	   wrong fix. `ONU_GPE_MAX_ETHERNET_FRAME_LENGTH` has FOUR functional uses, and one of
+ 	   them is an IOCTL INPUT-VALIDATION BOUND: drv_onu_lan.c rejects
+ 	   `param->max_frame_size > ONU_GPE_MAX_ETHERNET_FRAME_LENGTH`. Setting the macro to 9990
+-	   would silently WIDEN what userland may request, and I have NOT measured the oracle's
+-	   bound on that path -- a different question, filed, not guessed.
+-	   ⇒ The register gets the oracle's value; the acceptance bound is untouched.
++	   would silently WIDEN what userland may request, and at the time the oracle's bound on
++	   that path had NOT been measured.
++	   ⇒ #FAITHFUL-999zzzzt4 (W325 wave 4) MEASURED IT: lan_port_cfg_set @0x44850 accepts <= 9990
++	   (`sltiu $2,$20,0x2707' @0x44a78/@0x44ab0), and ictrlg_init @0x581f4 writes 0x2706 too. All
++	   functional uses of the macro are 9990 in the oracle, so the macro is now 9990; this local
++	   define stays as the register's documented value and equals it.
+ 
+ 	   ⚠ THE 2047 IS NOT OURS AND ITS STATED REASON IS STALE. drv_onu_resource.h carries the
+ 	   upstream 4.5.0 comment 'FIXME: with the value 9990 the structures gpe_eth_rcv and
+ 	   gpe_eth_send get too big for using in ioctl interface definition', with the 9990 line
+ 	   commented out directly above. Measured: NEITHER struct exists anywhere in our tree, so
+ 	   the constraint that motivated the cap is gone. Kept for the acceptance bound only.
+-	   ⚠ ictrlg's own MAXSIZE0 and its pdu_size_max[8] use the same macro and are NOT changed
+-	   here: the oracle's ICTRLG write was not measured, and one verified change is worth more
+-	   than two where the second is an inference. */
++	   ⚠ ictrlg's own MAXSIZE0 and its pdu_size_max[8] use the same macro; they were NOT changed
++	   by 999zzzzx8 (the ICTRLG write was unmeasured then) and follow the macro since 999zzzzt4,
++	   which measured ictrlg_init @0x581f4 = 0x2706. */
+ 	ictrll_w32_table(ICTRLL_MAXSIZE_HW, maxsize, port_offset[i]);
+ 
+ 	/* Initialize all counters = 0 */
+diff -urN a/src/include/drv_onu_resource.h b/src/include/drv_onu_resource.h
+--- a/src/include/drv_onu_resource.h	2026-09-16 00:26:41.599342432 +0100
++++ b/src/include/drv_onu_resource.h	2026-09-16 00:26:41.599977935 +0100
+@@ -71,13 +71,15 @@
+     9990 byte is the hardware limit of the on-chip PHYs.
+     A smaller value (such as 1518) may be defined instead. */
+ #ifndef ONU_GPE_MAX_ETHERNET_FRAME_LENGTH
+-/**
+- * FIXME: with the value 9990 the structures gpe_eth_rcv and
+-   gpe_eth_send get too big for using in ioctl interface definition
+-   (macros _IOW and _IOWR)
+- */
+-/* #define ONU_GPE_MAX_ETHERNET_FRAME_LENGTH 9990 */
+-#define ONU_GPE_MAX_ETHERNET_FRAME_LENGTH 2047
++/* #FAITHFUL-999zzzzt4 (W325 wave 4): 9990 IS THE ORACLE'S VALUE AT BOTH FUNCTIONAL USES, each measured:
++   lan_port_cfg_set @0x44850 accepts `max_frame_size <= 9990' (`sltiu $2,$20,0x2707' @0x44a78/
++   @0x44ab0, tested @0x44ae4, else $LC41 + -5) and ictrlg_init @0x581c0 writes 0x2706 into
++   ICTRLG MAXSIZE0 (`addiu $3,$zero,0x2706' @0x581f4 -> pdu_size_max[0]). The 4.5.0 cap of 2047
++   existed for two ioctl structs (gpe_eth_rcv / gpe_eth_send) that exist nowhere in this tree;
++   999zzzzx8 had already given ICTRLL its own 9990 and left these two as "not measured". With
++   2047 every lan_port_cfg_set for 2048..9990 was refused with -5 and the GPE ingress dropped
++   LAN frames above 2047 bytes that stock forwards. */
++#define ONU_GPE_MAX_ETHERNET_FRAME_LENGTH 9990
+ #endif
+ /** Minimum Ethernet frame size that is supported by hardware.
+     The value is given in number of bytes. */

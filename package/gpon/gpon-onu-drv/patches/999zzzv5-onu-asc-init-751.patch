@@ -1,0 +1,212 @@
+diff -urN a/src/drv_onu_gpe.c b/src/drv_onu_gpe.c
+--- a/src/drv_onu_gpe.c	2026-08-27 14:31:39.993336892 +0100
++++ b/src/drv_onu_gpe.c	2026-08-27 14:31:39.996953430 +0100
+@@ -4453,6 +4453,154 @@
+    those are ported; netdev_init_cfg get+set are a complete file-static pair (its real setter is
+    lan_netdev_os_init, blocked). */
+ static uint8_t  tod_pin_store[20];		/* oracle ctrl+0x12ef8 */
++
++/* ═══════════════════════════════════════════════════════════════════════════════════════════
++ * #FAITHFUL-PORT onu_asc_init — oracle @0x67560, 832 B. Spec: a4_specs/W102 §4.
++ *
++ * ⭐ WHY IT IS HERE AND NOT IN drv_onu_ll_tod_asc.c: that file is gated on ONU_TOD_ASC1, which is
++ * `#undef` in drv_onu_config.h, so the whole TU is compiled out — putting it there would be dead
++ * code. Its only caller (gpe_tod_pin_cfg_set) lives in this file.
++ *
++ * ⭐⭐ WHY IT MATTERED BEYOND ITS OWN FUNCTION: this one body held **25 of the 31 MMIO accesses
++ * reg_effect could not attribute to any base on the oracle side**, and an unattributable access
++ * poisons EVERY base — so `onu_asc_init` alone was most of the reason mod_onu's whole register
++ * axis reported "0 rows safe to file". The base is a LAZY onu_probe result cached in an unnamed
++ * .bss slot, reached through a SECOND descriptor table the base-discovery scan cannot read.
++ *
++ * ⛔ THREE FAITHFULNESS TRAPS (W102 §6):
++ *   1. `ltq_sysctl_reboot` runs on EVERY call; `onu_probe` runs only on the FIRST. Do not fold
++ *      them into one branch.
++ *   2. `asc_putc` (not ported — that TU is compiled out) uses `asc_cur_base`, never
++ *      `asc_base[idx]`. The `asc_cur_base` store below is therefore load-bearing, not bookkeeping.
++ *   3. Once past the index check and the probe, ALL 25 accesses are UNCONDITIONAL and in the fixed
++ *      order below. W102 verified there is no branch that contains or skips an onu_register_* call
++ *      in [0x67604,0x67864]; only the VALUES of the mode word, FDV and BG depend on the arguments.
++ * ═══════════════════════════════════════════════════════════════════════════════════════════ */
++
++/* Both anonymous in the oracle's .bss ⇒ file-static by the divergent-offset rule.
++   asc_base[]     = oracle .bss+0x2CEF4 (2 x 4 B, the lazy ioremap cache)
++   asc_cur_base   = oracle .bss+0x2CEF0 ("last initialised", the one asc_putc reads) */
++static void *asc_base[2];
++static void *asc_cur_base;
++
++/* oracle .rodata+0x1E250, 5 entries, indexed [a1-1] */
++static const uint32_t asc_baud_tab[5] = { 14400, 19200, 38400, 57600, 115200 };
++/* oracle .rodata+0x1E264, stride 12 — {phys, len, name}. ⚠ NOT the 16-byte onu_probe descriptor
++   table with a &slot word; this is a different table, which is exactly why base discovery is
++   structurally blind to it. The names are the oracle's own .rodata strings. */
++static const struct { unsigned long phys; unsigned long len; const char *name; }
++asc_probe_tab[2] = {
++	{ 0x1E100C00UL, 0x100UL, "onu|asc0" },
++	{ 0x1E100B00UL, 0x100UL, "onu|asc1" },
++};
++/* oracle .rodata+0x1E27C — the ltq_sysctl_reboot mask per index. ⚠ A prior spec called the second
++   argument a NAME; W102 refuted that from the relocations (there is none on either word). */
++static const unsigned int asc_reset_mask[2] = { 0x1000, 0x800 };
++
++static void asc_rmw(void *reg, uint32_t clr, uint32_t set)
++{
++	onu_register_write(reg, (onu_register_read(reg) & ~clr) | set);
++}
++
++STATIC int onu_asc_init(const uint32_t idx_a0, const uint32_t baud_sel,
++			const uint32_t parity, const uint32_t bits)
++{
++	unsigned int idx = idx_a0 & 0xff;	/* @0x67568 andi 0xff — ONLY the low byte, so
++						   a0 == 0x100 passes as index 0 */
++	unsigned char *b;
++	uint32_t mode, target, n, best_err, best_fdv, best_brd, fdv;
++
++	if (idx >= 2)				/* @0x6756c sltiu <2 */
++		return -2;			/* @0x67870 */
++
++	/* TRAP 1: unconditional, every call, BEFORE the lazy probe. */
++	ltq_sysctl_reboot(0, asc_reset_mask[idx]);	/* @0x675bc */
++
++	if (asc_base[idx] == NULL) {			/* @0x675c8 */
++		void *p = onu_probe(asc_probe_tab[idx].phys, asc_probe_tab[idx].len,
++				    asc_probe_tab[idx].name);	/* @0x675ec */
++		asc_base[idx] = p;			/* @0x675f8 — DELAY SLOT, so the store is
++							   UNCONDITIONAL even when p == NULL */
++		if (p == NULL)
++			return -1;			/* @0x67874 */
++	}
++	asc_cur_base = asc_base[idx];			/* @0x6760c — TRAP 2 */
++	b = (unsigned char *)asc_base[idx];
++
++	/* The mode word for base+0x10. W102 §4.1's truth table, and the pairing is not the argument
++	   order: `bits == 1` contributes 0x02, parity 1 -> 0x60, parity 2 -> 0x40, anything else 0.
++	   Derived in the oracle by movn/movz on (bits ^ 1) and (parity ^ 1). */
++	mode = (bits == 1) ? 0x02u : 0x00u;
++	if (parity == 1)
++		mode |= 0x60u;
++	else if (parity == 2)
++		mode |= 0x40u;
++
++	/* ---- the 15 logical operations of W102 §4.3, in order, all unconditional ---------- */
++	asc_rmw(b + 0x00, 0x00000003u, 0);			/* #1,#2   &= ~0x3 */
++	asc_rmw(b + 0x00, 0x0000FF00u, 0x00000100u);		/* #3,#4   = (v & ~0xFF00) | 0x100 */
++	onu_register_write(b + 0x10, mode);			/* #5      PLAIN — wipes everything */
++	onu_register_write(b + 0x04, 0x00000000u);		/* #6      PLAIN */
++	asc_rmw(b + 0x44, 0x00003F00u, 0x00000100u);		/* #7,#8   = (v & 0xFFFFC0FF) | 0x100 */
++	asc_rmw(b + 0x44, 0, 0x00000001u);			/* #9,#10  |= 0x1 */
++	asc_rmw(b + 0x44, 0x00003F00u, 0x00000100u);		/* #11,#12 VERBATIM REPEAT of #7/#8 —
++								   the oracle really does it twice */
++	asc_rmw(b + 0x40, 0, 0x00000001u);			/* #13,#14 |= 0x1 */
++	asc_rmw(b + 0x10, 0x00008000u, 0);			/* #15,#16 &= ~0x8000 (run bit off) */
++	asc_rmw(b + 0x10, 0, 0x00000200u);			/* #17,#18 |= 0x200 */
++
++	/* ---- the fractional-divider search, W102 §4.4 ------------------------------------- */
++	/* ⚠ The DEFAULT baud is 9600 and the oracle encodes it PRE-SHIFTED (`lui $4,0x4b` in the
++	   delay slot of the table test, so it always executes): 0x004B0000 = 9600 * 512. The
++	   working quantity throughout is baud*512. An UNSIGNED compare means baud_sel == 0 (which
++	   becomes 0xFFFFFFFF after the -1 bias) and baud_sel >= 6 BOTH take the default. */
++	target = ((baud_sel - 1u) < 5u) ? (asc_baud_tab[baud_sel - 1u] << 9) : 0x004B0000u;
++
++	n	 = 3200000000u;		/* = 6250000 * 512 */
++	best_err = target;		/* "no candidate yet" */
++	best_brd = 0;
++	best_fdv = 512;
++	fdv	 = 512;
++	for (;;) {
++		uint32_t brd = n / target;
++		uint32_t achieved, err;
++
++		if (brd == 0)			/* @0x67758 — keep best, exit */
++			break;
++		achieved = n / brd;		/* uses the OLD n */
++		n -= 6250000u;			/* @0x67764 — scheduled BETWEEN the divu and its
++						   mflo, so the divide above used the old n. This
++						   is instruction scheduling, not a second value:
++						   do NOT move it above the divide. */
++		err = (achieved > target) ? (achieved - target) : (target - achieved);
++		if (err < best_err)		/* STRICT — first best wins ties */
++			best_fdv = fdv;		/* @0x67784, the EXACT branch's delay slot, so it
++						   applies on both paths */
++		if (err == 0)
++			break;			/* EXACT. ⚠ best_brd is NOT updated on this path
++						   (0x67794 is skipped) — faithful, and provably
++						   unreachable: a re-execution of this algorithm over
++						   all six legal bauds gives best errors
++						   1/81/2/658/987/1975, never 0. */
++		if (err < best_err) {
++			best_err = err;
++			best_brd = brd;		/* @0x67794, the loop branch's delay slot */
++		}
++		if (--fdv == 0)
++			break;
++	}
++	if (best_fdv == 512)			/* @0x677b0 movz — dead for every legal baud, but
++						   reproduced because it is what the oracle does */
++		best_fdv = 0;
++
++	onu_register_write(b + 0x58, best_fdv);		/* #19 PLAIN = FDV */
++	onu_register_write(b + 0x50, best_brd - 1u);	/* #20 PLAIN = BG = BRD-1 */
++	asc_rmw(b + 0x10, 0, 0x00008000u);		/* #21,#22 |= 0x8000 (run bit on) */
++	onu_register_write(b + 0x80, 0x00010300u);	/* #23 PLAIN */
++	asc_rmw(b + 0x18, 0, 0x001A0002u);		/* #24,#25 |= 0x001A0002 */
++
++	return 0;					/* @0x67868 */
++}
+ static uint8_t  ntr_pin_store[8];		/* oracle ctrl+0x12f0c */
+ static uint32_t synce_status_word;		/* oracle ctrl+0x1352c */
+ /* ⚠ GLOBAL since 999y — onu_gtc_ds_handle (drv_onu_common.c) reads the mode field at
+@@ -5142,16 +5290,32 @@
+ 
+ 	if (in[1] != 0) {			/* @0x25ca0 */
+ 		if (in[1] == 3) {		/* ASC0, @0x25ca8 */
+-			/* @0x25cbc onu_asc_init(0, 0, 0, 0) — OMITTED. Oracle's own failure path: */
++			/* 🔴 #FAITHFUL-DEVIATION(asc0 console) — DELIBERATE, and it is a BENCH-SAFETY
++			   decision, not an omission. `onu_asc_init` IS ported now and would work here
++			   (index 0 = "onu|asc0" @phys 0x1E100C00), but ser_pin_mode 3 routes ToD onto
++			   **ASC0, which is our serial console** — the only channel that reaches U-Boot
++			   on the spare, whose sole hard recovery is a physical re-seat. Initialising it
++			   reprograms the mode word, the fractional divider and the run bit
++			   (base+0x10/0x50/0x58), i.e. it changes the console's baud out from under us.
++			   The oracle's own ASC0 arm additionally needs `onu_asc0_tx_block`, which is
++			   unlinkable on 6.12 (it needs the 3.10 `lqasc_tty_block_tx` export).
++			   ⇒ We take the oracle's OWN failure path for this mode, which is a path stock
++			   also takes whenever its asc_init fails — so the observable is one stock
++			   produces, not an invented one.
++			   ⛔ Do NOT "complete" this by calling onu_asc_init(0,0,0,0). Modes 0/1/2 are
++			   unaffected and mode 1 (ASC1) is fully ported above. */
+ 			ONU_DEBUG_ERR("can't initialize ASC0");	/* $LC83 @0x25cdc */
+ 			return ONU_STATUS_ERR;	/* @0x25ce8 */
+ 		}
+ 		/* ⚠ NOT an else-if: the oracle's ASC0 arm FALLS THROUGH to this test (@0x25ccc
+ 		   re-reads in+4 and jumps to @0x25cec). 3 != 1, so it would reach the commit. */
+ 		if (in[1] == 1) {		/* ASC1, @0x25cf0 */
+-			/* @0x25d10 onu_asc_init(1, in[2], in[3], in[4]) — OMITTED. */
+-			ONU_DEBUG_ERR("can't initialize ASC1");	/* $LC84 @0x25d24 */
+-			return ONU_STATUS_ERR;	/* @0x25d30 */
++			/* ✅ NOW PORTED (999zzzv5). @0x25d10 onu_asc_init(1, in[2], in[3], in[4]).
++			   The oracle tests the return and emits $LC84 on failure @0x25d24. */
++			if (onu_asc_init(1, in[2], in[3], in[4]) != 0) {
++				ONU_DEBUG_ERR("can't initialize ASC1");	/* $LC84 @0x25d24 */
++				return ONU_STATUS_ERR;	/* @0x25d30 */
++			}
+ 		}
+ 	}
+ 
+diff -urN a/src/drv_onu_register.h b/src/drv_onu_register.h
+--- a/src/drv_onu_register.h	2026-08-27 14:31:39.993240121 +0100
++++ b/src/drv_onu_register.h	2026-08-27 14:31:39.997058015 +0100
+@@ -54,6 +54,13 @@
+ 
+ #if 1 /* defined(ONU_SIMULATION) */
+ #define ONU_REGISTER_FUNC
++/* #FAITHFUL-PORT 999zzzv5: declared here beside its two siblings because onu_asc_init
++   (drv_onu_gpe.c) needs it and drv_onu_linux.c defines it with no prototype anywhere. Without
++   this, GCC assumes int and the ioremap result is truncated through an int — it warned
++   "initialization of 'void *' from 'int'", which on a 32-bit target would have compiled to
++   working-but-wrong code on a 64-bit one. */
++void *onu_probe(const unsigned long addr, const unsigned long size, const char *name);
++
+ uint32_t onu_register_read(void *reg);
+ void onu_register_write(void *reg, uint32_t val);
+ #endif

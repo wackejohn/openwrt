@@ -1,0 +1,324 @@
+#108 item 2 / optic_check_rx_alarm: our LOS logic reported "no loss of signal" with no fiber
+
+STOCK, this unit, fiber-less:   loss_of_signal=1  rx_threshold_low=1  gpio-3 (RX_LOS) in hi
+CLONE r127, same conditions:    loss_of_signal=0  rx_threshold_* ABSENT  gpio-3 NOT CLAIMED
+
+That is not a difference of opinion. meas_power_1490_rssi is 0 with no light, which is below any
+sane LOS threshold, so "no loss of signal" is wrong. The cause is our 4.5.0 "GPONSW-588" block in
+optic_thread_measure, which compares CODEWORDS (calibrate.thresh_codeword_los/_ovl) where 7.5.1
+compares measured POWER against the configured LOS thresholds — thresholds that only started
+existing in our tree with patch 680. Baseline capture + the pre-registered acceptance criterion:
+port_scoping/stock_bench_baseline/stock_bosa_rx_status_fiberless.txt
+
+ORACLE, decoded before writing a line — mod_optic.ko `optic_check_rx_alarm` @0x13650 (492 B),
+123 instructions, all accounted for. Callees: optic_alarm x6, optic_gpio_set x2, one jalr.
+
+  [1] 0x1365c  bit31 rx_overload = (ctrl+0x748 < meas_power)      LEVEL flag, announces nothing
+  [2] 0x13690  meas < ctrl+0x740 (los_threshold_set)   -> gpio_set(3,1) + alarm(12,1)
+  [3] 0x136ec  ctrl+0x744 (los_threshold_clear) < meas -> gpio_set(3,0) + alarm(12,0)
+  [4] 0x13740  if (ctrl+0x904) (*cb)(bit29)                        registered LOS-pin callback
+  [5] 0x13758  ctrl+0x74c < meas ? alarm(10,1) : alarm(10,0)       if/else, both edges
+  [6] 0x137bc  meas < ctrl+0x750 ? alarm(11,1) : alarm(11,0)       if/else, TAIL CALLS
+
+🔴 [2] AND [3] ARE TWO INDEPENDENT `if`s, NOT if/else — the join at 0x136ec is reached BOTH by the
+branch at 0x13698 and by falling out of [2]. With an inverted config (clear < set) both fire in
+one pass, GPIO included. Writing `else if` would look tidier and be wrong.
+⚠ Every compare is UNSIGNED and THE OPERAND ORDER FLIPS: [2]/[5] are `meas < thr`, [3]/[6] are
+`thr < meas`. Re-derived from the raw sltu encodings, never read left-to-right.
+⚠ In [5]/[6] the bit value is computed in the BRANCH DELAY SLOT and shared by both arms.
+
+⭐⭐ THE PIN IS REAL AND DRIVING IT IS SAFE — MEASURED, NOT ARGUED. This was the one change I had
+flagged as able to cost the bench (float RX_LOS -> media converter drops the link -> lose lct0 and
+in-band access). The oracle's `.init.text` optic_init @0x14c does
+`optic_gpio_init(3, 1, NULL, "RX_LOS")` = gpio_request(3,"RX_LOS") + gpio_direction_output(3,1);
+$LC38 = "RX_LOS", failure string "[los]gpio3 request failed". And STOCK ON THIS UNIT, fiber-less,
+shows `gpio-3 (RX_LOS) in hi` — requested, floated, LOS asserted — WHILE THE HOST LANE WORKS: the
+stock baseline was captured over that very link. One reboot settled what inference would have
+turned into a third deferral.
+⚠ Polarity matters and is easy to get wrong: LOS asserted = `gpio_direction_input` (release to
+high-Z, external pull-up drives it high); LOS clear = `gpio_direction_output(pin, 0)` (driven low).
+A port using gpio_set_value is NOT faithful — the assert path deliberately FLOATS the pin.
+
+⭐ ctrl+0x904 EXPLAINS ONE OF #108's "3 MISSING optic_* IMPORTS". `optic_register_los_pin_update`
+is exported by the oracle and stores the callback there; the ONLY reader is this function. The
+import looked absent because its consumer was unported, not because the API was never mapped —
+the `absent-import-may-mean-unreachable` lesson, third instance.
+
+⬜ DELIBERATELY NOT CALLED YET: optic_check_tx_alarm, which the oracle invokes immediately after
+this one. It needs the bosa_tx_cfg payload (32 -> 34 B) and the unresolved `pth` question —
+7.5.1 REPLACES pth with current_threshold_high/low and `pth` appears NOWHERE in the oracle's ABI
+text, yet ours is live in drv_optic_calc.c:884/1020. #108 item 3.
+
+PRE-REGISTERED ACCEPTANCE, written before the build: after this patch the clone must report
+`loss_of_signal=1` from `optic bosarsg` fiber-less, and `/sys/kernel/debug/gpio` must show gpio-3
+claimed as "RX_LOS" — both matching stock. ⚠ loss_of_lock stays 0: that is optic_ll_rx_lol_get's
+path, not this function's, and predicting otherwise would be moving the goalposts after the fact.
+
+--- a/src/drv_optic_common.h
++++ b/src/drv_optic_common.h
+@@ -920,6 +920,11 @@
+ 
+ 	bool temp_alarm_yellow;
+ 	bool temp_alarm_red;
++
++	/* patch 690 — oracle ctrl+0x8f4 bits 26/25, exported by bosa_alarm_status_get as
++	   rx_threshold_high / rx_threshold_low. Maintained ONLY by optic_check_rx_alarm. */
++	bool rx_threshold_high;
++	bool rx_threshold_low;
+ };
+ 
+ struct optic_temperatures {
+@@ -1014,6 +1019,10 @@
+ 
+ 	/** state structure */
+ 	struct optic_state state;
++	/** LOS-pin update callback (oracle ctrl+0x904), registered from mod_onu via
++	    optic_register_los_pin_update. Read ONLY by optic_check_rx_alarm, which is why the
++	    export looked like a "missing import" until now: its single consumer was unported. */
++	void (*los_pin_update)(uint32_t los);
+ 	/** measurement interval time */
+ 	uint32_t mm_interval;
+ 	/** number of internal temperature measurements to allow a 
+@@ -1169,10 +1178,25 @@
+    ⚠ ROGUE_ONT_P0 and TX_P0_INTRA are RISING-EDGE ONLY: the oracle never emits val=0 for them,
+      they are cleared only en masse by optic_alarm_state_reset. BIAS_OVERLOAD announces BOTH
+      edges. Do not "regularise" the three into one shape. */
++/* RX side, landed with patch 690 (optic_check_rx_alarm). Bit<->code from the oracle's
++   optic_alarm_state_reset table, cross-checked against bosa_alarm_status_get's field order:
++     bit 29 loss_of_signal    = code 12   bit 26 rx_threshold_high = code 10
++     bit 25 rx_threshold_low  = code 11
++   ⚠ 12 announces BOTH edges; 10 and 11 are if/else arms that each announce both edges too. */
++/* The SFP RX_LOS pin. HARDCODED in the oracle (optic_init @0x14c passes literal 3) — it does
++   NOT come from optic_pin_cfg_set, which manages only tx_disable/tx_fault. */
++#define OPTIC_GPIO_PIN_RX_LOS		3
++#define OPTIC_ALARM_RX_THRESH_HIGH	10
++#define OPTIC_ALARM_RX_THRESH_LOW	11
++#define OPTIC_ALARM_LOS			12
+ #define OPTIC_ALARM_TX_P0_INTRA		1
+ #define OPTIC_ALARM_ROGUE_ONT_P0	3
+ #define OPTIC_ALARM_BIAS_OVERLOAD	7
+ /** announce ONE alarm on the worker FIFO (7.5.1 oracle optic_alarm @0x132f4) */
++/** set a GPIO direction (7.5.1 optic_gpio_set @0x14d70, 32 B) */
++void optic_gpio_set ( const uint8_t pin, const uint8_t dir );
++/** register the LOS-pin update callback (7.5.1 optic_register_los_pin_update) */
++void optic_register_los_pin_update ( void (*cb)(uint32_t los) );
+ void optic_alarm ( struct optic_control *p_ctrl,
+ 		   const uint32_t code,
+ 		   const uint8_t val );
+--- a/src/drv_optic_calc.h
++++ b/src/drv_optic_calc.h
+@@ -104,6 +104,8 @@
+ 					     uint8_t bd_loadp,
+ 					     uint8_t bd_cm_load );
+ #endif
++void optic_check_rx_alarm ( struct optic_control *p_ctrl );
++
+ enum optic_errorcode optic_check_temperature_alarm ( struct optic_control
+ 						     *p_ctrl );
+ enum optic_errorcode optic_calc_gain_correct ( struct optic_control *p_ctrl,
+--- a/src/drv_optic_calc.c
++++ b/src/drv_optic_calc.c
+@@ -1345,6 +1345,94 @@
+ }
+ #endif
+ 
++/* #FAITHFUL-PORT 7.5.1 optic_check_rx_alarm @0x13650 (492 B). Callees: optic_alarm x6,
++   optic_gpio_set x2, one jalr (the registered LOS-pin callback).
++
++   REPLACES the 4.5.0 "GPONSW-588" codeword block that used to live in optic_thread_measure.
++   That block compared CODEWORDS against calibrate.thresh_codeword_los/_ovl; 7.5.1 compares
++   measured POWER against the configured thresholds that patch 680 put on the wire. MEASURED
++   CONSEQUENCE, and it is the whole point: fiber-less, stock reports loss_of_signal=1 and
++   rx_threshold_low=1 while we reported 0 — because meas_power=0 is below any sane LOS
++   threshold and the codeword form did not say so. See
++   port_scoping/stock_bench_baseline/stock_bosa_rx_status_fiberless.txt.
++
++   🔴 [2] AND [3] ARE TWO INDEPENDENT `if`s, NOT if/else. The oracle's join at 0x136ec is
++   reached both by the 0x13698 branch AND by falling out of block [2], so with an inverted
++   config (clear < set) BOTH fire in one pass. An `else if` here would not be faithful.
++   ⚠ Every comparison is UNSIGNED, and the operand order FLIPS: [2]/[5] test `meas < thr`
++   while [3]/[6] test `thr < meas`. Transcribed from the raw sltu encodings, not by eye.
++   ⚠ The oracle RE-READS meas_power and the state word after each call; nothing in this
++   function writes meas_power, but the callback in [4] is external, so the reads after it
++   are kept fresh deliberately. */
++void optic_check_rx_alarm ( struct optic_control *p_ctrl )
++{
++	/* oracle .bss+0x980 — an unnamed 4-byte module static, NOT part of optic_control.
++	   Latches "is RX_LOS currently floated", so the pin is only driven on a CHANGE.
++	   ⚠ Separate from the bit29 alarm latch and they can legitimately disagree (a state
++	   reset clears bit29 without touching this). Do not merge them. */
++	static uint32_t los_pin_floated;
++	struct optic_interrupts *irq = &(p_ctrl->state.interrupts);
++	struct optic_config_bosa *bosa = &(p_ctrl->config.bosa);
++	uint32_t power = p_ctrl->calibrate.meas_power_1490_rssi;
++
++	/* [1] LEVEL flag, announces NOTHING (oracle 0x1365c-0x1368c). */
++	irq->signal_overload = (bosa->rx_overload_threshold < power) ? true : false;
++
++	/* [2] LOS ASSERT — independent if. */
++	if (power < bosa->los_threshold_set) {
++		if (los_pin_floated == 0) {
++			los_pin_floated = 1;
++			optic_gpio_set ( OPTIC_GPIO_PIN_RX_LOS, 1 );
++		}
++		if (irq->signal_lost == false) {
++			irq->signal_lost = true;
++			optic_alarm ( p_ctrl, OPTIC_ALARM_LOS, 1 );
++		}
++	}
++	/* [3] LOS DEASSERT — independent if, operands swapped. */
++	if (bosa->los_threshold_clear < power) {
++		if (los_pin_floated != 0) {
++			los_pin_floated = 0;
++			optic_gpio_set ( OPTIC_GPIO_PIN_RX_LOS, 0 );
++		}
++		if (irq->signal_lost == true) {
++			irq->signal_lost = false;
++			optic_alarm ( p_ctrl, OPTIC_ALARM_LOS, 0 );
++		}
++	}
++
++	/* [4] registered callback, only when non-NULL (oracle lw 0x904 / beqz / jalr). */
++	if (p_ctrl->los_pin_update != NULL)
++		p_ctrl->los_pin_update ( irq->signal_lost ? 1 : 0 );
++
++	/* [5] rx power HIGH — if/else, both edges announced. */
++	power = p_ctrl->calibrate.meas_power_1490_rssi;
++	if (bosa->power_threshold_high < power) {
++		if (irq->rx_threshold_high == false) {
++			irq->rx_threshold_high = true;
++			optic_alarm ( p_ctrl, OPTIC_ALARM_RX_THRESH_HIGH, 1 );
++		}
++	} else {
++		if (irq->rx_threshold_high == true) {
++			irq->rx_threshold_high = false;
++			optic_alarm ( p_ctrl, OPTIC_ALARM_RX_THRESH_HIGH, 0 );
++		}
++	}
++
++	/* [6] rx power LOW — if/else, operands swapped vs [5]. Oracle tail-calls optic_alarm here. */
++	if (power < bosa->power_threshold_low) {
++		if (irq->rx_threshold_low == false) {
++			irq->rx_threshold_low = true;
++			optic_alarm ( p_ctrl, OPTIC_ALARM_RX_THRESH_LOW, 1 );
++		}
++	} else {
++		if (irq->rx_threshold_low == true) {
++			irq->rx_threshold_low = false;
++			optic_alarm ( p_ctrl, OPTIC_ALARM_RX_THRESH_LOW, 0 );
++		}
++	}
++}
++
+ enum optic_errorcode optic_check_temperature_alarm ( struct optic_control
+ 						     *p_ctrl )
+ {
+--- a/src/drv_optic_ll_gpio.c
++++ b/src/drv_optic_ll_gpio.c
+@@ -79,6 +79,21 @@
+    - OPTIC_STATUS_OK - no errors,
+    - OPTIC_STATUS_ERR - error occurs
+ */
++/* #FAITHFUL-PORT 7.5.1 optic_gpio_set @0x14d70 (32 B).
++   ⚠ LIVES HERE, NOT IN drv_optic_calc.c, and that is the oracle's own layering too: this file
++   is the one that includes <linux/gpio.h>. The first cut put it next to its caller in calc.c
++   and the build failed with `implicit declaration of gpio_direction_input` — a reminder that
++   'next to the caller' is not the same as 'in the right layer'. Two callees, no state:
++     dir == 1 ? gpio_direction_input(pin) : gpio_direction_output(pin, 0)
++   ⚠ Both `andi ...,0xff` in the oracle, i.e. the arguments are BYTES. */
++void optic_gpio_set ( const uint8_t pin, const uint8_t dir )
++{
++	if (dir == 1)
++		(void) gpio_direction_input ( pin );
++	else
++		(void) gpio_direction_output ( pin, 0 );
++}
++
+ enum optic_errorcode optic_ll_gpio_init ( const uint8_t signal_detect_port,
+ 					  uint8_t *signal_detect_irq )
+ {
+--- a/src/drv_optic_common.c
++++ b/src/drv_optic_common.c
+@@ -1372,19 +1372,19 @@
+ 						ret);
+ 				continue;
+ 			}
+-			/* GPONSW-588: LOS interrupt and RSSI1490 in differential mode */
+-			if (abs(meas->average[OPTIC_MEASURE_POWER_RSSI_1490]) >
+-					cal->thresh_codeword_ovl) {
+-				p_ctrl->state.interrupts.signal_overload = true;
+-			} else {
+-				p_ctrl->state.interrupts.signal_overload = false;
+-			}
+-			if (abs(meas->average[OPTIC_MEASURE_POWER_RSSI_1490]) <
+-				cal->thresh_codeword_los) {
+-				p_ctrl->state.interrupts.signal_lost = true;
+-			} else {
+-				p_ctrl->state.interrupts.signal_lost = false;
+-			}
++			/* #FAITHFUL-PORT patch 690 — REPLACES the 4.5.0 "GPONSW-588" codeword
++			   block with the 7.5.1 mechanism. The oracle calls optic_check_rx_alarm
++			   from optic_mm_calculate, back-to-back with optic_check_tx_alarm and
++			   behind the same BOSA-mode gate we are already inside; we do not have
++			   mm_calculate as a separate function, so the call lands at the
++			   equivalent point of our inlined measure chain.
++			   🔴 THE OLD BLOCK WAS MEASURABLY WRONG, not merely different: fiber-less
++			   it reported signal_lost=false while STOCK reports loss_of_signal=1, because
++			   it compared CODEWORDS where 7.5.1 compares measured POWER against the
++			   configured LOS thresholds (which only exist since patch 680).
++			   ⬜ optic_check_tx_alarm is NOT called yet — it needs the bosa_tx_cfg 32->34 B
++			      payload and the unresolved `pth` question. #108 item 3. */
++			optic_check_rx_alarm ( p_ctrl );
+ 
+ 			/** debug mode? stop processing */
+ 			if ((p_ctrl->calibrate.temperature_ext == 0) ||
+--- a/src/drv_optic_linux.c
++++ b/src/drv_optic_linux.c
+@@ -48,6 +48,7 @@
+ #endif
+ #include <linux/interrupt.h>
+ #include <linux/of.h>
++#include <linux/gpio.h>	/* patch 690: the RX_LOS pin request in optic_init */
+ #include <linux/of_irq.h>
+ #include <linux/irqdomain.h>
+ #include <linux/random.h>
+@@ -1938,6 +1939,17 @@
+    \remarks
+    Called by the kernel.
+ */
++/* #FAITHFUL-PORT 7.5.1 optic_register_los_pin_update. The oracle stores the callback at
++   ctrl+0x904 and EXPORTS the setter; mod_onu imports it. Until patch 690 we had neither the
++   field nor the setter, and #108 recorded it as one of "3 missing optic_* imports" — but the
++   real reason it was absent is that its ONLY READER, optic_check_rx_alarm, was unported.
++   ⭐ An absent import can mean nothing REACHES the code, not that the API was never mapped. */
++void optic_register_los_pin_update ( void (*cb)(uint32_t los) )
++{
++	optic_ctrl[0].los_pin_update = cb;
++}
++EXPORT_SYMBOL(optic_register_los_pin_update);
++
+ int __init optic_init ( void )
+ {
+ 	int result=0, i;
+@@ -2018,6 +2030,21 @@
+ 		}
+ 	}
+ 	pma = optic_probe(OPTIC_PMA_BASE, OPTIC_PMA_SIZE, "optic|pma");
++
++	/* #FAITHFUL-PORT 7.5.1 optic_init @0x14c: optic_gpio_init(3, 1, NULL, "RX_LOS"), i.e.
++	   gpio_request(3, "RX_LOS") then gpio_direction_output(3, 1). The label is the oracle's
++	   own string ($LC38 = .rodata.str1.4+0x36ec) and its failure path prints
++	   "[los]gpio3 request failed" ($LC39).
++	   ⚠ MEASURED SAFE BEFORE LANDING, because this is the one change that could have cost the
++	   bench: STOCK on this very unit shows `gpio-3 (RX_LOS) in hi` fiber-less — requested,
++	   floated, LOS asserted — and the host lane works; the stock baseline capture was taken
++	   over that link. The fear that driving RX_LOS would drop lct0 was refuted by measurement,
++	   not argued away. Without the request, optic_check_rx_alarm would drive an unclaimed pin. */
++	if (gpio_request ( OPTIC_GPIO_PIN_RX_LOS, "RX_LOS" ) < 0) {
++		OPTIC_DEBUG_ERR("[los]gpio%d request failed", OPTIC_GPIO_PIN_RX_LOS);
++	} else {
++		(void) gpio_direction_output ( OPTIC_GPIO_PIN_RX_LOS, 1 );
++	}
+ 	if (!pma)
+ 		result = -ENODEV;
+ 	dcdc_core = (struct optic_reg_dcdc *) optic_probe (OPTIC_DCDC_CORE_BASE,

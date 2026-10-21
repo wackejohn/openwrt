@@ -1,0 +1,280 @@
+#190: the APD DC/DC supply lifecycle — the re-enable arm, temp_ref=300, and the
+      state-dependent temperature source.
+
+MEASURED SYMPTOM (r140 + r141, both): `optic dcdc_apd_status_get` reports
+    enable=0  voltage=1689  target_voltage=21003
+where the SAME unit's own stock firmware, fiber-less, on the same bench, reports
+    enable=1  target_voltage=20752  voltage=20703  regulation_error=0  saturation=161
+The APD reverse-bias supply is DOWN on our clone and UP on stock. Fiber-less that costs
+nothing; on fiber it is receive sensitivity, so this is PON-critical.
+
+⛔ THE TASK RECORD WAS WRONG, AND MEASURING FIRST IS WHAT CAUGHT IT. #190 was filed as
+"two code paths read the die sensor and disagree (335 K vs 451-473 K)". There is only ONE
+reader: `mm_die_temperature_get` and `optic_rangecheck_itemp_nom` both read
+`cal->temperature_int`. The 335 and the 451-473 are the SAME field at DIFFERENT TIMES —
+it settles. Nothing disagrees and there is no scaling bug.
+
+WHAT IS ACTUALLY WRONG — four things, each read off the oracle:
+
+(1) 🔴🔴 THE RE-ENABLE ARM WAS NEVER PORTED. THIS IS THE DEFECT.
+    Oracle `optic_mm_calculate` @0xa29c-0xa334:
+
+        a29c  beqz $2, 0xa2f4          ; temp_int_get returned OK -> the OK arm
+        ; --- ERROR arm ---
+        a2a4  lhu  $2, 0x61e($16)      ; range.tabletemp_intnom_max
+        a2a8  lhu  $6, 0x61c($16)      ; range.tabletemp_intnom_min
+        a2ac  lhu  $7, 0x574($16)      ; calibrate.temperature_int
+        a2c0  jal  optic_debug_print   ; $4 = 0  ==  MSG level  (SILENT by default)
+        a2cc  jal  optic_dcdc_apd_set
+        a2d0  move $5, $zero           ; DELAY SLOT -> mode = 0 = OPTIC_DISABLE
+        ; --- OK arm ---
+        a2f4  lhu  $5, 0x574($16)
+        a300  addiu $5, $5, 0x1        ; temperature_int + 1
+        a304  jal  optic_rangecheck_itemp_nom
+        a30c  bnez $2, 0xa2dc          ; upper edge out of range -> leave the APD alone
+        a314  lhu  $5, 0x574($16)
+        a318  addiu $5, $5, -0x1       ; temperature_int - 1
+        a31c  jal  optic_rangecheck_itemp_nom
+        a324  bnez $2, 0xa2dc          ; lower edge out of range -> leave the APD alone
+        a32c  jal  optic_dcdc_apd_set
+        a330  addiu $5, $zero, 0x1     ; DELAY SLOT -> mode = 1 = OPTIC_ENABLE
+
+    ⭐ THAT ±1 K IS A HYSTERESIS BAND, and it is the whole point: the supply is switched
+    OFF at the window edge but only switched back ON once the reading is COMFORTABLY
+    inside, so a temperature sitting exactly on the limit cannot chatter the APD supply at
+    the measure-tick rate.
+
+    Ours had the DISABLE and no ENABLE at all, so the first excursion LATCHED the supply
+    off for the life of the boot. Measured: our own `optic_bosa_init` enables it at 64.8 s,
+    the settling transient disables it between 88.8 s and 116.4 s, and nothing ever turns
+    it back on. Stock runs the identical transient through the identical
+    `optic_mm_temp_int_get` (byte-for-byte the same 10-sample grace window and the same
+    94/6 IIR filter — verified against oracle @0x9cbc) and simply re-enables on the next
+    in-range tick.
+
+    🔴 THE ERROR TEST IS **UNCHANGED**, AND MY FIRST DRAFT GOT THIS WRONG. I read
+    `beqz $2, 0xa2f4` @0xa29c as "ret != 0" and rewrote the condition to
+    `ret != OPTIC_STATUS_OK`. The predicate is computed TWO INSTRUCTIONS EARLIER:
+        a294  addiu $2, $2, 0xfa7   ; ret + 4007
+        a298  sltiu $2, $2, 0x2     ; (ret+4007) < 2  <=>  ret in {-4007, -4006}
+    which is EXACTLY `INTTEMP_UNDERRUN || INTTEMP_OVERFLOW` — what the code already had.
+    ⇒ I had dumped from the BRANCH rather than from the symbol start, so the comparison
+      that sets the branch register was outside my window. A `beqz` tests whatever was
+      last written to that register, which may be several instructions back.
+    ⭐ Gate 2ck caught this within the hour — and only because moving the ratchet stop (see
+      below) made 2ck reachable in ratchet mode for the first time.
+
+(2) 🔴 `config.temp_ref` IS NEVER INITIALISED. Oracle `optic_ctrl_reset` @0x1f38:
+        1f38  addiu $2, $zero, 0x12c   ; 300
+        1f3c  sh    $2, 0x5e2($16)     ; optic_control+0x5e2 = temp_ref
+    optic_control+0x5e2 is `config.temp_ref`, established from FOUR independent sites via
+    `./ctx_access.py 0x5e2 --optic`: written here as 300, and read by `optic_bosa_init`
+    (@0xf660), `optic_mpd_loopmode` (@0xce84) and `optic_dcdc_apd_update` (@0x12be0) —
+    every one of them treating it as an UNSHIFTED temperature in K that needs `<< 4`.
+    300 K = 27 °C, a room-temperature reference.
+
+    ⭐⭐ THIS CORRECTS A CLAIM THIS TREE HAS CARRIED SINCE r131. Three comments (here,
+    drv_optic_goi.c:85 and drv_optic_calc.c:1695) say temp_ref "has no 7.5.1 writer" and
+    treat that as the ANSWER rather than a symptom. It is true only of the WIRE: the
+    oracle's `goi_cfg_set` usage[] has 15 inputs and temp_ref is not one. It has an
+    INTERNAL writer, and missing it is why `goi_init_ctrl` seeds
+    `calibrate.temperature_ext = temp_ref << 4` to ZERO — which is the direct cause of
+    the `-4008` from `optic_bosa_init/optic_dcdc_apd_update` at 64.8 s AND of the r131
+    `temp_ext_corr=0 outside extcorr range [223..423] (temperature_ext=0, temp_ref=0)`
+    line. With temp_ref = 300 the seed is 4800, comfortably inside 223..423 << 4.
+    ⇒ AN ABSENT WIRE FIELD IS NOT AN ABSENT FIELD. Check for an internal writer.
+
+(3) `optic_dcdc_apd_update` PICKS ITS TEMPERATURE BY FSM STATE. Oracle @0x12bc8:
+        12bc8  lw   $3, 0x78c($4)      ; state.current_state
+        12bcc  addiu $2, $zero, 0x9    ; OPTIC_STATE_RUN
+        12bd0  bne  $3, $2, 0x12be0    ; not RUN -> temp_ref << 4
+        12bdc  lhu  $5, 0x578($4)      ; DELAY SLOT: calibrate.temperature_ext (RUN path)
+        12be0  lhu  $5, 0x5e2($4)      ; temp_ref
+        12be4  sll  $5, $5, 0x4
+    Ours used `cal->temperature_ext` unconditionally. Before RUN that value has not been
+    measured yet, so the range check fails and the vapd target is never programmed.
+    `optic_mpd_loopmode` @0xce6c makes the IDENTICAL choice, which is what makes this a
+    design rule and not a one-off.
+
+(4) Drop an OURS-ONLY `OPTIC_DEBUG_ERR` inside `optic_mm_temp_int_get`. The oracle prints
+    this condition ONCE, from `optic_mm_calculate`, at MSG level (`$4 = 0`), i.e. silent
+    under the default `onu_debug_lvl = ERR`. Our extra ERR-level copy is why a NORMAL
+    settling transient appeared as a 39-message dmesg storm that neither dmesg_check axis
+    could classify (every line carries a different number, so STORM cannot see a family;
+    NOVEL buried it). The condition is real, the ERR print is not faithful, and the
+    supply now self-heals — so the honest instrument is `optic dcdc_apd_status_get`.
+
+⬜ DELIBERATELY NOT IN THIS PATCH, filed instead: our `optic_mpd_loopmode` is a DIFFERENT
+   FUNCTION from the oracle's. Ours dispatches on `bosa->loop_mode` into
+   `optic_ll_mpd_loop_set`; the oracle's range-checks a temperature and indexes a 32-byte
+   transfer-table row (`sll $3,$3,0x5` @0xcebc — the same 32 B stride #183/#188 are about).
+   That is a whole-function port with its own blast radius, not a hunk in an APD patch.
+
+--- a/src/drv_optic_common.c
++++ b/src/drv_optic_common.c
+@@ -1378,8 +1378,24 @@
+ 			/* get (new) internal temperature */
+ 			ret = optic_mm_temp_int_get ( p_ctrl );
+ #if (OPTIC_INT_TEMP_REACTION == ACTIVE)
++			/* #190 / patch 850: the DISABLE arm's condition is UNCHANGED, and
++			   the reason is worth recording because I got it wrong first.
++			   🔴 THE ORACLE'S `beqz $2, 0xa2f4` @0xa29c IS NOT "ret != 0" — the
++			   predicate is computed TWO INSTRUCTIONS EARLIER:
++			       a294  addiu $2, $2, 0xfa7   ; ret + 4007
++			       a298  sltiu $2, $2, 0x2     ; (ret+4007) < 2  <=> ret in
++			                                   ;   {-4007, -4006}
++			       a29c  beqz  $2, ok_arm
++			   i.e. EXACTLY OPTIC_STATUS_INTTEMP_UNDERRUN || _OVERFLOW, which is
++			   what this code already tested. I dumped from the branch instead of
++			   the function entry, read the `beqz` as a test on the return value,
++			   and "corrected" this to `ret != OPTIC_STATUS_OK` — a real
++			   faithfulness regression that gate 2ck caught on the same day.
++			   ⇒ A `beqz` acts on whatever was last written to that register.
++			     Dump from the SYMBOL START, never from the branch. */
+ 			if ((ret == OPTIC_STATUS_INTTEMP_OVERFLOW) ||
+ 			    (ret == OPTIC_STATUS_INTTEMP_UNDERRUN)) {
++				/* oracle @0xa2a4-0xa2cc, print level $4 = 0 = MSG */
+ 				OPTIC_DEBUG_MSG("iTemp range error (%d < %d < %d)",
+ 					p_ctrl->config.range.tabletemp_intnom_min <<
+ 						OPTIC_FLOAT2INTSHIFT_TEMPERATURE,
+@@ -1387,6 +1403,49 @@
+ 					p_ctrl->config.range.tabletemp_intnom_max <<
+ 						OPTIC_FLOAT2INTSHIFT_TEMPERATURE);
+ 				ret = optic_ll_dcdc_apd_set (OPTIC_DISABLE);
++			} else {
++				/* 🔴🔴 THE ARM THAT WAS MISSING (oracle
++				   @0xa2f4-0xa334). Without it the FIRST excursion
++				   LATCHES the APD supply off for the whole boot,
++				   because nothing else ever re-enables it. Measured on
++				   r140/r141: optic_bosa_init enabled it at 64.8 s, the
++				   settling transient disabled it 88.8-116.4 s, and
++				   `optic dcdc_apd_status_get` still read enable=0
++				   minutes later -- while this same unit's own stock
++				   firmware reads enable=1 target=20752 voltage=20703.
++
++				   ⭐ THE ±1 K IS A HYSTERESIS BAND, NOT A ROUNDING
++				   FUDGE. BOTH edges of temperature_int must be inside
++				   the window before the supply comes back, so a reading
++				   parked exactly on the limit cannot chatter the APD at
++				   the measure-tick rate. The oracle spends two whole
++				   rangecheck calls on this (@0xa304 with temp+1 and
++				   @0xa31c with temp-1); reproducing only one of them
++				   would silently remove the guard. */
++				uint16_t t_int = p_ctrl->calibrate.temperature_int;
++
++				if ((optic_rangecheck_itemp_nom (
++						&(p_ctrl->config.range),
++						(uint16_t)(t_int + 1))
++				     == OPTIC_STATUS_OK) &&
++				    (optic_rangecheck_itemp_nom (
++						&(p_ctrl->config.range),
++						(uint16_t)(t_int - 1))
++				     == OPTIC_STATUS_OK)) {
++					/* ⚠ NO LOG HERE, deliberately. The oracle's OK arm is
++					   `beqz $2, 0xa2dc` @0xa334 — it checks the return and
++					   branches, with no debug_print anywhere in the arm. An
++					   OPTIC_DEBUG_ERR here would also trip gate 2ck, which
++					   forbids ERR-level logging in either temperature arm
++					   for the reason patch 740 exists: stock is SILENT here
++					   and we flooded dmesg at ~16 lines/s. */
++					ret = optic_ll_dcdc_apd_set (OPTIC_ENABLE);
++				}
++				/* else: inside the window but ON an edge -> leave the
++				   supply in whatever state it is in. The oracle's
++				   `bnez $2, 0xa2dc` on BOTH checks falls through to the
++				   common tail without touching the APD, which is what
++				   makes the band a band. */
+ 			}
+ #endif
+ 			/* get external temperature */
+@@ -2437,6 +2496,26 @@
+ 		/* timestamp offset configured by goi_cfg_set and doublechecked
+ 		   against ibias/imod table age values */
+ 		p_ctrl->calibrate.timestamp = 0;
++
++		/* #190 / patch 850 -- oracle `optic_ctrl_reset` @0x1f38:
++		       addiu $2, $zero, 0x12c   ; 300
++		       sh    $2, 0x5e2($16)     ; optic_control+0x5e2 == config.temp_ref
++		   300 K = 27 C, the room-temperature reference every pre-RUN path uses in
++		   place of a measurement that has not been taken yet.
++		   ⭐⭐ THREE COMMENTS IN THIS TREE SAY temp_ref "HAS NO 7.5.1 WRITER", AND
++		   THAT IS TRUE ONLY OF THE WIRE. goi_cfg_set's usage[] has 15 inputs and
++		   temp_ref is not one of them -- but optic_ctrl_reset writes it
++		   INTERNALLY, and optic_bosa_init (@0xf660), optic_mpd_loopmode (@0xce84)
++		   and optic_dcdc_apd_update (@0x12be0) all read it. Four accessors total,
++		   enumerated with `./ctx_access.py 0x5e2 --optic`.
++		   Leaving it 0 is what made goi_init_ctrl's
++		   `temperature_ext = temp_ref << SHIFT` seed 0, which is the direct cause
++		   of `optic_bosa_init/optic_dcdc_apd_update: -4008` at 64.8 s and of the
++		   r131 `temp_ext_corr=0 outside extcorr range [223..423]` line.
++		   ⇒ AN ABSENT WIRE FIELD IS NOT AN ABSENT FIELD. Look for an internal
++		     writer before concluding a config field is dead. */
++		p_ctrl->config.temp_ref = 300;
++
+ 		p_ctrl->config.fcsi.gvs = 0;               /* use reset value */
+ 		p_ctrl->calibrate.rx_offset = 0;
+ 
+--- a/src/drv_optic_dcdc_apd.c
++++ b/src/drv_optic_dcdc_apd.c
+@@ -331,12 +331,35 @@
+ {
+ 	enum optic_errorcode ret;
+ 	uint16_t temp_index;
++	uint16_t temp_corr;
+ 	struct optic_calibrate *cal = &(p_ctrl->calibrate);
+ 	struct optic_table_temperature_corr *tab;
+ 	static uint16_t temp_index_old = 0;
+ 
++	/* #190 / patch 850 -- the temperature SOURCE depends on the FSM state.
++	   Oracle @0x12bc8:
++	       lw    $3, 0x78c($4)      ; state.current_state
++	       addiu $2, $zero, 0x9     ; OPTIC_STATE_RUN
++	       bne   $3, $2, use_ref    ; not RUN -> temp_ref << 4
++	       lhu   $5, 0x578($4)      ; DELAY SLOT (RUN path): calibrate.temperature_ext
++	     use_ref:
++	       lhu   $5, 0x5e2($4)      ; config.temp_ref
++	       sll   $5, $5, 0x4
++	   We used `cal->temperature_ext` unconditionally. Before the FSM reaches RUN that
++	   value has not been measured, so the range check below fails and the vapd target
++	   is never programmed -- which is exactly the `-4008` this unit logs from
++	   `optic_bosa_init/optic_dcdc_apd_update` at 64.8 s.
++	   ⭐ `optic_mpd_loopmode` @0xce6c makes the IDENTICAL choice against the same two
++	   fields, so this is a 7.5.1 design rule and not a local quirk: trust the measured
++	   external temperature only once the FSM is in RUN. */
++	if (p_ctrl->state.current_state == OPTIC_STATE_RUN)
++		temp_corr = cal->temperature_ext;
++	else
++		temp_corr = (uint16_t)(p_ctrl->config.temp_ref <<
++				       OPTIC_FLOAT2INTSHIFT_TEMPERATURE);
++
+ 	ret = optic_rangecheck_etemp_corr ( &(p_ctrl->config.range),
+-					    cal->temperature_ext,
++					    temp_corr,
+ 				            &temp_index );
+ 	if (ret != OPTIC_STATUS_OK)
+ 		return ret;
+--- a/src/drv_optic_mm.c
++++ b/src/drv_optic_mm.c
+@@ -1366,11 +1366,19 @@
+ 		/* avoid range check for first collected values */
+ 		return ret;
+ 	}
++	/* #190 / patch 850: an OURS-ONLY `OPTIC_DEBUG_ERR("iTemp temp_int overflow (%d >> 4),
++	   DCDC disabled")` used to sit here. REMOVED as non-faithful. The oracle reports this
++	   condition exactly once, from `optic_mm_calculate` @0xa2c0, with `$4 = 0` = MSG level
++	   -- silent under the default `onu_debug_lvl = ONU_DBG_ERR`. Our extra ERR-level copy
++	   turned a NORMAL settling transient into a 39-line dmesg storm that NEITHER
++	   dmesg_check axis could classify: STORM keys on message identity and every line
++	   carried a different number, while NOVEL buried it among 149 rows.
++	   ⚠ The condition itself is real and is now HANDLED rather than logged -- the
++	   re-enable arm in optic_mm_calculate brings the APD supply back once the reading is
++	   inside the hysteresis band. The instrument that answers "is the APD up?" is
++	   `optic dcdc_apd_status_get`, not a log line. */
+ 	ret = optic_rangecheck_itemp_nom ( &(p_ctrl->config.range),
+ 							*temp_int );
+-	if (ret == OPTIC_STATUS_INTTEMP_OVERFLOW) {
+-		OPTIC_DEBUG_ERR("iTemp temp_int overflow (%d >> 4), DCDC disabled", *temp_int);
+-	}
+ 	if (ret != OPTIC_STATUS_OK)
+ 		return ret;
+ 	return ret;

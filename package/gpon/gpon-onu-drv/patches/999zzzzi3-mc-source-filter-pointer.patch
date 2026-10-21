@@ -1,0 +1,551 @@
+MC filter_add: the source-filter channel is LOOKED UP, not invented (task #312)
+
+Retires the third ⚠STILL-OPEN marker and DEVIATIONS B16's
+`#FAITHFUL-DEVIATION(mc source-filter pointer unresolved)'.  ⚠ DEVIATIONS.md rows B5 and
+B16 must be updated by the orchestrator when this lands: B16 is CLOSED, B5's residual
+("a filter_add on a group that ALREADY owns a channel now leaks that old channel") is
+GONE because there is no allocate-new/release-old cycle in either verb.
+
+THE MISSING PIECE WAS ONE HELPER.  anon@0x36518 (296 B, 0x36518..0x3663f) resolves the
+(9,10) SHORT_FWD MC row for a 4-byte key under (key_code, bridge_index, fid):
+
+    36558  memset($16, 0, 0x54)            <- wipes the CALLER's buffer
+    36560-36584  data[0] := key4[0..3] MSB-first
+    365a8  sb  $21,0x15($16)               data[1] bits 23..16 := fid   (a3)
+    365b0  ins $2,$20,0x4,0x4              byte+0x14 bits 7..4 := key_code (a1)
+    365b4  ins $2,$19,0x0,0x3              byte+0x14 bits 2..0 := bridge_index (a2)
+    36594  entry.id := 10 · 3659c  entry.index := 0
+    365c8  jal 0x359e4  (a2=0xb, a3=9, arg5=0xa)     the hash search
+    36618  j   0x309d4  ($5 = 3)                     TAIL-jump: the COP read
+
+== ITS KEY, PER CALL SITE ==
+  SHORT @0x37920 (a1=4): `lwl $2,0x14($5)' @0x37904 + `lwr $2,0x17($5)' @0x3790c, stored
+    by `sw $2,0x94($sp)' @0x37924 — the jal's DELAY SLOT.  in+0x14, four bytes.
+  LONG  @0x38444 (a1=6): `lw $2,0x20($sp)' @0x3843c = the table-27 row `index' that
+    `jal 0x35fcc' @0x383bc had just resolved, stored by `sw $2,0xa4($sp)' @0x38448 — the
+    delay slot again, and here it is LOAD-BEARING: $16 IS that buffer, so reading .index
+    after the call reads the callee's own memset.  A 128-bit IPv6 group cannot be a 32-bit
+    key, so 7.5.1 substitutes the index.
+  a2 = in+0x8 (bridge_index) in both: `lwl/lwr $6,0x8..0xb($5)' @0x37828 (short, and $6
+    survives untouched to the call) and @0x3841c/@0x38428 (long).
+  a3 = in+0x4 (fid): @0x37900/@0x37908 and @0x38420/@0x3842c.
+
+== WHAT IT IS FOR: THE CHANNEL IS REUSED, NOT REALLOCATED ==
+    37928  addiu $3,$zero,-0x1020 · 3792c bne $2,$3,0x37950
+    37938  jal 0x32434     NOT FOUND -> allocate,  out = &sp[0x9c]
+    37950  bltz $2,0x37a68 real error -> return it
+    37954  lw  $6,0x50($sp)   DELAY SLOT: data[2] of the row just read
+    37958  ext $6,$6,0xc,0x9  = source_filter_pointer, bits 20..12
+    3795c  sw  $6,0x9c($sp)   REUSE the channel this group already owns
+Both arms converge on the packer at 0x37960.  The IPv6 twin is the same shape with one
+extra step: @0x38468 `jal 0x3769c' RELEASES the reused channel first (a1 = 6, so the
+per-slot ipv6-reduction refcounts are dropped) and @0x38470 `beqz $2,0x383e4' branches
+BACK to the packer.  The short verb needs no release — with mode 4 the releaser is only
+the 8-row clear (its unuse arm is gated `mode == 6' at 0x376ec) and the packer rewrites
+all 8 rows anyway.
+
+⇒ THIS REFUTES the read-copy-update model W135 §M4.2 inferred from W127's caller offsets
+  and that DEVIATIONS B5 records ("release the OLD channel last").  There is no old
+  channel: the group's channel is reused in place.
+
+== WHAT OURS DID, PER VERB ==
+SHORT (gpe_short_fwd_ipv4_mc_filter_add_nolock)
+  · no lookup at all — it allocated a NEW channel on every call, so a re-add stranded the
+    previous one (B5's stated residual);
+  · `memcpy(mac_key, &b[0x14], 6)` + is_mac_key=TRUE, which puts b[0x16..0x19] in data[0]
+    and b[0x14..0x15] in the MAC hi16.  The oracle's arg12 is 0 (`sw $zero,0x2c($sp)'
+    @0x37a20) = NOT a MAC key, and its arg13 points at ONE word;
+  · bridge_index 0, fid 0, igmp 0, include_enable 1, port_map cap[0] alone, and branch C
+    (OR-merge) where the oracle passes arg5 = 1 = branch A (direct overwrite).  All eleven
+    stack slots are quoted in the new comment; five of them (arg7..arg11) independently
+    re-confirm the argument mapping this file already used for the IPv6 twin.
+LONG (gpe_long_fwd_ipv6_mc_filter_add_nolock)
+  · source_filter_pointer = 0 with msf_enable forced off — the deviation being retired;
+  · the NOT-FOUND arm RETURNED after the packer, so a brand-new IPv6 group got 8 source-
+    filter rows and no forwarding entry (the oracle falls through: `j 0x38480' @0x3840c);
+  · the FOUND arm never ran the packer, so re-adding sources to an existing group wrote
+    nothing;
+  · no rollback release on commit failure (oracle @0x3854c/@0x3855c, a1 = 6).
+
+⛔ CHANNEL 0 IS A VALID CHANNEL — the one thing not to "fix" back.
+find_free_mc_filter_channel scans heads 0, 8, 16 …, so 0 is the FIRST channel handed out.
+B16's rule ("never msf_enable = 1 with pointer = 0") was about a pointer we did not have.
+Now that we own the channel, `if (pointer == 0) msf_enable = false;' would disable source
+filtering for exactly one group.  The block is deleted, not kept.
+
+PROPOSED GATE CLAUSES
+  (a) TWO-BINARY, the strongest available here: for each of
+      `gpe_short_fwd_ipv4_mc_filter_add' and `gpe_long_fwd_ipv6_mc_filter_add', the
+      ORACLE's callee set (re_callees.py, which resolves section+addend so the anons are
+      named by address) must be covered by OURS under the registered rename map — in
+      particular anon@0x36518 -> mc_fwd_row_lookup, anon@0x36298 ->
+      write_mc_filter_channel, anon@0x32434 -> find_free_mc_filter_channel, anon@0x3769c
+      -> release_mc_filter_channel, anon@0x32280 -> mc_capability_bitmask.  Before this
+      patch the short verb is MISSING the 0x36518 edge and the long verb is missing
+      0x36298 on one arm; after it, both sets close.  Assert coverage, not equality, and
+      report BROKEN (not MISSING) when a symbol will not resolve.
+  (b) property, single-binary: `mc_fwd_row_lookup' must have exactly TWO callers, one in
+      each filter_add verb — mirroring `re_callees.py --ko <oracle> 0x36518 --callers',
+      which reports exactly two.  Enumerate .part/.isra/.constprop clones; the helper is
+      static and small enough for GCC to clone or inline it, and a 0 there means the probe
+      could not look, not that the call is absent.
+  (c) property: neither verb may contain a comparison of a source-filter pointer against
+      0 that gates msf_enable.  Grep-level, negative: the token sequence
+      `source_filter_pointer == 0' must NOT appear in drv_onu_gpe.c.  This is the clause
+      that stops B16's ⛔ being re-applied to a pointer that now exists.
+
+BLAST RADIUS.  mod_onu only; no MMIO (reg_effect unaffected), no lock changes
+(lock_audit unaffected), no ioctl-size or ABI change.  Symbol-keyed axes move: one new
+LOCAL FUNC (`mc_fwd_row_lookup'), and both `*_filter_add_nolock' bodies grow, so ko_audit
+SIZE rows for them will shift — they are already ours-only shapes (the oracle's verbs are
+one function each where ours are wrapper+nolock, D-wave8h).  caller_diff gains the two
+edges named in clause (a).  `mac_key[6]' disappears from the short verb; nothing else
+referenced it.
+
+RISK.  The only exercise path is an OMCI multicast join over fibre — the bench has no OLT,
+so NONE of this can be confirmed on hardware before the fibre attempt, and a boot proves
+only that it does not crash.  Two specific risks, stated rather than hidden:
+  1. This verb now WRITES a real source_filter_pointer with msf_enable set, so the
+     hardware will start source-filtering downstream multicast for IGMPv3/MLDv2 groups
+     where it previously forwarded everything.  A wrong channel index therefore DROPS
+     traffic, which is the direction B16 was avoiding.  The index comes from the group's
+     own row (a 9-bit field read with the oracle's own `ext' operands) or from the
+     allocator, so it is never a fabricated value — but it is the first time this field
+     has ever been non-zero on our port.
+  2. The short verb's key changes from 6 MAC bytes to 4 IPv4 bytes, i.e. it now addresses
+     a DIFFERENT row than before.  Any table-10 row a previous build created through this
+     path is orphaned.  That is correct (the old rows were at wrong keys) but it means the
+     first boot after this patch will not "find" anything an earlier boot created.
+
+diff -urN a/src/drv_onu_gpe.c b/src/drv_onu_gpe.c
+--- a/src/drv_onu_gpe.c	2026-09-08 10:17:40.525827756 +0100
++++ b/src/drv_onu_gpe.c	2026-09-08 10:17:40.532760330 +0100
+@@ -2941,6 +2941,53 @@
+ #define MC_SHORT_FWD_LIST_ID	ONU_GPE_SHORT_FWD_TABLE_MAC_ID		/* 10 */
+ 
+ /**
++ * mc_fwd_row_lookup — port of ORACLE anon@0x36518 [0x36518,0x36640), 296 B,
++ * disassembled in full 2026-09-08 (#312).  Resolves the (9,10) SHORT_FWD MC
++ * row addressed by a 4-BYTE key under (key_code, bridge_index, fid) and reads
++ * it into *out_row.  Two call sites in the oracle, both *_mc_filter_add:
++ * @0x37920 (key_code 4) and @0x38444 (key_code 6).
++ *
++ * #FAITHFUL-999zzzzi3.  Instruction map:
++ *   36558  memset(out_row, 0, 0x54)          <- WIPES the caller's buffer
++ *   36560-36584  data[0] := key4[0..3], MSB-first (lbu x4, sll 0x18/0x10/0x8)
++ *   365a4  lbu $2,0x14($16)                  data[1] byte 0 (post-memset: 0)
++ *   365a8  sb  $21,0x15($16)                 data[1] bits 23..16 := fid
++ *   365b0  ins $2,$20,0x4,0x4                byte 0 bits 7..4  := key_code
++ *   365b4  ins $2,$19,0x0,0x3                byte 0 bits 2..0  := bridge_index
++ *   365b8  sb  $2,0x14($16)
++ *   36594  entry.id := 10 · 3659c  entry.index := 0
++ *   365c8  jal 0x359e4 (a2=0xb, a3=9, arg5=10)   the hash search
++ *   36618  j   0x309d4 ($5 = 3)                  TAIL-jump: the COP read
++ * i.e. exactly sub359e4_probe(9, 10, <8-byte composite>, 64) — the same key
++ * packing mc_activity_probe and sub36c24_full already use with hi16 == 0.
++ *
++ * ⛔ THE ORDERING IS DELAY-SLOT-CRITICAL IN THE ORACLE AND MUST NOT BE COPIED
++ * LITERALLY.  In the long verb the oracle passes the SAME buffer as both the
++ * source of the key (found_row.index) and the output, so it reads .index in
++ * the `jal's delay slot (`lw $2,0x20($sp)` @0x3843c, `sw $2,0xa4($sp)`
++ * @0x38448) one cycle before the callee memsets it.  We take a SEPARATE
++ * out_row, so the hazard cannot arise — but a future caller that aliases them
++ * would read zeroes.
++ * ⚠ The `fid` store is 8 BITS into a 6-bit field (fid = data[1] bits 21..16,
++ * W210 §1.4), so fid > 63 also writes bits 23..22.  Reproduced, not fixed.
++ */
++static enum onu_errorcode mc_fwd_row_lookup(struct onu_device *p_dev,
++					    uint32_t key_code /* a1: 4 = IPv4-MC, 6 = long/IPv6-MC */,
++					    uint32_t bridge_index /* a2, 3 bits */,
++					    uint32_t fid /* a3, 8-bit store */,
++					    const uint8_t key4[4] /* arg5 */,
++					    struct gpe_table_entry *out_row /* arg6 */)
++{
++	uint8_t key8[8];
++
++	memset(key8, 0, sizeof(key8));
++	memcpy(key8, key4, 4);					/* data[0] */
++	key8[4] = (uint8_t)(((key_code & 0xfu) << 4) | (bridge_index & 0x7u));
++	key8[5] = (uint8_t)(fid & 0xffu);
++	return sub359e4_probe(p_dev, MC_SHORT_FWD_HASH_ID, MC_SHORT_FWD_LIST_ID,
++			      key8, 64, out_row);
++}
++/**
+  * mc_activity_probe — port of anon@0x36640. Resolves a 4-byte key (per the
+  * map: "5 args (5th=4B key), own buffer") against the (9,10) pair and
+  * returns the resolved row's `.activity` bit — reusing the EXISTING, named
+@@ -3018,9 +3065,10 @@
+ /* ===========================================================================
+  * §5. sub36c24_full — MAC/synthetic-key get/merge/commit engine (oracle
+  * sub_36c24 @0x36c24-0x36f64). Used directly by gpe_short_fwd_ipv4_mc_
+- * filter_add (mode=4, is_mac_key=true) and by the long_fwd commit chain
+- * (mode=6, is_mac_key=false, via commit_long_fwd_row in §8 below).
+- *
++ * filter_add (mode=4, is_mac_key=FALSE since 999zzzzi3 — ORACLE arg12 is
++ * `sw $zero,0x2c($sp)` @0x37a20, so that verb's key is the FOUR-byte IPv4
++ * group address at in+0x14, not a 6-byte MAC) and by the long_fwd commit
++ * chain (mode=6, is_mac_key=false, via commit_long_fwd_row in §8 below). *
+  * ⭐ ITEM 1 + ITEM 2 RESOLVED this pass — full disassembly of sub_36c24
+  * itself (@0x36c24-0x36f64, all 233 lines of `llvm-objdump-18 -d -r`
+  * output, every delay slot accounted for) PLUS its 3 real callers'
+@@ -4236,11 +4284,11 @@
+ STATIC enum onu_errorcode gpe_short_fwd_ipv4_mc_filter_add_nolock(struct onu_device *p_dev, void *buf)
+ {
+ 	const uint8_t *b = (const uint8_t *)buf;
+-	uint8_t mac_key[6];
+-	uint32_t base_idx, count, port_word;
++	uint8_t key4[4];
++	struct gpe_table_entry mc_row;
++	uint32_t base_idx, count, port_word, fid, wire_port_map;
+ 	uint32_t cap[2];
+ 	enum onu_errorcode ret;
+-
+ 	/* CORRECTED this revision: buf[8]/buf[0x1c]/buf[0xc] are all read as
+ 	 * big-endian WORDS by the oracle (`lwl/lwr` pairs at 0x37828/0x37878/
+ 	 * 0x378bc), not single bytes — same class of fix as 2.7 above. */
+@@ -4249,27 +4297,67 @@
+ 	if (port_word >= 8 || count >= 8 || (mc_be32_at(&b[0xc]) & ~0xFu))
+ 		return ONU751_VALUE_RANGE_ERR;
+ 
+-	/* mc_hash_insert_builder / anon@0x36518 is NOT separately reproduced —
+-	 * its job (build the (9,10) hash-insert key/row from `key`) is folded
+-	 * into sub36c24_full's own create-fresh arm above, which this draft
+-	 * judged to be the same underlying operation the recipe describes as
+-	 * two separate-looking calls (anon@0x36518 then sub_36c24) —
+-	 * FLAGGED: if anon@0x36518 does something ADDITIONAL beyond what
+-	 * sub36c24_full's create-fresh arm already does, that extra step is
+-	 * missing here. */
+-	memcpy(mac_key, &b[0x14], 6);		/* key = in+0x14, per the recipe; only the first
+-						   6 bytes of the "16-byte key block" are used as a
+-						   MAC — the remaining 10 bytes of that block are
+-						   NOT consumed anywhere in this draft, flagged */
++	/* #FAITHFUL-999zzzzi3 — ORACLE anon@0x36518 IS reproduced now, and the
++	 * paragraph that used to sit here ("NOT separately reproduced ... folded
++	 * into sub36c24_full's own create-fresh arm ... FLAGGED: if anon@0x36518
++	 * does something ADDITIONAL, that extra step is missing here") was right
++	 * to flag itself.  It does two things sub36c24_full does not:
++	 *   (1) it runs BEFORE the channel decision, and its result SELECTS
++	 *       between allocating a fresh table-34 channel and REUSING the one
++	 *       this group already owns;
++	 *   (2) its output carries that existing channel in data[2] bits 20..12.
++	 * ORACLE @0x37920-0x3795c:
++	 *     37920  jal 0x36518        a1=4, a2=in+0x8, a3=in+0x4, key=&sp[0x94]
++	 *     37924    sw $2,0x94($sp)  DELAY SLOT: the key = in[0x14..0x17]
++	 *     37928  addiu $3,$zero,-0x1020        = COP_ENTRY_NOT_FOUND
++	 *     3792c  bne $2,$3,0x37950              found-or-error
++	 *     37938  jal 0x32434        NOT FOUND -> allocate, out = &sp[0x9c]
++	 *     37950  bltz $2,0x37a68    a real error -> return it
++	 *     37954  lw  $6,0x50($sp)   DELAY SLOT: data[2] of the row just read
++	 *     37958  ext $6,$6,0xc,0x9  source_filter_pointer, bits 20..12
++	 *     3795c  sw  $6,0x9c($sp)   REUSE that channel
++	 * Both arms converge on the packer at 0x37960 with the channel in $6.
++	 * ⚠ NOTE THE ASYMMETRY WITH THE IPv6 TWIN: the short verb does NOT
++	 * release the reused channel first.  It does not need to — with mode 4
++	 * release_mc_filter_channel is only the 8-row clear (its ipv6-unuse arm is
++	 * gated on `mode == 6` at oracle 0x376ec), and write_mc_filter_channel
++	 * rewrites all 8 rows unconditionally anyway.  Do not "make them
++	 * symmetric".
++	 * ⛔ CHANNEL 0 IS A VALID CHANNEL.  find_free_mc_filter_channel scans
++	 * heads 0, 8, 16 … so index 0 is the FIRST channel it hands out.  The old
++	 * `if (source_filter_pointer == 0) msf_enable = false;` coupling in the
++	 * IPv6 twin was correct only while the pointer was a placeholder; now that
++	 * we always own the channel, special-casing 0 would silently disable
++	 * source filtering for whichever group gets the first channel. */
++	memcpy(key4, &b[0x14], 4);		/* THE KEY: in+0x14, FOUR bytes.
++						   ORACLE `lwl $2,0x14($5)` @0x37904 +
++						   `lwr $2,0x17($5)` @0x3790c.  Was
++						   memcpy(mac_key, &b[0x14], 6) + is_mac_key,
++						   which put b[0x16..0x19] in data[0] and
++						   b[0x14..0x15] in the MAC hi16 — the wrong
++						   row entirely for an IPv4 group. */
++	fid = mc_be32_at(&b[0x4]);		/* ORACLE @0x37900/@0x37908 (a3) and
++						   @0x379d4/@0x379e8 (arg10) */
++	wire_port_map = mc_be32_at(&b[0xc]);	/* ORACLE @0x379bc/@0x379cc */
++
++	ret = mc_fwd_row_lookup(p_dev, 4, port_word, fid, key4, &mc_row);
++	if (ret == GPE_STATUS_COP_ENTRY_NOT_FOUND) {
++		ret = find_free_mc_filter_channel(p_dev, &base_idx);
++		if (ret != ONU_STATUS_OK)
++			return ret;		/* ORACLE @0x37940 */
++	} else if (ret == ONU_STATUS_OK) {
++		base_idx = (mc_row.data.message.data[2] >> 12) & 0x1ffu;
++	} else {
++		return ret;			/* ORACLE @0x37950 bltz */
++	}
+ 
+-	ret = find_free_mc_filter_channel(p_dev, &base_idx);
+-	if (ret != ONU_STATUS_OK)
+-		return ret;
+ 	ret = write_mc_filter_channel(p_dev, 4, base_idx, NULL /* key16: unused, mode==4 */,
+ 				      &b[0x20], count);
+ 	if (ret != ONU_STATUS_OK)
+ 		return ret;
+ 
++	/* ORACLE @0x37998 masks this with `andi $5,$5,0xff`; the `< 8` bound above
++	   makes the mask a no-op, so it is not transcribed. */
+ 	ret = mc_capability_bitmask(p_dev, port_word, cap);
+ 	if (ret != ONU_STATUS_OK)
+ 		return ret;
+@@ -4277,52 +4365,51 @@
+ 	/* #FAITHFUL-999zzzza4: the mc_engine_lock nest is GONE. It was THE SAME ORACLE
+ 	   OBJECT as ctrl->gpe_fwd_lock, which this function's wrapper already holds --
+ 	   see the note at the mc_engine_lock declaration. */
+-	/* #FAITHFUL-999zzzx4 (W127 B18 the table-0x22 row WRITER + B5 the allocator;
+-	 * W135 sec M4.1/Q3-M4.3): LINK the channel we just allocated and filled INTO the
+-	 * forwarding row. Until now this passed pointer=0 with msf_enable=0, i.e. it wrote 8
+-	 * filter rows that nothing pointed at and then released them -- so the whole ioctl was
+-	 * a NO-OP on the forwarding path: A FILTER_ADD THAT ADDS NO FILTER.
+-	 * The oracle's row_buf carries +0x14 = boolify(count) as msf_enable and +0x18 = the
+-	 * table-34 reference as source_filter_pointer (from the full disassembly of the IPv6
+-	 * twin, recorded in gpe_long_fwd_ipv6_mc_filter_add's header in this file).
+-	 * WARN: msf_enable = (count != 0) is DATA for the IPv6 twin and an INFERENCE BY ANALOGY
+-	 * here. The semantics force it: count == 0 means no source entries, so filtering must
+-	 * be off. */
+-	ret = sub36c24_full(p_dev, 4, true /* is_mac_key */, mac_key, 0,
+-			    0 /* bridge_index: not independently re-verified for 2.8, see header */,
+-			    0 /* fid: ditto */,
+-			    false /* direct_overwrite */, true /* or_merge */,
+-			    1 /* include_enable_bits: carried from the OLD hardcoded value */,
+-			    cap[0] /* port_map_bits */,
+-			    count != 0 /* msf_enable, W135 sec Q3-M4.3 */,
+-			    base_idx /* source_filter_pointer, W135 sec Q3-M4.3 */,
+-			    false /* igmp: ditto */);
+-
+-	/* #FAITHFUL-DEVIATION(mc filter_add release target) -- ONE SITE, and it is a CHOICE
+-	 * AMONG UNKNOWNS rather than a departure from a decoded value.
+-	 * W135 sec M4.2 reconstructs this handler's helper ORDER from W127's caller offsets --
+-	 * B11 +0x110 -> B5 +0x128 -> B18 +0x164 -> B10 +0x184 -> B19 +0x224 -> B12 +0x248 --
+-	 * which reads as a READ-COPY-UPDATE: recover the OLD channel (B11), allocate a NEW one,
+-	 * fill it, compute the port mask, re-point the row at the NEW channel, then release the
+-	 * OLD one. That makes the 'late' release correct rather than absurd.
+-	 * STOP: SO W134 sec 7.4's PROPOSED `release_mc_filter_channel(p_dev, 4, base_idx)` ON THE
+-	 * SUCCESS PATH IS RELEASING THE WRONG CHANNEL -- the one it just linked -- which would
+-	 * re-create the very no-op this fix removes. W134 flagged the smell itself; the offsets
+-	 * say the ARGUMENT is the defect, not the timing.
+-	 * We cannot compute the OLD pointer yet: B11's 4-byte key is 'an IPv4 address' (W127
+-	 * B11) and this handler's own key handling is flagged unverified in its header (only the
+-	 * first 6 bytes of the 16-byte block are used as a MAC).
+-	 * => Keep the release, but ONLY on the failure path, where releasing base_idx is
+-	 * unambiguously right.
+-	 * WARN: RESIDUAL, STATED NOT HIDDEN -- a filter_add on a group that ALREADY owns a
+-	 * channel now leaks that old channel. It is BOUNDED (one channel per
+-	 * re-add-without-delete, out of 64) and RECLAIMED on group delete, because 999zzzx2/x3
+-	 * release whatever the forwarding row points at. Remove this deviation when W135
+-	 * sec Q4.2 lands the key. */
++	/* #FAITHFUL-999zzzzi3 the FULL argument set, read off ORACLE @0x379bc-0x37a38.
++	 * Stack slot -> our parameter, five of which independently confirm the
++	 * mapping this file already used for the IPv6 twin:
++	 *   [sp+0x10] = 1                     -> direct_overwrite (BRANCH A)
++	 *   [sp+0x14] = 1                     -> or_merge
++	 *   [sp+0x18] = movn(in[0xc], in[0x18]) -> include_enable_bits
++	 *   [sp+0x1c] = sltu(0, count)        -> msf_enable
++	 *   [sp+0x20] = the channel           -> source_filter_pointer
++	 *   [sp+0x24] = in[0x4]               -> fid
++	 *   [sp+0x28] = in[0x10]              -> igmp
++	 *   [sp+0x2c] = 0                     -> is_mac_key  (so: a 4-BYTE key)
++	 *   [sp+0x30] = &sp[0x94]             -> the key itself
++	 *   $6        = in[0x8]               -> bridge_index
++	 *   $7        = cap[0] | in[0xc]      -> port_map_bits (`or $7,$2,$7` @0x37a38)
++	 * Ours passed bridge_index 0, fid 0, include_enable 1, igmp 0, port_map
++	 * cap[0] alone, is_mac_key TRUE and or_merge (branch C).  Every one of
++	 * those is now the oracle's.
++	 * ⚠ include_enable_bits is `(in[0x18] != 0) ? in[0xc] : 0` HERE
++	 * (`move $9,$zero` @0x379e4 + `movn $9,$2,$4` @0x379ec) but a DIRECT copy
++	 * of in[0x24] in the IPv6 twin (@0x3848c -> @0x384cc).  The two verbs
++	 * genuinely differ; reproduce each, do not unify them. */
++	ret = sub36c24_full(p_dev, 4, false /* is_mac_key: ORACLE arg12 = 0 */, NULL,
++			    mc_be32_at(&b[0x14]) /* key0 = the 4-byte group address */,
++			    port_word /* bridge_index, ORACLE $6 @0x37828 */,
++			    fid,
++			    true /* direct_overwrite: ORACLE arg5 = 1 */,
++			    true /* or_merge: ORACLE arg6 = 1 (branch A wins) */,
++			    mc_be32_at(&b[0x18]) != 0 ? wire_port_map : 0,
++			    cap[0] | wire_port_map,
++			    count != 0 /* msf_enable */,
++			    base_idx /* source_filter_pointer — REAL now */,
++			    mc_be32_at(&b[0x10]) != 0 /* igmp */);
++
++	/* #FAITHFUL-999zzzzi3 the ROLLBACK, and it retires DEVIATIONS B5's residual.
++	 * ORACLE @0x37a48 `beqz $16,0x37a70` skips the release when the row commit
++	 * succeeded; on failure @0x37a58 releases `sp[0x9c]` — the SAME channel
++	 * just linked, with a1 = 4.  So W134 §7.4's proposed argument was right
++	 * and only its TIMING was wrong, which is what we already had.
++	 * What B5's row called "a choice among unknowns" is now decided: there is
++	 * no allocate-new-then-release-old cycle in this verb at all, so the
++	 * bounded channel LEAK that residual described is gone — a re-add now
++	 * reuses the group's own channel instead of stranding it. */
+ 	if (ret != ONU_STATUS_OK)
+ 		release_mc_filter_channel(p_dev, 4, base_idx);
+-	return ret;
+-}
++	return ret;}
+ 
+ /* ---- 2.9 gpe_long_fwd_ipv6_mc_filter_add — oracle @0x382ac, sz 0x2e8.
+  * MOST COMPLEX of the 9. Full disassembly this pass of the ENTIRE function
+@@ -4349,25 +4436,29 @@
+  * see below>(source_filter_pointer), +0x1c=buf[0x10](igmp), +0x20..+0x2c=
+  * buf[0x14..0x23](key16, unchanged from the prior revision).
+  *
+- * ⚠ STILL-OPEN (honest gap, not guessed): `source_filter_pointer` for the
+- * FOUND branch (row_buf[+0x18]) is NOT one of this stub's own buf[]
+- * fields — the oracle computes it via anon@0x36518 (oracle 0x38444,
+- * called with the ALREADY-RESOLVED found_row.index as its own 4-byte key)
+- * and a 9-bit extract from ITS output (oracle 0x38460 `ext $2,$2,0xc,
+- * 0x9`), then conditionally calls release_mc_filter_channel + loops back
+- * (oracle 0x38470 `beqz $2,0x383e4`) — a release/re-resolve cycle whose
+- * exact termination condition and anon@0x36518's own internals were
+- * EXPLICITLY not part of this pass's 5 assigned items and were NOT
+- * independently traced (anon@0x36518 itself remains only map-level-
+- * described: "packs a1(bits[4:8]),a2(bits[0:3]),a3.byte,key -> data[0];
+- * sub_359e4(...)"). Passing 0 as a placeholder below — WRONG if the real
+- * table-34 channel(s) for an already-registered group are nonzero, but not
+- * fabricated as if verified. A future pass should trace anon@0x36518 in
+- * full (its own body, [0x36518,0x367c0)) before trusting this field, and
+- * should also determine whether the release/loop-back at oracle 0x38470
+- * needs reproducing here (this draft does NOT reproduce it — flagged as a
+- * further, separate gap from the source_filter_pointer value itself). ---- */
+-extern enum onu_errorcode gpe_long_fwd_ipv6_mc_filter_add(struct onu_device *p_dev, void *buf);
++ * ⭐ RESOLVED 2026-09-08 (#312, patch 999zzzzi3), and the paragraph that
++ * stood here — the one that called `source_filter_pointer` for the FOUND branch
++ * (row_buf[+0x18]) an honest gap and passed 0 as a placeholder — is retired.  It named the
++ * mechanism correctly and lacked only the KEY.  The key is the ALREADY-
++ * RESOLVED table-27 row index (a 128-bit IPv6 group cannot BE a 32-bit key,
++ * so 7.5.1 substitutes the index it just resolved), read at ORACLE
++ * `lw $2,0x20($sp)` @0x3843c and handed to anon@0x36518 in the `jal's DELAY
++ * SLOT `sw $2,0xa4($sp)` @0x38448 — one cycle before the callee's own
++ * memset(0x54) wipes that very buffer.
++ *
++ * AND THE RELEASE/LOOP-BACK THIS HEADER ALSO LEFT OPEN IS DECODED:
++ *     38444  jal 0x36518          a1=6, a2=in+0x8, a3=in+0x4
++ *     3844c  bnez $2,0x38570      lookup failed -> return
++ *     38454  lw   $2,0x30($sp)    data[2] of the row
++ *     38460  ext  $2,$2,0xc,0x9   source_filter_pointer, bits 20..12
++ *     38468  jal 0x3769c          release THAT channel, a1 = 6
++ *     3846c    sw $2,0xac($sp)    DELAY SLOT: keep the channel index
++ *     38470  beqz $2,0x383e4      release OK -> back to the PACKER
++ * i.e. the FOUND branch REUSES the group's existing channel: release its 8
++ * rows (which drops one ipv6-reduction refcount per occupied slot), then
++ * re-pack the SAME 8 rows and commit.  There is no allocate-new/release-old
++ * cycle.  Both branches converge on the commit at 0x38480, which reads the
++ * channel back from sp[0xac] at 0x384d4 into row_buf[+0x18]. ---- */extern enum onu_errorcode gpe_long_fwd_ipv6_mc_filter_add(struct onu_device *p_dev, void *buf);
+ 
+ STATIC enum onu_errorcode gpe_long_fwd_ipv6_mc_filter_add_nolock(struct onu_device *p_dev, void *buf);
+ 
+@@ -4408,58 +4499,74 @@
+ 
+ 	ret = ipv6_reduction_lookup(p_dev, key16, &found_row);
+ 	if (ret == GPE_STATUS_COP_ENTRY_NOT_FOUND) {
+-		/* No existing ipv6-reduction entry for this key yet. RESOLVED
+-		 * (item 3): write_mc_filter_channel now resolves (creates, or
+-		 * refcount++'s) the ipv6-reduction reference ITSELF, once PER
+-		 * SLOT, directly from `key16` — this stub no longer
+-		 * pre-resolves it via a separate ipv6_reduction_use_row call
+-		 * (the prior revision did; that extra call is now REDUNDANT
+-		 * and would double-count the first slot's own reference,
+-		 * since write_mc_filter_channel's own per-slot call already
+-		 * creates-and-refcounts it for i==0). */
++		/* No table-27 row for this group yet. ORACLE @0x383d4: allocate a
++		 * fresh table-34 channel, then FALL THROUGH to the packer and the
++		 * commit — @0x3840c `j 0x38480` joins the SAME commit the found
++		 * branch uses.  #FAITHFUL-999zzzzi3: this arm used to `return` right
++		 * after the packer, so a brand-new IPv6 multicast group got its 8
++		 * source-filter rows written and NO forwarding entry at all. */
+ 		ret = find_free_mc_filter_channel(p_dev, &base_idx);
+ 		if (ret != ONU_STATUS_OK)
+ 			return ret;
+-		return write_mc_filter_channel(p_dev, 6, base_idx, key16, &b[0x2c], count);
+ 	} else if (ret == ONU_STATUS_OK) {
+-		uint32_t bridge_index = port_word;			/* RESOLVED (item 2): row_buf[+4] */
+-		uint32_t fid = mc_be32_at(&b[0x4]);			/* RESOLVED (item 2): row_buf[+0xc] */
+-		uint32_t include_enable_bits = mc_be32_at(&b[0x24]);	/* RESOLVED (item 2): row_buf[+0x10] */
+-		uint32_t port_map_bits = cap[0] | mc_be32_at(&b[0xc]);	/* RESOLVED (item 2): row_buf[+8] */
+-		bool msf_enable = (count != 0);			/* RESOLVED (item 2): row_buf[+0x14] */
+-		bool igmp = (mc_be32_at(&b[0x10]) != 0);		/* RESOLVED (item 2): row_buf[+0x1c] */
+-		uint32_t source_filter_pointer = 0;			/* ⚠STILL-OPEN, see this function's
+-									   header comment — NOT anon@0x36518-
+-									   verified, do not trust as faithful */
+-		/* #FAITHFUL-DEVIATION(mc source-filter pointer unresolved) -- ONE SITE,
+-		 * W135 sec Q3-M4.4. The oracle's value here is DECODED-ADJACENT, not unknown:
+-		 * this function's own header records it as anon@0x36518 (oracle 0x38444, called
+-		 * with the ALREADY-RESOLVED found_row.index as its own 4-byte key) plus a 9-bit
+-		 * extract from ITS output (oracle 0x38460 `ext $2,$2,0xc,0x9`) -- pos 12, size 9,
+-		 * which is EXACTLY source_filter_pointer in the short/long-fwd row by our own bit
+-		 * tally. What is missing is the KEY, and W135 sec Q4.2 is the one oracle command
+-		 * that settles it.
+-		 * STOP: UNTIL THEN, msf_enable=1 WITH pointer=0 IS WORSE THAN DISABLED: it tells the
+-		 * hardware to source-filter against table-0x22 channel 0 -- a channel this group
+-		 * does not own and that find_free_mc_filter_channel hands to whoever asks first --
+-		 * so it can silently DROP multicast that should be forwarded. Leaving source
+-		 * filtering OFF forwards too much, which is the RECOVERABLE direction.
+-		 * => Keep the PAIR coherent. Remove this whole block when the pointer lands; it is
+-		 * not a value we chose, it is a value we do not have. */
+-		if (source_filter_pointer == 0)
+-			msf_enable = false;
++		/* #FAITHFUL-999zzzzi3 — the source_filter_pointer, at last.  See this
++		 * function's header for the full instruction trace @0x38444-0x38470.
++		 * `old_key` is copied out FIRST on purpose: the oracle reads it in the
++		 * jal's delay slot because its callee memsets the buffer it came from,
++		 * and taking a separate out_row is how we avoid needing that trick. */
++		uint32_t old_key = found_row.index;
++		struct gpe_table_entry mc_row;
+ 
+-	/* #FAITHFUL-999zzzza4: the mc_engine_lock nest is GONE. It was THE SAME ORACLE
+-	   OBJECT as ctrl->gpe_fwd_lock, which this function's wrapper already holds --
+-	   see the note at the mc_engine_lock declaration. */
++		ret = mc_fwd_row_lookup(p_dev, 6, port_word, mc_be32_at(&b[0x4]),
++					(const uint8_t *)&old_key, &mc_row);
++		if (ret != ONU_STATUS_OK)
++			return ret;			/* ORACLE @0x3844c */
++		base_idx = (mc_row.data.message.data[2] >> 12) & 0x1ffu;	/* ORACLE @0x38460 */
++		ret = release_mc_filter_channel(p_dev, 6, base_idx);
++		if (ret != ONU_STATUS_OK)
++			return ret;			/* ORACLE @0x38470 beqz -> re-pack */
++	} else {
++		return ret;				/* ORACLE @0x38414 bltz */
++	}
++
++	/* #FAITHFUL-999zzzzi3 the packer now runs on BOTH arms (ORACLE @0x383fc,
++	 * reached from the allocate arm directly and from the found arm via the
++	 * @0x38470 branch back to 0x383e4).  It used to run on the not-found arm
++	 * only, so re-adding sources to an existing group changed nothing. */
++	ret = write_mc_filter_channel(p_dev, 6, base_idx, key16, &b[0x2c], count);
++	if (ret != ONU_STATUS_OK)
++		return ret;				/* ORACLE @0x38404 */
++
++	{
++		uint32_t bridge_index = port_word;			/* row_buf[+4], ORACLE @0x38484 */
++		uint32_t fid = mc_be32_at(&b[0x4]);			/* row_buf[+0xc], ORACLE @0x38488 */
++		uint32_t include_enable_bits = mc_be32_at(&b[0x24]);	/* row_buf[+0x10], ORACLE @0x3848c */
++		uint32_t port_map_bits = cap[0] | mc_be32_at(&b[0xc]);	/* row_buf[+8], ORACLE @0x384b0 */
++		bool msf_enable = (count != 0);				/* row_buf[+0x14], ORACLE @0x384b4 */
++		bool igmp = (mc_be32_at(&b[0x10]) != 0);		/* row_buf[+0x1c], ORACLE @0x384a8 */
++
++		/* #FAITHFUL-999zzzzi3 retires `#FAITHFUL-DEVIATION(mc source-filter
++		 * pointer unresolved)` (DEVIATIONS B16) — the whole block that forced
++		 * `msf_enable = false` whenever the pointer was 0 is GONE, because the
++		 * pointer is no longer a placeholder.
++		 * ⛔ DO NOT RE-ADD THAT COUPLING.  Channel 0 is a REAL channel:
++		 * find_free_mc_filter_channel scans heads 0, 8, 16 …, so index 0 is the
++		 * first one it ever hands out.  B16's ⛔ ("never msf_enable = 1 with
++		 * pointer = 0") was a rule about a pointer we did not HAVE; applied to
++		 * a pointer we now own it would silently switch source filtering off
++		 * for exactly one group — the hardest possible bug to find.
++		 * ORACLE @0x384d4/@0x384e0: row_buf[+0x18] := sp[0xac], unconditional,
++		 * with msf_enable computed independently as sltu(0, count) @0x384b4. */
+ 		ret = commit_long_fwd_row(p_dev, key16, bridge_index, fid,
+ 					  false /* port_op: DIRECT overwrite, RESOLVED item 2 */,
+ 					  include_enable_bits, port_map_bits,
+-					  msf_enable, source_filter_pointer, igmp);
++					  msf_enable, base_idx /* source_filter_pointer */, igmp);
++		/* ORACLE @0x3854c `beqz $16,0x38574` / @0x3855c `jal 0x3769c` a1 = 6:
++		   roll the channel back when the row commit failed. */
++		if (ret != ONU_STATUS_OK)
++			release_mc_filter_channel(p_dev, 6, base_idx);
+ 		return ret;
+-	}
+-	return ret;
+-}
++	}}
+ 
+ /* ===== #FAITHFUL-PORT (task #64): VLAN segment allocator + entry mgmt + tagging-filter =====
+    From the agent-traced + banked spec (AUDIT_FIX_LOG "VLAN tagging + SEGMENT ALLOCATOR"). VLAN-row table

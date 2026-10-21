@@ -1,0 +1,89 @@
+diff -ruN a/src/drv_onu_lan.c b/src/drv_onu_lan.c
+--- a/src/drv_onu_lan.c	2026-07-23 16:11:45.306191742 +0100
++++ b/src/drv_onu_lan.c	2026-07-23 16:11:45.307019937 +0100
+@@ -1180,8 +1180,17 @@
+ 	   a0=(speed==2500)?2:1 ; a1=invtx ; arg3=invrx (oracle caller @0x431bc). The TBI-tail
+ 	   0x3c/0x48/0x14 writes are on the sxgmii(TBI) base — oracle-correct, kept (the audit's
+ 	   "misroute to TBI" finding was refuted by my reloc trace). */
+-	const int a0    = (ctrl->lan_port_cfg[port_num].speed_mode ==
+-			   LAN_MODE_SPEED_2500) ? 2 : 1;
++	/* #FAITHFUL-AUDIT a0-source (RE-RE-CORRECTED 2026-07-23, oracle @0x431a4-0x431b0):
++	   the oracle derives a0 from the ONE cached per-device resolved speed (dev+0x1032c,
++	   `xori,5`/movn == "cached speed == 5(2.5G)") — the SAME value that feeds
++	   sys_eth_sgmii_data_rate_set @0x4317c. One source for the whole lane. Deriving a0
++	   from raw cfg speed_mode (previous code) broke the lane whenever speed_mode=AUTO on
++	   a 2.5G TBI/FAST config: the DRC ran 2.5G while these presets went 1G — PLL/EQ at
++	   the wrong rate, 8b/10b can never lock (boot_20260723_154005: carrier=0 with
++	   mode=15 speed_mode=0). Resolve from mode exactly like the DRC/arbiter call sites
++	   (SLOW -> 1G, everything else -> 2.5G). */
++	const int a0    = (ctrl->lan_port_cfg[port_num].mode ==
++			   LAN_MODE_SGMII_SLOW) ? 1 : 2;
+ 	const int invtx = sgmii_invtx[port_num];
+ 	const int invrx = sgmii_invrx[port_num];
+ 	const uint32_t v34 = (a0 == 2) ? 0xffff : 0x0;
+@@ -1270,21 +1279,51 @@
+ 		sts.speed = ctrl->lan_port_cfg[port_num].mode ==
+ 			    LAN_MODE_SGMII_FAST ? LAN_MODE_SPEED_2500 :
+ 						  LAN_MODE_SPEED_1000;
+-		/* #FAITHFUL-AUDIT A-poll (RE-AUDIT-CORRECTED): faithful transplant of the oracle poll
+-		   handler @0x46e84 — two free-running uint8_t counters, NO clock bounce, NO re-init:
+-		   NOT-synced -> zero the sync-ok counter, increment the miss counter; ONLY when it
+-		     wraps 0xff->0x00 (the 256th consecutive miss, oracle @0x46f4c) re-ENABLE Clause-37
+-		     autoneg (eim_sgmii_autoneg_enable(1) @0x46f60 => ANEGCTL bit 0x4 SET). The oracle
+-		     NEVER calls the full serdes-init from this poll (our earlier "reinit after 9 misses"
+-		     was a hand-tuned deviation the re-audit refuted against the .ko).
+-		   SYNCED -> zero the miss counter; count stable syncs to EXACTLY 5, then DISABLE autoneg
+-		     ONCE (eim_sgmii_autoneg_enable(0) @0x47024 => ANEGCTL bit 0x4 CLEAR) to LATCH the
+-		     link, and pin the counter at 6 so it never re-fires. Our previous code re-ARMED
+-		     ANEGEN here (the OPPOSITE polarity) — the likely cause of the intermittent carrier. */
++		/* #FAITHFUL-AUDIT A-poll (RE-RE-CORRECTED 2026-07-23, personally disasm-verified
++		   @0x46f40-0x46fa8 + SGMII_CARRIER_ORACLE_CHAIN.md — the previous "no re-init"
++		   reading of this block MISREAD the branch structure and CAUSED carrier=0):
++		   NOT-synced -> increment the uint8 miss counter (stored @dev+0x330). The
++		     autoneg_enable(1) at the 0xff->0x00 wrap (@0x46f60) is real but VESTIGIAL —
++		     it is reachable only when the sync latch is nonzero on the same tick the
++		     counter wraps (latch is cleared on the FIRST miss), i.e. effectively dead.
++		     The LOAD-BEARING arm the old reading missed: `sltiu miss,9` @0x46f6c — at
++		     miss >= 9 (9 ticks = ~4.5 s) the oracle calls anon@0x42fa8 = the FULL lane
++		     bring-up (sysctl SGMII activate @0x43168 -> sys_eth_sgmii_data_rate_set
++		     @0x4317c -> eim_sgmii_init @0x431bc) and zeroes the counter (delay slot
++		     @0x46fa8), repeating forever until the lane syncs. SerDes init has NO other
++		     live call site (the config/enable-time path ops[+0x14] is dead code) — the
++		     POLL is what brings the lane up. Our old hand-tuned "re-kick" was
++		     accidentally faithful; the wrap-only version was the deviation.
++		   SYNCED -> zero the miss counter; count stable syncs, at 5 DISABLE autoneg
++		     (@0x47024, a0=0) to latch the link, pin at 6. (Known 1-tick skew vs the
++		     oracle's >=5 block + the latch-1..4 eim_sgmii_rxaneg_get reads are deferred —
++		     post-sync refinements, not lock-gating.) */
+ 		if (!sts.up && !ctrl->lan_force_link[port_num]) {
+-			sgmii_sync_ok[port_num] = 0;
+-			if (++sgmii_sync_miss[port_num] == 0)		/* wrapped 0xff -> 0x00 */
+-				tbi_w32(tbi_r32(0x10) | 0x4, 0x10);	/* autoneg_enable(1) */
++			uint8_t miss = (uint8_t)(sgmii_sync_miss[port_num] + 1);
++
++			sgmii_sync_miss[port_num] = miss;
++			if (sgmii_sync_ok[port_num] != 0) {
++				sgmii_sync_ok[port_num] = 0;
++				if (miss == 0)				/* vestigial, kept faithful */
++					tbi_w32(tbi_r32(0x10) | 0x4, 0x10);	/* autoneg_enable(1) */
++			}
++			if (miss >= 9) {
++				/* oracle anon@0x42fa8 @0x4315c-0x431bc, exact order:
++				   ltq_sysctl_DEACTIVATE(0x400) -> activate(0x400) -> DRC
++				   (arg = the cached resolved speed) -> zero the sync-ok
++				   latch (sb $zero,0x331 @0x4318c) -> eim_sgmii_init.
++				   (Attempt-1 omitted the deactivate + latch-zero.) */
++				sys_eth_hw_deactivate(SYS_ETH_DEACT_SGMII);
++				sys_eth_hw_activate(SYS_ETH_ACT_SGMII);
++				sys_eth_sgmii_data_rate_set(
++					ctrl->lan_port_cfg[port_num].mode ==
++						LAN_MODE_SGMII_SLOW ?
++						LAN_MODE_SPEED_1000 :
++						LAN_MODE_SPEED_2500);
++				sgmii_sync_ok[port_num] = 0;
++				sgmii_serdes_init(ctrl, port_num);
++				sgmii_sync_miss[port_num] = 0;
++			}
+ 		} else {
+ 			sgmii_sync_miss[port_num] = 0;
+ 			if (sts.up && sgmii_sync_ok[port_num] < 6) {

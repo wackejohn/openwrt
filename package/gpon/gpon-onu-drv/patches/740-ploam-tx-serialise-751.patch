@@ -1,0 +1,305 @@
+Serialise the PLOAM TX FIFO: add ploam_msg_send(), route all TEN unlocked writers through it
+
+⚠ THIS IS A CONCURRENCY BUG, NOT A PARITY ITEM. It is the highest-severity finding of the
+gtc_us_handle audit (task #120) and the only one so far that can corrupt data on the wire.
+
+THE ORACLE'S STRUCTURE, and it is unambiguous:
+  gtc_ploam_wr   has EXACTLY ONE caller in the whole 7.5.1 mod_onu.ko: ploam_msg_send @0x69D30
+  ploam_msg_send has NINETEEN call sites
+i.e. stock funnels every single PLOAM transmission through one spinlock-protected wrapper.
+
+    int ploam_msg_send(ctx, msg, repeat)            /* oracle 0x69D30 */
+    {
+        if (msg) onu_ploam_log(ONU_EVENT_PLOAM_US, msg, 12);   /* 0x69D58 */
+        onu_spin_lock_get(&static_lock, ...);                  /* lock at .data+0x168 */
+        ret = gtc_ploam_wr(msg, repeat);                       /* 0x69D78 */
+        onu_spin_lock_release(&static_lock, ...);
+        return ret ? -1 : 0;                                   /* sltu/negu 0x69DA0-0x69DB0 */
+    }
+a0 (ctx) is taken at every call site but never read — the oracle overwrites $4 at 0x69D68 before
+use — so it is accepted and ignored here for signature fidelity, and NULL is passed where no
+context is in scope.
+
+WHAT WE HAD: ten DIRECT, UNLOCKED calls to gtc_ploam_wr, from THREE different contexts, with no
+PLOAM lock anywhere in the tree (grep for ploam.*lock returned nothing):
+  * PROCESS context - gtc_ploam_send() in drv_onu_gtc.c, i.e. the FIO_GTC_PLOAM_SEND ioctl.
+    This is how omcid transmits PLOAM (dying gasp, PEE, ...). The most dangerous of the ten:
+    an ioctl mutex CANNOT exclude an IRQ, so nothing could ever have serialised it.
+  * UPSTREAM IRQ path - gtc_us_handle() on GTC_USISTAT_EMPTY.
+  * GTC-DS IRQ THREAD - the seven PLOAM FSM senders (ack, serial-number, REI, req_pwd,
+    req_key x2, PST).
+Two writers interleaving in the PLOAM TX FIFO emit a corrupted frame to the OLT.
+
+⛔ WHY IT WAS INVISIBLE, AND WHY IT MATTERS ANYWAY: fiber-less the FSM is parked at O1 and omcid
+sends no PLOAM, so zero concurrent writers ever exist on the bench. On fiber the window is small
+but permanently open, and the symptom - an occasional malformed upstream PLOAM message - is
+indistinguishable from a dozen other faults. Precisely the defect class to fix BEFORE fiber.
+
+SECOND FIX, found by checking instead of assuming. Every one of our seven FSM senders called
+onu_ploam_log() itself, immediately before the write; the oracle logs INSIDE the wrapper and its
+onu_serial_number_send @0x69E50 does not call onu_ploam_log at all. Its call order is
+    (build) -> onu_debug_print -> goi_lts_trigger -> ploam_msg_send
+whereas ours was  log -> goi_lts_trigger -> write.  So folding the log into the wrapper both
+avoids double-logging AND corrects the ordering to stock's. Also note gtc_ploam_send (the ioctl)
+did not log at all before; it now does, which is stock's behaviour for every US PLOAM message.
+
+VERIFIED ON THE BUILT MODULE, not by inspection:
+  * ploam_msg_send's own callee sequence is exactly onu_ploam_log -> onu_spin_lock_get ->
+    gtc_ploam_wr -> onu_spin_lock_release.
+  * GCC inlines the wrapper into its same-TU callers, so the .ko still shows nine "direct"
+    gtc_ploam_wr sites. That is an artefact, NOT a missed conversion: each of those functions
+    was checked individually and every one carries onu_spin_lock_get + _release around its
+    gtc_ploam_wr (onu_serial_number_send, ploam_ack_send, fsm_o5_req_pwd_handle,
+    onu_fsm_o5_psthandle all show x1 write / x2 lock calls). The two out-of-line calls are the
+    drv_onu_gtc.c sites, which are in a different translation unit and cannot be inlined.
+
+The lock is file-static, matching the oracle's .data+0x168 — deliberately NOT per-instance,
+because the PLOAM TX FIFO is one piece of hardware and a per-instance lock would not serialise
+it. Statically initialised, with no runtime init call — see the ADDENDUM at the end.
+
+⬜ REMAINING #120 items, deliberately in a separate patch so this ten-site change stays
+independently bisectable: gtc_ll_bwmap_flags_get + the RANGE-bit PSM event (oracle 0x5761C /
+0x3F508), and the REQE serial-number-request counter/threshold at ploam_ctx+0x72C/0x730.
+
+⛔ ACCEPTANCE IS ZERO-REGRESSION. There is no fiber-less way to exercise a race that needs two
+concurrent PLOAM writers. Bars: both ping directions, SSH, rx_dropped=0, IRQ-92 delta 0, no
+panic, omcid+monitomcid alive. ⚠ Extra care warranted regardless: this adds a spinlock on a path
+reachable from IRQ context, so a deadlock or sleep-in-atomic would show up as a hang or a
+"scheduling while atomic" splat rather than a quiet regression. Read dmesg, not just the ping.
+
+⭐ ADDENDUM — ko_audit CAUGHT MY FIRST ATTEMPT AT THIS PATCH, correctly. v1 initialised the lock
+with onu_spin_lock_init() from ploam_context_init(), which the gate flagged as
+OURS-EXTRA-CALLEE ploam_context_init: we call ['onu_spin_lock_init']; the oracle @0x6996C never
+does. Investigating: the oracle's onu_spin_lock_init IS a real out-of-line function (@0x4CC58)
+with exactly TWO call sites - onu_fifo_init @0x1F730 and psm_init @0x41698 - and NEITHER is this
+lock; .data+0x168 reads all-zero. So stock uses a compile-time-initialised static and makes no
+runtime call. Fixed by declaring the lock with __SPIN_LOCK_UNLOCKED (not stock's bare zero: an
+all-zero spinlock_t is only valid with CONFIG_DEBUG_SPINLOCK/lockdep OFF, and the initialiser is
+free and correct in every config). Divergence removed, and the result is more robust than stock.
+
+--- a/src/drv_onu_ploam_api.h
++++ b/src/drv_onu_ploam_api.h
+@@ -150,6 +150,13 @@
+ int onu_serial_number_send(struct ploam_context *ploam_ctx,
+ 			   const uint8_t repeat);
+ 
++/** Send a PLOAM upstream message, serialised against every other sender.
++    ORACLE ploam_msg_send @0x69D30 — the ONLY caller of gtc_ploam_wr in the whole 7.5.1 oracle,
++    which has 19 call sites of its own. ploam_ctx is taken but unused (oracle overwrites a0
++    before use); pass NULL where no context is in scope. See patch 740. */
++int ploam_msg_send(struct ploam_context *ploam_ctx,
++		   union ploam_up_msg *msg, const uint8_t repeat);
++
+ void onu_ploam_log(const uint32_t id, void *data, const uint16_t size);
+ 
+ #endif				/* SWIG */
+--- a/src/drv_onu_ploam.c
++++ b/src/drv_onu_ploam.c
+@@ -51,6 +51,77 @@
+ 	return memcmp(sn1, sn2, PLOAM_FIELD_SN_LEN) == 0 ? true : false;
+ }
+ 
++/** Serialises every write to the PLOAM upstream FIFO.
++
++    ORACLE: a file-static lock at .data+0x168, taken by ploam_msg_send() @0x69D30 around its
++    single call to gtc_ploam_wr(). In the ENTIRE 7.5.1 oracle, gtc_ploam_wr has exactly ONE
++    caller — that wrapper — while ploam_msg_send itself has NINETEEN call sites. Stock therefore
++    funnels all 19 PLOAM transmissions through one lock. See patch 740.
++
++    ⭐ STATICALLY INITIALISED, DELIBERATELY — the oracle does the same and ko_audit caught the
++    first attempt at this. The oracle's onu_spin_lock_init() is a real out-of-line function with
++    exactly TWO call sites (onu_fifo_init @0x1F730 and psm_init @0x41698); NEITHER touches this
++    lock, and .data+0x168 reads all-zero, i.e. stock relies on a compile-time-initialised
++    static. Calling onu_spin_lock_init() from ploam_context_init() therefore showed up as an
++    OURS-EXTRA-CALLEE divergence and failed the gate — correctly.
++    ⚠ We use __SPIN_LOCK_UNLOCKED rather than stock's bare zero: an all-zero spinlock_t is only
++    a valid unlocked lock when CONFIG_DEBUG_SPINLOCK/lockdep are OFF (they add a magic field and
++    a lockdep map). The initialiser is correct in every config, still emits no runtime call, and
++    so is faithful to the oracle's structure while being safe on 6.12. */
++#ifdef __KERNEL__
++STATIC onu_lock_t ploam_tx_lock = __SPIN_LOCK_UNLOCKED(ploam_tx_lock);
++#else
++STATIC onu_lock_t ploam_tx_lock;
++#endif
++
++/**
++   Send a PLOAM upstream message, serialised against every other sender.
++
++   ORACLE ploam_msg_send @0x69D30, transcribed:
++       if (msg) onu_ploam_log(ONU_EVENT_PLOAM_US, msg, 12);
++       onu_spin_lock_get(&lock, ...);
++       ret = gtc_ploam_wr(msg, repeat);
++       onu_spin_lock_release(&lock, ...);
++       return ret ? -1 : 0;          // sltu/negu at 0x69DA0-0x69DB0
++
++   a0 is `ploam_ctx` at every oracle call site but is never read by the function (it is
++   overwritten at 0x69D68 before use). Taken and ignored here for signature fidelity.
++
++   ⚠ WHY THIS EXISTS — IT IS A REAL RACE, NOT A PARITY ITEM. Our tree called gtc_ploam_wr
++   directly from TEN sites in THREE different contexts with no mutual exclusion whatsoever:
++     - process context: gtc_ploam_send() (drv_onu_gtc.c), i.e. the FIO_GTC_PLOAM_SEND ioctl,
++       which is how omcid transmits PLOAM (dying gasp, PEE, ...)
++     - upstream IRQ path: gtc_us_handle() on GTC_USISTAT_EMPTY
++     - GTC-DS IRQ thread: the seven PLOAM FSM senders below
++   No lock anywhere in the tree covered them, and an ioctl mutex cannot exclude an IRQ, so two
++   writers could interleave in the PLOAM TX FIFO and emit a corrupted frame to the OLT.
++   Unobservable on the fiber-less bench (the FSM is parked at O1 and omcid sends no PLOAM), and
++   intermittent by nature on fiber — exactly the class of defect worth fixing before fiber.
++
++   \param ploam_ctx Unused; present for oracle signature fidelity
++   \param msg       Message to send, or NULL for the idle/empty push
++   \param repeat    Repeat factor handed to gtc_ploam_wr
++
++   \return 0 on success, -1 otherwise
++*/
++int ploam_msg_send(struct ploam_context *ploam_ctx,
++		   union ploam_up_msg *msg, const uint8_t repeat)
++{
++	ulong_t flags = 0;
++	int ret;
++
++	(void)ploam_ctx;
++
++	if (msg != NULL)
++		onu_ploam_log(ONU_EVENT_PLOAM_US, msg, sizeof(*msg));
++
++	onu_spin_lock_get(&ploam_tx_lock, &flags);
++	ret = gtc_ploam_wr(msg, repeat);
++	onu_spin_lock_release(&ploam_tx_lock, flags);
++
++	return ret ? -1 : 0;
++}
++
+ /**
+    Send acknowledge to given message
+ 
+@@ -71,9 +142,8 @@
+ 	/* copy part of the ds message to the ack bufffer */
+ 	memcpy(msg_up.ack.dm_byte, &msg->message, 9);
+ 
+-	onu_ploam_log(ONU_EVENT_PLOAM_US, &msg_up, sizeof(msg_up));
+-
+-	gtc_ploam_wr(&msg_up, 1);
++	/* the log moved INTO ploam_msg_send, matching the oracle @0x69D58 */
++	ploam_msg_send(NULL, &msg_up, 1);
+ 
+ 	return 0;
+ }
+@@ -102,12 +172,12 @@
+ 			 msg_up.sn.vendor_sn[2],
+ 			 msg_up.sn.vendor_sn[3] );
+ 
+-	onu_ploam_log(ONU_EVENT_PLOAM_US,
+-			&msg_up,
+-			sizeof(msg_up));
+-
++	/* ORACLE @0x69E50 call order is goi_lts_trigger THEN ploam_msg_send (which logs
++	   internally); the oracle's onu_serial_number_send never calls onu_ploam_log itself.
++	   So folding our explicit log into the wrapper also CORRECTS the order, which was
++	   log-then-trigger here. See patch 740. */
+ 	goi_lts_trigger();
+-	gtc_ploam_wr(&msg_up, repeat);
++	ploam_msg_send(ploam_ctx, &msg_up, repeat);
+ 
+ 	return 0;
+ }
+@@ -126,9 +196,9 @@
+ 	msg_up.rei.err_count[3] = (val >> 0) & 0xFF;
+ 	msg_up.rei.seq_num = ploam_ctx->rei_seq_num++;
+ 
+-	onu_ploam_log(ONU_EVENT_PLOAM_US, &msg_up, sizeof(msg_up));
+-
+-	gtc_ploam_wr(&msg_up, 1);
++	/* ORACLE: the log lives INSIDE ploam_msg_send (@0x69D58); routing through it also
++	   serialises the PLOAM TX FIFO. See patch 740. */
++	ploam_msg_send(ploam_ctx, &msg_up, 1);
+ 
+ 	return 0;
+ }
+@@ -792,11 +862,9 @@
+ 	memcpy(&msg_up.password.data[0], &ploam_ctx->password[0],
+ 	       PLOAM_FIELD_PASSWORD_LEN);
+ 
+-	onu_ploam_log(ONU_EVENT_PLOAM_US,
+-			&msg_up,
+-			sizeof(msg_up));
+-
+-	gtc_ploam_wr(&msg_up, 3);
++	/* ORACLE: the log lives INSIDE ploam_msg_send (@0x69D58); routing through it also
++	   serialises the PLOAM TX FIFO. See patch 740. */
++	ploam_msg_send(ploam_ctx, &msg_up, 3);
+ 
+ 	return 0;
+ }
+@@ -975,8 +1043,9 @@
+ 
+ 	msg_up.encrypt_key.frag_index = 0;
+ 
+-	onu_ploam_log(ONU_EVENT_PLOAM_US, &msg_up, sizeof(msg_up));
+-	gtc_ploam_wr(&msg_up, 3);
++	/* ORACLE: the log lives INSIDE ploam_msg_send (@0x69D58); routing through it also
++	   serialises the PLOAM TX FIFO. See patch 740. */
++	ploam_msg_send(ploam_ctx, &msg_up, 3);
+ 
+ 	msg_up.encrypt_key.key[3] = tmp[2] & 0xFF;
+ 	msg_up.encrypt_key.key[2] = (tmp[2] >> 8) & 0xFF;
+@@ -989,9 +1058,9 @@
+ 
+ 	msg_up.encrypt_key.frag_index = 1;
+ 
+-	onu_ploam_log(ONU_EVENT_PLOAM_US, &msg_up, sizeof(msg_up));
+-
+-	gtc_ploam_wr(&msg_up, 3);
++	/* ORACLE: the log lives INSIDE ploam_msg_send (@0x69D58); routing through it also
++	   serialises the PLOAM TX FIFO. See patch 740. */
++	ploam_msg_send(ploam_ctx, &msg_up, 3);
+ 
+ 	gtc_key_set(tmp[3], tmp[2], tmp[1], tmp[0]);
+ 
+@@ -1150,9 +1219,9 @@
+ 	msg_up.pst.k1_byte = msg->pst.k1_byte;
+ 	msg_up.pst.k2_byte = msg->pst.k2_byte;
+ 
+-	onu_ploam_log(ONU_EVENT_PLOAM_US, &msg_up, sizeof(msg_up));
+-
+-	gtc_ploam_wr(&msg_up, 1);
++	/* ORACLE: the log lives INSIDE ploam_msg_send (@0x69D58); routing through it also
++	   serialises the PLOAM TX FIFO. See patch 740. */
++	ploam_msg_send(ploam_ctx, &msg_up, 1);
+ 
+ 	return 0;
+ }
+@@ -1881,6 +1950,7 @@
+ 	memset(&ctrl->ploam_ctx, 0x00, sizeof(struct ploam_context));
+ 	ctrl->ploam_ctx.ctrl = ctrl;
+ 
++
+ 	if (onu_fifo_init(&ctrl->nfc_fifo, "ploam") != 0)
+ 		return -1;
+ 
+--- a/src/drv_onu_gtc.c
++++ b/src/drv_onu_gtc.c
+@@ -723,7 +723,11 @@
+ 	m.message.onu_id = param->onu_id;
+ 	memcpy(&m.message.content[0], &param->data[0], 10);
+ 
+-	if (gtc_ploam_wr(&m, param->repeat) != 0)
++	/* ORACLE: every PLOAM transmission goes through the locked ploam_msg_send wrapper.
++	   This one is the FIO_GTC_PLOAM_SEND ioctl - PROCESS context, i.e. omcid - and was the
++	   most dangerous of the ten unlocked callers, because an ioctl mutex cannot exclude the
++	   IRQ-context senders it races with. Patch 740. */
++	if (ploam_msg_send(NULL, &m, param->repeat) != 0)
+ 		return ONU_STATUS_ERR;
+ 
+ 	return ONU_STATUS_OK;
+@@ -1021,7 +1025,9 @@
+ #endif
+ 
+ 	if (upstr_gtc_usistat & GTC_USISTAT_EMPTY)
+-		gtc_ploam_wr(NULL, 0);
++		/* ORACLE @0x3F4EC: ploam_msg_send(ploam_ctx, NULL, 0) - the idle/empty push. With
++		   msg == NULL the wrapper skips the log and only takes the lock. Patch 740. */
++		ploam_msg_send(ploam_ctx, NULL, 0);
+ 
+ 	/* ⛔ GTC_USISTAT_RANGE (0x200) — 4.5.0 used this interrupt to maintain a running
+ 	   `sstart_min` minimum feeding the offset_o5 machinery. Both are gone: patch 720 removed

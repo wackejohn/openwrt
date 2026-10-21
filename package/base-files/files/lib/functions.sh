@@ -441,21 +441,32 @@ find_mtd_part() {
 }
 
 find_mmc_part() {
-	local DEVNAME PARTNAME ROOTDEV
+	local DEVNAME PARTNAME
+	local rootuuid blk_dev search_paths
 
 	if grep -q "$1" /proc/mtd; then
 		echo "" && return 0
 	fi
 
-	if [ -n "$2" ]; then
-		ROOTDEV="$2"
-	else
-		ROOTDEV="mmcblk*"
+	rootuuid=$(cat /proc/cmdline | sed -r 's/.*UUID=(.*)/\1/' | cut -d ' ' -f 1)
+	if [ -n "$rootuuid" ]; then
+		blk_dev=$(blkid | grep "$rootuuid" | cut -d ':' -f 1 | awk -F'/' '{print $3}' | sed -r 's/p[0-9]+$//')
 	fi
 
-	for DEVNAME in /sys/block/$ROOTDEV/mmcblk*p*; do
-		PARTNAME="$(grep PARTNAME ${DEVNAME}/uevent | cut -f2 -d'=' 2>/dev/null)"
-		[ "$PARTNAME" = "$1" ] && echo "/dev/$(basename $DEVNAME)" && return 0
+	if [ -n "$2" ]; then
+		blk_dev="$2"
+	fi
+
+	if [ -n "$blk_dev" ]; then
+		search_paths="/sys/block/$blk_dev/${blk_dev}p*"
+	else
+		search_paths="/sys/block/mmcblk*/mmcblk*p* /sys/block/nvme*/nvme*p*"
+	fi
+
+	for DEVNAME in $search_paths; do
+		[ -e "$DEVNAME/uevent" ] || continue
+		PARTNAME="$(grep PARTNAME "${DEVNAME}/uevent" | cut -f2 -d'=' 2>/dev/null)"
+		[ "$PARTNAME" = "$1" ] && echo "/dev/$(basename "$DEVNAME")" && return 0
 	done
 }
 

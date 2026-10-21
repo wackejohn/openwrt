@@ -1,0 +1,1277 @@
+Lock class: pass the oracle's MODE at all 153 call sites (task #310, part 2/2)
+
+Mechanical companion to 999zzzzi0, which changed the two primitives to the oracle's
+three-argument form.  This adds the mode argument at every call statement:
+
+    onu_spin_lock_get(&X, &flags);      ->  onu_spin_lock_get(&X, ONU_LOCK_MODE_NONE, &flags);
+    onu_spin_lock_release(&X, flags);   ->  onu_spin_lock_release(&X, ONU_LOCK_MODE_NONE, flags);
+
+except the TWO sites in `cop_message', which take ONU_LOCK_MODE_BH -- the ORACLE'S ONLY
+softirq-masked region.  Those two carry an in-source `#FAITHFUL-999zzzzi1' block citing the
+addresses: get @0x4f2c4 with `addiu $5,$zero,0x4' @0x4f2bc, release @0x4f33c with the same
+immediate @0x4f338, both on `global_onu_locks+0xa8'.  Mode 4 is the only value that reaches
+`jal local_bh_disable' @0x4cca0 / `jal local_bh_enable' @0x4cd90.
+
+WHY EVERY OTHER SITE IS MODE 1 (and not a judgement call): the oracle's own census over all
+201 spin sites, re-derived from the binary for 999zzzzi0, is 89 get + 110 release at mode 1
+and exactly 1 + 1 at mode 4.  No site passes 0, 2, 3 or >= 5.  So NONE is a defensible
+default at every site we have, and there is no site where we must choose.
+
+HOW THIS WAS GENERATED, because 153 edits is too many to eyeball:
+  * `patch_gen.PatchGen`, one `edit(file, "\n"+line+"\n", ..., count=N)` per distinct line
+    text, so a duplicated line is changed exactly N times and an indentation prefix cannot
+    alias a different line.
+  * The line was matched, and then RE-matched against the same file with `/* */` and `//`
+    stripped (`patch_gen._strip_c_comments`).  ⚠ THIS IS LOAD-BEARING: a naive line regex
+    matched FOUR lines that are PROSE inside block comments and would have rewritten them --
+    two in drv_onu_gpe.c (the psm_fsm_time_pick block quoting `onu_spin_lock_get(&psm_lock,
+    &flags);') and two in drv_onu_ploam.c (the ploam_msg_send block quoting the oracle's
+    pseudo-code with `...' as the second argument).  That is this tree's most frequent probe
+    defect -- a pattern matching a MENTION, not a USE -- and it is why the count here is 153
+    and not the 157 a bare grep reports.
+  * Post-conditions asserted before emit: 0 surviving two-argument call statements in code
+    position, exactly 153 three-argument ones, exactly 2 carrying ONU_LOCK_MODE_BH.
+
+Per file: drv_onu_ll_tmu.c 70 - drv_onu_gpe.c 48 - drv_onu_common.c 8 - drv_onu_ll_ssb.c 7 -
+drv_onu_ll_sce.c 6 - drv_onu_gpe_tables.c 4 - drv_onu_linux.c 4 - drv_onu_base.c 2 -
+drv_onu_ll_cop.c 2 (the mode-4 pair) - drv_onu_ploam.c 2.
+
+⚠ 153 SOURCE STATEMENTS, 348 RELOCATIONS.  Our built module carries 167 `onu_spin_lock_get'
+and 181 `onu_spin_lock_release' R_MIPS_26 sites against the oracle's 90 and 111; the surplus
+is inlining and cloning (102 of our 167 get-sites sit in psm_fsm_s*/fsm_o* bodies that the
+oracle keeps in unnamed code).  That count difference is NOT touched here and is not a
+defect of this patch -- see 999zzzzi0's RISKS 1.
+
+BEHAVIOUR: none of its own.  Every ONU_LOCK_MODE_NONE site is exactly what 999zzzzi0's
+default arm already does; the only behavioural line in the pair is the mode-4 pair, and it
+RESTORES softirq masking that our primitive used to over-provide as a hard IRQ disable.
+
+GATE: covered by 999zzzzi0's proposed clause (c) -- exactly two ONU_LOCK_MODE_BH call sites
+in our .text, compared at gate time against the oracle's own count of mode-4 sites.  A second
+cheap clause worth adding: `command grep -c "onu_spin_lock_\(get\|release\)([^,]*, &\?flags)"'
+over src/*.c must be 0, i.e. no two-argument call statement survives a future edit.
+
+BLAST RADIUS: source-only.  No symbol, no callee set, no register access and no struct layout
+moves.  The two cop_message lines gain a six-line comment, so every `warn_slowpath_fmt'
+line-number immediate BELOW them in drv_onu_ll_cop.c shifts -- .text will not be
+byte-identical and that is expected (CLAUDE.md's mod_onu line-number-immediate note).
+
+EVIDENCE: a4_specs/W244_RECONCILE_LOCK_CLASS.md - a4_specs/W238 3.1 - TASKS #310.
+
+diff -urN a/src/drv_onu_base.c b/src/drv_onu_base.c
+--- a/src/drv_onu_base.c	2026-09-08 10:03:42.654342767 +0100
++++ b/src/drv_onu_base.c	2026-09-08 10:03:42.657596099 +0100
+@@ -540,12 +540,12 @@
+ 				info->opt_hdr_len);
+ 		return -2;
+ 	} else {
+-		onu_spin_lock_get(&mailbox_lock, &flags);
++		onu_spin_lock_get(&mailbox_lock, ONU_LOCK_MODE_NONE, &flags);
+ 		info->opt_hdr_len = opt_hdr_len;
+ 		info->opt_hdr = opt_hdr;
+ 		memcpy(info->opt_hdr, pe_fw->bin + PE_FW_HEADER_SIZE,
+ 		       info->opt_hdr_len);
+-		onu_spin_lock_release(&mailbox_lock, flags);
++		onu_spin_lock_release(&mailbox_lock, ONU_LOCK_MODE_NONE, flags);
+ 	}
+ #endif
+ 
+diff -urN a/src/drv_onu_common.c b/src/drv_onu_common.c
+--- a/src/drv_onu_common.c	2026-09-08 10:03:42.654438266 +0100
++++ b/src/drv_onu_common.c	2026-09-08 10:03:42.658270504 +0100
+@@ -257,7 +257,7 @@
+ 	void *p_data;
+ 	unsigned long flags = 0;
+ 
+-	onu_spin_lock_get(&fifo->lock, &flags);
++	onu_spin_lock_get(&fifo->lock, ONU_LOCK_MODE_NONE, &flags);
+ 	p_data = IFX_Var_Fifo_writeElement(&fifo->data, len);
+ 	if (p_data) {
+ 		memcpy(p_data, buf, len);
+@@ -266,7 +266,7 @@
+ 		fifo->lost++;
+ 		fifo->overflow = true;
+ 	}
+-	onu_spin_lock_release(&fifo->lock, flags);
++	onu_spin_lock_release(&fifo->lock, ONU_LOCK_MODE_NONE, flags);
+ 
+ 	return p_data ? ONU_STATUS_OK : ONU_STATUS_ERR;
+ }
+@@ -278,7 +278,7 @@
+ 	uint8_t *p_data, *pBuffer;
+ 	unsigned long flags = 0;
+ 
+-	onu_spin_lock_get(&fifo->lock, &flags);
++	onu_spin_lock_get(&fifo->lock, ONU_LOCK_MODE_NONE, &flags);
+ 	p_data =
+ 	    (uint8_t *)IFX_Var_Fifo_writeElement(&fifo->data,
+ 						 sizeof(struct onu_fifo_header)
+@@ -295,7 +295,7 @@
+ 		fifo->lost++;
+ 		fifo->overflow = true;
+ 	}
+-	onu_spin_lock_release(&fifo->lock, flags);
++	onu_spin_lock_release(&fifo->lock, ONU_LOCK_MODE_NONE, flags);
+ 
+ 	return p_data ? ONU_STATUS_OK : ONU_STATUS_ERR;
+ }
+@@ -307,7 +307,7 @@
+ 	uint8_t *p_data, *buff;
+ 	unsigned long flags = 0;
+ 
+-	onu_spin_lock_get(&fifo->lock, &flags);
++	onu_spin_lock_get(&fifo->lock, ONU_LOCK_MODE_NONE, &flags);
+ 	p_data = (uint8_t *)IFX_Var_Fifo_writeElement(
+ 				&fifo->data,
+ 				sizeof(struct onu_fifo_header) + 4);
+@@ -321,7 +321,7 @@
+ 		fifo->lost++;
+ 		fifo->overflow = true;
+ 	}
+-	onu_spin_lock_release(&fifo->lock, flags);
++	onu_spin_lock_release(&fifo->lock, ONU_LOCK_MODE_NONE, flags);
+ 
+ 	return p_data ? ONU_STATUS_OK : ONU_STATUS_ERR;
+ }
+@@ -332,13 +332,13 @@
+ 	void *ptr;
+ 	unsigned long flags = 0;
+ 
+-	onu_spin_lock_get(&fifo->lock, &flags);
++	onu_spin_lock_get(&fifo->lock, ONU_LOCK_MODE_NONE, &flags);
+ 	ptr = (struct onu_fifo_header *) IFX_Var_Fifo_readElement(&fifo->data,
+ 								  len);
+ 	if (ptr && buf && *len)
+ 		memcpy(buf, ptr, *len);
+ 
+-	onu_spin_lock_release(&fifo->lock, flags);
++	onu_spin_lock_release(&fifo->lock, ONU_LOCK_MODE_NONE, flags);
+ 
+ 	return ptr ? ONU_STATUS_OK : ONU_STATUS_ERR;
+ }
+diff -urN a/src/drv_onu_gpe.c b/src/drv_onu_gpe.c
+--- a/src/drv_onu_gpe.c	2026-09-08 10:03:42.654519909 +0100
++++ b/src/drv_onu_gpe.c	2026-09-08 10:03:42.674998410 +0100
+@@ -1336,13 +1336,13 @@
+ 	   ⚠ The lock is dropped BEFORE psm_fsm_disable, deliberately: that function sleeps for up
+ 	   to a second, and the oracle releases at @0x41328 before calling it @0x41330. Holding it
+ 	   across the sleep would be an ours-only deadlock against every softirq psm_event_set. */
+-	onu_spin_lock_get(&psm_lock, &flags);
++	onu_spin_lock_get(&psm_lock, ONU_LOCK_MODE_NONE, &flags);
+ 	if (memcmp(psm_cfg_store, in, sizeof(psm_cfg_store)) == 0) {
+-		onu_spin_lock_release(&psm_lock, flags);
++		onu_spin_lock_release(&psm_lock, ONU_LOCK_MODE_NONE, flags);
+ 		return ONU_STATUS_OK;			/* oracle @0x41290 -> @0x41368 */
+ 	}
+ 	memcpy(psm_cfg_store, in, sizeof(psm_cfg_store));
+-	onu_spin_lock_release(&psm_lock, flags);	/* oracle @0x41328, BEFORE the disable */
++	onu_spin_lock_release(&psm_lock, ONU_LOCK_MODE_NONE, flags);	/* oracle @0x41328, BEFORE the disable */
+ 	ret = psm_fsm_disable(p_dev);		/* oracle @0x41330 */
+ 	if (ret != ONU_STATUS_OK)		/* oracle @0x41338: propagate disable error */
+ 		return ret;
+@@ -1416,10 +1416,10 @@
+ 	   an unlocked pair is then a TORN READ and userland can see the new state beside the stale
+ 	   previous-state. Landed ahead of the thread so the getter is already correct when the
+ 	   writer appears. */
+-	onu_spin_lock_get(&psm_lock, &flags);
++	onu_spin_lock_get(&psm_lock, ONU_LOCK_MODE_NONE, &flags);
+ 	out[0] = psm_state_store[0];
+ 	out[1] = psm_state_store[1];
+-	onu_spin_lock_release(&psm_lock, flags);
++	onu_spin_lock_release(&psm_lock, ONU_LOCK_MODE_NONE, flags);
+ 	return ONU_STATUS_OK;
+ }
+ 
+@@ -1456,9 +1456,9 @@
+ 	   `psm_locked_get32` (the same shape, in the engine block) purely for DECLARATION ORDER:
+ 	   this function has to sit next to psm_fsm_disable, its only caller, and that is ~9000
+ 	   lines above where the engine block declares that helper. Same three instructions. */
+-	onu_spin_lock_get(&psm_lock, &flags);
++	onu_spin_lock_get(&psm_lock, ONU_LOCK_MODE_NONE, &flags);
+ 	v = psm_state_store[0];
+-	onu_spin_lock_release(&psm_lock, flags);
++	onu_spin_lock_release(&psm_lock, ONU_LOCK_MODE_NONE, flags);
+ 	return v;
+ }
+ 
+@@ -2853,7 +2853,7 @@
+ 	enum onu_errorcode ret;
+ 	unsigned long flags = 0;
+ 
+-	onu_spin_lock_get(&ipv6_reduction_lock, &flags);
++	onu_spin_lock_get(&ipv6_reduction_lock, ONU_LOCK_MODE_NONE, &flags);
+ 
+ 	ret = ipv6_reduction_lookup(p_dev, key, out_row);
+ 	if (ret == ONU_STATUS_OK) {
+@@ -2875,7 +2875,7 @@
+ 		*out_refcount_before = 0;
+ 	}
+ 
+-	onu_spin_lock_release(&ipv6_reduction_lock, flags);
++	onu_spin_lock_release(&ipv6_reduction_lock, ONU_LOCK_MODE_NONE, flags);
+ 	return ret;
+ }
+ 
+@@ -2902,7 +2902,7 @@
+ 	enum onu_errorcode rc;
+ 	unsigned long flags = 0;
+ 
+-	onu_spin_lock_get(&ipv6_reduction_lock, &flags);
++	onu_spin_lock_get(&ipv6_reduction_lock, ONU_LOCK_MODE_NONE, &flags);
+ 
+ 	rc = ipv6_reduction_lookup(p_dev, key, &row);
+ 	if (rc == ONU_STATUS_OK) {
+@@ -2926,7 +2926,7 @@
+ 		}
+ 	}
+ 
+-	onu_spin_lock_release(&ipv6_reduction_lock, flags);
++	onu_spin_lock_release(&ipv6_reduction_lock, ONU_LOCK_MODE_NONE, flags);
+ 	return rc;
+ }
+ 
+@@ -10330,10 +10330,10 @@
+ 	unsigned long flags = 0;
+ 	int i;
+ 
+-	onu_spin_lock_get(&psm_lock, &flags);
++	onu_spin_lock_get(&psm_lock, ONU_LOCK_MODE_NONE, &flags);
+ 	for (i = 0; i < 11; i++)
+ 		out[i] = psm_fsm_time[i];
+-	onu_spin_lock_release(&psm_lock, flags);
++	onu_spin_lock_release(&psm_lock, ONU_LOCK_MODE_NONE, flags);
+ }
+ 
+ /* psm_counter_update@0x4176c: double-buffered PSM counter accumulate/read/clear.
+@@ -10655,9 +10655,9 @@
+ 	unsigned long flags = 0;
+ 	uint32_t v;
+ 
+-	onu_spin_lock_get(&psm_lock, &flags);
++	onu_spin_lock_get(&psm_lock, ONU_LOCK_MODE_NONE, &flags);
+ 	v = *src;
+-	onu_spin_lock_release(&psm_lock, flags);
++	onu_spin_lock_release(&psm_lock, ONU_LOCK_MODE_NONE, flags);
+ 	return v;
+ }
+ 
+@@ -10707,9 +10707,9 @@
+ 	if (timeout == 0)			/* oracle @0x3f99c: no store, no arm */
+ 		return;
+ 
+-	onu_spin_lock_get(&psm_lock, &flags);	/* oracle psm_locked_memcpy(psm+0x98, ...) */
++	onu_spin_lock_get(&psm_lock, ONU_LOCK_MODE_NONE, &flags);	/* oracle psm_locked_memcpy(psm+0x98, ...) */
+ 	psm_timer_reason = reason;
+-	onu_spin_lock_release(&psm_lock, flags);
++	onu_spin_lock_release(&psm_lock, ONU_LOCK_MODE_NONE, flags);
+ 
+ 	ticks = timeout >> 3;			/* oracle @0x3f9bc: 1/8 ms -> ms */
+ 	if (ticks == 0)				/* oracle @0x3f9cc movz: floor of 1 */
+@@ -10780,9 +10780,9 @@
+ 	unsigned long flags = 0;
+ 	uint16_t pending;
+ 
+-	onu_spin_lock_get(&psm_lock, &flags);
++	onu_spin_lock_get(&psm_lock, ONU_LOCK_MODE_NONE, &flags);
+ 	pending = psm_event_pending_store;	/* oracle lhu psm+0x34 @0x3f820 */
+-	onu_spin_lock_release(&psm_lock, flags);
++	onu_spin_lock_release(&psm_lock, ONU_LOCK_MODE_NONE, flags);
+ 
+ 	return (uint16_t)(mask & pending);	/* oracle @0x3f838, outside the lock */
+ }
+@@ -10804,9 +10804,9 @@
+ {
+ 	unsigned long flags = 0;
+ 
+-	onu_spin_lock_get(&psm_lock, &flags);
++	onu_spin_lock_get(&psm_lock, ONU_LOCK_MODE_NONE, &flags);
+ 	psm_event_pending_store &= (uint16_t)~mask;
+-	onu_spin_lock_release(&psm_lock, flags);
++	onu_spin_lock_release(&psm_lock, ONU_LOCK_MODE_NONE, flags);
+ }
+ 
+ /* ---- 5. psm_leave — oracle anon@0x3faf0, 112 B ------------------------------------------- */
+@@ -10851,9 +10851,9 @@
+ 
+ 	onu_timer_stop(ONU_TIMER_PSM);		/* oracle a0 = 7 @0x3fb04; PREREQUISITE P1 */
+ 
+-	onu_spin_lock_get(&psm_lock, &flags);	/* oracle psm_locked_memcpy from a const 0 */
++	onu_spin_lock_get(&psm_lock, ONU_LOCK_MODE_NONE, &flags);	/* oracle psm_locked_memcpy from a const 0 */
+ 	psm_timer_reason = 0;
+-	onu_spin_lock_release(&psm_lock, flags);
++	onu_spin_lock_release(&psm_lock, ONU_LOCK_MODE_NONE, flags);
+ 
+ 	ret = psm_lwi_enable(ctrl, false);	/* oracle @0x3fb24, a1 = 0 in the delay slot */
+ 	if (ret != ONU_STATUS_OK)		/* oracle @0x3fb2c */
+@@ -10907,9 +10907,9 @@
+ 
+ 	(void)ctrl;			/* the oracle takes psm; ctrl is unused on this path */
+ 
+-	onu_spin_lock_get(&psm_lock, &flags);	/* oracle's locked READ @0x3fdfc */
++	onu_spin_lock_get(&psm_lock, ONU_LOCK_MODE_NONE, &flags);	/* oracle's locked READ @0x3fdfc */
+ 	reason = psm_timer_reason;
+-	onu_spin_lock_release(&psm_lock, flags);
++	onu_spin_lock_release(&psm_lock, ONU_LOCK_MODE_NONE, flags);
+ 
+ 	if (reason >= 4) {			/* oracle @0x3fe08 sltiu, inverted by the bnez */
+ 		ONU_DEBUG_ERR("PSM unknown timer %u", reason);	/* level 2 */
+@@ -11030,14 +11030,14 @@
+ 	uint32_t old_state;
+ 	bool changed;
+ 
+-	onu_spin_lock_get(&psm_lock, &flags);
++	onu_spin_lock_get(&psm_lock, ONU_LOCK_MODE_NONE, &flags);
+ 	old_state = psm_state_store[0];			/* oracle lw +0x3c @0x40150 */
+ 	changed = (old_state != new_state);		/* oracle beq @0x40158 */
+ 	if (changed) {
+ 		psm_state_store[1] = old_state;		/* oracle sw +0x40 @0x40164 */
+ 		psm_state_store[0] = new_state;		/* oracle sw +0x3c @0x40168 */
+ 	}
+-	onu_spin_lock_release(&psm_lock, flags);
++	onu_spin_lock_release(&psm_lock, ONU_LOCK_MODE_NONE, flags);
+ 
+ 	if (!changed)					/* oracle's release-only arm @0x401a4 */
+ 		return;
+@@ -11098,12 +11098,12 @@
+ 	if (ev & 0x8000)				/* oracle @0x3fcf4/@0x3fd04 */
+ 		return ONU751_VALUE_RANGE_ERR;		/* oracle literal -5 @0x3fd90 */
+ 
+-	onu_spin_lock_get(&psm_lock, &flags);		/* oracle @0x3fd1c */
++	onu_spin_lock_get(&psm_lock, ONU_LOCK_MODE_NONE, &flags);		/* oracle @0x3fd1c */
+ 	if ((ev & 1) && psm_state_store[0] < 3)		/* oracle @0x3fd24-@0x3fd38 */
+ 		ev &= ~1u;				/* oracle andi 0xfffe @0x3fd40 */
+ 	psm_event_pending_store = (uint16_t)((ev & ~(uint32_t)psm_event_mask_store) |
+ 					     psm_event_pending_store);
+-	onu_spin_lock_release(&psm_lock, flags);	/* oracle @0x3fd6c, BEFORE the wake */
++	onu_spin_lock_release(&psm_lock, ONU_LOCK_MODE_NONE, flags);	/* oracle @0x3fd6c, BEFORE the wake */
+ 
+ 	if (ev != 0)					/* oracle @0x3fd74, PRE-mask value */
+ 		(void)IFXOS_EventWakeUp(&psm_event);	/* oracle @0x3fd7c */
+@@ -12733,9 +12733,9 @@
+ 					/* oracle psm_locked_memcpy(psm+0x98, &sp[0x10],
+ 					   psm+0x04, 4) @0x3ff30 — a LOCKED read of the PSM
+ 					   MODE, which is psm_cfg_store[0]. */
+-					onu_spin_lock_get(&psm_lock, &flags);
++					onu_spin_lock_get(&psm_lock, ONU_LOCK_MODE_NONE, &flags);
+ 					mode = psm_cfg_store[0];
+-					onu_spin_lock_release(&psm_lock, flags);
++					onu_spin_lock_release(&psm_lock, ONU_LOCK_MODE_NONE, flags);
+ 
+ 					/* The oracle re-loads the stack copy before each test
+ 					   (@0x3ff38/@0x3ff54/@0x3ff70) but nothing writes it in
+@@ -12761,9 +12761,9 @@
+ 		/* oracle @0x40034..@0x40064: read-modify-write of the per-state dwell
+ 		   accumulator, under the lock, release tag "psm_fsm_time_update".
+ 		   ⚠ NO call inside this section, exactly as in the oracle. */
+-		onu_spin_lock_get(&psm_lock, &flags);
++		onu_spin_lock_get(&psm_lock, ONU_LOCK_MODE_NONE, &flags);
+ 		psm_fsm_time[psm_state_store[0]] += elapsed;
+-		onu_spin_lock_release(&psm_lock, flags);
++		onu_spin_lock_release(&psm_lock, ONU_LOCK_MODE_NONE, flags);
+ 
+ 		pending = psm_event_is_set(0x7fff);	/* oracle @0x40070; 0x7fff = all but 15 */
+ 		if (pending != 0) {			/* oracle @0x40078 */
+@@ -13279,7 +13279,7 @@
+ 	struct gpe_meter_cfg cfg;
+ 	unsigned long flags = 0;
+ 
+-	onu_spin_lock_get(&meter_lock, &flags);
++	onu_spin_lock_get(&meter_lock, ONU_LOCK_MODE_NONE, &flags);
+ 
+ 	for (i = 0; i < ONU_GPE_MAX_TBM; i+=2) {
+ 		ret = meter_cfg_get(p_dev, i, &enabled, &cfg);
+@@ -13304,7 +13304,7 @@
+ 	if (enabled && ret == ONU_STATUS_OK)
+ 		ret = GPE_STATUS_NOT_AVAILABLE;
+ 
+-	onu_spin_lock_release(&meter_lock, flags);
++	onu_spin_lock_release(&meter_lock, ONU_LOCK_MODE_NONE, flags);
+ 
+ 	return ret;
+ }
+@@ -13330,7 +13330,7 @@
+ 	if (count == 0 || count > (ONU_GPE_MAX_TBM / 2))
+ 		return ONU751_VALUE_RANGE_ERR;			/* -5 */
+ 
+-	onu_spin_lock_get(&meter_lock, &flags);
++	onu_spin_lock_get(&meter_lock, ONU_LOCK_MODE_NONE, &flags);
+ 
+ 	/* phase 1: find `count` consecutive free meter-pairs */
+ 	for (id = 0; id < ONU_GPE_MAX_TBM; id += 2) {
+@@ -13361,7 +13361,7 @@
+ 		}
+ 	}
+ 
+-	onu_spin_lock_release(&meter_lock, flags);
++	onu_spin_lock_release(&meter_lock, ONU_LOCK_MODE_NONE, flags);
+ 
+ 	pout[0] = count;		/* echo */
+ 	pout[1] = run_start;		/* allocated base meter id */
+@@ -13376,7 +13376,7 @@
+ 	struct gpe_meter_cfg cfg;
+ 	unsigned long flags = 0;
+ 
+-	onu_spin_lock_get(&meter_lock, &flags);
++	onu_spin_lock_get(&meter_lock, ONU_LOCK_MODE_NONE, &flags);
+ 
+ 	ret = meter_cfg_get(p_dev, param->index, &enabled, &cfg);
+ 	if (ret == ONU_STATUS_OK) {
+@@ -13388,7 +13388,7 @@
+ 		}
+ 	}
+ 
+-	onu_spin_lock_release(&meter_lock, flags);
++	onu_spin_lock_release(&meter_lock, ONU_LOCK_MODE_NONE, flags);
+ 
+ 	return ret;
+ }
+@@ -13511,7 +13511,7 @@
+ 	struct gpe_meter_cfg cfg;
+ 	unsigned long flags = 0;
+ 
+-	onu_spin_lock_get(&meter_lock, &flags);
++	onu_spin_lock_get(&meter_lock, ONU_LOCK_MODE_NONE, &flags);
+ 
+ 	ret = meter_cfg_get(p_dev, param->index, &enabled, &cfg);
+ 	if (ret == ONU_STATUS_OK) {
+@@ -13522,7 +13522,7 @@
+ 		}
+ 	}
+ 
+-	onu_spin_lock_release(&meter_lock, flags);
++	onu_spin_lock_release(&meter_lock, ONU_LOCK_MODE_NONE, flags);
+ 
+ 	return ret;
+ }
+@@ -13545,13 +13545,13 @@
+ 	bool enabled = false;
+ 	unsigned long flags = 0;
+ 
+-	onu_spin_lock_get(&meter_lock, &flags);
++	onu_spin_lock_get(&meter_lock, ONU_LOCK_MODE_NONE, &flags);
+ 
+ 	ret = meter_cfg_get(p_dev, in->index, &enabled, out);
+ 	if (!enabled && ret == ONU_STATUS_OK)
+ 		ret = GPE_STATUS_NOT_AVAILABLE;
+ 
+-	onu_spin_lock_release(&meter_lock, flags);
++	onu_spin_lock_release(&meter_lock, ONU_LOCK_MODE_NONE, flags);
+ 
+ 	return ret;
+ }
+@@ -17577,7 +17577,7 @@
+ 	if (profile >= ONU_GPE_EXCEPTION_TABLE_SIZE)
+ 		return ONU751_VALUE_RANGE_ERR;
+ 
+-	onu_spin_lock_get(&exception_lock, &flags);
++	onu_spin_lock_get(&exception_lock, ONU_LOCK_MODE_NONE, &flags);
+ 
+ 	/* Read the current row. Uses instance = ALL_PE (0x3F), matching the
+ 	   oracle (li 63). The read path takes mailbox_lock internally. */
+@@ -17613,7 +17613,7 @@
+ 					     ONU_GPE_COP_SET);
+ 	}
+ 
+-	onu_spin_lock_release(&exception_lock, flags);
++	onu_spin_lock_release(&exception_lock, ONU_LOCK_MODE_NONE, flags);
+ 
+ 	return ret;
+ }
+@@ -17917,13 +17917,13 @@
+ 
+ 	memset(&entry, 0x00, sizeof(entry));
+ 
+-	onu_spin_lock_get(&enqueue_lock, &flags);
++	onu_spin_lock_get(&enqueue_lock, ONU_LOCK_MODE_NONE, &flags);
+ 
+ 	entry.id = ONU_GPE_ENQUEUE_TABLE_ID;
+ 	entry.instance = ONU_GPE_ALL_PE_MASK;
+ 	entry.index = index;
+ 	if (TABLE_GET(ctrl, &entry) != 0) {
+-		onu_spin_lock_release(&enqueue_lock, flags);
++		onu_spin_lock_release(&enqueue_lock, ONU_LOCK_MODE_NONE, flags);
+ 		return;
+ 	}
+ 
+@@ -17938,7 +17938,7 @@
+ 
+ 	gpe_table_entry_intcmd(ctrl, &entry, ONU_GPE_COP_SET);
+ 
+-	onu_spin_lock_release(&enqueue_lock, flags);
++	onu_spin_lock_release(&enqueue_lock, ONU_LOCK_MODE_NONE, flags);
+ }
+ 
+ static void gpe_enqueue_find(struct onu_control *ctrl, const uint32_t sbid, const bool ena)
+diff -urN a/src/drv_onu_gpe_tables.c b/src/drv_onu_gpe_tables.c
+--- a/src/drv_onu_gpe_tables.c	2026-09-08 10:03:42.654878241 +0100
++++ b/src/drv_onu_gpe_tables.c	2026-09-08 10:03:42.675977866 +0100
+@@ -1495,10 +1495,10 @@
+ 					"table id %d", 	entry.instance,
+ 							table_id);
+ 
+-		onu_spin_lock_get(&mailbox_lock, &flags);
++		onu_spin_lock_get(&mailbox_lock, ONU_LOCK_MODE_NONE, &flags);
+ 		ret = sce_pe_table_entry_write(ctrl->pe_fw, ctrl->num_pe,
+ 					       &entry);
+-		onu_spin_lock_release(&mailbox_lock, flags);
++		onu_spin_lock_release(&mailbox_lock, ONU_LOCK_MODE_NONE, flags);
+ 
+ 		return ret;
+ 	} else {
+@@ -1768,9 +1768,9 @@
+ 
+ 		param->id = table_id;
+ 
+-		onu_spin_lock_get(&mailbox_lock, &flags);
++		onu_spin_lock_get(&mailbox_lock, ONU_LOCK_MODE_NONE, &flags);
+ 		ret = sce_pe_table_entry_read(ctrl->pe_fw, ctrl->num_pe, param);
+-		onu_spin_lock_release(&mailbox_lock, flags);
++		onu_spin_lock_release(&mailbox_lock, ONU_LOCK_MODE_NONE, flags);
+ 
+ 		param->id = orig_id;
+ 		if (ret != 0)
+diff -urN a/src/drv_onu_linux.c b/src/drv_onu_linux.c
+--- a/src/drv_onu_linux.c	2026-09-08 10:03:42.655044453 +0100
++++ b/src/drv_onu_linux.c	2026-09-08 10:03:42.676592138 +0100
+@@ -2039,12 +2039,12 @@
+ 				opt_hdr_len);
+ 		return -2;
+ 	} else {
+-		onu_spin_lock_get(&mailbox_lock, &flags);
++		onu_spin_lock_get(&mailbox_lock, ONU_LOCK_MODE_NONE, &flags);
+ 		info->opt_hdr_len = opt_hdr_len;
+ 		info->opt_hdr = opt_hdr;
+ 		memcpy(info->opt_hdr, pe_fw->bin + PE_FW_HEADER_SIZE,
+ 		       info->opt_hdr_len);
+-		onu_spin_lock_release(&mailbox_lock, flags);
++		onu_spin_lock_release(&mailbox_lock, ONU_LOCK_MODE_NONE, flags);
+ 	}
+ 
+ 	return 0;
+@@ -2054,13 +2054,13 @@
+ {
+ 	unsigned long flags = 0;
+ 
+-	onu_spin_lock_get(&mailbox_lock, &flags);
++	onu_spin_lock_get(&mailbox_lock, ONU_LOCK_MODE_NONE, &flags);
+ 
+ 	if (info->opt_hdr && info->opt_hdr_len)
+ 		vfree(info->opt_hdr);
+ 	memset(info, 0, sizeof(*info));
+ 
+-	onu_spin_lock_release(&mailbox_lock, flags);
++	onu_spin_lock_release(&mailbox_lock, ONU_LOCK_MODE_NONE, flags);
+ }
+ 
+ void onu_fw_release(struct onu_fw *pe_fw)
+diff -urN a/src/drv_onu_ll_cop.c b/src/drv_onu_ll_cop.c
+--- a/src/drv_onu_ll_cop.c	2026-09-08 10:03:42.655125976 +0100
++++ b/src/drv_onu_ll_cop.c	2026-09-08 10:03:42.676809676 +0100
+@@ -1534,7 +1534,13 @@
+ 	if (message->request_length & 0x1)
+ 		return COP_STATUS_ERR;
+ 
+-	onu_spin_lock_get(&cop_lock, &flags);
++	/* #FAITHFUL-999zzzzi1 (task #310): the ORACLE's ONE softirq-masked region.
++	   cop_message @0x4f28c passes $5 = 4 to BOTH primitives -- `addiu $5,$zero,0x4'
++	   @0x4f2bc before the get @0x4f2c4, and @0x4f338 before the release @0x4f33c --
++	   and mode 4 is the only value that reaches `jal local_bh_disable' @0x4cca0 /
++	   `jal local_bh_enable' @0x4cd90. Every other one of the oracle's 201 spin sites
++	   passes mode 1, which acquires nothing at all. */
++	onu_spin_lock_get(&cop_lock, ONU_LOCK_MODE_BH, &flags);
+ 	errorcode = cop_message_send(message);
+ 	if (errorcode != COP_STATUS_OK) {
+ 		ONU_DEBUG_ERR(LINK2 "send failed, return is %i", errorcode);
+@@ -1567,7 +1573,13 @@
+ 		errorcode = errorcode & 0x7;
+ 
+ COP_MESSAGE_ERROR:
+-	onu_spin_lock_release(&cop_lock, flags);
++	/* #FAITHFUL-999zzzzi1 (task #310): the ORACLE's ONE softirq-masked region.
++	   cop_message @0x4f28c passes $5 = 4 to BOTH primitives -- `addiu $5,$zero,0x4'
++	   @0x4f2bc before the get @0x4f2c4, and @0x4f338 before the release @0x4f33c --
++	   and mode 4 is the only value that reaches `jal local_bh_disable' @0x4cca0 /
++	   `jal local_bh_enable' @0x4cd90. Every other one of the oracle's 201 spin sites
++	   passes mode 1, which acquires nothing at all. */
++	onu_spin_lock_release(&cop_lock, ONU_LOCK_MODE_BH, flags);
+ 
+ 	return errorcode;
+ }
+diff -urN a/src/drv_onu_ll_sce.c b/src/drv_onu_ll_sce.c
+--- a/src/drv_onu_ll_sce.c	2026-09-08 10:03:42.655201788 +0100
++++ b/src/drv_onu_ll_sce.c	2026-09-08 10:03:42.677013448 +0100
+@@ -361,12 +361,12 @@
+ {
+ 	unsigned long flags = 0;
+ 
+-	onu_spin_lock_get(&sce_lock, &flags);
++	onu_spin_lock_get(&sce_lock, ONU_LOCK_MODE_NONE, &flags);
+ 
+ 	vm_group = vm_group | vm_breakhit(0, GET);
+ 
+ 	if (vm_group == 0) {
+-		onu_spin_lock_release(&sce_lock, flags);
++		onu_spin_lock_release(&sce_lock, ONU_LOCK_MODE_NONE, flags);
+ 		return vm_group;
+ 	}
+ 
+@@ -375,7 +375,7 @@
+ 	vm_enable(vm_group, OFF);
+ 	vm_debug (vm_group, ON);
+ 
+-	onu_spin_lock_release(&sce_lock, flags);
++	onu_spin_lock_release(&sce_lock, ONU_LOCK_MODE_NONE, flags);
+ 	return vm_group;
+ }
+ 
+@@ -960,14 +960,14 @@
+ 	uint32_t debug_group;
+ 	unsigned long flags = 0;
+ 
+-	onu_spin_lock_get(&sce_lock, &flags);
++	onu_spin_lock_get(&sce_lock, ONU_LOCK_MODE_NONE, &flags);
+ 
+ 	if (vm_group == 0)
+ 		vm_group = group_serviced;
+ 
+ 	vm_group = vm_group & group_serviced;
+ 	if (vm_group == 0) {
+-		onu_spin_lock_release(&sce_lock, flags);
++		onu_spin_lock_release(&sce_lock, ONU_LOCK_MODE_NONE, flags);
+ 		return;
+ 	}
+ 
+@@ -989,7 +989,7 @@
+ 		vm_debug(debug_group, SET);
+ 	}
+ 
+-	onu_spin_lock_release(&sce_lock, flags);
++	onu_spin_lock_release(&sce_lock, ONU_LOCK_MODE_NONE, flags);
+ }
+ 
+ #if defined(INCLUDE_SCE_DEBUG)
+diff -urN a/src/drv_onu_ll_ssb.c b/src/drv_onu_ll_ssb.c
+--- a/src/drv_onu_ll_ssb.c	2026-09-08 10:03:42.655255368 +0100
++++ b/src/drv_onu_ll_ssb.c	2026-09-08 10:03:42.677347335 +0100
+@@ -217,7 +217,7 @@
+ 	tmp[1] |= RVAL(src, SRQST_SRC);
+ 	tmp[1] |= RVAL(dst, SRQST_DST);
+ 
+-	onu_spin_lock_get(&octrlc_lock, &flags);
++	onu_spin_lock_get(&octrlc_lock, ONU_LOCK_MODE_NONE, &flags);
+ 
+ 	/* send SCHEDULE_REQUEST */
+ 	ret = ssb_octrlc_write(tmp);
+@@ -252,7 +252,7 @@
+ 	tmp[cnt++] = octrlc_r32(data0);
+ 	tmp[cnt++] = octrlc_r32(data1);
+ 
+-	onu_spin_lock_release(&octrlc_lock, flags);
++	onu_spin_lock_release(&octrlc_lock, ONU_LOCK_MODE_NONE, flags);
+ 
+ 	/* fill pdu info*/
+ 	info->pdu_type	 = (enum gpe_pdu_type)
+@@ -274,7 +274,7 @@
+ 	return ret;
+ 
+ SSB_EGRESS_INFO_READ_ERROR:
+-	onu_spin_lock_release(&octrlc_lock, flags);
++	onu_spin_lock_release(&octrlc_lock, ONU_LOCK_MODE_NONE, flags);
+ 	return ret;
+ }
+ 
+@@ -624,7 +624,7 @@
+ 	uint32_t tmp, i, cnt;
+ 	unsigned long flags = 0;
+ 
+-	onu_spin_lock_get(&link_lock, &flags);
++	onu_spin_lock_get(&link_lock, ONU_LOCK_MODE_NONE, &flags);
+ 
+ 	for (i = 0; i < len;) {
+ 		cnt = 0;
+@@ -652,7 +652,7 @@
+ 		link_w32_table(data[i++], data1, link_port[idx]);
+ 	}
+ 
+-	onu_spin_lock_release(&link_lock, flags);
++	onu_spin_lock_release(&link_lock, ONU_LOCK_MODE_NONE, flags);
+ 
+ 	return ret;
+ }
+@@ -667,7 +667,7 @@
+ 	if (idx > 1 || len < 2 || len % 2)
+ 		return -1;
+ 
+-	onu_spin_lock_get(&ictrlc_lock, &flags);
++	onu_spin_lock_get(&ictrlc_lock, ONU_LOCK_MODE_NONE, &flags);
+ 
+ 	for (i = 0; i < len;) {
+ 		cnt = 0;
+@@ -694,7 +694,7 @@
+ 		ictrlc_w32_table(data[i++], data1, ictrlc_port[idx]);
+ 	}
+ 
+-	onu_spin_lock_release(&ictrlc_lock, flags);
++	onu_spin_lock_release(&ictrlc_lock, ONU_LOCK_MODE_NONE, flags);
+ 
+ 	return ret;
+ }
+diff -urN a/src/drv_onu_ll_tmu.c b/src/drv_onu_ll_tmu.c
+--- a/src/drv_onu_ll_tmu.c	2026-09-08 10:03:42.655319599 +0100
++++ b/src/drv_onu_ll_tmu.c	2026-09-08 10:03:42.677574130 +0100
+@@ -287,51 +287,51 @@
+ {
+ 	unsigned long flags = 0;
+ 
+-	onu_spin_lock_get(&tmu_lock, &flags);
++	onu_spin_lock_get(&tmu_lock, ONU_LOCK_MODE_NONE, &flags);
+ 	tmu_w32(epn, qemt);
+ 	tmu_w32(TMU_QMTC_QEW | qid, qmtc);
+ 	TMU_POLL_WAIT((tmu_r32(qmtc) & TMU_QMTC_QEV) == 0);
+-	onu_spin_lock_release(&tmu_lock, flags);
++	onu_spin_lock_release(&tmu_lock, ONU_LOCK_MODE_NONE, flags);
+ }
+ 
+ void tmu_qemt_read(const uint32_t qid, uint32_t *epn)
+ {
+ 	unsigned long flags = 0;
+ 
+-	onu_spin_lock_get(&tmu_lock, &flags);
++	onu_spin_lock_get(&tmu_lock, ONU_LOCK_MODE_NONE, &flags);
+ 	tmu_w32(TMU_QMTC_QER | qid, qmtc);
+ 	TMU_POLL_WAIT((tmu_r32(qmtc) & TMU_QMTC_QEV) == 0);
+ 	*epn = tmu_r32(qemt);
+-	onu_spin_lock_release(&tmu_lock, flags);
++	onu_spin_lock_release(&tmu_lock, ONU_LOCK_MODE_NONE, flags);
+ }
+ 
+ void tmu_qsmt_write(const uint32_t qid, const uint32_t sbin)
+ {
+ 	unsigned long flags = 0;
+ 
+-	onu_spin_lock_get(&tmu_lock, &flags);
++	onu_spin_lock_get(&tmu_lock, ONU_LOCK_MODE_NONE, &flags);
+ 	tmu_w32(sbin, qsmt);
+ 	tmu_w32(TMU_QMTC_QSW | qid, qmtc);
+ 	TMU_POLL_WAIT((tmu_r32(qmtc) & TMU_QMTC_QSV) == 0);
+-	onu_spin_lock_release(&tmu_lock, flags);
++	onu_spin_lock_release(&tmu_lock, ONU_LOCK_MODE_NONE, flags);
+ }
+ 
+ void tmu_qsmt_read(const uint32_t qid, uint32_t *sbin)
+ {
+ 	unsigned long flags = 0;
+ 
+-	onu_spin_lock_get(&tmu_lock, &flags);
++	onu_spin_lock_get(&tmu_lock, ONU_LOCK_MODE_NONE, &flags);
+ 	tmu_w32(TMU_QMTC_QSR | qid, qmtc);
+ 	TMU_POLL_WAIT((tmu_r32(qmtc) & TMU_QMTC_QSV) == 0);
+ 	*sbin = tmu_r32(qsmt);
+-	onu_spin_lock_release(&tmu_lock, flags);
++	onu_spin_lock_release(&tmu_lock, ONU_LOCK_MODE_NONE, flags);
+ }
+ 
+ void tmu_qtht_write(const uint32_t qid, const uint32_t *qtht)
+ {
+ 	unsigned long flags = 0;
+ 
+-	onu_spin_lock_get(&tmu_lock, &flags);
++	onu_spin_lock_get(&tmu_lock, ONU_LOCK_MODE_NONE, &flags);
+ 	tmu_w32(qtht[0], qtht0);
+ 	tmu_w32(qtht[1], qtht1);
+ 	tmu_w32(qtht[2], qtht2);
+@@ -339,14 +339,14 @@
+ 	tmu_w32(qtht[4], qtht4);
+ 	tmu_w32(TMU_QMTC_QTW | qid, qmtc);
+ 	TMU_POLL_WAIT((tmu_r32(qmtc) & TMU_QMTC_QTV) == 0);
+-	onu_spin_lock_release(&tmu_lock, flags);
++	onu_spin_lock_release(&tmu_lock, ONU_LOCK_MODE_NONE, flags);
+ }
+ 
+ void tmu_qtht_read(const uint32_t qid, uint32_t *qtht)
+ {
+ 	unsigned long flags = 0;
+ 
+-	onu_spin_lock_get(&tmu_lock, &flags);
++	onu_spin_lock_get(&tmu_lock, ONU_LOCK_MODE_NONE, &flags);
+ 	tmu_w32(TMU_QMTC_QTR | qid, qmtc);
+ 	TMU_POLL_WAIT((tmu_r32(qmtc) & TMU_QMTC_QTV) == 0);
+ 	qtht[0] = tmu_r32(qtht0);
+@@ -354,7 +354,7 @@
+ 	qtht[2] = tmu_r32(qtht2);
+ 	qtht[3] = tmu_r32(qtht3);
+ 	qtht[4] = tmu_r32(qtht4);
+-	onu_spin_lock_release(&tmu_lock, flags);
++	onu_spin_lock_release(&tmu_lock, ONU_LOCK_MODE_NONE, flags);
+ }
+ 
+ void tmu_qoct_write(const uint32_t qid, const uint32_t wq,
+@@ -366,14 +366,14 @@
+ 
+ 	unsigned long flags = 0;
+ 
+-	onu_spin_lock_get(&tmu_lock, &flags);
++	onu_spin_lock_get(&tmu_lock, ONU_LOCK_MODE_NONE, &flags);
+ 	tmu_w32(tmp, qoct0);
+ 	tmu_w32(qocc & TMU_QOCT1_QOCC_MASK, qoct1);
+ 	tmu_w32(qavg & TMU_QOCT2_QAVG_MASK, qoct2);
+ 	tmu_w32(TMU_QMTC_QOW | qid, qmtc);
+ 
+ 	TMU_POLL_WAIT((tmu_r32(qmtc) & TMU_QMTC_QOV) == 0);
+-	onu_spin_lock_release(&tmu_lock, flags);
++	onu_spin_lock_release(&tmu_lock, ONU_LOCK_MODE_NONE, flags);
+ }
+ 
+ void tmu_qoct_read(const uint32_t qid, uint32_t *wq, uint32_t *qrth,
+@@ -383,7 +383,7 @@
+ 
+ 	unsigned long flags = 0;
+ 
+-	onu_spin_lock_get(&tmu_lock, &flags);
++	onu_spin_lock_get(&tmu_lock, ONU_LOCK_MODE_NONE, &flags);
+ 	tmu_w32(TMU_QMTC_QOR | qid, qmtc);
+ 	TMU_POLL_WAIT((tmu_r32(qmtc) & TMU_QMTC_QOV) == 0);
+ 
+@@ -392,61 +392,61 @@
+ 	*qrth = tmp & TMU_QOCT0_QRTH_MASK;
+ 	*qocc = tmu_r32(qoct1) & TMU_QOCT1_QOCC_MASK;
+ 	*qavg = tmu_r32(qoct2) & TMU_QOCT2_QAVG_MASK;
+-	onu_spin_lock_release(&tmu_lock, flags);
++	onu_spin_lock_release(&tmu_lock, ONU_LOCK_MODE_NONE, flags);
+ }
+ 
+ void tmu_qdct_write(const uint32_t qid, const uint32_t *qdc)
+ {
+ 	unsigned long flags = 0;
+ 
+-	onu_spin_lock_get(&tmu_lock, &flags);
++	onu_spin_lock_get(&tmu_lock, ONU_LOCK_MODE_NONE, &flags);
+ 	tmu_w32(qdc[0], qdct0);
+ 	tmu_w32(qdc[1], qdct1);
+ 	tmu_w32(qdc[2], qdct2);
+ 	tmu_w32(qdc[3], qdct3);
+ 	tmu_w32(TMU_QMTC_QDW | qid, qmtc);
+ 	TMU_POLL_WAIT((tmu_r32(qmtc) & TMU_QMTC_QDV) == 0);
+-	onu_spin_lock_release(&tmu_lock, flags);
++	onu_spin_lock_release(&tmu_lock, ONU_LOCK_MODE_NONE, flags);
+ }
+ 
+ void tmu_qdct_read(const uint32_t qid, uint32_t *qdc)
+ {
+ 	unsigned long flags = 0;
+ 
+-	onu_spin_lock_get(&tmu_lock, &flags);
++	onu_spin_lock_get(&tmu_lock, ONU_LOCK_MODE_NONE, &flags);
+ 	tmu_w32(TMU_QMTC_QDR | qid, qmtc);
+ 	TMU_POLL_WAIT((tmu_r32(qmtc) & TMU_QMTC_QDV) == 0);
+ 	qdc[0] = tmu_r32(qdct0);
+ 	qdc[1] = tmu_r32(qdct1);
+ 	qdc[2] = tmu_r32(qdct2);
+ 	qdc[3] = tmu_r32(qdct3);
+-	onu_spin_lock_release(&tmu_lock, flags);
++	onu_spin_lock_release(&tmu_lock, ONU_LOCK_MODE_NONE, flags);
+ }
+ 
+ void tmu_qfmt_write(const uint32_t qid, const uint32_t *qfm)
+ {
+ 	unsigned long flags = 0;
+ 
+-	onu_spin_lock_get(&tmu_lock, &flags);
++	onu_spin_lock_get(&tmu_lock, ONU_LOCK_MODE_NONE, &flags);
+ 	tmu_w32(qfm[0], qfmt0);
+ 	tmu_w32(qfm[1], qfmt1);
+ 	tmu_w32(qfm[2], qfmt2);
+ 	tmu_w32(TMU_QMTC_QFW | qid, qmtc);
+ 	TMU_POLL_WAIT((tmu_r32(qmtc) & TMU_QMTC_QFV) == 0);
+-	onu_spin_lock_release(&tmu_lock, flags);
++	onu_spin_lock_release(&tmu_lock, ONU_LOCK_MODE_NONE, flags);
+ }
+ 
+ void tmu_qfmt_read(const uint32_t qid, uint32_t *qfm)
+ {
+ 	unsigned long flags = 0;
+ 
+-	onu_spin_lock_get(&tmu_lock, &flags);
++	onu_spin_lock_get(&tmu_lock, ONU_LOCK_MODE_NONE, &flags);
+ 	tmu_w32(TMU_QMTC_QFR | qid, qmtc);
+ 	TMU_POLL_WAIT((tmu_r32(qmtc) & TMU_QMTC_QFV) == 0);
+ 	qfm[0] = tmu_r32(qfmt0);
+ 	qfm[1] = tmu_r32(qfmt1);
+ 	qfm[2] = tmu_r32(qfmt2);
+-	onu_spin_lock_release(&tmu_lock, flags);
++	onu_spin_lock_release(&tmu_lock, ONU_LOCK_MODE_NONE, flags);
+ }
+ 
+ /**
+@@ -534,11 +534,11 @@
+ 	if (epe)
+ 		tmp |= TMU_EPMT_EPE;
+ 
+-	onu_spin_lock_get(&tmu_lock, &flags);
++	onu_spin_lock_get(&tmu_lock, ONU_LOCK_MODE_NONE, &flags);
+ 	tmu_w32(tmp, epmt);
+ 	tmu_w32(TMU_EPMTC_EMW | epn, epmtc);
+ 	TMU_POLL_WAIT((tmu_r32(epmtc) & TMU_EPMTC_EMV) == 0);
+-	onu_spin_lock_release(&tmu_lock, flags);
++	onu_spin_lock_release(&tmu_lock, ONU_LOCK_MODE_NONE, flags);
+ }
+ 
+ void tmu_epmt_read(const uint32_t epn, uint32_t *epe, uint32_t *sbid)
+@@ -546,11 +546,11 @@
+ 	uint32_t tmp;
+ 	unsigned long flags = 0;
+ 
+-	onu_spin_lock_get(&tmu_lock, &flags);
++	onu_spin_lock_get(&tmu_lock, ONU_LOCK_MODE_NONE, &flags);
+ 	tmu_w32(TMU_EPMTC_EMR | epn, epmtc);
+ 	TMU_POLL_WAIT((tmu_r32(epmtc) & TMU_EPMTC_EMV) == 0);
+ 	tmp = tmu_r32(epmt);
+-	onu_spin_lock_release(&tmu_lock, flags);
++	onu_spin_lock_release(&tmu_lock, ONU_LOCK_MODE_NONE, flags);
+ 
+ 	*sbid = tmp & TMU_EPMT_SBID_MASK;
+ 	*epe = (tmp & TMU_EPMT_EPE) ? 1 : 0;
+@@ -560,76 +560,76 @@
+ {
+ 	unsigned long flags = 0;
+ 
+-	onu_spin_lock_get(&tmu_lock, &flags);
++	onu_spin_lock_get(&tmu_lock, ONU_LOCK_MODE_NONE, &flags);
+ 	tmu_w32(epoc[0], epot0);
+ 	tmu_w32(epoc[1], epot1);
+ 	tmu_w32(TMU_EPMTC_EOW | epn, epmtc);
+ 	TMU_POLL_WAIT((tmu_r32(epmtc) & TMU_EPMTC_EOV) == 0);
+-	onu_spin_lock_release(&tmu_lock, flags);
++	onu_spin_lock_release(&tmu_lock, ONU_LOCK_MODE_NONE, flags);
+ }
+ 
+ void tmu_epot_read(const uint32_t epn, uint32_t *epoc)
+ {
+ 	unsigned long flags = 0;
+ 
+-	onu_spin_lock_get(&tmu_lock, &flags);
++	onu_spin_lock_get(&tmu_lock, ONU_LOCK_MODE_NONE, &flags);
+ 	tmu_w32(TMU_EPMTC_EOR | epn, epmtc);
+ 	TMU_POLL_WAIT((tmu_r32(epmtc) & TMU_EPMTC_EOV) == 0);
+ 	epoc[0] = tmu_r32(epot0);
+ 	epoc[1] = tmu_r32(epot1);
+-	onu_spin_lock_release(&tmu_lock, flags);
++	onu_spin_lock_release(&tmu_lock, ONU_LOCK_MODE_NONE, flags);
+ }
+ 
+ void tmu_eptt_write(const uint32_t epn, const uint32_t *ept)
+ {
+ 	unsigned long flags = 0;
+ 
+-	onu_spin_lock_get(&tmu_lock, &flags);
++	onu_spin_lock_get(&tmu_lock, ONU_LOCK_MODE_NONE, &flags);
+ 	tmu_w32(ept[0], eptt0);
+ 	tmu_w32(ept[1], eptt1);
+ 	tmu_w32(TMU_EPMTC_ETW | epn, epmtc);
+ 	TMU_POLL_WAIT((tmu_r32(epmtc) & TMU_EPMTC_ETV) == 0);
+-	onu_spin_lock_release(&tmu_lock, flags);
++	onu_spin_lock_release(&tmu_lock, ONU_LOCK_MODE_NONE, flags);
+ }
+ 
+ void tmu_eptt_read(const uint32_t epn, uint32_t *ept)
+ {
+ 	unsigned long flags = 0;
+ 
+-	onu_spin_lock_get(&tmu_lock, &flags);
++	onu_spin_lock_get(&tmu_lock, ONU_LOCK_MODE_NONE, &flags);
+ 	tmu_w32(TMU_EPMTC_ETR | epn, epmtc);
+ 	TMU_POLL_WAIT((tmu_r32(epmtc) & TMU_EPMTC_ETV) == 0);
+ 	ept[0] = tmu_r32(eptt0);
+ 	ept[1] = tmu_r32(eptt1);
+-	onu_spin_lock_release(&tmu_lock, flags);
++	onu_spin_lock_release(&tmu_lock, ONU_LOCK_MODE_NONE, flags);
+ }
+ 
+ void tmu_epdt_write(const uint32_t epn, const uint32_t *epd)
+ {
+ 	unsigned long flags = 0;
+ 
+-	onu_spin_lock_get(&tmu_lock, &flags);
++	onu_spin_lock_get(&tmu_lock, ONU_LOCK_MODE_NONE, &flags);
+ 	tmu_w32(epd[0], epdt0);
+ 	tmu_w32(epd[1], epdt1);
+ 	tmu_w32(epd[2], epdt2);
+ 	tmu_w32(epd[3], epdt3);
+ 	tmu_w32(TMU_EPMTC_EDW | epn, epmtc);
+ 	TMU_POLL_WAIT((tmu_r32(epmtc) & TMU_EPMTC_EDV) == 0);
+-	onu_spin_lock_release(&tmu_lock, flags);
++	onu_spin_lock_release(&tmu_lock, ONU_LOCK_MODE_NONE, flags);
+ }
+ 
+ void tmu_epdt_read(const uint32_t epn, uint32_t *epd)
+ {
+ 	unsigned long flags = 0;
+ 
+-	onu_spin_lock_get(&tmu_lock, &flags);
++	onu_spin_lock_get(&tmu_lock, ONU_LOCK_MODE_NONE, &flags);
+ 	tmu_w32(TMU_EPMTC_EDR | epn, epmtc);
+ 	TMU_POLL_WAIT((tmu_r32(epmtc) & TMU_EPMTC_EDV) == 0);
+ 	epd[0] = tmu_r32(epdt0);
+ 	epd[1] = tmu_r32(epdt1);
+ 	epd[2] = tmu_r32(epdt2);
+ 	epd[3] = tmu_r32(epdt3);
+-	onu_spin_lock_release(&tmu_lock, flags);
++	onu_spin_lock_release(&tmu_lock, ONU_LOCK_MODE_NONE, flags);
+ }
+ 
+ /**
+@@ -694,7 +694,7 @@
+ 	uint32_t i;
+ 	unsigned long flags = 0;
+ 
+-	onu_spin_lock_get(&tmu_lock, &flags);
++	onu_spin_lock_get(&tmu_lock, ONU_LOCK_MODE_NONE, &flags);
+ 	for (i = 0; i < SCHEDULER_BLOCK_INPUT_ID_MAX; i++) {
+ 		/* input disabled
+ 		   inverse WFQ weight: 0 = strict priority
+@@ -710,7 +710,7 @@
+ 		tmu_w32(TMU_SBITC_RW_W | TMU_SBITC_SEL | i, sbitc);
+ 		TMU_POLL_WAIT((tmu_r32(sbitc) & TMU_SBITC_VAL) == 0);
+ 	}
+-	onu_spin_lock_release(&tmu_lock, flags);
++	onu_spin_lock_release(&tmu_lock, ONU_LOCK_MODE_NONE, flags);
+ }
+ 
+ /**
+@@ -723,7 +723,7 @@
+ 	uint32_t i;
+ 	unsigned long flags = 0;
+ 
+-	onu_spin_lock_get(&tmu_lock, &flags);
++	onu_spin_lock_get(&tmu_lock, ONU_LOCK_MODE_NONE, &flags);
+ 	for (i = 0; i < SCHEDULER_BLOCK_ID_MAX; i++) {
+ 		/* output disabled
+ 		   hierarchy level of the SB: 0 (numbered from ingress side).
+@@ -739,7 +739,7 @@
+ 		tmu_w32(TMU_SBOTC_RW | TMU_SBOTC_SEL | i, sbotc);
+ 		TMU_POLL_WAIT((tmu_r32(sbotc) & TMU_SBOTC_VAL) == 0);
+ 	}
+-	onu_spin_lock_release(&tmu_lock, flags);
++	onu_spin_lock_release(&tmu_lock, ONU_LOCK_MODE_NONE, flags);
+ }
+ 
+ /**
+@@ -753,7 +753,7 @@
+ 	uint32_t i;
+ 	unsigned long flags = 0;
+ 
+-	onu_spin_lock_get(&tmu_lock, &flags);
++	onu_spin_lock_get(&tmu_lock, ONU_LOCK_MODE_NONE, &flags);
+ 	for (i = 0; i <= TOKEN_BUCKET_MAX; i++) {
+ 		/* color blind token bucket attached to reserved scheduler
+ 		   input 1023 */
+@@ -777,7 +777,7 @@
+ 		tmu_w32(TMU_TBSTC_RW | TMU_TBSTC_SEL | i, tbstc);
+ 		TMU_POLL_WAIT((tmu_r32(tbstc) & TMU_TBSTC_VAL) == 0);
+ 	}
+-	onu_spin_lock_release(&tmu_lock, flags);
++	onu_spin_lock_release(&tmu_lock, ONU_LOCK_MODE_NONE, flags);
+ }
+ 
+ /**
+@@ -789,7 +789,7 @@
+ 	uint32_t i, tmp;
+ 	unsigned long flags = 0;
+ 
+-	onu_spin_lock_get(&tmu_lock, &flags);
++	onu_spin_lock_get(&tmu_lock, ONU_LOCK_MODE_NONE, &flags);
+ 	/* loop over all PPT entries */
+ 	for (i = 0; i < PACKET_POINTER_TABLE_INDEX_MAX; i++) {
+ 		tmp = (i + 1) % (PACKET_POINTER_TABLE_INDEX_MAX);
+@@ -802,7 +802,7 @@
+ 		tmu_w32(TMU_PPTC_RW | i, pptc);
+ 		TMU_POLL_WAIT((tmu_r32(pptc) & TMU_PPTC_VAL) == 0);
+ 	}
+-	onu_spin_lock_release(&tmu_lock, flags);
++	onu_spin_lock_release(&tmu_lock, ONU_LOCK_MODE_NONE, flags);
+ 
+ 	tmu_w32(((PACKET_POINTER_TABLE_INDEX_MAX-1) << TMU_FPL_TFPP_OFFSET)
+ 		& TMU_FPL_TFPP_MASK, fpl);
+@@ -1184,10 +1184,10 @@
+ {
+ 	unsigned long flags = 0;
+ 
+-	onu_spin_lock_get(&tmu_lock, &flags);
++	onu_spin_lock_get(&tmu_lock, ONU_LOCK_MODE_NONE, &flags);
+ 	tmu_w32(cfgcmd, cfgcmd);
+ 	TMU_POLL_WAIT((tmu_r32(cfgcmd) & TMU_CFGCMD_VAL) == 0);
+-	onu_spin_lock_release(&tmu_lock, flags);
++	onu_spin_lock_release(&tmu_lock, ONU_LOCK_MODE_NONE, flags);
+ }
+ 
+ #ifdef INCLUDE_UNUSED_LL_FUNCTIONS
+@@ -1201,81 +1201,81 @@
+ {
+ 	unsigned long flags = 0;
+ 
+-	onu_spin_lock_get(&tmu_lock, &flags);
++	onu_spin_lock_get(&tmu_lock, ONU_LOCK_MODE_NONE, &flags);
+ 	tmu_w32(sbit[0], sbitr0);
+ 	tmu_w32(sbit[1], sbitr1);
+ 	tmu_w32(sbit[2], sbitr2);
+ 	tmu_w32(sbit[3], sbitr3);
+ 	tmu_w32(TMU_SBITC_RW_W | TMU_SBITC_SEL | sbin, sbitc);
+ 	TMU_POLL_WAIT((tmu_r32(sbitc) & TMU_SBITC_VAL) == 0);
+-	onu_spin_lock_release(&tmu_lock, flags);
++	onu_spin_lock_release(&tmu_lock, ONU_LOCK_MODE_NONE, flags);
+ }
+ 
+ void tmu_sbit_read(const uint32_t sbin, uint32_t *sbit)
+ {
+ 	unsigned long flags = 0;
+ 
+-	onu_spin_lock_get(&tmu_lock, &flags);
++	onu_spin_lock_get(&tmu_lock, ONU_LOCK_MODE_NONE, &flags);
+ 	tmu_w32(TMU_SBITC_SEL | sbin, sbitc);
+ 	TMU_POLL_WAIT((tmu_r32(sbitc) & TMU_SBITC_VAL) == 0);
+ 	sbit[0] = tmu_r32(sbitr0);
+ 	sbit[1] = tmu_r32(sbitr1);
+ 	sbit[2] = tmu_r32(sbitr2);
+ 	sbit[3] = tmu_r32(sbitr3);
+-	onu_spin_lock_release(&tmu_lock, flags);
++	onu_spin_lock_release(&tmu_lock, ONU_LOCK_MODE_NONE, flags);
+ }
+ 
+ void tmu_sbot_write(const uint32_t sbid, const uint32_t *sbot)
+ {
+ 	unsigned long flags = 0;
+ 
+-	onu_spin_lock_get(&tmu_lock, &flags);
++	onu_spin_lock_get(&tmu_lock, ONU_LOCK_MODE_NONE, &flags);
+ 	tmu_w32(sbot[0], sbotr0);
+ 	tmu_w32(sbot[1], sbotr1);
+ 	tmu_w32(TMU_SBOTC_RW_W | TMU_SBOTC_SEL | sbid, sbotc);
+ 	TMU_POLL_WAIT((tmu_r32(sbotc) & TMU_SBOTC_VAL) == 0);
+-	onu_spin_lock_release(&tmu_lock, flags);
++	onu_spin_lock_release(&tmu_lock, ONU_LOCK_MODE_NONE, flags);
+ }
+ 
+ void tmu_sbot_read(const uint32_t sbid, uint32_t *sbot)
+ {
+ 	unsigned long flags = 0;
+ 
+-	onu_spin_lock_get(&tmu_lock, &flags);
++	onu_spin_lock_get(&tmu_lock, ONU_LOCK_MODE_NONE, &flags);
+ 	tmu_w32(TMU_SBOTC_SEL | sbid, sbotc);
+ 	TMU_POLL_WAIT((tmu_r32(sbotc) & TMU_SBOTC_VAL) == 0);
+ 	sbot[0] = tmu_r32(sbotr0);
+ 	sbot[1] = tmu_r32(sbotr1);
+-	onu_spin_lock_release(&tmu_lock, flags);
++	onu_spin_lock_release(&tmu_lock, ONU_LOCK_MODE_NONE, flags);
+ }
+ 
+ void tmu_sbot_write_cfg(const uint32_t sbid, const uint32_t *sbot)
+ {
+ 	unsigned long flags = 0;
+ 
+-	onu_spin_lock_get(&tmu_lock, &flags);
++	onu_spin_lock_get(&tmu_lock, ONU_LOCK_MODE_NONE, &flags);
+ 	tmu_w32(sbot[0], sbotr0);
+ 	tmu_w32(TMU_SBOTC_RW_W | sbid, sbotc);
+ 	TMU_POLL_WAIT((tmu_r32(sbotc) & TMU_SBOTC_VAL) == 0);
+-	onu_spin_lock_release(&tmu_lock, flags);
++	onu_spin_lock_release(&tmu_lock, ONU_LOCK_MODE_NONE, flags);
+ }
+ 
+ void tmu_sbot_read_cfg(const uint32_t sbid, uint32_t *sbot)
+ {
+ 	unsigned long flags = 0;
+ 
+-	onu_spin_lock_get(&tmu_lock, &flags);
++	onu_spin_lock_get(&tmu_lock, ONU_LOCK_MODE_NONE, &flags);
+ 	tmu_w32( sbid, sbotc);
+ 	TMU_POLL_WAIT((tmu_r32(sbotc) & TMU_SBOTC_VAL) == 0);
+ 	sbot[0] = tmu_r32(sbotr0);
+-	onu_spin_lock_release(&tmu_lock, flags);
++	onu_spin_lock_release(&tmu_lock, ONU_LOCK_MODE_NONE, flags);
+ }
+ 
+ void tmu_tbst_write(const uint32_t tbid, const uint32_t *tbst)
+ {
+ 	unsigned long flags = 0;
+ 
+-	onu_spin_lock_get(&tmu_lock, &flags);
++	onu_spin_lock_get(&tmu_lock, ONU_LOCK_MODE_NONE, &flags);
+ 	tmu_w32(tbst[0], tbstr0);
+ 	tmu_w32(tbst[1], tbstr1);
+ 	tmu_w32(tbst[2], tbstr2);
+@@ -1289,14 +1289,14 @@
+ 	tmu_w32(tbst[10], tbstr10);
+ 	tmu_w32(TMU_TBSTC_RW_W | TMU_TBSTC_SEL | tbid, tbstc);
+ 	TMU_POLL_WAIT((tmu_r32(tbstc) & TMU_TBSTC_VAL) == 0);
+-	onu_spin_lock_release(&tmu_lock, flags);
++	onu_spin_lock_release(&tmu_lock, ONU_LOCK_MODE_NONE, flags);
+ }
+ 
+ void tmu_tbst_read(const uint32_t tbid, uint32_t *tbst)
+ {
+ 	unsigned long flags = 0;
+ 
+-	onu_spin_lock_get(&tmu_lock, &flags);
++	onu_spin_lock_get(&tmu_lock, ONU_LOCK_MODE_NONE, &flags);
+ 	tmu_w32(TMU_TBSTC_SEL | tbid, tbstc);
+ 	TMU_POLL_WAIT((tmu_r32(tbstc) & TMU_TBSTC_VAL) == 0);
+ 	tbst[0] = tmu_r32(tbstr0);
+@@ -1310,14 +1310,14 @@
+ 	tbst[8] = tmu_r32(tbstr8);
+ 	tbst[9] = tmu_r32(tbstr9);
+ 	tbst[10] = tmu_r32(tbstr10);
+-	onu_spin_lock_release(&tmu_lock, flags);
++	onu_spin_lock_release(&tmu_lock, ONU_LOCK_MODE_NONE, flags);
+ }
+ 
+ void tmu_tbst_write_cfg(const uint32_t tbid, const uint32_t *tbst)
+ {
+ 	unsigned long flags = 0;
+ 
+-	onu_spin_lock_get(&tmu_lock, &flags);
++	onu_spin_lock_get(&tmu_lock, ONU_LOCK_MODE_NONE, &flags);
+ 	tmu_w32(tbst[0], tbstr0);
+ 	tmu_w32(tbst[1], tbstr1);
+ 	tmu_w32(tbst[2], tbstr2);
+@@ -1325,14 +1325,14 @@
+ 	tmu_w32(tbst[4], tbstr4);
+ 	tmu_w32(TMU_TBSTC_RW_W | tbid, tbstc);
+ 	TMU_POLL_WAIT((tmu_r32(tbstc) & TMU_TBSTC_VAL) == 0);
+-	onu_spin_lock_release(&tmu_lock, flags);
++	onu_spin_lock_release(&tmu_lock, ONU_LOCK_MODE_NONE, flags);
+ }
+ 
+ void tmu_tbst_read_cfg(const uint32_t tbid, uint32_t *tbst)
+ {
+ 	unsigned long flags = 0;
+ 
+-	onu_spin_lock_get(&tmu_lock, &flags);
++	onu_spin_lock_get(&tmu_lock, ONU_LOCK_MODE_NONE, &flags);
+ 	tmu_w32(tbid, tbstc);
+ 	TMU_POLL_WAIT((tmu_r32(tbstc) & TMU_TBSTC_VAL) == 0);
+ 	tbst[0] = tmu_r32(tbstr0);
+@@ -1346,7 +1346,7 @@
+ 	tbst[8] = -1;
+ 	tbst[9] = -1;
+ 	tbst[10] = -1;
+-	onu_spin_lock_release(&tmu_lock, flags);
++	onu_spin_lock_release(&tmu_lock, ONU_LOCK_MODE_NONE, flags);
+ }
+ 
+ void tmu_egress_port_enable(const uint32_t epn, bool ena)
+diff -urN a/src/drv_onu_ploam.c b/src/drv_onu_ploam.c
+--- a/src/drv_onu_ploam.c	2026-09-08 10:03:42.655388759 +0100
++++ b/src/drv_onu_ploam.c	2026-09-08 10:03:42.677889381 +0100
+@@ -147,9 +147,9 @@
+ 	if (msg != NULL)
+ 		onu_ploam_log(ONU_EVENT_PLOAM_US, msg, sizeof(*msg));
+ 
+-	onu_spin_lock_get(&ploam_tx_lock, &flags);
++	onu_spin_lock_get(&ploam_tx_lock, ONU_LOCK_MODE_NONE, &flags);
+ 	ret = gtc_ploam_wr(msg, repeat);
+-	onu_spin_lock_release(&ploam_tx_lock, flags);
++	onu_spin_lock_release(&ploam_tx_lock, ONU_LOCK_MODE_NONE, flags);
+ 
+ 	return ret ? -1 : 0;
+ }

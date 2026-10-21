@@ -1,0 +1,222 @@
+Lock CALL-GRAPH parity 4/8: slot 9 (+0xd8) in gpe_ethertype_filter_cfg_set / gpe_lan_exception_cfg_set / lan_port_802_1x_auth_cfg_set / lan_port_mac_set (task #348)
+
+  gpe_ethertype_filter_cfg_set  get @0x34a1c  rel @0x34ab4 @0x34b88  a3 .rodata+0x1a5d0
+  gpe_lan_exception_cfg_set     get @0x348d8  rel @0x3496c           a3 .rodata+0x1a68c
+  lan_port_802_1x_auth_cfg_set  get @0x459bc  rel @0x45a38 @0x45ab0  a3 .rodata+0x1c1a4
+  lan_port_mac_set              get @0x49eb4  rel @0x49f4c @0x49fa8  a3 .rodata+0x1c238
+The last one goes in OUR `lan_port_mac_set_ll' -- that is the body the oracle's lan_port_mac_set
+@0x49e7c wraps -- so its a3 is passed as an explicit literal.  The "+0xd8 OMITTED (table primitives
+lock internally, as prior ports)" note on that function is REWRITTEN, not appended to (PROCESS 8).
+Depends on 999zzzzk0 (the object) and applies after 999zzzzk2 (the extern declaration).
+
+ORACLE, and it is the same fact behind every patch in this series (W238 §2.1, re-read here against
+port_scoping/oracle_751/ko/mod_onu.ko): onu_spin_lock_get @0x4cc7c takes (lock, MODE, flags) and at
+MODE 1 the `beq $5,$2,0x4cca8' @0x4cc8c jumps STRAIGHT PAST `jal local_bh_disable' to `mfc0 $3,$9'
++ `sw $3,0x8($16)' + return 0.  It acquires nothing, disables nothing and calls nothing.  199 of
+the oracle's 201 spin sites are mode 1; the two that are not are cop_message (mode 4), which we
+already have.  Since 999zzzzi0 our primitive dispatches on the same mode and 999zzzzi9 made the
+object the oracle's 24-byte profiler slot, so an oracle lock call is now transcribable VERBATIM.
+
+HAZARD REVIEW (every added site): mode = ONU_LOCK_MODE_NONE at every one, zero at ONU_LOCK_MODE_BH.
+No exclusion is created, so no lock-order and no sleep-under-lock question arises; `lock_audit'
+cannot change verdict because there is no critical section to walk.  The one region with a real
+history (gpe_egress_queue_cfg_set, #69) is handled in its own later patch, with its own note.
+
+GATE / BLAST RADIUS: as 999zzzzk2, four more callers.
+
+diff -urN a/src/drv_onu_gpe.c b/src/drv_onu_gpe.c
+--- a/src/drv_onu_gpe.c	2026-09-08 21:06:35.937836880 +0100
++++ b/src/drv_onu_gpe.c	2026-09-08 21:06:35.948745662 +0100
+@@ -1818,8 +1818,15 @@
+    LAN_PORT table (id 0x43, inst 0x3F, index=lport): data[6] low-16 = (mac0<<8|mac1), data[7] =
+    (mac2<<24|mac3<<16|mac4<<8|mac5). lan_port_mac_set GETs (cmd5), RMWs those two words, SETs (cmd0),
+    and on success caches the 6 bytes at the oracle's ctrl+0x10000+0x2f0+lport*6 -> file-static
+-   lan_mac_cache[11] (indexed by lport; shared later with loop_detection_packet_send). global_onu_locks
+-   +0xd8 OMITTED (table primitives lock internally, as prior ports). */
++   lan_mac_cache[11] (indexed by lport; shared later with loop_detection_packet_send).
++   #FAITHFUL-999zzzzk3 (task #348): THE "+0xd8 OMITTED" NOTE THAT USED TO END THIS PARAGRAPH IS RETIRED.
++   It read "global_onu_locks+0xd8 OMITTED (table primitives lock internally, as prior ports)".
++   The omission existed because our onu_spin_lock_get was spin_lock_irqsave; since 999zzzzi0 the
++   oracle's mode 1 is what we implement (it acquires nothing at all -- @0x4cc8c jumps past
++   `jal local_bh_disable' to the CP0 stamp), so the call is transcribable verbatim.  The lock
++   goes in the _ll core, which is the body the oracle's lan_port_mac_set @0x49e7c wraps:
++   get @0x49eb4, releases @0x49f4c and @0x49fa8, a3 "lan_port_mac_set" (.rodata+0x1c238) at both --
++   passed as an explicit literal because OUR enclosing symbol is lan_port_mac_set_ll. */
+ static uint8_t lan_mac_cache[11][6];		/* oracle ctrl+0x10000+0x2f0+lport*6 */
+ 
+ /* #FAITHFUL 999zzzq: ctrl-taking core, so net_mac_set can reach it. See the ⛔ note on
+@@ -1829,7 +1836,9 @@
+ 	struct gpe_table tbl;
+ 	struct gpe_table_entry entry;
+ 	enum onu_errorcode ret;
++	unsigned long flags = 0;
+ 
++	onu_spin_lock_get(&gpe_cfg_lock, ONU_LOCK_MODE_NONE, &flags);
+ 	memset(&tbl, 0, sizeof(tbl));
+ 	tbl.id = ONU_GPE_LAN_PORT_TABLE_ID;	/* 0x43 */
+ 	tbl.instance = ONU_GPE_ALL_PE_MASK;	/* 0x3f */
+@@ -1837,8 +1846,11 @@
+ 	memcpy(&entry, &tbl, sizeof(struct gpe_table));		/* oracle @0x49ed8: intresp cmd5 GET */
+ 	entry.result = 0;
+ 	ret = TABLE_GET(ctrl, &entry);
+-	if (ret != ONU_STATUS_OK)
++	if (ret != ONU_STATUS_OK) {
++		(onu_spin_lock_release)(&gpe_cfg_lock, ONU_LOCK_MODE_NONE, flags,
++					"lan_port_mac_set");
+ 		return ret;
++	}
+ 	entry.data.message.data[6] = (entry.data.message.data[6] & 0xffff0000u) |
+ 				     ((uint32_t)mac[0] << 8) | mac[1];		/* sh low-16 (oracle @0x49f2c) */
+ 	entry.data.message.data[7] = ((uint32_t)mac[2] << 24) | ((uint32_t)mac[3] << 16) |
+@@ -1849,6 +1861,8 @@
+ 	ret = gpe_table_entry_intcmd(ctrl, &entry, ONU_GPE_COP_SET);	/* oracle @0x49f30 */
+ 	if (ret == ONU_STATUS_OK && lport < 11)			/* cache only on success (oracle @0x49f6c) */
+ 		memcpy(lan_mac_cache[lport], mac, 6);
++	(onu_spin_lock_release)(&gpe_cfg_lock, ONU_LOCK_MODE_NONE, flags,
++				"lan_port_mac_set");
+ 	return ret;
+ }
+ 
+@@ -7021,27 +7035,39 @@
+ 	struct gpe_table tbl;
+ 	struct gpe_table_entry entry;
+ 	enum onu_errorcode ret;
++	unsigned long flags = 0;
+ 
+ 	if (lport >= 4) {			/* oracle @0x4594c: lport < 4 */
+ 		ONU_DEBUG_ERR("lan_port_802_1x_auth_cfg_set: invalid lport %u", lport);
+ 		return ONU751_VALUE_RANGE_ERR;
+ 	}
++	/* #FAITHFUL-999zzzzk3 (task #348): ORACLE get @0x459bc, releases @0x45a38 and @0x45ab0,
++	   a3 "lan_port_802_1x_auth_cfg_set" (.rodata+0x1c1a4) at both. */
++	onu_spin_lock_get(&gpe_cfg_lock, ONU_LOCK_MODE_NONE, &flags);
+ 	memset(&tbl, 0, sizeof(tbl));
+ 	tbl.id = ONU_GPE_LAN_PORT_TABLE_ID;
+ 	tbl.instance = ONU_GPE_ALL_PE_MASK;
+ 	tbl.index = lport;
+ 	ret = gpe_table_entry_get(p_dev, &tbl, &entry);
+-	if (ret != ONU_STATUS_OK)
++	if (ret != ONU_STATUS_OK) {
++		(onu_spin_lock_release)(&gpe_cfg_lock, ONU_LOCK_MODE_NONE, flags,
++					"lan_port_802_1x_auth_cfg_set");
+ 		return ret;
++	}
+ 	entry.data.message.data[4] = (entry.data.message.data[4] & ~(1u << 28)) |
+ 				     ((en ? 0u : 1u) << 28);	/* bit28 = inverted enable */
+ 	ret = gpe_table_entry_set(p_dev, &entry);
+-	if (ret != ONU_STATUS_OK)
++	if (ret != ONU_STATUS_OK) {
++		(onu_spin_lock_release)(&gpe_cfg_lock, ONU_LOCK_MODE_NONE, flags,
++					"lan_port_802_1x_auth_cfg_set");
+ 		return ret;
++	}
+ 	if (gpe_sce_constant_get(p_dev->ctrl, 1, &c) == ONU_STATUS_OK) {	/* master 802.1x-active flag */
+ 		c = (c & ~1u) | en;
+ 		gpe_sce_constant_set(p_dev->ctrl, 1, c);
+ 	}
++	(onu_spin_lock_release)(&gpe_cfg_lock, ONU_LOCK_MODE_NONE, flags,
++				"lan_port_802_1x_auth_cfg_set");
+ 	return ONU_STATUS_OK;
+ }
+ 
+@@ -13924,19 +13950,30 @@
+ 	struct onu_control *ctrl = p_dev->ctrl;
+ 	struct gpe_table_entry entry;
+ 	uint16_t ethcnt;
++	unsigned long flags = 0;
+ 
+ 	if (param->num_valid_ethertypes > ONU_GPE_MAX_ETHFILT ||
+ 	    param->ethertype_filter_pointer > ONU_GPE_MAX_ETHFILT)
+ 		return ONU751_VALUE_RANGE_ERR;
+ 
++	/* #FAITHFUL-999zzzzk3 (task #348): ORACLE gpe_ethertype_filter_cfg_set takes global_onu_locks+0xd8
++	   at @0x34a1c -- after the two bounds, before the LAN_PORT read -- and releases at
++	   @0x34ab4 and @0x34b88, a3 "gpe_ethertype_filter_cfg_set" (.rodata+0x1a5d0) at both.
++	   Mode 1 excludes nothing (@0x4cc8c branches past local_bh_disable): this restores the
++	   call-graph edge and the profiler stamp, not a critical section. */
++	onu_spin_lock_get(&gpe_cfg_lock, ONU_LOCK_MODE_NONE, &flags);
++
+ 	/* 1.) table entry get with idx on LAN port table */
+ 	entry.id = ONU_GPE_LAN_PORT_TABLE_ID;
+ 	entry.index = param->lanport_index;
+ 	entry.instance = ONU_GPE_ALL_PE_MASK;
+ 	ret = TABLE_GET(ctrl, &entry);
+ 
+-	if (ret)
++	if (ret) {
++		(onu_spin_lock_release)(&gpe_cfg_lock, ONU_LOCK_MODE_NONE, flags,
++					"gpe_ethertype_filter_cfg_set");
+ 		return ret;
++	}
+ 
+ 	entry.data.lan_port.ethertype_filter_pointer =
+ 				       param->ethertype_filter_pointer;
+@@ -13950,8 +13987,11 @@
+ 	entry.index = param->lanport_index;
+ 	entry.instance = ONU_GPE_ALL_PE_MASK;
+ 	ret = gpe_table_entry_set(p_dev, &entry);
+-	if (ret)
++	if (ret) {
++		(onu_spin_lock_release)(&gpe_cfg_lock, ONU_LOCK_MODE_NONE, flags,
++					"gpe_ethertype_filter_cfg_set");
+ 		return ret;
++	}
+ 
+ 	/* 3.) perform multiple table entry set on Ethertype filter table
+ 	       starting with index ethertype_filter_pointer and increment */
+@@ -13970,10 +14010,15 @@
+ 		entry.index = param->ethertype_filter_pointer + ethcnt;
+ 		ret = gpe_table_entry_write(p_dev, &entry);
+ 
+-		if (ret || entry.result != COP_STATUS_SUCCESS)
++		if (ret || entry.result != COP_STATUS_SUCCESS) {
++			(onu_spin_lock_release)(&gpe_cfg_lock, ONU_LOCK_MODE_NONE, flags,
++						"gpe_ethertype_filter_cfg_set");
+ 			return ret;
++		}
+ 	}
+ 
++	(onu_spin_lock_release)(&gpe_cfg_lock, ONU_LOCK_MODE_NONE, flags,
++				"gpe_ethertype_filter_cfg_set");
+ 	return ONU_STATUS_OK;
+ }
+ 
+@@ -17332,11 +17377,16 @@
+ 	enum onu_errorcode ret;
+ 	struct onu_control *ctrl = p_dev->ctrl;
+ 	struct gpe_table_entry entry;
++	unsigned long flags = 0;
+ 
+ 	if (param->lan_port_index >= ONU_GPE_MAX_ETH_UNI ||
+ 	    param->exception_profile >= ONU_GPE_EXCEPTION_TABLE_SIZE)
+ 		return ONU751_VALUE_RANGE_ERR;
+ 
++	/* #FAITHFUL-999zzzzk3 (task #348): ORACLE get @0x348d8, release @0x3496c,
++	   a3 "gpe_lan_exception_cfg_set" (.rodata+0x1a68c). */
++	onu_spin_lock_get(&gpe_cfg_lock, ONU_LOCK_MODE_NONE, &flags);
++
+ 	/* Read the LAN port row: table id 67, row index = lan_port_index,
+ 	   instance mask = ONU_GPE_ALL_PE_MASK (0x3F, all six PEs). */
+ 	entry.id = ONU_GPE_LAN_PORT_TABLE_ID;
+@@ -17344,8 +17394,11 @@
+ 	entry.instance = ONU_GPE_ALL_PE_MASK;
+ 	ret = TABLE_GET(ctrl, &entry);
+ 
+-	if (ret)
++	if (ret) {
++		(onu_spin_lock_release)(&gpe_cfg_lock, ONU_LOCK_MODE_NONE, flags,
++					"gpe_lan_exception_cfg_set");
+ 		return ret;
++	}
+ 
+ 	/* Modify only the exception fields; leave the rest of the row intact. */
+ 	entry.data.lan_port.exception_profile = param->exception_profile;
+@@ -17361,6 +17414,8 @@
+ 	   by the read, so they are not re-assigned here. */
+ 	ret = gpe_table_entry_intcmd(ctrl, &entry, ONU_GPE_COP_SET);
+ 
++	(onu_spin_lock_release)(&gpe_cfg_lock, ONU_LOCK_MODE_NONE, flags,
++				"gpe_lan_exception_cfg_set");
+ 	return ret;
+ }
+ 

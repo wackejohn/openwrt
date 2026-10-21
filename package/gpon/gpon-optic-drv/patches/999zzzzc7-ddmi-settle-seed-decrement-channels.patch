@@ -1,0 +1,159 @@
+Faithful 7.5.1 (W46 F2, the parts 999zzzzc4 did not carry): the `ddmi_settle` counter at the oracle's
+own position, its seed AND its decrement as one unit, the DDMI channel assignment, and the RSSI-1490
+channel value corrected 9 -> 19.
+
+⚠ THIS PATCH EXISTS BECAUSE 999zzzzc4 WAS INCOMPLETE, AND THE REASON IS WORTH RECORDING.
+`port_scoping/a4_specs/W46_DDMI_LANDING_PLAN.md` — 72 KB, seven ordered steps F0-F6 — already
+specified all of this. I re-derived F2 from the binary without opening it, having read only its
+SUMMARY in AUDIT_FIX_LOG.md:1590-1617. The re-derivation agreed with W46 everywhere it overlapped
+(the enum renumber, the sweep restructure, the 0x4080 arm, the uint32 width), which is reassuring
+about the method and says nothing good about the process: I duplicated a day of work and still
+shipped c4 missing four of F2's six parts. ⇒ A HOOK IS NOT THE DOCUMENT. The a4_specs INDEX exists
+for exactly this; grep it by FUNCTION NAME, not by a phrase you expect the title to contain (my grep
+was for "DDMI plan", which never matches "DDMI_LANDING_PLAN").
+
+WHAT LANDS HERE
+1. `calibrate.measurement.ddmi_settle` — oracle `ctrl+0x4ee`, which is `meas+0x3c6`, i.e. immediately
+   after `intermediate_rssi1490`. ⭐ Before this patch that byte was our struct's TAIL PADDING (last
+   named member ended at 0x3c6; sizeof was 0x3c8) — which is exactly how a whole field stayed missing
+   while every size and population check passed. Two independent routes agreed on the position: W46's
+   `meas+0x3c6`, and my own arithmetic from the measured `+0x1fc` calibrate-region bias (our 0x6ea).
+2. The SEED, in `optic_mm_init`: 150. ⚠ The oracle emits `addiu $2,$zero,-0x6a` and stores it with an
+   8-bit `sb`, so the byte is 0x96 == 150. Read as a signed immediate it is -106, and that is the
+   trap: the value only makes sense once you notice the store is narrower than the immediate.
+   The same block also seeds a FOURTH gain selector (`gain_selector_ddmi`) — the oracle writes the
+   same value to all four at 0x9670/0x9674/0x9678/0x967c.
+3. The DECREMENT, in `optic_mm_control`'s rotating-measurement arm. ⛔ ATOMIC WITH (2) — W46's own
+   truth table, and it is the sharpest reason this patch is shaped the way it is:
+     seed | decr | consumers | result
+       -  |  -   |     -     | today
+       ✔  |  -   |     -     | harmless (nothing reads it)
+       ✔  |  ✔   |     -     | harmless, and correct once F4 lands   <== THIS PATCH
+       -  |  -   |     ✔     | VACUOUS: field is 0, the gate can never fire (METHOD 17)
+       ✔  |  -   |     ✔     | 🔴 REGRESSION: frozen at 150 => -4802 forever from
+                               optic_mm_power_get, which aborts before the 1490 current/power
+                               chain and BOTH optic_calc_power calls => meas_power_1490_rssi,
+                               meas_power_1550_rssi and meas_power_1550_rf all go stale.
+                               Three fields that work TODAY.
+   The oracle reaches the decrement only on the success path (`bnez $2` @0x9a6c exits first) and it
+   SATURATES at 0 (`lbu / beqz / addiu -1 / sb` @0x9a74-0x9a84) rather than wrapping to 255.
+4. `chan[OPTIC_MEASURE_VOLTAGE_DDMI] = 9`. Without it, channel[16] keeps its memset 0 after c4's
+   renumber and DDMI would be measured on channel 0.
+5. 🔴 `OPTIC_CHANNEL_MEASURE_POWER_RSSI_1490` **9 -> 19** — a LIVE DIVERGENCE, independent of DDMI,
+   that this cluster surfaced. VERIFIED IN THE BINARY rather than taken from the plan:
+     95d8: addiu $2,$zero,0x13     ; 19
+     95dc: sb    $2,0x145($18)     ; channel[19], base meas+0x0a = ctrl+0x132
+   with positive controls in the SAME store block — channel[15] = 6 (VOLTAGE_PN) and channel[18] = 7
+   (RSSI_1550), both matching our existing macros unchanged, which is what makes the two that DIFFER
+   trustworthy. Under this header's own ">10" encoding, 19 = channels { 0 ... 9 } (the ten-channel
+   1490-RSSI parallel path); 9 meant the single channel 9.
+   ⛔ ORDERING RULE (W46 §4.5) — DIRECTIONAL, not "one patch or neither": this is site D, and it may
+   land BEFORE site H (dropping `mode != OPTIC_MEASUREMODE_RSSI` from optic_mm_prepare's RUN
+   predicate). H may NEVER land before D: with the mode term still present, channel 19 is only
+   reached outside RSSI mode where it yields the same 0..9, so D alone is safe — whereas H alone,
+   with channel[1490] still 9, makes optic_mm_prepare set start = end = 9 in RUN+RSSI mode, so nine
+   of the ten channels keep whatever type was prepared last and the ten-channel average is computed
+   over the wrong M_SET. Site H is NOT in this patch.
+
+⬜ STILL NO CONSUMER. Nothing yet reads `ddmi_settle` or measures type 16 — that is F4, the next
+patch, and it is deliberately separate per the truth table above.
+
+diff -urN a/src/drv_optic_common.h b/src/drv_optic_common.h
+--- a/src/drv_optic_common.h	2026-08-22 21:55:18.635783474 +0100
++++ b/src/drv_optic_common.h	2026-08-22 21:55:18.636216627 +0100
+@@ -534,6 +534,20 @@
+ 	/** variables for internal RSSI control */
+ 	uint8_t rssi1490;
+ 	uint8_t intermediate_rssi1490;
++	/** DDMI post-init settling countdown -- oracle ctrl+0x4ee, which is meas+0x3c6, i.e.
++	    IMMEDIATELY after intermediate_rssi1490. Before this patch that byte was our
++	    struct's TAIL PADDING (last named member ended at 0x3c6, sizeof was 0x3c8), which
++	    is how the field stayed missing while every size check passed.
++	    Seeded 150 by optic_mm_init (oracle 0x968c: `addiu $2,$zero,-0x6a' stored with an
++	    8-bit `sb', so the byte is 0x96 == 150 -- NOT -106; the negative immediate is a
++	    sign/width trap, and reading it as signed gives the wrong seed).
++	    Decremented once per rotating-measurement tick while non-zero (oracle
++	    0x9a74-0x9a84), saturating at 0.
++	    ⛔ ATOMIC WITH ITS DECREMENT: see the patch header truth table. A seeded counter
++	    that never decrements freezes at 150, and once the F4 consumers land that means
++	    -4802 forever out of optic_mm_power_get -- which would take out three power fields
++	    that work today. */
++	uint8_t ddmi_settle;
+ };
+ 
+ struct optic_calibrate {
+diff -urN a/src/drv_optic_ll_mm.h b/src/drv_optic_ll_mm.h
+--- a/src/drv_optic_ll_mm.h	2026-08-22 21:55:18.635897007 +0100
++++ b/src/drv_optic_ll_mm.h	2026-08-22 21:55:18.636315733 +0100
+@@ -50,7 +50,23 @@
+ #define OPTIC_CHANNEL_MEASURE_VOLTAGE_PN         6
+ #define OPTIC_CHANNEL_MEASURE_POWER_RSSI_1550    7
+ #define OPTIC_CHANNEL_MEASURE_POWER_RF_1550      8
+-#define OPTIC_CHANNEL_MEASURE_POWER_RSSI_1490    9
++/* ⭐ 19, NOT 9, AND THIS IS A LIVE DIVERGENCE BEING CLOSED -- verified in the oracle's own
++   optic_mm_init: `addiu $2,$zero,0x13' @0x95d8 then `sb $2,0x145($18)' @0x95dc, and 0x145 is
++   channel[19] (channel[] base = meas+0x0a = ctrl+0x132, and 7.5.1 numbers RSSI_1490 as 19).
++   Positive controls in the same store block: channel[15] = 6 (VOLTAGE_PN) and channel[18] = 7
++   (RSSI_1550), both of which match the macros above unchanged.
++   Under this file's own ">10" encoding (see the comment at the top) 19 means channels
++   { 0 ... 9 }, i.e. ALL TEN -- the 1490-RSSI parallel path -- whereas 9 meant the single
++   channel 9. ⛔ ORDERING RULE from W46 §4.5: this change (site D) may land BEFORE the
++   `mode != OPTIC_MEASUREMODE_RSSI' drop (site H), but H may NEVER land before D -- with the
++   mode term still present, 19 is only reached outside RSSI mode where it yields the same
++   0..9, so D alone is safe; H alone would average ten channels over one channel's M_SET. */
++#define OPTIC_CHANNEL_MEASURE_POWER_RSSI_1490   19
++/* oracle channel[16] = 9: `addiu $2,$zero,0x9' @0x95e8 / `sb $2,0x142($18)' @0x95ec.
++   A single-channel read on channel 9, unlike RSSI_1490's ten-channel sweep above. */
++#define OPTIC_CHANNEL_MEASURE_VOLTAGE_DDMI       9
++/* oracle 0x968c seed for calibrate.measurement.ddmi_settle (see drv_optic_common.h). */
++#define OPTIC_MM_DDMI_SETTLE_INIT              150
+ 
+ 
+ #define OPTIC_CHANNEL_MEASURE_UPDATE_CYCLE      10
+diff -urN a/src/drv_optic_mm.c b/src/drv_optic_mm.c
+--- a/src/drv_optic_mm.c	2026-08-22 21:55:18.635942983 +0100
++++ b/src/drv_optic_mm.c	2026-08-22 21:55:18.639429722 +0100
+@@ -900,6 +900,9 @@
+ 					  OPTIC_CHANNEL_MEASURE_POWER_RF_1550;
+ 	chan[OPTIC_MEASURE_POWER_RSSI_1550] =
+ 					  OPTIC_CHANNEL_MEASURE_POWER_RSSI_1550;
++	/* #FAITHFUL-W46 F2(d): without this, channel[16] keeps its memset 0 after the enum
++	   renumber and the DDMI type would be measured on channel 0 instead of channel 9. */
++	chan[OPTIC_MEASURE_VOLTAGE_DDMI] = OPTIC_CHANNEL_MEASURE_VOLTAGE_DDMI;
+ 
+ 	/* init gain settings */
+ 	cal->measurement.gain[0].factor =  1; /* factor= 0,25 */
+@@ -923,9 +926,14 @@
+ 	cal->measurement.gain_selector_1490rx = OPTIC_GAIN_SELECTOR_POWER_INIT;
+ 	cal->measurement.gain_selector_1550rf = OPTIC_GAIN_SELECTOR_POWER_INIT;
+ 	cal->measurement.gain_selector_1550rx = OPTIC_GAIN_SELECTOR_POWER_INIT;
++	/* #FAITHFUL-W46 F2(c): the oracle stores the SAME value to FOUR selectors in one block
++	   (0x9670/0x9674/0x9678/0x967c, order 1490rx, 1550rf, 1550rx, ddmi), then 0/0/150 to
++	   rssi1490, intermediate_rssi1490 and ddmi_settle at 0x9684/0x9688/0x968c. */
++	cal->measurement.gain_selector_ddmi   = OPTIC_GAIN_SELECTOR_POWER_INIT;
+ 
+ 	cal->measurement.rssi1490 = 0;
+ 	cal->measurement.intermediate_rssi1490 = 0;
++	cal->measurement.ddmi_settle = OPTIC_MM_DDMI_SETTLE_INIT;
+ 
+ 	/* #FAITHFUL 999zzzl: the oracle re-zeroes the DAC shadows here too
+ 	   (0x9554/0x9558 `sh $zero,0x5a8/0x5aa($18)`), not only in optic_ctrl_reset.
+@@ -1273,6 +1281,18 @@
+ 		/* measurement phase (rotating measurements) */
+ 		if (state == OPTIC_STATE_RUN) {
+ 			ret = optic_mm_control_run (p_ctrl);
++
++			/* #FAITHFUL-W46 F2(f) -- ATOMIC with the seed in optic_mm_init.
++			   Oracle optic_mm_ctrl: the rotating-measurement call's rc is
++			   tested first (`bnez $2' @0x9a6c exits), so the countdown is
++			   reached ONLY on the success path; then 0x9a74-0x9a84 is
++			   `lbu / beqz / addiu -1 / sb', i.e. a decrement that
++			   SATURATES at 0 rather than wrapping to 255. Guarded on rc
++			   here instead of an early return so the surrounding control
++			   flow is unchanged. */
++			if ((ret == OPTIC_STATUS_OK) &&
++			    (p_ctrl->calibrate.measurement.ddmi_settle != 0))
++				p_ctrl->calibrate.measurement.ddmi_settle--;
+ 		}
+ 
+ #if (OPTIC_OCAL_SUPPORT == ACTIVE)

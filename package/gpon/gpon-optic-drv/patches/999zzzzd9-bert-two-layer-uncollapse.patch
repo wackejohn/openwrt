@@ -1,0 +1,170 @@
+Faithful 7.5.1: restore the oracle's two-layer BERT split — extract `optic_bert_config_set` and
+`optic_bert_mode_set` as ctrl-level bodies and leave `bert_cfg_set`/`bert_mode_set` as thin verbs.
+
+WHY THIS IS A PREREQUISITE AND NOT A TIDY-UP. `optic_target_level_find` (the last big mod_optic
+function) calls `optic_bert_mode_set` TWICE — PHASE B sets mode 0x1f, PHASE H restores the saved
+mode — and it has only a `struct optic_control *`. Our collapsed verbs take a `struct optic_device *`,
+so there is nothing to call: no p_dev is in scope, and fabricating one on the stack is exactly what
+this project forbids elsewhere. The split has to come back before `_find` can be written.
+
+THE SPLIT IS THE ORACLE'S, MEASURED:
+    bert_cfg_set     oracle **8 B**   ->  optic_bert_config_set  oracle **524 B**
+    bert_mode_set    oracle  ...      ->  optic_bert_mode_set    oracle **416 B** @0xe058
+Ours had `bert_cfg_set` at 472 B and `bert_mode_set` at 460 B with the whole body inline — the same
+collapse pattern 999zzzzd8 just undid for `cal_debug_{enable,disable}` → `optic_debug_switch`. The
+coverage ledger already classed these names MERGED and said why: *"Our port collapsed the oracle's
+two-layer bert_* -> optic_bert_* split, which is why four bert names read as absent."* This patch
+un-collapses two of those four.
+
+THE BODIES ARE MOVED VERBATIM. The only edits are mechanical and were applied by the generator, not
+by hand, with assertions:
+· the signature (`struct optic_device *p_dev` → `struct optic_control *p_ctrl`);
+· deletion of the now-redundant `struct optic_control *p_ctrl = p_dev->p_ctrl;` line — which IS the
+  container→ctrl step the oracle's 8-byte verb performs, so it moves up into the wrapper;
+· in the mode function, `param->mode` → `mode` and the tail call `bert_cfg_set(p_dev, &bert_cfg)` →
+  `optic_bert_config_set(p_ctrl, &bert_cfg)`.
+The generator asserts afterwards that no `p_dev` and no `param->` reference survives in either
+extracted body — the two ways this kind of move goes wrong silently.
+
+⚠ `mode` IS WIDENED TO `uint32_t`, DELIBERATELY. `struct optic_bert_mode.mode` is an
+`enum optic_bert_modi`, but the ctrl-level function takes a raw word because (a) that is what lands in
+`ctrl->bert_mode` (a `uint32_t`, drv_optic_common.h:1562) and (b) `optic_target_level_find` passes the
+literal **0x1f**, which is not an enumerator. Declaring the parameter as the enum would make the one
+caller that matters pass an out-of-range value through an enum-typed slot.
+
+⚠ NO BEHAVIOUR CHANGE IS INTENDED BY THIS PATCH. Both verbs keep their ioctl table rows, their
+signatures and their return values; every existing caller reaches the same code by one extra call.
+The `p_ctrl->bert_mode` store keeps its position BEFORE the delegation, which a comment in this file
+already explains was a real omission once — a failing config set must still leave the requested mode
+recorded.
+
+⬜ The two new symbols have no in-tree caller yet beyond their own wrappers; `optic_target_level_find`
+is the next patch and is what needs them.
+
+diff -urN a/src/drv_optic_api.h b/src/drv_optic_api.h
+⚠ ONE FAILED BUILD ON THE WAY, and it exposed a weakness in my own check rather than in the move.
+The first attempt left `(void) p_dev;` behind in the extracted body: our `bert_cfg_set` never USED the
+device at all — it derived no `p_ctrl` and carried an explicit unused-parameter suppression — so the
+regex that drops `p_ctrl = p_dev->p_ctrl` matched nothing and there was nothing else to catch it. The
+generator asserted only that `p_dev->p_ctrl` was gone, where the mode body next to it asserted the
+stronger `"p_dev" not in body`. Both now use the strong form. ⇒ Two extractions in one patch, two
+different assertions, and the weaker one is the one that let a defect through — if the same
+transformation is applied twice, the checks must be identical too.
+⚠ That absence is also a small finding in its own right: the oracle's 524-byte
+`optic_bert_config_set` takes a ctrl, ours needs none, so the extracted function marks the parameter
+unused rather than pretending to consume it.
+
+diff -urN a/src/drv_optic_api.h b/src/drv_optic_api.h
+--- a/src/drv_optic_api.h	2026-08-23 09:23:26.945254793 +0100
++++ b/src/drv_optic_api.h	2026-08-23 09:23:26.946791114 +0100
+@@ -296,6 +296,14 @@
+ 
+ /* Calibration block -> drv_optic_cal_interface.h, drv_optic_cal.c */
+ enum optic_errorcode cal_debug_enable ( struct optic_device *p_dev );
++/** #FAITHFUL-PORT 7.5.1 optic_bert_config_set @-- (524 B) — the ctrl-level body behind the
++    8-byte bert_cfg_set verb. */
++enum optic_errorcode optic_bert_config_set ( struct optic_control *p_ctrl,
++                                             const struct optic_bert_cfg *param );
++/** #FAITHFUL-PORT 7.5.1 optic_bert_mode_set @0xe058 (416 B) — the ctrl-level body behind the
++    bert_mode_set verb.  Takes a RAW mode word: optic_target_level_find passes 0x1f. */
++enum optic_errorcode optic_bert_mode_set ( struct optic_control *p_ctrl,
++                                           const uint32_t mode );
+ /** #FAITHFUL-PORT 7.5.1 optic_debug_switch @0xfaa8 (460 B) — the body behind the two 36 B/32 B
+     cal_debug_{enable,disable} wrappers.  NOT static: the oracle's other callers are
+     optic_bosa_powerlevel_set (1x) and optic_target_level_find (2x), both outside
+diff -urN a/src/drv_optic_bert.c b/src/drv_optic_bert.c
+--- a/src/drv_optic_bert.c	2026-08-23 09:23:26.945162559 +0100
++++ b/src/drv_optic_bert.c	2026-08-23 09:23:26.946509043 +0100
+@@ -106,7 +106,17 @@
+ 		- false: BERT_CONTROL.LOOPBACK_ENABLE = 0
+ 
+ */
+-enum optic_errorcode bert_cfg_set ( struct optic_device *p_dev,
++/* #FAITHFUL-999zzzzd9 — RESTORING THE ORACLE'S TWO-LAYER SPLIT.
++   7.5.1 keeps a thin ioctl verb and a ctrl-level body:
++       bert_cfg_set            8 B  ->  optic_bert_config_set   524 B
++       bert_mode_set          ...   ->  optic_bert_mode_set     416 B
++   Our 4.5.0 lineage COLLAPSED both pairs, which is why four `optic_bert_*' names read as
++   absent (the coverage ledger classes them MERGED, correctly). Un-collapsing them is
++   required, not cosmetic: optic_target_level_find calls optic_bert_mode_set TWICE and has
++   only a `p_ctrl' -- there is no p_dev to hand a verb, and fabricating one is forbidden.
++   ⚠ The bodies are MOVED VERBATIM. The only edits are the signature and the deletion of the
++   `p_ctrl = p_dev->p_ctrl' line, which is now the parameter. */
++enum optic_errorcode optic_bert_config_set ( struct optic_control *p_ctrl,
+                                     const struct optic_bert_cfg *param )
+ {
+ 	enum optic_errorcode ret = OPTIC_STATUS_OK;
+@@ -115,7 +125,7 @@
+ 	uint32_t fixed_pattern[OPTIC_BERT_FIXED_PATTERN_WORDS];
+ 	uint32_t words;
+ 	uint8_t i;
+-	(void) p_dev;
++	(void) p_ctrl;	/* the oracle's ctrl-level body takes it; ours does not need it */
+ 
+ 	if (param == NULL)
+ 		return OPTIC_STATUS_ERR;
+@@ -223,6 +233,13 @@
+ 	return ret;
+ }
+ 
++enum optic_errorcode bert_cfg_set ( struct optic_device *p_dev,
++                                    const struct optic_bert_cfg *param )
++{
++	/* thin verb — the oracle's is 8 bytes and does exactly this. */
++	return optic_bert_config_set ( p_dev->p_ctrl, param );
++}
++
+ /**
+    The bert_cfg_get function is used to read back the basic configuration
+    of measurement unit within the GOI module.
+@@ -564,16 +581,15 @@
+    configurations.
+ 
+ */
+-enum optic_errorcode bert_mode_set ( struct optic_device *p_dev,
+-                                     const struct optic_bert_mode *param )
++enum optic_errorcode optic_bert_mode_set ( struct optic_control *p_ctrl,
++                                           const uint32_t mode )
+ {
+-	struct optic_control *p_ctrl = p_dev->p_ctrl;
+ 	struct optic_bert_cfg bert_cfg;
+ 	uint8_t i;
+ 
+ 	bert_cfg.pattern_mode = 0;
+ 
+-	switch (param->mode) {
++	switch (mode) {
+ 	case OPTIC_BERT_CONST_ZERO:
+ 		for (i=0; i<4; i++) {
+ 			bert_cfg.pattern_type[i] = 2;
+@@ -704,7 +720,7 @@
+ 		}
+ 		bert_cfg.clock_period = 0;
+ 		bert_cfg.clock_high = 0;
+-		bert_cfg.prbs_type = param->mode;
++		bert_cfg.prbs_type = mode;
+ 		bert_cfg.datarate_tx_high = false;
+ 		bert_cfg.datarate_rx_high = false;
+ 		bert_cfg.loop_enable = false;
+@@ -720,9 +736,19 @@
+ 	   later see a wrong mode rather than an absent one — the failure mode that is hardest to
+ 	   notice. Stored BEFORE the delegation, matching the oracle, so a failing bert_cfg_set
+ 	   still leaves the requested mode recorded. */
+-	p_ctrl->bert_mode = (uint32_t) param->mode;
++	p_ctrl->bert_mode = (uint32_t) mode;
++
++	return optic_bert_config_set ( p_ctrl, &bert_cfg );
++}
+ 
+-	return bert_cfg_set ( p_dev, &bert_cfg );
++enum optic_errorcode bert_mode_set ( struct optic_device *p_dev,
++                                     const struct optic_bert_mode *param )
++{
++	/* thin verb. ⚠ `mode' is widened to uint32_t here on purpose: the oracle's
++	   ctrl-level function takes a raw word (it is what lands in ctrl->bert_mode),
++	   and optic_target_level_find passes the literal 0x1f, which is not an
++	   enum optic_bert_modi value. */
++	return optic_bert_mode_set ( p_dev->p_ctrl, (uint32_t) param->mode );
+ }
+ 
+ /* #FAITHFUL-PORT 7.5.1 bert_mode_get @0xdb90 (32 B) — #192, patch 970. Table slot 7.

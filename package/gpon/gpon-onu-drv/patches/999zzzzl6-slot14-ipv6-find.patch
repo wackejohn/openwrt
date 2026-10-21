@@ -1,0 +1,132 @@
+Lock CALL-GRAPH parity: the THIRD slot-14 region (ipv6_reduct_entry_find), W259 §4.3's ipv6 -2 (task #354)
+
+W259 §4.3 lists "ipv6_reduction_lock (-2)" as a real missing pair needing a function-level decode.
+Decoded here.  The oracle has THREE slot-14 (global_onu_locks+0x150) regions, not two:
+  anon@0x35fcc  get @0x36080  rel @0x360b4  a3 .rodata+0x1a910 "ipv6_reduct_entry_find"
+  anon@0x360e0  get @0x3619c  rel @0x36268  a3 .rodata+0x1a994 "ipv6_reduct_entry_use"
+  anon@0x37540  get @0x37590  rel @0x37650  a3 .rodata+0x1a9d0 "ipv6_reduct_entry_unuse2"
+Ours had the last two (ipv6_reduction_use_row / ipv6_reduction_unuse_row, a3 literals fixed by
+999zzzzk1) and not the first.  Object and mode re-read at the site, not carried from W238: LO16
+`global_onu_locks' @0x36078 and @0x360a8 with `addiu $4,$19,0x150', and `addiu $5,$zero,0x1'
+@0x36070 / @0x360ac -- slot 14, mode 1, both ends.  The whole body is lock, probe (`jal 0x359e4'
+@0x36098 with $6=0xb, $7=0x1a), release, return the probe's code, which `move $16,$2' @0x360b8
+carries across the release.
+
+WHY A WRAPPER AND NOT A LOCK INSIDE ipv6_reduction_lookup.  Our ipv6_reduction_lookup is the port
+of anon@0x35fcc's PROBE, and it is called from inside our two existing slot-14 regions.  Locking
+inside it would nest slot 14 over itself.  The oracle does not: `./re_callees.py --ko <oracle>
+0x35fcc+276 --callers' returns exactly anon@0x37bf8, anon@0x38618 and gpe_long_fwd_ipv6_mc_filter_
+add -- anon@0x360e0 (the use body) is NOT a caller, it re-does the 0x359e4 probe inline @0x361b4
+under its own lock.  So the faithful placement is a locked ENTRY POINT, which is what this adds,
+named for the oracle's a3 so __func__ emits that literal without an explicit spelling.
+
+ONE CALL SITE, DELIBERATELY.  The oracle emits ONE get and ONE release for this body regardless of
+how many callers it has; a one-caller static is inlined, so ours emits one of each too and the
+site count matches exactly.  The site chosen is the only one with a DATA-anchored oracle
+counterpart: our gpe_long_fwd_ipv6_mc_filter_add_nolock ports the oracle's
+gpe_long_fwd_ipv6_mc_filter_add @0x382ac, which is one of the three callers above.  Our other
+standalone ipv6_reduction_lookup call sites are NOT routed: one of them
+(gpe_long_fwd_ipv6_mc_port_activity_get_nolock) is documented in this file as a direct sub_359e4
+probe, and the remaining two would need anon@0x37bf8 / anon@0x38618 mapped first -- W266 §4.
+
+HAZARD REVIEW.  Mode ONU_LOCK_MODE_NONE at both added sites, zero at mode 4.  At mode 1
+onu_spin_lock_get @0x4cc7c branches past `jal local_bh_disable' to a CP0-Count stamp and returns 0:
+nothing acquired, nothing disabled, nothing called.  No lock-order, sleep-under-lock or IRQ-latency
+question arises; lock_audit has no region to walk.  No MMIO access changes.
+
+PROPOSED GATE CLAUSE.  Two-binary, on the emitted code: `string_diff.py' must find
+"ipv6_reduct_entry_find" in OUR .rodata as well as the oracle's (it is ORACLE-ONLY today), and the
+release-site $7 HI16/LO16 pair in ours must resolve to it.  Do NOT gate a per-caller count: the
+caller identity differs (the oracle's is anon, ours is whichever function GCC inlines the wrapper
+into), and GCC's epilogue merging makes counts unstable on correct code (W259 §3.3).
+
+BLAST RADIUS.  string_diff (6ao): one ORACLE-ONLY literal moves to BOTH; no ours-only literal
+added.  ko_audit: callee-set + SIZE row on gpe_long_fwd_ipv6_mc_filter_add_nolock (gains
+onu_spin_lock_get/_release), possibly one new FUNC row if GCC out-lines the wrapper.  caller_diff
+(6af): no edge closes -- the oracle's find body is anon, so this axis cannot see it.  reg_effect
+(6t) and ret_set (6u): unaffected -- the returned code on every path is exactly what
+ipv6_reduction_lookup already returned, released first, as the oracle does.  lock_audit (6d/6d2):
++1 get / +1 release; unknown stays 0, sleep candidates stay 0.  DEVIATIONS: none moves; W259 §4.3's
+ipv6 row closes.  The stale 999zzzzk1 note inside ipv6_reduction_use_row is REWRITTEN in place
+(PROCESS 8), not appended to.
+diff -urN a/src/drv_onu_gpe.c b/src/drv_onu_gpe.c
+--- a/src/drv_onu_gpe.c	2026-09-08 22:48:09.589047695 +0100
++++ b/src/drv_onu_gpe.c	2026-09-08 22:48:09.627365147 +0100
+@@ -2966,6 +2966,47 @@
+ 			      rev, 128, out);
+ }
+ 
++/* #FAITHFUL-999zzzzl6 (task #354) THE THIRD SLOT-14 REGION, W259 §4.3's ipv6 −2.
++   The oracle keeps THREE separate slot-14 (global_onu_locks+0x150) regions, not two, and the
++   third is a bare locked probe -- the whole body of anon@0x35fcc:
++     36080  jal onu_spin_lock_get     a0 = $19+0x150 (LO16 global_onu_locks @0x36078), a1 = 1
++     36098  jal 0x359e4               the (26,27) probe, $6 = 0xb, $7 = 0x1a
++     360b4  jal onu_spin_lock_release a0 = $19+0x150 (LO16 @0x360a8), a1 = `addiu $5,$zero,0x1'
++                                      @0x360ac, a3 = .rodata+0x1a910 = "ipv6_reduct_entry_find"
++     360b8  move $16,$2               the probe's result is carried ACROSS the release
++   ⇒ release FIRST, return the probe's own code -- which is why this wrapper saves `ret'.
++   ⚠ IT IS NOT NESTED, and that is DATA, not an assumption: `./re_callees.py --ko <oracle>
++   0x35fcc+276 --callers' gives exactly three callers -- anon@0x37bf8, anon@0x38618 and
++   gpe_long_fwd_ipv6_mc_filter_add -- and anon@0x360e0 (`ipv6_reduct_entry_use') is NOT among
++   them: the use body re-does the 0x359e4 probe inline @0x361b4 under its OWN lock.  So the
++   oracle never takes slot 14 twice.
++   ⇒ THE LOCK THEREFORE CANNOT GO IN ipv6_reduction_lookup ITSELF.  Ours calls that helper from
++   inside two existing slot-14 regions (ipv6_reduction_use_row, ipv6_reduction_unuse_row), so
++   locking there would nest slot 14 over itself -- a shape the oracle does not have, and one that
++   would clobber the profiler's entry stamp (W217: the slot's +0x08 word) and mis-attribute the
++   worst-holder name.  A wrapper at the ENTRY POINT is the only placement that reproduces the
++   oracle's own topology.  Naming it for the oracle's a3 makes __func__ emit that literal.
++   ⚠ ONE CALL SITE ON PURPOSE.  The oracle emits ONE get and ONE release for this body however
++   many callers it has; a static with one caller is inlined, so ours emits one of each too.  The
++   site chosen is the one with a DATA-anchored oracle counterpart (gpe_long_fwd_ipv6_mc_filter_add
++   @0x382ac calls anon@0x35fcc).  The other two oracle callers are unnamed bodies not yet mapped
++   to ours; W266 §4 lists them.  Mode is ONU_LOCK_MODE_NONE, so nothing is acquired and no
++   lock-order or sleep-under-lock question arises. */
++static enum onu_errorcode ipv6_reduct_entry_find(struct onu_device *p_dev,
++						 const uint8_t key[16],
++						 struct gpe_table_entry *out)
++{
++	enum onu_errorcode ret;
++	unsigned long flags = 0;
++
++	onu_spin_lock_get(&ipv6_reduction_lock, ONU_LOCK_MODE_NONE, &flags);
++							/* oracle @0x36080 */
++	ret = ipv6_reduction_lookup(p_dev, key, out);
++	onu_spin_lock_release(&ipv6_reduction_lock, ONU_LOCK_MODE_NONE, flags);
++							/* oracle @0x360b4, a3 __func__ */
++	return ret;
++}
++
+ /**
+  * ipv6_reduction_use_row — port of anon@0x360e0 [0x360e0,0x36298). Resolve
+  * `key`, incrementing its refcount if found; create fresh (refcount=1) if
+@@ -3034,9 +3075,13 @@
+ 
+ 	/* #FAITHFUL-999zzzzk1: oracle a3 = "ipv6_reduct_entry_use" (.rodata+0x1a994, $7 at @0x36268).
+ 	   ⚠ The oracle splits find/use into TWO functions on slot 14 and emits a THIRD literal,
+-	   "ipv6_reduct_entry_find" (.rodata+0x1a910, $7 at @0x360b4), from the find half.  We
+-	   have one function for both roles, so that literal stays unemitted: a call-graph
+-	   shortfall (2 sites), not a naming one, and it is listed as a residual in W259 §4. */
++	   "ipv6_reduct_entry_find" (.rodata+0x1a910, $7 at @0x360b4), from the find half.
++	   #FAITHFUL-999zzzzl6 supplies that third region as ipv6_reduct_entry_find() above -- an
++	   ENTRY-POINT wrapper, not a lock inside ipv6_reduction_lookup, because this function calls
++	   that helper from inside THIS region and the oracle never nests slot 14 (its use body
++	   re-probes inline @0x361b4 rather than calling the find body).  The 2-site shortfall
++	   W259 §4.3 recorded is closed; what remains is mapping the oracle's other two find
++	   callers, anon@0x37bf8 and anon@0x38618, onto ours (W266 §4). */
+ 	(onu_spin_lock_release)(&ipv6_reduction_lock, ONU_LOCK_MODE_NONE, flags,
+ 				"ipv6_reduct_entry_use");
+ 	return ret;
+@@ -4750,7 +4795,11 @@
+ 	if (ret != ONU_STATUS_OK)
+ 		return ret;
+ 
+-	ret = ipv6_reduction_lookup(p_dev, key16, &found_row);
++	/* #FAITHFUL-999zzzzl6: routed through the locked entry point, because the ORACLE
++	   function this one ports -- gpe_long_fwd_ipv6_mc_filter_add @0x382ac -- is one of the
++	   three callers of the oracle's own locked find body anon@0x35fcc (re_callees --callers,
++	   DATA).  Same probe, same result; it now runs inside slot 14 as the oracle's does. */
++	ret = ipv6_reduct_entry_find(p_dev, key16, &found_row);
+ 	if (ret == GPE_STATUS_COP_ENTRY_NOT_FOUND) {
+ 		/* No table-27 row for this group yet. ORACLE @0x383d4: allocate a
+ 		 * fresh table-34 channel, then FALL THROUGH to the packer and the

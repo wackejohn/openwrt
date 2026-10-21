@@ -1,0 +1,183 @@
+Port bosa_avg_current_limit (7.5.1 @0xfa14, 148 B) — the missing consumer of iavg_max
+
+`config.range.iavg_max` landed with patch 800 and NOTHING HAS READ IT SINCE.  This is the
+function that reads it: the average-current limiter, which caps the modulation saturation so
+that bias + 2*mod stays inside the configured average-current budget.
+
+WHY IT IS SAFE TO PORT ALONE — it is NOT part of the loop-control restructure.
+The recorded warning says BOSA loop control must move from our inline code to the worker
+before the bosa_* functions land, or the servo runs from two threads.  That warning does not
+apply here, and measurement corrected part of it:
+  · This function runs on the MEASURE thread, called directly, immediately before the id-3
+    post (oracle @0x500-0x514).  The servo runs on the WORKER thread.  They are ordered by
+    the post, so adding this changes nothing about the dispatch.
+  · ⭐ AND THE DUALLOOP HALF OF THAT WARNING IS ALREADY WRONG FOR OUR TREE: we ALREADY use
+    the oracle's architecture there — `optic_fifo_write(..., OPTIC_FIFO_BOSA_DUALLOOP, ...)`
+    at drv_optic_common.c:1706 posts, and the WORKER consumes it at :2076.  The id is
+    numerically identical to the oracle's (drv_optic_event_interface.h:53 = 3).  The inline
+    `dualloop()` call that looks like a second driver sits under `#ifdef OPTIC_LIBRARY`,
+    which is NEVER COMPILED — `OPTIC_LIBRARY` appears 0 times in the package's compile
+    command and is defined nowhere in the tree.  The two-thread hazard is real for OPENLOOP
+    only.  Recorded in port_scoping/RECONCILE_BOSA_LOOPCTRL_2026-08-13.md.
+
+DATA FIRST (§SEQUENCE A PORT DATA-FIRST): the body reads state we did not have.
+`ctrl+0x930` is a MODULATION-SATURATION SHADOW — the limit most recently programmed.
+ctx_access finds exactly three accesses to it module-wide: `goi_range_cfg_set` seeds it, and
+this function reads and writes it.  So the field is added FIRST and seeded where the oracle
+seeds it, from the wire's imod_max:
+    oracle @0x7678-0x7688:  lbu $8,0x12($5) ; lbu $9,0x13($5) ; sll $8,8 ; or ; sh $8,0x930($16)
+Wire offset 0x12 IS imod_max (goi_range_cfg payload map), assembled big-endian by hand there;
+we copy the already-decoded field instead of re-assembling bytes.
+
+THREE THINGS A REVIEWER WILL WANT TO CHALLENGE, all deliberate:
+ 1. THE SUBTRACTION IS UNSIGNED AND IS MEANT TO WRAP.  `(iavg_max - bias) * 2` with
+    bias > iavg_max yields a huge u16; the `andi 0xffff` truncation and then the `sltu`
+    clamp against imod_max are what make that harmless.  A signed compare or a floor at zero
+    would take the OTHER branch and defeat the clamp.
+ 2. THE CLAMP IS `imod_max < limit`, strictly — equality leaves the value alone.
+ 3. THE GATE AT THE CALL SITE IS `config.mode == OPTIC_BOSA` EXACTLY.  The oracle tests
+    `ctrl+0x5fc == 2`; our enum is NOMODE=0, OMU=1, BOSA=2, BOSA_2=3, so BOSA_2 is excluded.
+    Our measure thread's own earlier gate accepts BOTH, and copying that nearby idiom would
+    be a real divergence — hence the single-value test.
+
+⚠ The debug line is level 0 (MSG) — `move $4,$zero` @0xfa74 — and optic_debug_level starts
+at 2, printing only when level >= that, so this is SILENT on a stock boot.  Do not build an
+absence-probe on it.
+
+Returns 0 when the limit is unchanged, else optic_mpd_saturation_set's status verbatim (the
+oracle has no `move $2,$zero` after that call).  Both callees are already in our tree:
+optic_mpd_bias_get (drv_optic_mpd.c:2099, 3-arg here — `init` passed false) and
+optic_mpd_saturation_set (drv_optic_mpd.c:2014).
+
+diff -urN a/src/drv_optic_bosa.c b/src/drv_optic_bosa.c
+--- a/src/drv_optic_bosa.c	2026-08-13 00:39:50.967259249 +0100
++++ b/src/drv_optic_bosa.c	2026-08-13 00:39:50.967966651 +0100
+@@ -553,6 +553,59 @@
+ /**
+ 	Read the BOSA's transmitter status
+ */
++/**
++   Clamp the modulation saturation so that bias + 2*mod stays inside iavg_max.
++   #FAITHFUL-PORT 7.5.1 bosa_avg_current_limit @0xfa14 (148 B).
++
++   THE ARITHMETIC, from the oracle instruction for instruction:
++     @0xfa28  optic_mpd_bias_get(ctrl, &bias)          <- 2 args in the oracle; ours takes
++                                                          an `init` flag, passed false
++     @0xfa30  $4 = range.iavg_max   (ctrl+0x624)
++     @0xfa38  $2 = range.imod_max   (ctrl+0x622)
++     @0xfa3c  subu  -> iavg_max - bias
++     @0xfa40  sll 1 -> (iavg_max - bias) * 2
++     @0xfa44  andi 0xffff           <- truncated to 16 bits BEFORE the compare
++     @0xfa48  sltu  -> clamp to imod_max when imod_max < limit
++     @0xfa60  beq   -> RETURN 0 when the shadow already equals the limit
++     @0xfa78  sh    -> store the shadow (in the delay-slot region, before the print)
++     @0xfa8c  optic_mpd_saturation_set(ctrl, range.ibias_max, limit)
++
++   ⚠ THE SUBTRACTION IS UNSIGNED AND IS *MEANT* TO WRAP.  `iavg_max - bias` with bias >
++     iavg_max gives a huge u16, the doubling truncates, and the `sltu` against imod_max then
++     clamps it.  Do NOT "fix" this with a signed compare or a floor at zero: the clamp is
++     what makes the wrap harmless, and a signed version would take the other branch.
++   ⚠ THE COMPARE IS `imod_max < limit` (sltu $4,$2,$3), i.e. clamp only when the computed
++     limit EXCEEDS imod_max.  Equal leaves it alone.
++   ⚠ optic_debug_print is called at level 0 (`move $4,$zero` @0xfa74), which is MSG.
++     optic_debug_level initialises to 2 and the oracle prints only when level >= that, so
++     this line is SILENT on a stock boot.  Do not build an absence-probe on it.
++
++   Returns 0 when nothing changed, else optic_mpd_saturation_set's status verbatim -- the
++   oracle has no `move $2,$zero` after that call.
++*/
++enum optic_errorcode bosa_avg_current_limit ( struct optic_control *p_ctrl )
++{
++	struct optic_config_range *range = &(p_ctrl->config.range);
++	uint16_t bias = 0;
++	uint16_t limit;
++
++	(void) optic_mpd_bias_get ( p_ctrl, false, &bias );
++
++	limit = (uint16_t) ((range->iavg_max - bias) * 2);
++	if (range->imod_max < limit)
++		limit = range->imod_max;
++
++	if (p_ctrl->mod_sat_limit == limit)
++		return OPTIC_STATUS_OK;
++
++	p_ctrl->mod_sat_limit = limit;
++
++	OPTIC_DEBUG_MSG("avg current limit: mod saturation = %d", limit);
++
++	return optic_mpd_saturation_set ( p_ctrl, range->ibias_max, limit );
++}
++
++
+ enum optic_errorcode bosa_tx_status_get ( struct optic_device *p_dev,
+                                           struct optic_bosa_tx_status
+                                           *param )
+diff -urN a/src/drv_optic_bosa.h b/src/drv_optic_bosa.h
+--- a/src/drv_optic_bosa.h	2026-08-13 00:39:50.967312811 +0100
++++ b/src/drv_optic_bosa.h	2026-08-13 00:39:50.968006798 +0100
+@@ -52,4 +52,6 @@
+ 
+ EXTERN_C_END
+ 
++enum optic_errorcode bosa_avg_current_limit ( struct optic_control *p_ctrl );
++
+ #endif
+diff -urN a/src/drv_optic_common.c b/src/drv_optic_common.c
+--- a/src/drv_optic_common.c	2026-08-13 00:39:50.967353219 +0100
++++ b/src/drv_optic_common.c	2026-08-13 00:39:50.968243490 +0100
+@@ -1632,6 +1632,20 @@
+ 					continue;
+ 			}
+ 
++			/* 999j: the average-current limiter, oracle @0x500-0x514 -- it sits
++			   exactly here, after the biasmod average and BEFORE the loop-mode
++			   demux, and it runs on the MEASURE thread (the servo runs on the
++			   worker), so it is independent of the loop-control dispatch.
++			   ⚠⚠ THE GATE IS `== OPTIC_BOSA` EXACTLY.  The oracle tests
++			     `ctrl+0x5fc == 2` (`lw $3,0x5fc($16)` / `addiu $2,$zero,0x2` /
++			     `bne $3,$2` @0x500-0x508) and our enum is NOMODE=0, OMU=1,
++			     BOSA=2, BOSA_2=3 -- so BOSA_2 is EXCLUDED.  The measure thread's
++			     own earlier gate accepts BOTH modes; copying that idiom here
++			     would be a real divergence, so the single-value test is
++			     deliberate. */
++			if (p_ctrl->config.mode == OPTIC_BOSA)
++				(void) bosa_avg_current_limit ( p_ctrl );
++
+ 			if (p_ctrl->config.bosa.loop_mode ==
+ 			    OPTIC_BOSA_OPENLOOP) {
+ 
+diff -urN a/src/drv_optic_common.h b/src/drv_optic_common.h
+--- a/src/drv_optic_common.h	2026-08-13 00:39:50.967083553 +0100
++++ b/src/drv_optic_common.h	2026-08-13 00:39:50.967651940 +0100
+@@ -1371,6 +1371,16 @@
+ 	      NO bounds check in the oracle. When the cal 34-67 table rebuild lands, that is
+ 	      where the bound belongs -- not here, or the two will disagree. */
+ 	uint16_t coarse_fine_ratio_mpd[OPTIC_POWERLEVEL_MAX];
++	/** 7.5.1 ctrl+0x930 -- the MODULATION-SATURATION SHADOW: the mod limit most
++	    recently programmed via optic_mpd_saturation_set.  Its ONLY writers in the
++	    oracle are goi_range_cfg_set (seeding it from the wire's imod_max) and
++	    bosa_avg_current_limit; ctx_access finds exactly 3 accesses of 0x930 and no
++	    others, so this is a private cache and not part of any payload.
++	    ⚠ It exists so the limiter can SKIP a redundant reprogram: the oracle returns
++	      early when the freshly computed limit equals this value.  Seeding it wrong
++	      does not corrupt the laser -- it only makes us reprogram once more or once
++	      less than stock -- but seeding it from imod_max is what stock does. */
++	uint16_t mod_sat_limit;
+ 	/** 7.5.1 ctrl+0x53e -- the DEBUG shadow of coarse_fine_ratio_mpd. A SCALAR, not an
+ 	    array: the debug path uses config.debug.tia_gain_selector and ignores the power
+ 	    level entirely (optic_init_mpdcf @0x22e4-0x22ec).
+diff -urN a/src/drv_optic_goi.c b/src/drv_optic_goi.c
+--- a/src/drv_optic_goi.c	2026-08-13 00:39:50.967192572 +0100
++++ b/src/drv_optic_goi.c	2026-08-13 00:39:50.967873663 +0100
+@@ -210,6 +210,11 @@
+ 
+ 	range->ibias_max             = param->ibias_max;
+ 	range->imod_max              = param->imod_max;
++	/* 999j: the oracle seeds the mod-saturation shadow from the SAME wire field,
++	   here: `lbu $8,0x12($5)` / `lbu $9,0x13($5)` / `sll`+`or` / `sh $8,0x930($16)`
++	   @0x7678-0x7688 -- wire offset 0x12 IS imod_max, assembled big-endian by hand.
++	   We copy the already-decoded field rather than re-assembling the bytes. */
++	p_ctrl->mod_sat_limit        = param->imod_max;
+ 	range->iavg_max              = param->iavg_max;
+ 	range->ibiasimod_max         = param->ibiasimod_max;
+ 	for (i=OPTIC_BIAS; i<=OPTIC_MOD; i++)

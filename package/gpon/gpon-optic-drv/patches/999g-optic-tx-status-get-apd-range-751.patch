@@ -1,0 +1,236 @@
+7.5.1 parity: export optic_tx_status_get, and fix the APD range failure's ABI
+
+TWO items from #192's queue head, both measured against the oracle BEFORE any code was
+written.  Neither turned out to be what the queue said it was, and that is the point.
+
+── 1. optic_tx_status_get @0xe428 (76 B) — A REAL PORT ────────────────────────────────────
+Genuinely absent (0 hits in our tree; negative control on a name we DO have returned 2).
+It is the structural TWIN of optic_rx_status_get @0xe53c, which we already carry faithfully
+in drv_optic_rx.c, so this is transcription against a proven in-tree template rather than a
+fresh decode.  Callee closure is one function, bosa_tx_status_get, which we already have.
+
+Reachability is EXPORT-only: nothing in mod_optic calls it on either side — the oracle's
+sole relocation on it is its own __ksymtab entry.  #108 records that the oracle's mod_onu
+carries a matching UND symbol while ours imports 13 of 15 optic_* symbols; this patch makes
+the symbol EXIST, which is the mod_optic half.  The IMPORT edge still needs a mod_onu call
+site and is deliberately NOT in this patch.
+
+Three hazards from the spec, all encoded in the body's comment:
+  · the out-param is ONE BYTE.  A uint32_t would, on BIG-ENDIAN, land the 1 in byte 3 while
+    the caller reads byte 0 with lbu — a silent permanent "TX is off", plus 3 bytes of the
+    caller's stack clobbered.
+  · NULL returns the LITERAL -2, not -1.  Our OPTIC_STATUS_ERR_NULL already exists for
+    exactly this, and its header comment claimed a "sole site"; there are now two, which is
+    also the oracle's own count of `addiu $2,$zero,-0x2` instructions module-wide.
+  · the byte is BOOLEANISED (sltu $3,$zero,$3), and on a callee error the oracle propagates
+    verbatim and leaves *out untouched.
+
+── 2. The APD range check — NOT a missing function, a RETURN-CODE ABI BUG ─────────────────
+port_queue ranked `optic_rangecheck_apd_dcdc` (76 B) as work.  It is NOT absent: it is
+MERGED into our generalised optic_rangecheck_dcdc(range, OPTIC_DCDC_APD, value).  The
+oracle has NO generalised checker at all — its family is {itemp_nom, itemp_corr, etemp_nom,
+etemp_corr, apd_dcdc}, all specialised — while ours is one selector-driven function used at
+7 sites across APD/CORE/DDR.
+
+That shape difference is invisible to userland and is KEPT: splitting it would be a
+4-function restructure serving CORE and DDR too, for no observable gain.  What IS observable
+is the pair the oracle emits on failure, and both were wrong:
+  (a) RETURN CODE.  The oracle's checker returns -0x1198 = -4504 and its caller propagates
+      it verbatim (jal @0x6488, then `bnez $2,0x6618` @0x6490 — no remap).  We returned
+      OPTIC_STATUS_RANGE_APD = -4309, the 4.5.0 number.  Wrong return codes are
+      userland-visible ABI bugs; stock omcid reads the 7.5.1 enums.  -4504 occurs EXACTLY
+      ONCE in the whole oracle module, so it is this check's private code.
+  (b) MESSAGE TEXT.  The oracle prints "APD voltage range %d < %d < %d" at level 2 (=ERR,
+      and optic_debug_level initialises to 2, so it IS emitted on a stock boot).  The
+      argument order MIN, VALUE, MAX — it prints the ASSERTION, not the failure — is what we
+      already passed, so only the wording changes.
+
+The new enumerator is NEGATIVE, unlike the three 45xx codes above it: those are POSITIVE
+informational statuses (ramp needed / target reached / wait for ramp step).  Mixed signs
+within a group is this header's existing convention (OPTIC_STATUS_RXDAC_SATURATION = -4401
+sits immediately above them).  -4309 is kept as a definition to document the lineage, but
+nothing returns it now.
+
+Spec: port_scoping/OPTIC_UNSPECCED_LEAVES_ORACLE_SPEC_2026-08-12.md §optic_tx_status_get
+      and §optic_rangecheck_apd_dcdc.
+Ledger: port_scoping/coverage_ledger_optic.txt (optic_rangecheck_apd_dcdc -> MERGED).
+
+diff -urN a/src/drv_optic_calc.c b/src/drv_optic_calc.c
+── BUILD NOTE (measured, not predicted) ───────────────────────────────────────────────────
+drv_optic_linux.c needs `#include "drv_optic_tx.h"`.  It already includes drv_optic_ll_tx.h
+(the LOW-level header) and drv_optic_rx.h — the latter added for precisely this reason, per
+its own trailing comment "optic_rx_pma_rx_data_reset EXPORT_SYMBOL" — but not the high-level
+tx header.  Without it the build fails with "'optic_tx_status_get' undeclared here (not in a
+function)" AT THE EXPORT_SYMBOL LINE, which is the honest location for once: the declaration
+is genuinely missing there, not rejected elsewhere.  Found by compiling, not by reading.
+
+diff -urN a/src/drv_optic_calc.c b/src/drv_optic_calc.c
+--- a/src/drv_optic_calc.c	2026-08-12 22:23:44.966464064 +0100
++++ b/src/drv_optic_calc.c	2026-08-12 22:23:44.988085751 +0100
+@@ -2701,14 +2701,35 @@
+ 	                             OPTIC_TABLETYPE_INTERN_MIN] == false)
+ 		return OPTIC_STATUS_APD_TBL;
+ #endif
++	/* 999g / #192 — 7.5.1 PARITY FOR THE APD RANGE FAILURE, both halves observable.
++	   The oracle FACTORS this check into optic_rangecheck_apd_dcdc @0x12b64 (76 B, a
++	   2-arg APD-only checker) and has NO generalised optic_rangecheck_dcdc at all; its
++	   rangecheck family is {itemp_nom, itemp_corr, etemp_nom, etemp_corr, apd_dcdc}.
++	   Ours is one generalised checker with a selector, used at 7 sites (APD/CORE/DDR).
++	   ⭐ THAT SHAPE DIFFERENCE IS INVISIBLE TO USERLAND AND IS DELIBERATELY KEPT — the
++	     generalised checker also serves CORE and DDR, and splitting it would be a
++	     4-function restructure for no observable gain.  What IS observable, and what
++	     this hunk fixes, is the pair the oracle emits on failure:
++	       (a) the RETURN CODE.  The oracle's checker returns -4504 and its caller
++	           propagates it verbatim (`jal optic_rangecheck_apd_dcdc` @0x6488 then
++	           `bnez $2,0x6618` @0x6490 — no remap).  We returned -4309, a 4.5.0 number.
++	           Wrong return codes are userland-visible ABI bugs; stock omcid reads the
++	           7.5.1 enums.
++	       (b) the MESSAGE TEXT.  The oracle prints inside the checker at level 2 (=ERR,
++	           and optic_debug_level initialises to 2, so it IS emitted on a stock boot):
++	           optic_debug_print(2, "APD voltage range %d < %d < %d", min, value, max).
++	           The argument order is MIN, VALUE, MAX — it prints the ASSERTION, not the
++	           failure — which is the order we already passed, so only the wording moves.
++	   ⚠ Do NOT fold the two compares into `(unsigned)(v-min) > (max-min)`: that is
++	     equivalent only if min <= max, which nothing here enforces. */
+ 	ret = optic_rangecheck_dcdc ( &(p_ctrl->config.range),
+ 					OPTIC_DCDC_APD, vapd );
+ 	if (ret != OPTIC_STATUS_OK) {
+-		OPTIC_DEBUG_ERR("vapd_min %d, vapd %d, vapd_max %d",
++		OPTIC_DEBUG_ERR("APD voltage range %d < %d < %d",
+ 				p_ctrl->config.range.vapd_min,
+ 				vapd,
+ 				p_ctrl->config.range.vapd_max);
+-		return OPTIC_STATUS_RANGE_APD;
++		return OPTIC_STATUS_DCDC_APD_RANGE;
+ 	}
+ 
+ 	index_low = 0;
+diff -urN a/src/drv_optic_linux.c b/src/drv_optic_linux.c
+--- a/src/drv_optic_linux.c	2026-08-12 22:23:44.966333286 +0100
++++ b/src/drv_optic_linux.c	2026-08-12 22:23:44.987411691 +0100
+@@ -117,6 +117,7 @@
+ #include "drv_optic_ll_dcdc_apd.h"
+ #include "drv_optic_ll_dcdc_core.h"
+ #include "drv_optic_rx.h"		/* optic_rx_pma_rx_data_reset EXPORT_SYMBOL (OD2) */
++#include "drv_optic_tx.h"		/* optic_tx_status_get EXPORT_SYMBOL (999g) */
+ 
+ 
+ typedef irqreturn_t (*irq_hndl_fct_t)(int irq, void *ctrl);
+@@ -2268,6 +2269,10 @@
+    relocation on each is its own __ksymtab entry.  Consumer = mod_sfp_i2c (#6). */
+ EXPORT_SYMBOL(optic_rx_enable);
+ EXPORT_SYMBOL(optic_rx_status_get);
++/* 999g: the TX twin.  The oracle exports it with a LOCAL ELF binding (EXPORT_SYMBOL
++   on a `static`), which is legal but not expressible here — a non-static definition
++   plus EXPORT_SYMBOL is the same observable ABI.  Consumer is mod_onu (#108). */
++EXPORT_SYMBOL(optic_tx_status_get);
+ EXPORT_SYMBOL(optic_isr_register);
+ EXPORT_SYMBOL(optic_ll_tx_fifo_set);
+ EXPORT_SYMBOL(optic_ll_tx_fifo_get);
+diff -urN a/src/drv_optic_tx.c b/src/drv_optic_tx.c
+--- a/src/drv_optic_tx.c	2026-08-12 22:23:44.966215532 +0100
++++ b/src/drv_optic_tx.c	2026-08-12 22:23:44.966574374 +0100
+@@ -69,6 +69,56 @@
+ 	return ret;
+ }
+ 
++
++/**
++   Read one byte of BOSA transmitter status.
++   #FAITHFUL-PORT 7.5.1 optic_tx_status_get @0xe428 (76 B).  Structural TWIN of
++   optic_rx_status_get @0xe53c (drv_optic_rx.c) — the oracle emits the two adjacently and
++   they differ only in which bosa getter and which struct they use.
++
++   ⚠ THE OUTPUT IS **ONE BYTE**, not a word: the only store through the argument is
++     `sb $3,0x0($16)` @0xe45c.  A uint32_t out-parameter would, on BIG-ENDIAN, place the 1
++     in the FOURTH byte — the caller reads byte 0 with `lbu` and would see a permanent
++     "TX is off" — and would clobber three bytes the caller owns.
++   ⚠ NULL returns the LITERAL **-2** (@0xe460), not -1 — see OPTIC_STATUS_ERR_NULL.  That
++     literal occurs exactly twice in the oracle and both are this guard shape (here and
++     optic_rx_status_get @0xe574).
++   ⚠ The reported byte is `(tx_enable != 0)` (`sltu $3,$zero,$3` @0xe454), i.e. a
++     BOOLEANISED flag, not the raw word.  Word 0 of the callee's 24-byte struct is
++     `tx_enable`, proven by bosa_tx_status_get's opening `memset(a1,0,0x18)`.
++   ⚠ On a non-zero callee return the oracle propagates it VERBATIM and leaves *out
++     untouched (`bnez $2,0xe464` @0xe44c skips the store).  There is no `move $2,$zero` on
++     the success path — $2 is still the callee's 0 — so returning the callee's status
++     rather than a hard OPTIC_STATUS_OK is what the oracle does.
++
++   ⭐ THE STATUS IS NOT CACHED IN optic_control.  The oracle borrows ctrl+0x10 (our
++     p_dev_head) purely as the ctx argument; the value is read LIVE FROM HARDWARE inside
++     bosa_tx_status_get via optic_ll_fcsi_predriver_switch_get().  Do NOT satisfy this
++     from a cached ctrl field.
++
++   EXPORTED, and called by NOBODY inside mod_optic — the oracle's only relocation on it is
++   its own __ksymtab entry.  #108: the oracle's mod_onu carries a matching UND symbol, so
++   the IMPORT edge still needs mod_onu to call it; this half only makes the symbol exist.
++*/
++enum optic_errorcode optic_tx_status_get ( uint8_t *p_status )
++{
++	struct optic_control *p_ctrl = (struct optic_control *) &optic_ctrl[0];
++	struct optic_device *p_dev = p_ctrl->p_dev_head;
++	struct optic_bosa_tx_status status;
++	enum optic_errorcode ret;
++
++	if (p_status == NULL)
++		return OPTIC_STATUS_ERR_NULL;
++
++	ret = bosa_tx_status_get ( p_dev, &status );
++	if (ret != OPTIC_STATUS_OK)
++		return ret;
++
++	*p_status = (status.tx_enable != false) ? 1 : 0;
++
++	return OPTIC_STATUS_OK;
++}
++
+ /*! @} */
+ 
+ /*! @} */
+diff -urN a/src/drv_optic_tx.h b/src/drv_optic_tx.h
+--- a/src/drv_optic_tx.h	2026-08-12 22:23:44.966290775 +0100
++++ b/src/drv_optic_tx.h	2026-08-12 22:23:44.966646972 +0100
+@@ -37,6 +37,7 @@
+ 				     const uint16_t size_tx_fifo,
+ 				     const bool bias_polarity,
+ 				     const bool mod_polarity );
++enum optic_errorcode optic_tx_status_get ( uint8_t *p_status );
+ 
+ 
+ /*! @} */
+diff -urN a/src/include/drv_optic_error.h b/src/include/drv_optic_error.h
+--- a/src/include/drv_optic_error.h	2026-08-12 22:23:44.966410102 +0100
++++ b/src/include/drv_optic_error.h	2026-08-12 22:23:44.987665413 +0100
+@@ -46,7 +46,9 @@
+ 	/** NULL output pointer.
+ 	    ⚠ 7.5.1 returns the LITERAL -2 here and no vendor name is recoverable for it
+ 	      (`name_source = inferred`); the literal is what matters because it crosses the
+-	      ioctl boundary to stock userland.  Sole site: optic_rx_status_get @0xe574
++	      ioctl boundary to stock userland.  TWO sites, and the oracle has exactly two
++	      `addiu $2,$zero,-0x2` instructions module-wide: optic_rx_status_get @0xe574
++	      and optic_tx_status_get @0xe460 (999g).
+ 	      `addiu $2,$zero,-0x2`.  Do NOT "tidy" this into OPTIC_STATUS_ERR (-1) — that
+ 	      would be a userland-visible ABI change. */
+ 	OPTIC_STATUS_ERR_NULL = -2,
+@@ -185,6 +187,21 @@
+ 	OPTIC_STATUS_DCDC_APD_CHANGE= 4502,
+ 	/** DCDC APD target voltage wait for ramp step */
+ 	OPTIC_STATUS_DCDC_APD_RAMP_WAIT = 4503,
++	/** DCDC APD voltage outside [vapd_min, vapd_max].
++	    999g / #192.  THE NUMERIC VALUE IS THE REQUIREMENT AND THE IDENTIFIER IS OURS:
++	    7.5.1 returns the literal -0x1198 = -4504 from optic_rangecheck_apd_dcdc
++	    @0x12ba0, and that literal occurs EXACTLY ONCE in the whole oracle module, so
++	    it is this check's private code.  mod_optic ships no error-name table, so no
++	    vendor spelling is recoverable; stock userland reads the NUMBER.
++	    ⚠ NEGATIVE, unlike the three 45xx codes above.  Those are POSITIVE
++	      informational statuses (ramp needed / target reached / wait); this is an
++	      error.  Mixed signs inside one group is our header's existing convention
++	      (see OPTIC_STATUS_RXDAC_SATURATION = -4401 immediately above them).
++	    ⚠ REPLACES OPTIC_STATUS_RANGE_APD (-4309) at the single site that returned it.
++	      -4309 is the 4.5.0 numbering; 7.5.1 moved this error into the DCDC/APD
++	      group.  The -4309 enumerator is deliberately KEPT (it documents the
++	      lineage) but nothing returns it now. */
++	OPTIC_STATUS_DCDC_APD_RANGE = -4504,
+ 
+ 	/* 7.5.1 CALIBRATION/DEBUG FAMILY (48xx) -- #192, patch 997. Two literals our enum
+ 	   never received. THE NUMERIC VALUE IS THE REQUIREMENT AND THE IDENTIFIER IS OURS:

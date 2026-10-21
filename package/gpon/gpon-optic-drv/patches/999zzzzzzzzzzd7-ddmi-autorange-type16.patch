@@ -1,0 +1,168 @@
+#340 DDMI VOLTAGE: restore the oracle's type-16..19 autorange set (and its 90% ceiling)
+
+WHAT THE ORACLE DOES.  mod_optic.ko 7.5.1, optic_calc_voltage @0x61cc, the first thing after
+the two NULL tests:
+
+    6204  addiu $3, $4, -0x10        ; type - 16
+    6208  sltiu $3, $3, 0x4          ; (unsigned)(type - 16) < 4  ==> types 16,17,18,19
+    6218  beqz  $3, 0x6274           ; not in the set -> skip the autorange, convert
+    621c  sh    $zero, 0x0($16)      ; DELAY SLOT: *out = 0 unconditionally
+    622c  slti  $4, $3, 0x7334       ; abs(raw) < 29492 ?
+    6230  bnez  $4, 0x6250           ;   yes -> the INCREMENT test
+    6234  slti  $3, $3, 0x1999       ; DELAY SLOT: abs(raw) < 6553 ?
+    6238  lbu   $3, 0x0($2)          ; [abs >= 29492] g
+    623c  beqz  $3, 0x6274           ;   g == 0 -> no room, convert anyway
+    6244  sb    $3, 0x0($2)          ;   g -= 1
+    6248  j     0x6354 / 624c addiu $2,$zero,0xfac   ; return +4012
+    6250  beqz  $3, 0x6274           ; [abs >= 6553] convert
+    625c  sltiu $4, $3, 0x5          ; g < 5 ?
+    6268  sb    $3, 0x0($2)          ;   g += 1
+    626c  j     0x6354 / 6270 addiu $2,$zero,0xfac   ; return +4012
+
+Oracle type 16 is OPTIC_MEASURE_VOLTAGE_DDMI.  arg5 is the gain-range selector, read-modify-
+written in place; for type 16 the caller (anon@0x93b8 arm @0x93f0) passes ctrl+0x16e, which
+optic_mm_init seeds to 5 (@0x967c) and optic_ll_mm_prepare then ORs into bits 18:16 of the
+slot-9 M_SET word at PMA 0xBE803158 (`sll $5,$5,0x10' / `and $5,$5,0x70000' / `or $5,$3,$5'
+@0x16230-0x16238, stored `sw $5,0x4($3)' with $3 = pma + 4*(slot+0x4c) @0x16254/0x16264).
+So the selector is a HARDWARE input gain on the measured channel, not an arithmetic scale.
+
+WHAT OURS DID.  r484 mod_optic.ko, optic_calc_voltage @0x5c5c:
+
+    5c84  addiu $2, $4, -0x11        ; type - 17
+    5c8c  sltiu $2, $2, 0x3          ; ==> types 17,18,19 ONLY
+    5c90  bnez  $2, 0x5d24
+    5d34  sltiu $4, $2, 0x6667       ; 26215, i.e. our `> ((4<<15)/5)' = 26214
+    5d70  sltiu $2, $2, 0x1999       ; 6553 -- already exact
+    5d80  sltiu $4, $2, 0x5          ; g < 5 -- already exact
+
+i.e. the C switch listed POWER_RSSI_1490 / POWER_RF_1550 / POWER_RSSI_1550 and omitted
+OPTIC_MEASURE_VOLTAGE_DDMI, and the decrement threshold was 80% of full scale where the
+oracle uses 90%.  GCC folded our three cases into exactly the range test the oracle emits,
+which is what makes the divergence a single instruction pair on each side.
+
+WHY IT IS THE DEFECT BEHIND #340.  Everything else on the DDMI path was already faithful and
+was re-verified for this patch: the enum places DDMI at 16 (drv_optic_common.h, #FAITHFUL-W57);
+the prepare arm emits (1<<PMA_M_SET_VREF_VAL_OFFSET)|PMA_M_SET_TSTRP == 0x4080 with
+OPTIC_MM_M_SET_RESET == 0 (drv_optic_ll_mm.c); the slot map gives channel 9
+(OPTIC_CHANNEL_MEASURE_VOLTAGE_DDMI, drv_optic_ll_mm.h:67); the selector byte is
+gain_selector_ddmi seeded 5; the conversion passes the literal vref 1; the accumulator depth
+is 20 and the filter weight 5; the ioctl applies (v << 11) / vdd_scal.  The autorange set is
+the one thing that differs, and it is on the only channel that carries a live signal on this
+bench.
+
+  q = (raw - dark) * factor / (gaincode << 11), and optic_mm_calibrate builds
+  factor = ((N * gaincode * 2^20 / K) + 64) * 32 / (ref - dark) with N tracking the bank's
+  reference current (100 uA for banks 0..4, 20 uA for bank 5).  gaincode CANCELS, so q is
+  BANK-INVARIANT inside the linear window.  If our bank-5 sample were inside that window we
+  would publish stock's number regardless of the bank; we publish 1/36 of it, so the sample is
+  outside the window and only the autorange can bring it back.  22 pristine captures r340..r484
+  read 8693..8703 (q = 501..511) against stock's 26719..26769 (q = 18527..18577) on the same
+  fibre-less bench, and the 10-count spread proves the channel is being converted rather than
+  left unsampled (an unsampled channel gives average[16] = 0 ==> exactly 8192 every boot).
+
+WHY THIS IS FAITHFUL, NOT A TUNING CHANGE.  Both edits restore the oracle's own predicate and
+the oracle's own constant on the oracle's own comparison.  No new code path: the block, its two
+arms, its +4012 return and its `else break' fall-through are unchanged and were already exact.
+
+BLAST RADIUS.
+  · optic_calc_voltage grows by one `case' and one constant; it stays GLOBAL, 4 callers
+    (optic_mm_measure, optic_mm_powervoltage_get, optic_mm_temp_ext_get, optic_mm_temp_int_get).
+    No symbol becomes static, so no symbol-keyed axis moves.
+  · reg_effect: NO new register and NO new constant reaches MMIO from this file.  What changes
+    at run time is the VALUE of bits 18:16 in the word optic_ll_mm_prepare already writes to
+    0xBE803158 -- a data-dependent field, invisible to a static register-effect diff.  Expect
+    reg_effect --diff --fn optic_calc_voltage and the 2eg roots to be unchanged.
+  · ret_set: the reachable return set of optic_calc_voltage is unchanged ({-1, -4701, 0, +4012},
+    W48 §5); only the TYPES that can reach +4012 widen, which is the oracle's own set.  Callers
+    already tolerate it: optic_mm_powervoltage_get resets measure_index and re-prepares, and
+    optic_common's consumer tests `ret < OPTIC_STATUS_OK' so a positive 4012 is not an error.
+  · ko_audit / byte_account / caller_diff / abi_wire_check: no callee set, no arity, no table.
+  · init_diff: no table or initialiser changes.
+  · Part (B) is shared with types 17/18/19 and moves their step-down point from 80% to 90% of
+    full scale.  On this bench those three sit near zero and only ever take the INCREMENT arm,
+    so no bench observable should move; on fibre it makes the 1490/1550 RSSI settle where stock
+    settles.  If the orchestrator wants the minimal #340 fix only, keep
+    `> ((4<<15)/5)' and drop hunk part (B); part (A) alone closes the DDMI defect and leaves one
+    ours-only constant behind.
+
+PROPOSED GATE CLAUSE (2ei) -- a TWO-BINARY comparison, no literal typed from memory.
+  Recompute the oracle's autorange type set from mod_optic.ko at gate time and require ours to
+  equal it, so the clause cannot enshrine a misreading (the 2ea pattern):
+    ORACLE: in the 64 bytes at optic_calc_voltage's entry, find `addiu $R,$4,-0xNN' immediately
+            followed by `sltiu $R,$R,0xM'; the set is [NN, NN+M).
+    OURS  : the same two-instruction shape at OUR optic_calc_voltage's entry.
+    FAIL unless BOTH sides parse (rc-guarded BROKEN CLAUSE, never a silent 0) and the two
+    (base, count) pairs are EQUAL.
+  Second clause, same shape, for the thresholds: the ORDERED multiset of the two `slt`-family
+  immediates inside the block must be equal on both sides ({0x7334, 0x1999} today).  Assert the
+  PROPERTY (the pair of bounds) rather than `slti' vs `sltiu' -- our abs() is computed with
+  `negu'+`andi' and the oracle's with `sra'/`xor'/`subu', so the signedness of the compare is an
+  emission detail and must not be gated.
+  Mutation test both directions: revert the `case' -> the first clause fails; revert the
+  constant -> the second fails; both reverted -> both fail.
+
+BENCH EXPECTATION AFTER THE FIX (a prediction, registered before the run).
+  `optic goiesg' on the clone, same fibre-less bench: meas_voltage_ddmi moves from 8693..8703 to
+  approximately 26.7k, i.e. within the neighbours' tolerance of stock's 26719..26769, and
+  gain_selector_ddmi is no longer 5.  meas_voltage_1550_rf / _1550_rssi must NOT move materially
+  (they are ~8.1k on both sides today; both are dark-channel pedestal readings, since stock's
+  rf_1550_vref and rssi_1550_vref are both 1 -> +8192).
+  ⚠ A reading that lands near 8192 +/- 600 after the fix means the autorange fired and the raw
+  is still wrong, which would point at the M_SET word or the slot map, not at this block.
+
+diff -urN a/src/drv_optic_calc.c b/src/drv_optic_calc.c
+--- a/src/drv_optic_calc.c	2026-09-08 10:00:11.372613003 +0100
++++ b/src/drv_optic_calc.c	2026-09-08 10:00:11.373188102 +0100
+@@ -2854,11 +2854,51 @@
+ 
+ 	/* automatic gain correction */
+ 	switch (type) {
++	/* 🔴 #FAITHFUL-999zzzzzzzzzzd7 (A) -- THE AUTORANGE SET IS ORACLE TYPES 16..19 AND OURS WAS
++	   17..19, SO THE DDMI CHANNEL NEVER AUTORANGED. Two binaries, one instruction pair:
++	     ORACLE optic_calc_voltage @0x61cc          OURS (r484 mod_optic.ko @0x5c5c)
++	       6204 addiu $3,$4,-0x10                     5c84 addiu $2,$4,-0x11
++	       6208 sltiu $3,$3,0x4    ; 16,17,18,19      5c8c sltiu $2,$2,0x3   ; 17,18,19
++	       6218 beqz  $3,0x6274                       5c90 bnez  $2,0x5d24
++	   Oracle type 16 IS OPTIC_MEASURE_VOLTAGE_DDMI (the TS_TR pad the SFF-8472 VCC byte is
++	   derived from) -- established in this tree by the caller's gain-selector byte layout and
++	   re-confirmed here; W29:88 and W48 §1.3/§5 both already state the 16..19 gate, and the
++	   DDMI landing plan (W46 F0-F6) never carried it, which is why the enum, the mux word, the
++	   slot map, the vref literal and the ioctl all landed correct and this one line did not.
++	   ⇒ CONSEQUENCE, and it is a HOST-FACING wrong value: the gain byte for this channel is
++	   ctrl+0x16e (our gain_selector_ddmi), seeded 5 by optic_mm_init, and it is ALSO bits 18:16
++	   of the slot-9 M_SET word at PMA 0xBE803158 -- a HARDWARE input gain, not an arithmetic
++	   scale. With this case missing it can never leave 5, so slot 9 runs permanently at the
++	   highest gain bank and its ADC code is outside the linear window. Measured: 22 pristine
++	   captures r340..r484 read meas_voltage_ddmi 8693..8703 (q = published - 8192 = 501..511)
++	   where stock on the SAME fibre-less bench reads 26719..26769 (q = 18527..18577).
++	   ⭐ WHY THE GAIN IS THE ONLY CANDIDATE LEFT, stated as an argument rather than a guess:
++	   q = (raw - dark)*factor / (gaincode << 11) with factor calibrated per bank as
++	   ((N*gaincode*2^20/K)+64)*32 / (ref-dark), and N tracks the bank's reference current
++	   (100 uA for banks 0..4, 20 uA for bank 5) -- so gaincode CANCELS and q is BANK-INVARIANT
++	   inside the linear window. If our raw at bank 5 were in that window we would publish
++	   stock's number whatever the bank. We do not, so our raw is outside it, and the autorange
++	   is the only mechanism either side has for getting back in.
++	   ⚠ AND THE CAPTURES SAY THE CHANNEL IS LIVE, NOT SILENT: a never-sampled channel gives
++	   average[16] = 0 ==> q = 0 ==> exactly 8192 every boot. The spread of 10 counts is a real
++	   noisy conversion, which is what rules out "the DDMI type is never measured". */
++	case OPTIC_MEASURE_VOLTAGE_DDMI:
+ 	case OPTIC_MEASURE_POWER_RSSI_1490:
+ 	case OPTIC_MEASURE_POWER_RF_1550:
+ 	case OPTIC_MEASURE_POWER_RSSI_1550:
+ 		/** automatic gain correction */
+-		if ((abs(reg_value) > ((4<<15)/5)) &&  (*gain_selector > 0)) {
++		/* #FAITHFUL-999zzzzzzzzzzd7 (B) -- the DECREMENT threshold is 90% of full scale, not
++		   80%. ORACLE `slti $4,$3,0x7334' @0x622c = 29492 = (1<<15) - (1<<15)/10, taken with
++		   `bnez $4,0x6250' @0x6230 so the step-down fires on abs(raw) >= 29492. OURS emitted
++		   `sltiu $4,$2,0x6667' @0x5d34 = 26215, i.e. `> (4<<15)/5' = 26214. The INCREMENT half
++		   was already exact: `slti $3,$3,0x1999' @0x6234 = 6553 = (1<<15)/5, and the selector
++		   ceiling `sltiu $4,$3,0x5' @0x625c == our `< 5'.
++		   ⚠ THIS CONSTANT IS SHARED WITH TYPES 17/18/19, so it is not DDMI-local: it moves the
++		   settle point of the 1490/1550 RSSI and RF channels too. That is a RESTORATION (the
++		   oracle's own value at the oracle's own comparison), and it is inert on this bench,
++		   where those three channels sit near zero and only ever take the INCREMENT arm. */
++		if ((abs(reg_value) >= ((1<<15) - ((1<<15)/10))) &&
++		    (*gain_selector > 0)) {
+ 			*gain_selector -= 1;
+ 		} else
+ 		if ((abs(reg_value) < ((1<<15)/5)) && (*gain_selector < 5)) {

@@ -1,0 +1,129 @@
+mod_optic: clamp the searched APD saturation, and make the strike counter resettable
+
+DCDC APD steps F1 and F6 — the two the implementation plan says may share a patch.
+
+F1: 7.5.1 CLAMPS the searched saturation before programming it and we did not. Oracle ARM B
+`sltu $3,$2,$4` @0x128a0 against config.range.sat_min and `sltu $2,$3,$2` @0x128bc against
+sat_max, and the CLAMPED byte is what reaches optic_ll_dcdc_apd_saturation_set @0x128d0.
+⚠ Not redundant with the search: the oracle search only REJECTS (-4602/-4603/-1), never clamps,
+and ours ends `*sat = *p_sat_last + diff` — a uint8_t add on an interpolated delta — so an
+extrapolating arm can hand back a saturation outside the calibrated window. That byte is the APD
+current limit.
+
+F6: the strike counter becomes a member of optic_control. The oracle keeps it at ctrl+0x90e with
+exactly FIVE references in the whole .text, and one of them is optic_ctrl_reset @0x1f20 `sh
+$zero`. Ours was a function static, so nothing outside the function could clear it — a strike
+count SURVIVED A CONTROL RESET and the next bring-up started part-way to its own escape hatch.
+⚠ The offset is not expected to match; optic_control is kernel-private and ours runs higher.
+
+diff -urN a/src/drv_optic_common.c b/src/drv_optic_common.c
+--- a/src/drv_optic_common.c	2026-09-01 23:04:06.970766911 +0100
++++ b/src/drv_optic_common.c	2026-09-01 23:04:06.971518523 +0100
+@@ -3510,6 +3510,11 @@
+ 	p_ctrl->calibrate.dbias                  = 0;
+ 	p_ctrl->calibrate.dmod                   = 0;
+ 	p_ctrl->calibrate.vapd_target            = 0;
++	/* #FAITHFUL-PORT(999zzzzzzzz7 / F6): oracle @0x1f20 `sh $zero,0x90e($16)` — 33
++	   instructions after the @0x1ed0 that zeroes 0x5ac just above. Both belong to the DC/DC
++	   APD adaptation loop's reset, and ours could not be reset at all while it was a
++	   function static. */
++	p_ctrl->vapd_regulation_strikes          = 0;
+ 	p_ctrl->calibrate.thresh_current_los     = 0;
+ 	p_ctrl->calibrate.thresh_current_ovl     = 0;
+ 	p_ctrl->calibrate.thresh_voltage_los     = 0;
+diff -urN a/src/drv_optic_common.h b/src/drv_optic_common.h
+--- a/src/drv_optic_common.h	2026-09-01 23:04:06.970693593 +0100
++++ b/src/drv_optic_common.h	2026-09-01 23:04:06.971137196 +0100
+@@ -1695,6 +1695,22 @@
+ 	      (drv_optic_reg_pma.h) for the register each word shadows; no vendor
+ 	      identifier for these five ctrl words is recoverable from the binary. */
+ 	struct optic_calibration_shadow calib_shadow;
++
++	/** 7.5.1 `ctrl+0x90e` — the DC/DC APD REGULATION STRIKE COUNTER: how many consecutive
++	    10 ms adaptation ticks have found the regulator unsettled. Census is COMPLETE, not
++	    sampled: `0x90e(` appears exactly FIVE times in the whole oracle `.text` —
++	    `optic_ctrl_reset` @0x1f20 (`sh $zero`), plus read/increment/store and two zeroing
++	    stores inside `optic_dcdc_apd_voltage_set` (@0x127e8, @0x127fc, @0x1292c, @0x12960).
++	    ⭐ IT IS A STRUCT MEMBER AND NOT A FUNCTION STATIC FOR ONE REASON: `optic_ctrl_reset`
++	      must be able to clear it. Ours was `static uint16_t vapd_actual_cnt` in
++	      drv_optic_dcdc_apd.c, which nothing outside that function could touch — so a strike
++	      count SURVIVED A CONTROL RESET and the next bring-up started part-way to its own
++	      escape hatch.
++	    ⚠ THE OFFSET IS NOT EXPECTED TO MATCH. `optic_control` is kernel-private and ours runs
++	      higher than the oracle's throughout; the invariant is the field's EXISTENCE and its
++	      four writers, never a displacement. Resolve it with `struct_offset.py` if needed.
++	    ⚠ name_source = none. */
++	uint16_t vapd_regulation_strikes;
+ };
+ /* 🔴🔴 THE CALIBRATION DEBUG-MODE FLAG (7.5.1 ctrl+0x77c) LIVES AT `config.debug_mode`, AND
+    PATCH 998 DELETED THE SECOND COPY PATCH 997 HAD JUST ADDED HERE.
+diff -urN a/src/drv_optic_dcdc_apd.c b/src/drv_optic_dcdc_apd.c
+--- a/src/drv_optic_dcdc_apd.c	2026-09-01 23:04:06.970607111 +0100
++++ b/src/drv_optic_dcdc_apd.c	2026-09-01 23:04:06.972044431 +0100
+@@ -262,7 +262,8 @@
+ 	struct optic_fuses *fuses = &(p_ctrl->config.fuses);
+ 	struct optic_config *config = &(p_ctrl->config);
+ 	uint16_t vapd_actual;
+-	static uint16_t vapd_actual_cnt = 0;
++	/* #FAITHFUL-PORT(999zzzzzzzz7 / F6): the strike counter moved into optic_control so
++	   optic_ctrl_reset can clear it, as the oracle's does. See the member's own comment. */
+ 	uint8_t sat_target = sat;
+ 	enum optic_errorcode ret;
+ 
+@@ -342,16 +343,16 @@
+ 
+ 	switch(ret) {
+ 	case OPTIC_STATUS_DCDC_APD_RAMP_WAIT:
+-		vapd_actual_cnt++;
++		p_ctrl->vapd_regulation_strikes++;
+ 		/* If the HW loop does not converge, we
+ 		   cannot wait too much, therefore we wait up to 10*10ms
+ 		   Note: the HW loop always runs in background.
+ 		   We monitor the regulation every 10ms. */
+-		if(vapd_actual_cnt >= OPTIC_TIMER_DCDCAPD_REG_CYCLE_MAX) {
++		if(p_ctrl->vapd_regulation_strikes >= OPTIC_TIMER_DCDCAPD_REG_CYCLE_MAX) {
+ 			OPTIC_DEBUG_ERR("optic_dcdc_apd_voltage_set() regulation"
+ 					"error after %d tries",
+-					vapd_actual_cnt);
+-			vapd_actual_cnt = 0;
++					p_ctrl->vapd_regulation_strikes);
++			p_ctrl->vapd_regulation_strikes = 0;
+ 			return OPTIC_STATUS_REGULATION;
+ 		}
+ 
+@@ -366,7 +367,7 @@
+ 
+ 	case OPTIC_STATUS_DCDC_APD_RAMP:
+ 		/* count for each 1V voltage step from 0 */
+-		vapd_actual_cnt = 0;
++		p_ctrl->vapd_regulation_strikes = 0;
+ 
+ 		/* saturation for vapd step */
+ 		if (vapd_actual != vapd_desired) {
+@@ -415,6 +416,26 @@
+ 				return ret;
+ 			}
+ 
++			/* 🔴 #FAITHFUL-PORT(999zzzzzzzz7 / F1): 7.5.1 CLAMPS THE SEARCHED SATURATION
++			   BEFORE PROGRAMMING IT and we did not. Oracle
++			   `optic_dcdc_apd_voltage_set` ARM B:
++			     128a0  sltu $3,$2,$4   $4 = lbu 0x62e = config.range.sat_min
++			     128bc  sltu $2,$3,$2   $3 = lbu 0x62f = config.range.sat_max
++			   and the CLAMPED byte is what reaches `optic_ll_dcdc_apd_saturation_set`
++			   @0x128d0 (`$4` is reloaded on both clamp arms, @0x128b0/@0x128cc).
++			   ⚠ NOT REDUNDANT WITH THE SEARCH'S OWN RANGE WORK: the oracle's
++			   `optic_search_apd_saturation` @0x644c reads the same four bounds but only to
++			   REJECT (-4602/-4603/-1) — it never clamps. Ours ends
++			   `*sat = *p_sat_last + diff`, a uint8_t add on an interpolated delta, so the
++			   extrapolating arms can hand back a saturation OUTSIDE the calibrated window
++			   — and that byte is the APD CURRENT LIMIT.
++			   ⛔ MIN FIRST, THEN MAX, which is the oracle's order: with the pair reversed
++			   and sat_min > sat_max the two orders give different answers. */
++			if (sat_target < p_ctrl->config.range.sat_min)
++				sat_target = p_ctrl->config.range.sat_min;	/* oracle @0x128a0 */
++			if (sat_target > p_ctrl->config.range.sat_max)
++				sat_target = p_ctrl->config.range.sat_max;	/* oracle @0x128bc */
++
+ 			ret = optic_ll_dcdc_apd_saturation_set ( sat_target );
+ 		}
+ 

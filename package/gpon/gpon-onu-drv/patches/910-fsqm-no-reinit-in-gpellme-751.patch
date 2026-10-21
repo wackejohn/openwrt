@@ -1,0 +1,158 @@
+#132: DELETE the 4.5.0-only FSQM re-init from gpe_low_level_modules_enable — the oracle calls
+fsqm_init exactly ONCE, and not from here.
+
+THE FINDING, and it is a counting argument that nobody had run on this function. The oracle's
+`gpe_low_level_modules_enable` (@0x225a8, 904 B) has a COMPLETE callee set of 22 R_MIPS_26
+relocations. Ours, compared callee-for-callee:
+
+    callee                  oracle   ours     verdict
+    fsqm_is_enabled            1       3      <- ours has two extra
+    fsqm_enable                1       3      <- ours has two extra
+    fsqm_init                  0       1      <- ORACLE NEVER CALLS IT FROM HERE
+    gpe_aging_time_modify      1       0      <- ours is MISSING it (separate patch, see below)
+    iqm/tbm/tmu/octrlg/octrll/ictrlg/ictrll/sce_dispatcher/sce_merge  (_is_enabled + _enable)
+                               1       1      x 18, all exact
+
+Deleting the "re-configure FSQM module" block AND the duplicate is_enabled/enable pair below it
+(which exists only to undo that block's `fsqm_enable(0)`) lands all three FSQM counts on the
+oracle's values exactly.
+
+⚠ THE CALL-SITE COUNT WAS ENUMERATED IN ALL THREE FORMS, because a static callee can hide from any
+one of them — this is ko_audit blind spot 4, and getting it wrong here would have inverted the
+whole conclusion:
+    by NAME relocation ..................... 1  (`R_MIPS_26 fsqm_init` @0x2b62c)
+    by RESOLVED TARGET (`jal 0x53588`) ..... 0  (fsqm_init's own address)
+    by .data function pointer (00053588) ... 0
+One call site, total, in the module. It sits inside the oracle's name-stripped `gpe_modules_init`
+(region 0x2b258..0x2ba48, bounded by gpe_flat_egress_path_create below and the 12-byte `gpe_init`
+thunk above), and its argument setup is byte-for-byte our own drv_onu_gpe.c:5015-5017 — so our
+FIRST fsqm_init is faithful and our SECOND has no counterpart at all.
+
+PROVENANCE: this is inherited 4.5.0, not something we introduced — it is present verbatim in
+`drv_onu_gpe.c.orig:750`, the pristine vendor source.
+
+WHY IT IS A DEFECT AND NOT MERELY UNFAITHFUL. The block runs AFTER every datapath block above it
+has been enabled (fsqm, iqm, tbm, tmu, octrlg, octrll x4, ictrlg, ictrll x4, sce_dispatcher,
+sce_merge). It then SW-resets FSQM underneath them, rebuilds the whole ~18400-entry LLT, and moves
+MINLSA out from under them:
+    call #1  gpe_modules_init, from `onu gpei` (t~65 s):  head = llt_min = 0    -> LSARNG 0x47FF0000
+    call #2  HERE, from omcid's `gpellme`     (t~74.7 s): head = LLT_MIN + 0x20 -> LSARNG 0x47FF0020
+Segments 0..31 were legal while those blocks were armed, and illegal 204 ms later. FSQM_IRNCR_ACCMEM
+is defined (drv_onu_reg_fsqm.h:394) as "a memory access ... with an address or data outside the
+allowed address range. The allowed address range is [MINLSA...MAXLSA]."
+
+Stock never re-inits, so on stock MINLSA never moves — and stock's IRQ 147 (fsqm_err) reads 0 on the
+same fiber-less bench where ours reads 2.
+
+⚠ TWO CLAIMS, HELD TO DIFFERENT STANDARDS. Read the boot result against the right one:
+  · PROVEN from the binary: the block has no oracle counterpart and must go regardless of #132.
+    This is the same category as patch 780 but strictly stronger — 780 reordered writes WITHIN a
+    call stock also makes; this deletes a call stock never makes.
+  · HYPOTHESIS: it is what trips the boot ACCMEM. **Falsifiable in one boot**: IRQ 147 must go
+    2 -> 0 and both "FSQM Error" dmesg lines must vanish. If they do not, the patch is retained as
+    a FIDELITY fix, #132 stays OPEN, and that gets written down — exactly as 780's causal claim was
+    written down when it was falsified.
+
+HOW THE PREVIOUS ROUNDS SET THIS UP (none of it wasted, all of it needed to get here):
+  · the FSQM code itself was exonerated as byte-faithful (LLT terminator, RCNT_INIT, population
+    loop, allocator register, fsqm_check all match) — so the cause had to be a CALLER;
+  · the SSB-terminator lead died on the datasheet: the allowed DATA range is [MINLSA..MAXLSA] + NIL,
+    so writing ONU_GPE_LLT_NIL is explicitly legal;
+  · candidate "the latch survives masking" died on the r64 measurement: `irncr` is documented as
+    masked-by-IRNEN and P3 read it as 0 AFTER arming;
+  · and the window was re-attributed by noticing `p_fsq->tail--` inside fsqm_init, which makes both
+    measured calls fit tail = ONU_GPE_LLT_MAX = 0x4800 exactly — proving call #2 comes from
+    `gpellme` (an omcid ioctl), not from a second `gpe_init`. THAT is what put this function under
+    the microscope in the first place.
+
+⚠ SIDE EFFECT, and it points toward stock: with the re-init gone, head stays at llt_min (0), so
+segments 0..31 rejoin the free pool and MINLSA stays 0 — which is what stock runs with on fiber.
+Nothing in our tree treats LSA 0 as a sentinel; the sentinel is ONU_GPE_LLT_NIL = 0x7FFF.
+
+⬜ FOUND BY THE SAME COMPARISON, DELIBERATELY NOT BUNDLED: the oracle's gpellme also calls
+`gpe_aging_time_modify` (@0x3bc8c, 324 B) at 0x228e4, guarded by a pending value at ctrl+0x12ff8
+that it reads, tests and CLEARS (`lw $5,0x2ff8 ; beqz ; sw $zero,0x2ff8`). We have neither the
+function nor the field, so a deferred aging-time set before the modules come up is never drained.
+Its own patch — this image must move ONE variable.
+
+ACCEPTANCE: new gate 2q asserts BY RELOCATION, in both directions, that
+`gpe_low_level_modules_enable` no longer reaches `fsqm_init` AND still reaches `fsqm_enable`
+(so a patch that deletes too much fails as loudly as one that deletes too little), plus that our
+fsqm_is_enabled/fsqm_enable counts now equal the oracle's 1/1. Behavioural acceptance is the
+falsification test above. Standing bench bar unchanged: both ping directions, SSH, rx_dropped=0,
+IRQ-92 delta 0, carrier=1, no panic.
+
+diff -ur a/src/drv_onu_gpe.c b/src/drv_onu_gpe.c
+--- a/src/drv_onu_gpe.c	2026-08-01 15:47:02.133537886 +0100
++++ b/src/drv_onu_gpe.c	2026-08-01 15:47:32.488892504 +0100
+@@ -5305,21 +5305,55 @@
+ 		sce_merge_enable(true);
+ 	}
+ 
+-	/* re-configure FSQM module */
+-	if (param->fsqm && fsqm_is_enabled() &&
+-	    !(fsq_init_values.init_status)) {
+-		fsqm_enable(0);
+-		fsq_init_values.head = ONU_GPE_LLT_MIN + 0x20;
+-		fsq_init_values.tail = ONU_GPE_LLT_MAX;
+-		fsqm_init(&fsq_init_values);
+-		fsq_init_values.init_status = 1;
+-	}
+-	if (param->fsqm && fsqm_is_enabled()) {
+-		ONU_DEBUG_ERR("ERR: FSQM enable failed, already enabled!");
+-		onu_errorcode = GPE_STATUS_VALUE_LL_MODULE_ENABLE_ERR;
+-	} else if (param->fsqm) {
+-		fsqm_enable(1);
+-	}
++	/* #FAITHFUL-PORT (task #132, patch 910): THE 4.5.0 "re-configure FSQM module" BLOCK WAS
++	   DELETED HERE, TOGETHER WITH THE DUPLICATE fsqm_is_enabled()/fsqm_enable() PAIR THAT ONLY
++	   EXISTED TO UNDO ITS fsqm_enable(0).
++
++	   THE ORACLE CALLS fsqm_init EXACTLY ONCE IN THE WHOLE MODULE, AND NOT FROM HERE.
++	   Enumerated in all three forms, because a static callee can hide from any one of them
++	   (ko_audit blind spot 4):
++	     - by name relocation:            ONE hit, `R_MIPS_26 fsqm_init` @0x2b62c
++	     - by resolved target address:    ZERO `jal 0x53588` (fsqm_init's address)
++	     - by .data function pointer:     ZERO occurrences of 00053588
++	   That single call site is inside the oracle's name-stripped `gpe_modules_init` (the region
++	   0x2b258..0x2ba48, between gpe_flat_egress_path_create and the 12-byte gpe_init thunk), and
++	   its argument setup is byte-for-byte our drv_onu_gpe.c:5015-5017:
++	     2b61c  lhu $3, 0x2ef4($2)   ; fsq.head = llt_min_store   (ctrl+0x12ef4)
++	     2b628  lhu $2, 0x2ef6($2)   ; fsq.tail = llt_max_store   (ctrl+0x12ef6)
++	     2b62c  jal fsqm_init
++	   And the oracle's own gpe_low_level_modules_enable (@0x225a8, 904 B) has a COMPLETE callee
++	   set of 22 relocations containing `fsqm_is_enabled` x1 and `fsqm_enable` x1 — and no
++	   `fsqm_init` at all. Ours had fsqm_is_enabled x3, fsqm_enable x3, fsqm_init x1. Deleting
++	   this block lands all three on the oracle's counts exactly; every other module in the
++	   function (iqm/tbm/tmu/octrlg/octrll/ictrlg/ictrll/sce_dispatcher/sce_merge) was already 1:1.
++
++	   WHY IT IS A DEFECT AND NOT MERELY UNFAITHFUL. This ran AFTER every datapath block above had
++	   been enabled (fsqm/iqm/tbm/tmu/octrlg/octrll x4/ictrlg/ictrll x4/dispatcher/merger). It then
++	   SW-reset FSQM underneath them (`fsqm_w32_mask` RES_EN toggle inside fsqm_init), rebuilt the
++	   entire ~18400-entry LLT, and — the part that matters — moved MINLSA:
++	     call #1 (gpe_modules_init, from `onu gpei`):  head = llt_min = 0     -> LSARNG 0x47FF0000
++	     call #2 (HERE):                               head = LLT_MIN + 0x20  -> LSARNG 0x47FF0020
++	   i.e. segments 0..31 were legal while those blocks were armed and became ILLEGAL afterwards.
++	   FSQM_IRNCR_ACCMEM is defined (drv_onu_reg_fsqm.h:394) as "a memory access ... with an address
++	   or data outside the allowed address range [MINLSA...MAXLSA]". Stock never re-inits, so on
++	   stock MINLSA never moves — and stock's IRQ 147 (fsqm_err) reads 0 where ours reads 2.
++
++	   ⚠ TWO CLAIMS, DIFFERENT STANDARDS — do not conflate them when reading the boot result:
++	     PROVEN from the binary: this block has no oracle counterpart and must go regardless.
++	     HYPOTHESIS: it is what trips the boot ACCMEM (#132). Falsifiable in ONE boot — IRQ 147
++	     must go 2 -> 0 and the two "FSQM Error" dmesg lines must disappear. If they do not, this
++	     patch is retained as a FIDELITY fix and #132 stays open, exactly as happened to patch 780
++	     (whose causal claim was falsified while its ordering fix was kept).
++
++	   ⚠ SIDE EFFECT, and it is toward stock: with the re-init gone, head stays at llt_min (0), so
++	   segments 0..31 return to the free pool and MINLSA stays 0 — which is what stock runs with.
++	   Nothing in our tree treats LSA 0 as a sentinel; the sentinel is ONU_GPE_LLT_NIL = 0x7FFF.
++
++	   ⬜ SEPARATE GAP FOUND BY THE SAME COMPARISON, deliberately NOT bundled (this image must test
++	   ONE variable): the oracle's gpellme also calls `gpe_aging_time_modify` (@0x3bc8c, 324 B) at
++	   0x228e4, guarded by a pending value at ctrl+0x12ff8 which it reads, tests, and CLEARS
++	   (`lw $5,0x2ff8; beqz; sw $zero,0x2ff8`). We have neither the function nor the field — a
++	   deferred aging-time that never gets drained. Its own patch. */
+ 
+ 	((struct onu_control*)p_dev->ctrl)->init = true;
+ 

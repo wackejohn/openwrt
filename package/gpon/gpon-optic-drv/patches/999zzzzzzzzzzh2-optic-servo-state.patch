@@ -1,0 +1,658 @@
+W329 O1-§15/§16 + W330 O2-§2/§8/§11/§12/§13/§22 — eight mod_optic constant-census verdicts, Opus-CONFIRMED 2026-09-16
+against mod_optic.r532.ko. Bundle 2 of 3: the SERVO-STATE class. Everything here is on the bias/modulation control
+path, which is why it is a separate file from 999zzzzzzzzzzh1.
+
+  1. optic_mpd_regulation_get — THE 4.5.0 "GPONSW-593" LOW-BIAS WORKAROUND IS DELETED, WHOLE (W87 P5).
+     The oracle's function (@0xc240, 556 B) takes FOUR arguments, opens with optic_ll_mpd_update_get @0xc270, and
+     its entire callee set is {optic_ll_mpd_update_get, bias_get@0xa74c, optic_mpd_mod_get, optic_div_round_u32 x2}.
+     Ours ran, every servo tick: an extra optic_rangecheck_etemp_corr that could return BEFORE the update read
+     (reversing the oracle's first action), a second hardware bias read, a percentage-deviation test, up to three
+     optic_ll_mpd_ib_handle writes of PMA+0x1B8 bit 0 (P0_IB_CHECK), an optic_ll_mpd_p0cnt_get override of *update,
+     and a 5th out-parameter that made bosa_dualloop_ctrl call optic_mpd_p0_correct (which adds 4 to the codeword
+     at ctrl+0x5b0) and suppress the normal bias bookkeeping. 7.5.1's own low-bias mechanism is
+     optic_mpd_biaslowsat_update/optic_ll_mpd_biaslowsat_write, WHICH WE ALSO RUN — so both drove the servo on the
+     same tick. Not a relocation: the oracle's optic_ll_mpd_* family is fully emitted as 41 named local statics and
+     has no ib_handle and no p0cnt_get; every oracle 0x1b8($reg) site is in ll_mpd_init/exit/calib/az_delay/
+     min_det/capture_width/rogue_int/set+reset_calibration_mode, none in a bosa_*_ctrl closure; and
+     optic_mpd_p0_correct @0xc46c has ZERO references in 46,251 disassembled lines (positive control:
+     optic_mpd_stable_get = 27) — 7.5.1 kept the code and cut the call. Verified after the fact: our callee set now
+     converges on the oracle's, with bias_get inlined once instead of twice.
+  2/3. bosa_loopmode_set (@0xf248-0xf254) and bosa_tx_cfg_set (@0xedcc-0xede0) both memset the 24-byte MPD
+     regulation scratch at ctrl+0x91c..0x933 — per-leg sample index, previous average, accumulator, no-update
+     count, plus mod_sat_limit at ctrl+0x930 — and bosa_tx_cfg_set also sets the ctrl+0x918 loop_restart latch
+     (@0xede8/@0xedec). Ours did none of it, so a loop-mode switch or a TX-config write left the servo running on
+     the previous configuration's accumulated integration state and a stale saturation shadow. In our tree those
+     24 bytes are optic_mpd_regulation_get's file-statics, so the clear is optic_mpd_regulation_reset(), added by
+     999zzzzzzzzzzh0 for optic_bosa_init. W67 §4.4's residual is closed for both sites.
+  4/5. optic_mpd_saturation_set (@0xc67c/0xc68c), optic_mpd_mod_set (@0xcb5c/0xcb74) and optic_mpd_mod_get
+     (@0xa6dc/0xa700) fork on config.debug_mode (ctrl+0x77c) and take the DEBUG scalar scalefactor_mod
+     (ctrl+0x716) instead of monitor.scalefactor_mod[powerlevel] (ctrl+0x6b8+2*pl). Ours always used the
+     per-powerlevel table, so FIO_CAL_DBG_SCALEFACTOR_SET was inert on the modulation DAC and any debug-mode
+     calibration run programmed a different modulation ceiling than stock. The ours-only
+     `powerlevel >= OPTIC_POWERLEVEL_MAX -> -1` tests go with them: the index is already bounded at its only
+     non-zeroing writer (optic_bosa_powerlevel_set, `sltiu $2,$5,0x3` @0xfc78 -> -0xfae), so they were dead code
+     that would also have dominated the debug arm, where the oracle never reads powerlevel at all.
+  6/7. optic_mpd_biasmod_update (@0xcbe8/0xcbf4) and optic_mpd_biasmod_learn (@0xc50c/0xc514) DISCARD
+     optic_rangecheck_etemp_corr's return — $2 is clobbered in the next delay slot and no `sw $2`/reload exists in
+     either span — and servo off the CLAMPED table row (0 at the bottom, the last valid row at the top; the
+     rangecheck writes that index on both rejection paths, #FAITHFUL-999zzzb). Ours returned -4008/-4009 and froze
+     bias/modulation self-learning the moment case temperature left the calibrated range: optic_mpd_integration
+     collapses that to +4316, which bosa_dualloop_ctrl special-cases but bosa_singleloop_ctrl does not, so the
+     whole tick aborted. The two ours-only `debug_mode -> return` early exits in biasmod_update go too: oracle
+     0xcc5c and 0xccc4 fall straight through to optic_mpd_bias_set/optic_mpd_mod_set, whose own debug fork (above)
+     is what debug mode is supposed to change.
+  8. optic_thread_measure (@0x300, block 0x3a4-0x554) keeps a tick counter and TWO periods, each latched once:
+     periodA = round(temperature_check_time / mm_interval) (50 on error) and periodB = round(tx_level_check_interval
+     / mm_interval) (100 on error), with periodB++ if they coincide. `tick % periodA` selects the temperature/age
+     round; when that is non-zero, `tick % periodB` decides whether the ordinary measurement round happens AT ALL,
+     so stock leaves one tick idle every periodB. Ours ran optic_mm_control on every non-temperature tick,
+     recomputed a TRUNCATED period each pass, and never read tx_level_check_interval anywhere in the tree. With
+     the vendor defaults (both intervals 1000, mm_interval 50) stock issues 380 measurement rounds per 420 ticks
+     and we issued 399, and `optic goics ... tx_level_check_interval` had no effect on our build.
+     The periodA/periodB zero-guard is new and deliberate: the oracle divides by both with a bare `divu` (@0x460,
+     @0x538) and has no `teq` module-wide, so a configured interval below half of mm_interval divides by zero.
+     Same class and same treatment as DEVIATIONS §A9 `laserage divisor`; the fallbacks are the oracle's own error
+     values, so in-range configuration is byte-identical.
+
+⚠ This bundle changes what the laser servo does on fibre. It is NOT covered by the bench: the OLT-facing effects
+(launch power after a mode change, bias/mod behaviour outside the calibrated temperature range, measurement-walk
+cadence) need the tester's run to confirm.
+diff -urN a/src/drv_optic_bosa.c b/src/drv_optic_bosa.c
+--- a/src/drv_optic_bosa.c	2026-09-16 22:11:34.616284105 +0100
++++ b/src/drv_optic_bosa.c	2026-09-16 22:11:34.623486013 +0100
+@@ -190,6 +190,17 @@
+ 	     p_ctrl->config.range.intcoeff_max[OPTIC_MOD]))
+ 		return OPTIC_STATUS_POOR;
+ 
++	/* #FAITHFUL-999zzzzzzzzzzh2 (W330 O2-§8): ORACLE bosa_tx_cfg_set @0xedcc-0xede0 -- `memset(ctrl+0x91c, 0, 0x18)` clears the 24-byte MPD
++	   regulation scratch (per-leg sample index, previous average, accumulator, no-update count) plus
++	   mod_sat_limit at ctrl+0x930, so the next servo tick after this write starts from a clean
++	   accumulator and a stale saturation shadow cannot suppress a reprogram. In our tree those 24
++	   bytes are optic_mpd_regulation_get's file-statics, which is why this is a call and not a memset;
++	   optic_mpd_regulation_reset() was added by 999zzzzzzzzzzh0 for optic_bosa_init (W329 O1-§9).
++	   ⛔ Do NOT extend it to abias_old/amod_old -- those lie OUTSIDE the 0x18 span (W84 §7.4). */
++	optic_mpd_regulation_reset();
++	p_ctrl->mod_sat_limit = 0;		/* ctrl+0x930, inside the same 24-byte span */
++	p_ctrl->loop_restart  = 1;		/* oracle `addiu $2,1` @0xede8, `sw $2,0x918($17)` @0xedec */
++
+ 	bosa->loop_mode = param->loop_mode;
+ 
+ 	for (i=OPTIC_BIAS; i<=OPTIC_MOD; i++) {
+@@ -384,9 +395,17 @@
+ 	   `bnez $2,0xf274', so it is UNCONDITIONAL once the mode change is accepted.  Without it
+ 	   a mode change never forces the servo's next tick to re-transfer the bias/mod DACs, which
+ 	   is the whole purpose of the latch.
+-	   ⬜ The oracle also memsets ctrl+0x91c..0x933 here (@0xf248-0xf254); in our tree those
+-	      24 bytes are optic_mpd_regulation_get's file-statics, so there is no member to clear.
+-	      Filed under W67 §4.4, not fixed. */
++	   ⭐ The memset that goes with it landed as #FAITHFUL-999zzzzzzzzzzh2 (W330 O2-§2) — see just below; W67 §4.4's
++	      residual is closed for this site and for bosa_tx_cfg_set. */
++	/* #FAITHFUL-999zzzzzzzzzzh2 (W330 O2-§2): ORACLE bosa_loopmode_set @0xf248-0xf254, before the latch @0xf264 -- `memset(ctrl+0x91c, 0, 0x18)` clears the 24-byte MPD
++	   regulation scratch (per-leg sample index, previous average, accumulator, no-update count) plus
++	   mod_sat_limit at ctrl+0x930, so the next servo tick after this write starts from a clean
++	   accumulator and a stale saturation shadow cannot suppress a reprogram. In our tree those 24
++	   bytes are optic_mpd_regulation_get's file-statics, which is why this is a call and not a memset;
++	   optic_mpd_regulation_reset() was added by 999zzzzzzzzzzh0 for optic_bosa_init (W329 O1-§9).
++	   ⛔ Do NOT extend it to abias_old/amod_old -- those lie OUTSIDE the 0x18 span (W84 §7.4). */
++	optic_mpd_regulation_reset();
++	p_ctrl->mod_sat_limit = 0;		/* ctrl+0x930, inside the same 24-byte span */
+ 	p_ctrl->loop_restart = 1;
+ 
+ 	if (p_ctrl->config.monitor.rogue_interburst ||
+diff -urN a/src/drv_optic_common.c b/src/drv_optic_common.c
+--- a/src/drv_optic_common.c	2026-09-16 22:11:34.616372580 +0100
++++ b/src/drv_optic_common.c	2026-09-16 22:11:34.627468818 +0100
+@@ -1427,7 +1427,11 @@
+ {
+ 	struct optic_control *p_ctrl = (struct optic_control *) param->nArg1;
+ 	enum optic_errorcode ret = OPTIC_STATUS_OK;
+-	static uint8_t cnt_temp = 0;
++	/* #FAITHFUL-999zzzzzzzzzzh2 (W329 O1-§15): the oracle's three measure-cadence statics -- tick (.bss+0x940, u32),
++	   periodA (.bss+0x93c, u16) and periodB (.bss+0x93a, u16). `cnt_temp` is gone: it recomputed a
++	   TRUNCATED period every pass and had no second period at all. */
++	static uint32_t tick = 0;
++	static uint16_t periodA = 0, periodB = 0;
+ 	/* #FAITHFUL-999zzzzzzzzzzh1 (W330 O2-§5): the oracle's eTemp-warning latch, .bss+0x950 (u8): tested @0x9ff4 before the
+ 	   WRN, set @0xa03c after it, cleared @0xa05c only on a fully successful external-temperature
+ 	   tick. Ours re-emitted the line on EVERY measurement tick while eTemp stayed out of range --
+@@ -1462,22 +1466,67 @@
+ 
+ 		check_time = p_ctrl->config.temperature_check_time;
+ 
+-		if (p_ctrl->state.current_state == OPTIC_STATE_RUN) {
+-			cnt_temp++;
++		/* #FAITHFUL-999zzzzzzzzzzh2 (W329 O1-§15): ORACLE optic_thread_measure @0x300, block 0x3a4-0x554.
++		   Outside RUN it runs one plain measurement round and nothing else (`bne $3,9` @0x3a4 ->
++		   `jal optic_mm_ctrl` @0x450). Inside RUN it keeps a tick counter and TWO periods, each
++		   latched ONCE (`bnez` @0x3c8 / @0x3fc skip the computation when the static is already set):
++		     periodA = optic_div_round_i32(temperature_check_time, mm_interval)  -- 50 on error @0x3f0
++		     periodB = optic_div_round_i32(tx_level_check_interval, mm_interval) -- 100 on error @0x424
++		     if (periodA == periodB) periodB++      @0x434-0x440, so the two never coincide
++		     tick = periodA - 1 on the first pass   @0x444, else tick++ @0x3b4
++		   and then dispatches on TWO moduli: `tick % periodA` @0x460 selects the temperature/age
++		   round, and when that is non-zero `tick % periodB` @0x538 decides whether the ordinary
++		   measurement round happens AT ALL -- stock leaves one tick idle every periodB.
++		   Ours ran optic_mm_control on every non-temperature tick, recomputed a truncated period
++		   each pass, and never read tx_level_check_interval anywhere in the tree: with the vendor
++		   defaults (both intervals 1000, mm_interval 50) stock issues 380 measurement rounds per 420
++		   ticks and we issued 399, and `optic goics ... tx_level_check_interval` had no effect. */
++		if (p_ctrl->state.current_state != OPTIC_STATE_RUN) {
++			(void) optic_mm_control ( p_ctrl );
++			continue;	/* oracle `j 0x56c` @0x458 -- straight to the loop tail */
++		}
++
++		if (tick == 0) {
++			if (periodA == 0) {
++				periodA = (uint16_t) optic_div_round_i32 ( check_time,
++						p_ctrl->mm_interval, &ret );
++				if (ret != OPTIC_STATUS_OK)
++					periodA = 50;
++			}
++			if (periodB == 0) {
++				periodB = (uint16_t) optic_div_round_i32 (
++						p_ctrl->config.tx_level_check_interval,
++						p_ctrl->mm_interval, &ret );
++				if (ret != OPTIC_STATUS_OK)
++					periodB = 100;
++			}
++			/* #FAITHFUL-DEVIATION(measure period divisor): the oracle divides by these with a
++			   bare `divu` (@0x460, @0x538) and no `teq` anywhere in the module, so a configured
++			   interval below half of mm_interval rounds to 0 and divides by zero. Same class and
++			   same treatment as DEVIATIONS §A9 `laserage divisor`; the defaults are the oracle's
++			   own error values, so in-range configuration is byte-identical. */
++			if (periodA == 0)
++				periodA = 50;
++			if (periodB == 0)
++				periodB = 100;
++			if (periodA == periodB)
++				periodB++;
++			tick = periodA - 1;
+ 		} else {
+-			/* preparation next cycle -> temperature measurement */
+-			cnt_temp = (check_time / p_ctrl->mm_interval) - 1;
++			tick++;
+ 		}
++
+ 		/* temperature measurement ? */
+-		if (cnt_temp < (check_time / p_ctrl->mm_interval)) {
+-			/* no temperature calculation -> measure all channels */
+-			ret = optic_mm_control ( p_ctrl );
++		if (tick % periodA) {
++			if (tick % periodB) {
++				/* no temperature calculation -> measure all channels */
++				ret = optic_mm_control ( p_ctrl );
+ 
+-			if (ret != OPTIC_STATUS_OK)
+-				continue;
++				if (ret != OPTIC_STATUS_OK)
++					continue;
++			}
+ 		} else {
+ 			/* temperature calculation (default all second) */
+-			cnt_temp = 0;
+ 
+ 			ret = optic_increase_age ( p_ctrl );
+ 			if (ret != OPTIC_STATUS_OK) {
+@@ -2084,19 +2133,16 @@
+ 	`OPTIC_FLOAT2INTSHIFT_TEMPERATURE` (== 4), which is what `dualloop()` already uses for the
+ 	same field, so this is one constant with one meaning.
+ 
+-	⚠ ARITY: the oracle's `optic_mpd_regulation_get` takes FOUR arguments — its frame is 0x30
+-	and it never reads `sp+0x40`, where an incoming 5th would live.  Ours has an extra 4.5.0
+-	`bool *reset_bias_low` (GPONSW-593) that it dereferences unconditionally, so it CANNOT be
+-	passed NULL.  A fresh `false` local per call is the closest available match to a function
+-	that does not have the parameter: the GPONSW-593 latch never arms on this path, which is
+-	exactly the oracle's behaviour.  ⛔ Do not make it `static` "for symmetry with dualloop" —
+-	that would invent state 7.5.1 does not have.
++	⚠ ARITY, SETTLED #FAITHFUL-999zzzzzzzzzzh2 (W329 O1-§16): the oracle's `optic_mpd_regulation_get` takes FOUR
++	arguments — frame 0x30, `sp+0x40` (where an incoming 5th would live) never read.  Ours carried a
++	4.5.0 `bool *reset_bias_low` for the GPONSW-593 low-bias workaround, which 7.5.1 does not have at
++	all; the parameter, the workaround and the `optic_mpd_p0_correct` call it gated are deleted, so
++	both servos now call the oracle's own four-argument function.
+ */
+ void bosa_singleloop_ctrl ( struct optic_control *p_ctrl )
+ {
+ 	enum optic_errorcode ret;
+ 	bool update = false, reset = false, learn[2] = { false, false };
+-	bool reset_bias_low = false;
+ 	uint16_t average = 0;
+ 	int32_t drift, thresh;
+ 
+@@ -2140,8 +2186,8 @@
+ 	if (p_ctrl->calibrate.temperature_ext == 0)
+ 		return;
+ 
+-	ret = optic_mpd_regulation_get ( p_ctrl, OPTIC_MOD, &update, &average,
+-					 &reset_bias_low );
++	ret = optic_mpd_regulation_get ( p_ctrl, OPTIC_MOD, &update,
++					 &average );
+ 	if (((ret & ~2) != OPTIC_STATUS_MPD_AVERAGE_NOT_COMPLETE) &&
+ 	    (ret != OPTIC_STATUS_OK)) {
+ 		OPTIC_DEBUG_ERR("%s/optic_mpd_regulation_get()=%d",
+@@ -2219,7 +2265,6 @@
+ 	bool update[2];
+ 	bool learn[2] = {false, false};
+ 	bool reset[2] = { false, false };
+-	static bool reset_bias_low = false;
+ 	uint8_t i;
+ 	enum optic_current_type type;
+ 	struct optic_config_bosa *bosa = &(p_ctrl->config.bosa);
+@@ -2462,8 +2507,7 @@
+ 			OPTIC_STATUS_MPD_UPDATE_THRES_NOT_REACHED */
+ 		ret = optic_mpd_regulation_get ( p_ctrl, type,
+ 						 &(update[i]),
+-						 &(average[i]),
+-						 &reset_bias_low);
++						 &(average[i]) );
+ 		/* #FAITHFUL-e3 — the oracle's acceptance test, not a sign test.  @0xfff0-0xfff8
+ 		   it clears bit 1 (`and $2,$22' with $22 = ~2 preloaded @0xffc8) and compares
+ 		   against 0x10d0 ($21 @0xffcc), so BOTH 0x10d0 AVERAGE_NOT_COMPLETE and 0x10d2
+@@ -2481,8 +2525,7 @@
+ 		}
+ 
+ 		/** bias/mod average update */
+-		if ((update[i] == true) && ((type!=OPTIC_BIAS) ||
+-				(reset_bias_low == false))){
++		if (update[i] == true) {
+ 			ret = optic_mpd_stable_get ( p_ctrl, type,
+ 						     average[i],
+ 						     &(reset[i]));
+@@ -2499,7 +2542,7 @@
+ 				OPTIC_STATUS_MPD_UPDATE_THRES_NOT_REACHED */
+ 		if (((update[i] == false) &&
+ 		    ((ret == OPTIC_STATUS_MPD_NOUPDATE_TIMEOUT))) ||
+-		    ((reset[i] == true) && reset_bias_low == false)) {
++		    (reset[i] == true)) {
+ 			/** Abias/Amod <-> LUT  (update -> Ibias/Imod) */
+ 
+ 			/** note, update can throw
+@@ -2516,21 +2559,6 @@
+ 			continue;
+ 		}
+ 
+-		/** GPONSW-593 */
+-		/* the trigger for this condition is processed
+-		 * in optic_mpd_regulation_get() function */
+-		if ((update[i] == true) && (type == OPTIC_BIAS) &&
+-			(reset_bias_low == true)) {
+-			ret = optic_mpd_p0_correct ( p_ctrl);
+-			if (ret != OPTIC_STATUS_OK)
+-				continue;
+-
+-			/* update criteria is valid for 1s only */
+-			update[i] = false;
+-			continue;
+-		}
+-		/** GPONSW-593 end */
+-
+ 		if ((update[i] == true) && (reset[i] == false)) {
+ 			/* #FAITHFUL-W67 E4: this block WAS the body of the oracle's
+ 			   optic_mpd_integration, inline.  Extracted so bosa_singleloop_ctrl can
+diff -urN a/src/drv_optic_mpd.c b/src/drv_optic_mpd.c
+--- a/src/drv_optic_mpd.c	2026-09-16 22:11:34.616060435 +0100
++++ b/src/drv_optic_mpd.c	2026-09-16 22:11:34.626529818 +0100
+@@ -2433,37 +2433,33 @@
+ 	amod_noupdate_cnt = 0;
+ }
+ 
++/* #FAITHFUL-999zzzzzzzzzzh2 (W329 O1-§16, W87 P5): THE 4.5.0 GPONSW-593 LOW-BIAS WORKAROUND IS GONE, WHOLE.
++   7.5.1 does not have it and never did: the oracle's optic_mpd_regulation_get @0xc240 (556 B) takes FOUR
++   arguments (frame 0x30, sp+0x40 never read), its FIRST act is optic_ll_mpd_update_get @0xc270, and its
++   entire callee set is {optic_ll_mpd_update_get, bias_get@0xa74c, optic_mpd_mod_get, optic_div_round_u32 x2}.
++   Ours ran, on every servo tick: an extra optic_rangecheck_etemp_corr that could return BEFORE the update
++   read (reversing the oracle's first action), a SECOND hardware bias read, a percentage-deviation test, up
++   to three optic_ll_mpd_ib_handle writes of PMA+0x1B8 bit 0 (P0_IB_CHECK), a p0-counter override of
++   *update via optic_ll_mpd_p0cnt_get, and a 5th out-parameter that made bosa_dualloop_ctrl call
++   optic_mpd_p0_correct and suppress the normal bias bookkeeping.
++   ⭐ THE ORACLE'S OWN LOW-BIAS MECHANISM IS optic_mpd_biaslowsat_update/optic_ll_mpd_biaslowsat_write,
++   WHICH WE ALSO RUN -- so until now BOTH mechanisms drove the bias servo on the same tick.
++   ⭐ NOT A RELOCATION (the one way this could have been wrong): the oracle's optic_ll_mpd_* family is fully
++   emitted as 41 named LOCAL statics and contains no ib_handle and no p0cnt_get; every oracle 0x1b8($reg)
++   site lies in ll_mpd_init/exit/calib/az_delay/min_det/capture_width/rogue_int/set+reset_calibration_mode,
++   none inside a bosa_*_ctrl closure; and optic_mpd_p0_correct @0xc46c has ZERO references in 46,251
++   disassembled lines (positive control: optic_mpd_stable_get = 27) -- 7.5.1 kept the code and cut the call.
++   Nothing in DEVIATIONS.md or either task ledger sanctioned it.
++   ⚠ optic_mpd_p0_correct itself is LEFT IN PLACE, unreferenced, exactly as the oracle leaves it. */
+ enum optic_errorcode optic_mpd_regulation_get ( struct optic_control *p_ctrl,
+ 						const enum optic_current_type
+ 					        type,
+ 						bool *update,
+- 						uint16_t *average,
+- 						bool *reset_bias_low)
++ 						uint16_t *average)
+ {
+ 	enum optic_errorcode ret;
+ 	static uint16_t abias_old = 0, amod_old = 0;
+ 	uint16_t abias, amod;
+-	
+-	/* GPONSW-593 */
+-	static uint32_t p0_cnt_old = 0;
+-	uint32_t p0_cnt;	
+-	static uint32_t ib_check_old = 0;
+-	uint32_t ib_check_temp;
+-	uint16_t ibias;
+-	uint16_t temp_index;
+-	struct optic_calibrate *cal = &(p_ctrl->calibrate);
+-	int32_t temp_low;
+-	enum optic_powerlevel pl = p_ctrl->calibrate.powerlevel;
+-	
+-	struct optic_table_temperature_corr *table =
+-						p_ctrl->table_temperature_corr;
+-
+-	ret = optic_rangecheck_etemp_corr ( &(p_ctrl->config.range),
+-					    cal->temperature_ext,
+-					    &temp_index );
+-	if (ret != OPTIC_STATUS_OK)
+-		return ret;
+-	/* GPONSW-593 end */
+ 
+ 	if (is_falcon_chip_a2x()) {
+ 		/* In A21 a regulation update is determined by
+@@ -2545,54 +2541,6 @@
+ 		if (is_falcon_chip_a1x())
+ 			*update = false;
+ 
+-		/** GPONSW-593 (try to bring bias up to nominal level*/
+-		/* calculate with the actual bias deviation from threshold
+-		 * (not using average)*/
+-		ret = optic_mpd_bias_get (p_ctrl, false, &abias);
+-		if (ret != OPTIC_STATUS_OK)
+-			return ret;
+-
+-		ibias = table[temp_index].ibiasimod.ibias[pl];
+-		temp_low = abias - ibias;
+-		temp_low = optic_int_div_rounded (temp_low * 100, ibias);
+-
+-
+-		/* if the actual bias is below threshold, trigger the workaround */
+-		if (temp_low < 
+-			    -(p_ctrl->config.bosa.resetthreshold[OPTIC_BIAS])) {
+-			/* the first time or any other occurrence,
+-			 * save the old IB bit setting */
+-			if (*reset_bias_low == false)
+-				optic_ll_mpd_ib_handle(&ib_check_old, 0);
+-
+-			/* trigger the reset action for dualloop main function */
+-			*reset_bias_low = true;
+-			/* just in case intermediate calibration was ongoing and
+-			 * IB was changed, force IB to zero again */
+-			optic_ll_mpd_ib_handle(&ib_check_temp, 0);
+-		}
+-		else { /* normal operating mode, no zero bias any more */
+-
+-			/* transition from true-> false detected */
+-			if (*reset_bias_low == true) {
+-				/* restore old IB bit setting */
+-				optic_ll_mpd_ib_handle(&ib_check_old, 1);
+-			}
+-			/* release trigger for dualloop main function */
+-			*reset_bias_low = false;
+-		}
+-
+-		if (*reset_bias_low == true) { /* no INTERBURST check ongoing */
+-			/* use counter as update criterion */
+-			optic_ll_mpd_p0cnt_get(&p0_cnt);
+-			if (p0_cnt != p0_cnt_old)
+-				*update = true;
+-			else
+-				*update = false;
+-
+-			p0_cnt_old = p0_cnt;
+-		}
+-		/* GPONSW-593 end */
+ 
+ 		if (abias_index < OPTIC_DUALLOOP_STABLE_DEPTH) {
+ 			/* 999zzzzs average_old_seed — THE FIRST NINE CALLS AFTER A LOAD HANDED THE
+@@ -2624,29 +2572,25 @@
+ 		abias_index = 0;
+ 		abias_sum = 0;
+ 
+-		/* use IBIAS delta as update criterion only if
+-		 * reset_bias_low is not active (GPONSW-593) */
+-		if (*reset_bias_low == false) {
+-			if ((abias != abias_old)) {
+-				abias_old = abias;
+-				abias_noupdate_cnt = 0;
++		if ((abias != abias_old)) {
++			abias_old = abias;
++			abias_noupdate_cnt = 0;
+ 
+-				/* average calculation finished */
+-				if (is_falcon_chip_a1x())
+-					*update = true;
+-
+-			} else {
+-				if (is_falcon_chip_a1x()) {
+-					*update = false;
+-
+-					abias_noupdate_cnt++;
+-					if (abias_noupdate_cnt >= OPTIC_NOUPDATE_MAX) {
+-						abias_noupdate_cnt = 0;
+-						return OPTIC_STATUS_MPD_NOUPDATE_TIMEOUT;
+-					}
++			/* average calculation finished */
++			if (is_falcon_chip_a1x())
++				*update = true;
++
++		} else {
++			if (is_falcon_chip_a1x()) {
++				*update = false;
++
++				abias_noupdate_cnt++;
++				if (abias_noupdate_cnt >= OPTIC_NOUPDATE_MAX) {
++					abias_noupdate_cnt = 0;
++					return OPTIC_STATUS_MPD_NOUPDATE_TIMEOUT;
+ 				}
+ 			}
+-		} /* *reset_bias_low == false */
++		}
+ 		break;
+ 	case OPTIC_MOD:
+ 		/* read new amod value */
+@@ -2722,8 +2666,8 @@
+ 						const enum optic_current_type
+ 						type )
+ {
+-	enum optic_errorcode ret;
+-	uint16_t temp_index, ibias, imod, abias, amod;
++	enum optic_errorcode ret = OPTIC_STATUS_OK;
++	uint16_t temp_index = 0, ibias, imod, abias, amod;
+ 	uint32_t temp, temp_percentage;
+ 	struct optic_calibrate *cal = &(p_ctrl->calibrate);
+ 	enum optic_powerlevel pl = p_ctrl->calibrate.powerlevel;
+@@ -2731,11 +2675,16 @@
+ 	struct optic_table_temperature_corr *table =
+ 						p_ctrl->table_temperature_corr;
+ 
+-	ret = optic_rangecheck_etemp_corr ( &(p_ctrl->config.range),
++	/* #FAITHFUL-999zzzzzzzzzzh2 (W330 O2-§13): ORACLE optic_mpd_biasmod_update @0xcbe8/0xcbf4 -- the return of optic_rangecheck_etemp_corr is CLOBBERED
++	   before it is ever tested ($2 is overwritten in the next delay slot; no `sw $2`/reload exists in
++	   the span, and the sibling clobbers it identically), so stock keeps servoing off the CLAMPED row
++	   (0 at the bottom, the last valid row at the top -- the rangecheck writes the index on both
++	   rejection paths, #FAITHFUL-999zzzb). Ours returned -4008/-4009 and FROZE the bias/modulation
++	   self-learning the moment case temperature left the calibrated range. The `= 0` initialiser stays:
++	   the rangecheck's two early optic_shift_u32 exits (@0x4844/@0x487c) leave *out untouched. */
++	(void) optic_rangecheck_etemp_corr ( &(p_ctrl->config.range),
+ 						  cal->temperature_ext,
+ 						  &temp_index );
+-	if (ret != OPTIC_STATUS_OK)
+-		return ret;
+ 
+ 	if (pl >= OPTIC_POWERLEVEL_MAX)
+ 		return OPTIC_STATUS_ERR;
+@@ -2756,10 +2705,9 @@
+ 		temp_percentage = bosa->updatethreshold[OPTIC_BIAS] * ibias;
+ 
+ 		if (temp > temp_percentage) {
+-			if (p_ctrl->config.debug_mode == true)
+-				return ret;
+-
+-
++			/* the `debug_mode -> return` that stood here is GONE (#FAITHFUL-999zzzzzzzzzzh2, W330 O2-§13):
++			   oracle 0xcc5c falls straight through to optic_mpd_bias_set @0xcc64 with no such
++			   test, and the callee's own debug fork is what the debug mode changes. */
+ 			ret = optic_mpd_bias_set ( p_ctrl, ibias );
+ 			if (ret != OPTIC_STATUS_OK)
+ 				return ret;
+@@ -2781,9 +2729,7 @@
+ 		temp_percentage = bosa->updatethreshold[OPTIC_MOD] * imod;
+ 
+ 		if (temp > temp_percentage) {
+-			if (p_ctrl->config.debug_mode == true)
+-				return ret;
+-
++			/* ditto, oracle 0xccc4 -> optic_mpd_mod_set @0xcccc (#FAITHFUL-999zzzzzzzzzzh2). */
+ 			ret = optic_mpd_mod_set ( p_ctrl, imod );
+ 			if (ret != OPTIC_STATUS_OK)
+ 				return ret;
+@@ -2865,8 +2811,8 @@
+ 					       type,
+ 					       bool *learn )
+ {
+-	enum optic_errorcode ret;
+-	uint16_t temp_index, ibias, imod;
++	enum optic_errorcode ret = OPTIC_STATUS_OK;
++	uint16_t temp_index = 0, ibias, imod;
+ 	uint32_t temp, temp_percentage;
+ 	struct optic_calibrate *cal = &(p_ctrl->calibrate);
+ 	enum optic_powerlevel pl = p_ctrl->calibrate.powerlevel;
+@@ -2874,11 +2820,16 @@
+ 	struct optic_table_temperature_corr *table =
+ 						p_ctrl->table_temperature_corr;
+ 
+-	ret = optic_rangecheck_etemp_corr ( &(p_ctrl->config.range),
++	/* #FAITHFUL-999zzzzzzzzzzh2 (W330 O2-§22): ORACLE optic_mpd_biasmod_learn @0xc50c/0xc514 (returns 0 via `move $2,$zero` @0xc544/0xc5bc/0xc614/0xc620) -- the return of optic_rangecheck_etemp_corr is CLOBBERED
++	   before it is ever tested ($2 is overwritten in the next delay slot; no `sw $2`/reload exists in
++	   the span, and the sibling clobbers it identically), so stock keeps servoing off the CLAMPED row
++	   (0 at the bottom, the last valid row at the top -- the rangecheck writes the index on both
++	   rejection paths, #FAITHFUL-999zzzb). Ours returned -4008/-4009 and FROZE the bias/modulation
++	   self-learning the moment case temperature left the calibrated range. The `= 0` initialiser stays:
++	   the rangecheck's two early optic_shift_u32 exits (@0x4844/@0x487c) leave *out untouched. */
++	(void) optic_rangecheck_etemp_corr ( &(p_ctrl->config.range),
+ 					    cal->temperature_ext,
+ 					    &temp_index );
+-	if (ret != OPTIC_STATUS_OK)
+-		return ret;
+ 
+ 	/* 999zzzzw — THE ORACLE REJECTS AN OUT-OF-RANGE POWER LEVEL WITH -4001, NOT -1.
+ 	   optic_mpd_biasmod_learn @0xc4d4 (368 B) dispatches on the level and falls through
+@@ -2966,18 +2917,28 @@
+ 	enum optic_powerlevel powerlevel = p_ctrl->calibrate.powerlevel;
+ 	struct optic_fuses *fuses = &(p_ctrl->config.fuses);
+ 	struct optic_config_monitor *monitor = &(p_ctrl->config.monitor);
+-	uint16_t dbias_sat, dmod_sat;
++	uint16_t dbias_sat, dmod_sat, sf;
+ 
+ 	ret = optic_calc_bias2reg ( fuses->gain_dac_bias,
+ 				    bias_sat, &dbias_sat );
+ 	if (ret != OPTIC_STATUS_OK)
+ 	 	return ret;
+ 
+-	if (powerlevel >= OPTIC_POWERLEVEL_MAX)
+-		return OPTIC_STATUS_ERR;
++	/* #FAITHFUL-999zzzzzzzzzzh2 (W330 O2-§11): ORACLE optic_mpd_saturation_set @0xc67c/0xc680/0xc68c/0xc698 -- `lw ctrl+0x77c` (config.debug_mode), `beqz`, and on the
++	   debug arm `lhu ctrl+0x716` = config.debug.scalefactor_mod; only the non-debug arm indexes
++	   monitor->scalefactor_mod[powerlevel] at ctrl+0x6b8+2*pl. Ours always used the per-powerlevel
++	   table, so FIO_CAL_DBG_SCALEFACTOR_SET was inert on the modulation DAC while debug mode was on. */
++	if (p_ctrl->config.debug_mode != false)
++		sf = p_ctrl->config.debug.scalefactor_mod;
++	else
++		/* the `powerlevel >= OPTIC_POWERLEVEL_MAX -> -1` test that stood here is GONE (#FAITHFUL-999zzzzzzzzzzh2):
++		   the oracle's 3-powerlevel span has no equivalent, and the index is already bounded at its
++		   only non-zeroing writer, optic_bosa_powerlevel_set (`sltiu $2,$5,0x3` @0xfc78 -> -0xfae;
++		   ours drv_optic_bosa.c:1901), so it was unreachable. */
++		sf = monitor->scalefactor_mod[powerlevel];
+ 
+ 	ret = optic_calc_mod2reg ( fuses->gain_dac_drive,
+-				   monitor->scalefactor_mod[powerlevel],
++				   sf,
+ 				   mod_sat, &dmod_sat );
+ 	if (ret != OPTIC_STATUS_OK)
+ 	 	return ret;
+@@ -3207,13 +3168,21 @@
+ 	enum optic_powerlevel powerlevel = p_ctrl->calibrate.powerlevel;
+ 	struct optic_fuses *fuses = &(p_ctrl->config.fuses);
+ 	struct optic_config_monitor *monitor = &(p_ctrl->config.monitor);
+-	uint16_t dmod;
++	uint16_t dmod, sf;
+ 
+-	if (powerlevel >= OPTIC_POWERLEVEL_MAX)
+-		return OPTIC_STATUS_ERR;
++	/* #FAITHFUL-999zzzzzzzzzzh2 (W330 O2-§12): ORACLE optic_mpd_mod_set @0xcb5c/0xcb68/0xcb74/0xcb84 -- `lw ctrl+0x77c` (config.debug_mode), `beqz`, and on the
++	   debug arm `lhu ctrl+0x716` = config.debug.scalefactor_mod; only the non-debug arm indexes
++	   monitor->scalefactor_mod[powerlevel] at ctrl+0x6b8+2*pl. Ours always used the per-powerlevel
++	   table, so FIO_CAL_DBG_SCALEFACTOR_SET was inert on the modulation DAC while debug mode was on. */
++	if (p_ctrl->config.debug_mode != false)
++		sf = p_ctrl->config.debug.scalefactor_mod;
++	else
++		/* same unreachable powerlevel bound as in optic_mpd_saturation_set, dropped for the same
++		   reason: optic_bosa_powerlevel_set is the only writer and it rejects >= 3 on both sides. */
++		sf = monitor->scalefactor_mod[powerlevel];
+ 
+ 	ret = optic_calc_mod2reg ( fuses->gain_dac_drive,
+-				   monitor->scalefactor_mod[powerlevel],
++				   sf,
+ 				   imod, &dmod );
+ 	if (ret != OPTIC_STATUS_OK)
+ 	 	return ret;
+@@ -3241,7 +3210,7 @@
+ 	enum optic_powerlevel powerlevel = p_ctrl->calibrate.powerlevel;
+ 	struct optic_fuses *fuses = &(p_ctrl->config.fuses);
+ 	struct optic_config_monitor *monitor = &(p_ctrl->config.monitor);
+-	uint16_t dmod;
++	uint16_t dmod, sf;
+ 
+ 	if (mod == NULL)
+ 		return OPTIC_STATUS_ERR;
+@@ -3264,8 +3233,17 @@
+ 		}
+ 	}
+ 
++	/* #FAITHFUL-999zzzzzzzzzzh2 (W330 O2-§12 sibling): ORACLE optic_mpd_mod_get @0xa6dc/0xa6e0/0xa700 -- `lw ctrl+0x77c` (config.debug_mode), `beqz`, and on the
++	   debug arm `lhu ctrl+0x716` = config.debug.scalefactor_mod; only the non-debug arm indexes
++	   monitor->scalefactor_mod[powerlevel] at ctrl+0x6b8+2*pl. Ours always used the per-powerlevel
++	   table, so FIO_CAL_DBG_SCALEFACTOR_SET was inert on the modulation DAC while debug mode was on. */
++	if (p_ctrl->config.debug_mode != false)
++		sf = p_ctrl->config.debug.scalefactor_mod;
++	else
++		sf = monitor->scalefactor_mod[powerlevel];
++
+ 	ret = optic_calc_reg2mod ( fuses->gain_dac_drive,
+-				   monitor->scalefactor_mod[powerlevel],
++				   sf,
+ 				   monitor->mod_max,
+ 				   dmod, mod );
+ 	if (ret != OPTIC_STATUS_OK)
+diff -urN a/src/drv_optic_mpd.h b/src/drv_optic_mpd.h
+--- a/src/drv_optic_mpd.h	2026-09-16 22:11:34.616222920 +0100
++++ b/src/drv_optic_mpd.h	2026-09-16 22:11:34.619087479 +0100
+@@ -47,8 +47,7 @@
+ enum optic_errorcode optic_mpd_regulation_get ( struct optic_control *p_ctrl,
+ 						const enum optic_current_type type,
+ 						bool *update,
+- 						uint16_t *average,
+- 						bool *reset_bias_low);
++ 						uint16_t *average);
+ enum optic_errorcode optic_mpd_stable_get ( struct optic_control *p_ctrl,
+ 					    const enum optic_current_type type,
+ 					    const uint16_t average,
+diff -urN a/src/include/drv_optic_goi_interface.h b/src/include/drv_optic_goi_interface.h
+--- a/src/include/drv_optic_goi_interface.h	2026-09-16 22:11:34.616500670 +0100
++++ b/src/include/drv_optic_goi_interface.h	2026-09-16 22:11:34.627629710 +0100
+@@ -173,10 +173,14 @@
+    🔴🔴 WHY THE OLD LAYOUT WAS NOT MERELY A REPORTING BUG. It declared field 0 as
+    `uint16_t`, and we are BIG-ENDIAN: stock userland writes temp_monitor_interval = 1000
+    (0x000003E8) as `00 00 03 E8`, and a u16 read at offset 0x00 takes the HIGH half = 0.
+-   `optic_measure_thread` then computes `cnt_temp = (0 / mm_interval) - 1` = 255 in a
+-   uint8_t, so `cnt_temp < (check_time / mm_interval)` is `255 < 0` = FALSE on every tick
++   `optic_measure_thread` then computed `cnt_temp = (0 / mm_interval) - 1` = 255 in a
++   uint8_t, so `cnt_temp < (check_time / mm_interval)` was `255 < 0` = FALSE on every tick
+    and `optic_mm_control()` was NEVER CALLED. See patch 820's header for the measured
+    confirmation (the -4008 storm's period is one measure tick, not twenty).
++   ⚠ PAST TENSE SINCE #FAITHFUL-999zzzzzzzzzzh2: the cadence is now the oracle's latched periodA/periodB pair
++   (drv_optic_common.c, W329 O1-§15) and `cnt_temp` no longer exists. The LAYOUT lesson above
++   stands unchanged — a u16 read of this field still takes the high half — and a zero period
++   now falls back to the oracle's own 50/100 defaults instead of wedging the thread.
+ 
+    The three fields 4.5.0 carried here (`delay_tx_disable`, `size_tx_fifo`, `temp_ref`) are
+    NOT on the 7.5.1 wire. They survive as INTERNAL `struct optic_config` members:

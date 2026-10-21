@@ -1,0 +1,2668 @@
+mod_onu: PSM increment 2+3 — the whole power-save FSM (thread, timer, 11 handlers)
+
+Lands the PSM subsystem the port has been carrying as config-plane-only stubs: the FSM
+kernel thread (oracle anon@0x3fe54), the softirq timer arm, the eight shared helpers, and
+all ELEVEN state handlers including the two that drive the laser.
+
+Decodes: W160 (thread + psm_state_set), W161 (states 8/9/10), W162 (states 2/7 + the
+helper contracts), W163 (states 4/6, the laser), W164 (states 0/1/3/5).
+
+⛔ THE TIMER RUNS INLINE IN SOFTIRQ, NOT ON A KTHREAD. The oracle's dispatch table gives
+entry 7 an enable byte of 0, and 0 selects the arm that calls the handler in the timer
+callback itself. Our tree already models that byte, so this adds [ONU_TIMER_PSM] = 0 and
+nothing else — but everything psm_on_timer reaches must never sleep, and the PSM lock is a
+real spin_lock_irqsave here where the oracle's mode-1 lock is only a hold-time profiler.
+
+⛔ THE LASER ORDERING INVARIANT is spelled out at states 4 and 6 and must not be tidied:
+upstream ingress queues are the outermost bracket, and gtc_us_tx_control is ALWAYS called
+AFTER optic_tx_enable in both directions. Polarity is 0 = OFF / 1 = ON, proven on the far
+side in mod_optic @0xe3e0, not inferred from the caller.
+
+Four corrections to the specs, each re-derived from the binary:
+ · W160 §5.3 has the bit-0 branch INVERTED — bit 0 is dropped when state < 3. Our existing
+   psm_event_set was already right; the spec was wrong.
+ · W161's state 8/9 names are TRANSPOSED. The oracle's own strings settle it: 0x403e4
+   prints "PSM state WATCH_AWARE" (SR WATCHFUL SLEEP) and 0x40278 prints "PSM state
+   SLEEP_AWARE" (SR CYCLIC SLEEP). Handlers renamed to match the binary.
+ · W162 §2.1 says state 7's arms are else-if. They are not — the PLOAM block falls through
+   into the 0x1000 test, so stock can send the Sleep_Request AND go to IDLE in one call.
+ · The PSM config blob starts at block+0x04, not +0x08, so the field the specs call
+   "psm_word04" IS psm_cfg_store[0] (the mode). Confirmed four independent ways.
+
+Two things deliberately NOT ported, both measured:
+ · psm_exit — ZERO relocations of any kind in the oracle, so stock never calls it.
+ · a module-unload teardown — the ToD thread in this same file has none either; that is one
+   shared story, filed rather than half-solved here.
+
+psm_init is called from the oracle's own position in the init order (immediately before the
+GPIO5 probe), because init ORDER is FINISH_PLAN §0 row 6 and a callee-set diff cannot see it.
+
+diff -urN a/src/drv_onu_common.c b/src/drv_onu_common.c
+--- a/src/drv_onu_common.c	2026-09-01 15:27:27.418585420 +0100
++++ b/src/drv_onu_common.c	2026-09-01 15:27:27.419205835 +0100
+@@ -1828,6 +1828,18 @@
+ 					  &param, sizeof(param));*/
+ 		}
+ 		onu_timer_start(ONU_TIMER_STUCK_WD, ONU_TIMER_STUCK_WD_VALUE);
++	} else if (timer_no == ONU_TIMER_PSM) {
++		/* #FAITHFUL-PORT(999zzzzb3): oracle `onu_timer_exec_PSM` @0x21018, 60 B — a stub
++		   whose whole body is `psm_on_timer(ctrl + 0x13534)` (`lui $2,0x1` @0x21018 /
++		   `addiu $2,$2,0x3534` @0x2101c / `addu $4,$4,$2` @0x2102c in the jal's delay
++		   slot). Our PSM block is file-static (PROCESS 17 — it lives above the 0x10000
++		   line where our onu_control layout diverges), so the argument is `ctrl`.
++		   ⛔ This arm runs in SOFTIRQ, not on a kthread: `onu_timer_deferred[ONU_TIMER_PSM]`
++		   is 0, which is the oracle's own dispatch mode for entry 7.
++		   ⚠ It does NOT re-arm itself. The oracle's periodic PSM timing is driven by the
++		   FSM handlers calling psm_timer_arm() with a state-specific reason code; a
++		   self-rearm here would post a spurious event on every tick. */
++		(void)psm_on_timer(ctrl);
+ 	}
+ 
+ 	return ONU_STATUS_OK;
+diff -urN a/src/drv_onu_gpe_api.h b/src/drv_onu_gpe_api.h
+--- a/src/drv_onu_gpe_api.h	2026-09-01 15:27:27.418653829 +0100
++++ b/src/drv_onu_gpe_api.h	2026-09-01 15:27:27.419298099 +0100
+@@ -544,6 +544,28 @@
+     point rather than living inline. MUST be called LATE in onu_init, matching the
+     oracle's position immediately before its `return 0`. */
+ void onu_tod_pin_latch_probe(void);
++
++/** Bring up the PSM (power-save-mode) FSM: seed the config words, init the lock and the
++    wake-up event, and start the FSM thread. #FAITHFUL-PORT(999zzzzb3) of the oracle's
++    `psm_init` @0x41644 (288 B).
++    ⛔ CALL IT FROM THE ORACLE'S OWN POSITION, which is an init-ORDER observable
++    (FINISH_PLAN §0 row 6) and therefore not free to move: the oracle's `onu_device_init`
++    ordered callee list runs `… IFXOS_MutexInit, IFXOS_MutexInit, psm_init, gpio_request …`,
++    so psm_init sits IMMEDIATELY BEFORE the GPIO5 stuck-pin probe — i.e. immediately before
++    `onu_tod_pin_latch_probe()` in our merged onu_init.
++    ⚠ `psm_exit` is deliberately absent: it has ZERO relocations of any kind in the oracle. */
++int psm_init(struct onu_control *ctrl);
++
++/** One PSM timer expiry: map the armed reason code through the oracle's 4-entry table
++    (.rodata+0x1BE04 = {0x0000, 0x0100, 0x0200, 0x0080}) and post the resulting event.
++    #FAITHFUL-PORT(999zzzzb3) of `psm_on_timer` @0x3fde0 (116 B).
++    ⚠ NON-STATIC where the oracle's is FUNC LOCAL, for a FILE-LAYOUT reason only: the oracle
++    calls it from `onu_timer_exec_PSM` in its own TU, and our `onu_timer_exec` is in
++    drv_onu_common.c. Same divergence, same justification, as onu_tod_pin_latch_probe above.
++    ⛔ RUNS IN SOFTIRQ — `onu_timer_deferred[ONU_TIMER_PSM]` is 0, the oracle's own dispatch
++    mode for entry 7 — so nothing it reaches may sleep.
++    Returns -1 on a reason code >= 4 (oracle @0x3fe08 `sltiu $2,$6,0x4`), else 0. */
++enum onu_errorcode psm_on_timer(struct onu_control *ctrl);
+ /* #228: no longer file-static — gtc_init (drv_onu_gtc.c) calls it, as the oracle does. */
+ void onu_los_pin_update(const uint32_t val);
+ 
+diff -urN a/src/drv_onu_gpe.c b/src/drv_onu_gpe.c
+--- a/src/drv_onu_gpe.c	2026-09-01 15:27:27.418123653 +0100
++++ b/src/drv_onu_gpe.c	2026-09-01 15:27:27.433638892 +0100
+@@ -98,6 +98,9 @@
+ #include "drv_onu_ll_tod_asc.h"	/* onu_asc1_puts — the ser_pin_mode 1 NMEA sink */
+ #include "ifxos_thread.h"	/* the ToD thread: IFXOS_ThreadInit + IFXOS_ThreadParams_t */
+ #include "ifxos_event.h"	/* the ToD event: IFXOS_EventInit/Wait/WakeUp/Delete */
++#include "ifxos_time.h"	/* IFXOS_ElapsedTimeMSecGet — the PSM thread's per-iteration dwell clock */
++#include "drv_onu_ploam_api.h"	/* ploam_msg_send — the four PSM Sleep_Request senders */
++#include "drv_onu_timer.h"	/* ONU_TIMER_PSM + onu_timer_start/stop, for psm_timer_arm */
+ #include "drv_onu_reg_gtc.h"	/* #68: gtc_r32(downstr_gtc_dsstat_1) for the DS-superframe state */
+ #include "drv_onu_event_interface.h"
+ #include "drv_onu_ll_sce.h"
+@@ -1249,25 +1252,17 @@
+    Decode: a4_specs/W160_PSM_THREAD_LOOP.md §4.2. */
+ static onu_lock_t psm_lock = __SPIN_LOCK_UNLOCKED(psm_lock);
+ 
+-/* oracle psm_event_set@0x3fce8: OR-merge an event into the pending register (masked by
+-   event_mask), with a bit0 debounce while FSM state1 < 3. The FSM tick that would consume
+-   pending events / advance the state words is NOT ported (bench-inert, fiber-less), so state
+-   stays idle(0) and this is a faithful config-plane store. .ko-verified. */
+-/* Not static since patch 750: gtc_us_handle raises a PSM event directly on the GTC_USISTAT
+-   RANGE interrupt, exactly as the oracle does (psm_event_set called from gtc_us_handle
+-   @0x3F530). Declared in drv_onu_api.h. */
+-enum onu_errorcode psm_event_set(uint32_t ev)
+-{
+-	ev &= 0xffff;
+-	if (ev & 0x8000)				/* oracle @0x3fcf4: bit15 invalid */
+-		return ONU751_VALUE_RANGE_ERR;		/* -5 */
+-	if ((ev & 1) && psm_state_store[0] < 3)		/* oracle @0x3fd24: bit0 debounce */
+-		ev &= ~1u;
+-	psm_event_pending_store = (uint16_t)((ev & ~(uint32_t)psm_event_mask_store) |
+-					     psm_event_pending_store);
+-	/* oracle: if (ev) IFXOS_EventWakeUp(base+0x84) — no FSM thread to wake here */
+-	return ONU_STATUS_OK;
+-}
++/* ⚠ `psm_event_set` MOVED, it did not disappear. #FAITHFUL-PORT(999zzzzb3) landed the full
++   version — the one that actually WAKES the FSM thread — beside the rest of the PSM engine,
++   below `psm_total_counter_get`. It has to live there because it references `psm_event`, the
++   IFXOS wake object, which in turn has to be declared after `psm_fsm_time` so the engine and
++   `psm_fsm_time_pick` share ONE dwell array rather than two.
++   Its prototype is in drv_onu_api.h and unchanged, so the out-of-file callers
++   (`gtc_us_handle`, `gpe_omci_send`, `net_pdu_write`, `onu_mod_close`) are unaffected.
++   ⭐ The old body here was CORRECT on the one point a sibling spec got backwards: bit 0 is
++   dropped when the FSM state is < 3, not >= 3. W160 §5.3 states the inverse and mislabels
++   the 0x3fd94 arm; the binary is `0x3fd34 sltiu $2,$2,0x3` then `0x3fd38 beqz $2,0x3fd94`,
++   so the fall-through — the arm that does `andi $17,$17,0xfffe` — is the state < 3 one. */
+ 
+ enum onu_errorcode psm_cfg_get(struct onu_device *p_dev, void *buf)
+ {
+@@ -9986,9 +9981,15 @@
+    #FAITHFUL-PORT (task #67/#69): PSM counter GET/RESET engine (COUNTER_ENGINE_MAP §3/§6-extra).
+    Clears psm_counter_get / psm_counter_reset / psm_fsm_time_get / psm_total_counter_get. PSM_BASE =
+    CNT_CTX+0x13534 (divergent onu_control) so the FSM timing buffer + the double-buffered accumulators
+-   are file-static like the rest of the PSM subsystem: psm_init never runs on the clone, so the PSM FSM
+-   thread that fills psm_fsm_time is not started -> these read back zero (faithful in structure, inert on
+-   the fiber-less bench, and NO NULL-deref of the *(PSM_BASE+0xb0) heap ptr the oracle uses).
++   CNT_CTX+0x13534 (divergent onu_control) so the FSM timing buffer + the double-buffered accumulators
++   are file-static like the rest of the PSM subsystem.
++   ⚠ THIS PARAGRAPH USED TO SAY the verbs "read back zero" because "psm_init never runs on the clone,
++   so the PSM FSM thread that fills psm_fsm_time is not started". That stopped being true with
++   999zzzzb3, which lands psm_init, the thread and all eleven state handlers — the thread's tail
++   does `psm_fsm_time[state] += elapsed` under psm_lock on EVERY iteration (oracle @0x40040-0x40060).
++   So these verbs now report real dwell time, and a zero from them is a finding rather than the
++   expected reading. Rewritten rather than appended (PROCESS 8) — the stale claim is the half a
++   future reader would have acted on.
+    #155: the bank selector is CNT_CTX+0xE7F4 = ctrl->current_counter, NOT a private static. The
+    oracle reads it with `lbu $20,-0x180c($2)` @0x417C8 (fresh arm) and @0x41948 (cached arm),
+    each followed by the same `sltu $20,$zero,$20` boolean clamp gtc_counter_update uses. Our
+@@ -10103,6 +10104,2444 @@
+ 	return ONU_STATUS_OK;
+ }
+ 
++/* ============================================================================================
++   #FAITHFUL-PORT: the PSM (power-save mode) FSM ENGINE CORE.
++   Oracle: mod_onu.ko 7.5.1.  Decodes W160 (thread loop + psm_state_set), W162 §1.5-1.8
++   (the five local helpers, the timer arithmetic), W163 §2.4-2.6 (the actuators, the lock
++   class, the softirq dispatch).  EVERY conditional below was re-derived from the binary by
++   this author; the confirmations and the four refutations are in the fragment report.
++
++   Insert into drv_onu_gpe.c AFTER the existing `psm_*` config/accessor block (which today
++   ends at psm_fsm_disable) and AFTER the file-static `gtc_ll_ds_sf_state_get` (~:1165), which
++   the poll block calls.
++
++   ------------------------------------------------------------------------------------------
++   ⛔⛔ FOUR PREREQUISITES.  THIS FRAGMENT DOES NOT COMPILE WITHOUT THEM, BY DESIGN — a build
++   error is the correct loud failure, and every silent alternative is worse.
++
++   P1.  THE PSM TIMER SLOT DOES NOT EXIST IN OUR TREE.  drv_onu_timer.h defines slots 0..7 and
++        ONU_MAX_TIMER == 8, with NO ONU_TIMER_PSM.  Our numbering is not the oracle's either:
++        the oracle's 8-entry table is {TO0,TO1,TO2,COUNTER,AGING_TRIG,STUCK_WD,LAN_PORT_POLL,
++        PSM} and ours is {TO0,TO1,TO2,COUNTER,LAN_POLL,LAN_PORT_POLL,AGING_TRIG,STUCK_WD} —
++        so the oracle's literal 7 is OUR ONU_TIMER_STUCK_WD.  Hardcoding 7 would arm the data
++        stuck watchdog; a bare `8` would index one past `onu_timer[ONU_MAX_TIMER]`.
++        REQUIRED, in three files:
++          drv_onu_timer.h  : #define ONU_TIMER_PSM 0x08  and  ONU_MAX_TIMER 0x09
++          drv_onu_linux.c  : onu_timer_deferred[ONU_TIMER_PSM] = 0
++                             ⛔ ZERO, not 1.  This is the oracle's ONLY deferred==0 entry
++                             (.rodata+0x1d064[7].enable byte == 0x00, W163 §2.6) and it means
++                             the body runs INLINE in onu_timer_handler(), i.e. in SOFTIRQ.
++                             That comment block in drv_onu_linux.c already says so and ends
++                             "we have none, so today this function never runs a body at all" —
++                             this change is what makes it run one.
++          drv_onu_common.c : an `else if (timer_no == ONU_TIMER_PSM) psm_on_timer(ctrl);` arm
++                             in onu_timer_exec().
++   P2.  #include "ifxos_time.h" at the top of drv_onu_gpe.c — for IFXOS_ElapsedTimeMSecGet.
++        The file already has ifxos_thread.h and ifxos_event.h; it does not have this one.
++   P3.  `optic_tx_status_get` HAS NO DEFINITION AND NO PROTOTYPE ANYWHERE IN OUR TREE (0 hits
++        over src/ and include/).  It is a CROSS-MODULE symbol exported by mod_optic; the
++        oracle's mod_onu carries it as NOTYPE GLOBAL UND.  A prototype is declared below so
++        this fragment is self-contained, but the SYMBOL must exist at link/load time or
++        mod_onu will fail to resolve it.  See the report — this is the one hard external
++        dependency of the whole PSM engine, and it is reached ONLY from FSM state 10.
++   P4.  psm_init()/psm_exit() must be wired.  The oracle calls psm_init from onu_device_init
++        (1 caller, re_callees); our onu_device_init is merged into onu_init() in
++        drv_onu_linux.c, so the call belongs there.  Both are non-static here so that this
++        cross-TU wiring needs only a prototype, and so that neither can be deleted as an
++        unused static before the wiring lands.
++   ------------------------------------------------------------------------------------------
++
++   ⭐ THE OBJECT MODEL, and why it is file-static.  The oracle's PSM control block lives at
++   `onu_control + 0x13534` — above the 0x10000 line where our onu_control layout diverges — so
++   by PROCESS 17 every field becomes a file-static, exactly as the existing psm_cfg_store block
++   and the ToD thread block already do.  Base proven twice, independently of psm_init:
++   psm_cfg_set builds the lock as `ctrl + 0x135CC` (@0x41264 lui $18,0x1 / @0x4126c addiu
++   $19,$19,0x35cc) and 0x13534 + 0x98 == 0x135CC; net_pdu_write builds `onu_control + 0x13534`
++   from a relocation naming the symbol itself (W160 §4.0).
++
++   ⭐ FIELD MAP (oracle offset -> our storage), all re-verified:
++        +0x00  ctrl back-pointer      -> NONE.  Every helper takes `ctrl` as an argument
++                                        instead, so the field has no consumer and is omitted.
++        +0x04  .. +0x2B  cfg[10]      -> psm_cfg_store[0..9]      (already present)
++        +0x2c  watch_poll_time        -> psm_fsm_cfg_store[0]     (already present)
++        +0x30  active_free_poll_time  -> psm_fsm_cfg_store[1]     (already present)
++        +0x34  pending events  u16    -> psm_event_pending_store  (already present)
++        +0x36  event disable mask u16 -> psm_event_mask_store     (already present)
++        +0x38  timer reason           -> psm_timer_reason         (NEW)
++        +0x3c  current state          -> psm_state_store[0]       (already present)
++        +0x40  previous state         -> psm_state_store[1]       (already present)
++        +0x44  IFXOS thread control   -> psm_thread_ctx           (NEW)
++        +0x84  IFXOS wake event       -> psm_event                (NEW)
++        +0x94  event-wait timeout ms  -> psm_wait_timeout_ms      (NEW)
++        +0x98  lock                   -> psm_lock                 (already present)
++        +0xb0  ptr to u32[11] dwell   -> psm_fsm_time[11]    (NEW, see below)
++        +0x114 rx-OFF flag      u8    -> psm_rx_off_flag           (NEW)
++
++   ⭐ psm+0x04 IS psm_cfg_store[0] — NOT a separate word.  psm_cfg_get @0x3f580 builds its
++   source as `lw $2,0x2d94($4)` + `lui $3,0x1` + `addiu $3,$3,0x3538` + `addu` == ctrl+0x13538,
++   and its unrolled copy is 2 loop iterations of 16 B (`addiu $8,$3,0x20` sentinel @0x3f590,
++   `bne $3,$8` @0x3f5d8) plus an 8-byte tail @0x3f5e0-0x3f604 = 40 B, i.e. psm+0x04..psm+0x2B.
++   psm_cfg_set confirms the same base and the length as a literal: `addiu $6,$zero,0x28`
++   @0x41294 feeding memcmp.  So the config blob starts at +0x04 and butts up against +0x2c,
++   and the poll block's read of psm+0x04 is a read of the PSM MODE.
++   ⭐ Cross-check that makes this certain rather than merely arithmetic: our psm_cfg_set
++   validates in[0] as a mode accepting exactly {0,1,2,4}, and the poll block below dispatches
++   on exactly {1,2,4} with no arm for 0 or 3.  Two independently decoded functions agree on
++   the value set of one field.
++
++   ⭐ psm_fsm_time IS A PLAIN ARRAY, NOT THE ORACLE'S HEAP OBJECT — deliberate, and it is
++   the safe direction.  The oracle does IFXOS_MemAlloc(0x2c) + memset(...,0x2c) @0x416a8/
++   @0x416d8 and stores the pointer at psm+0xb0.  We do not, because:
++     (a) the whole block is already file-static, so there is nothing per-instance to allocate;
++     (b) `.bss` is zero at load, which is what the oracle's memset achieves;
++     (c) IFXOS_MemAlloc/IFXOS_MemFree would be OURS-EXTRA callees buying nothing;
++     (d) the oracle NEVER FREES IT — psm_exit @0x41764 is eight bytes, `jr $ra` + `move
++         $2,$zero`, with no ThreadDelete, no EventDelete and no MemFree — so stock leaks the
++         44 bytes on every unload.  A static array cannot.
++   ⚠ STATED CONSEQUENCE, so it is not discovered later as a divergence: this removes the
++   allocation-failure arm, so psm_init's oracle return set {0, -1, -2} becomes {0, -1} here.
++   The -2 (`addiu $3,$zero,-0x2` @0x416cc) is ORACLE-ONLY BY CONSTRUCTION, not an omission.
++
++   ⛔ NO BOUND ON THE STATE INDEX — FAITHFUL, AND CHECKED RATHER THAN ASSUMED.  Both indexing
++   sites (the dwell array @0x4004c, the dispatch table @0x40094) use `psm->[0x3c] << 2` with no
++   check; there is not a single sltiu/slti/sltu/slt in [0x3fe54,0x4011c) or [0x4011c,0x401cc).
++   Positive control for that probe: the same grep over psm_event_set [0x3fce8,0x3fde0) returns
++   its `sltiu $2,$2,0x3` @0x3fd34, so the probe fires.  The oracle's safety rests on
++   psm_state_set being the only runtime writer and no ioctl reaching +0x3c — true here too.
++   ⇒ We reproduce the absence, and add a COMPILE-TIME assertion instead, which changes no
++   behaviour but makes "someone added a 12th state" a build failure rather than a wild jalr.
++
++   ⚠ THE LOCK.  In the ORACLE this is onu_spin_lock_get(.,1,.) whose mode-1 arm is only the
++   CP0-Count hold-time profiler — no ll/sc, no di, no spin (W163 §2.5, re-read here).  Ours is
++   a real spin_lock_irqsave, i.e. strictly stronger.  That is required, not optional: our
++   psm_event_set runs in SOFTIRQ (P1) and races the thread's read-modify-write of the pending
++   word.  It cannot deadlock, because no critical section below contains a call — the oracle's
++   own spans contain none either (@0x40034->@0x40064, @0x40148->@0x40170).
++   ============================================================================================ */
++
++/* P3: cross-module, mod_optic.  Oracle mod_onu carries it as NOTYPE GLOBAL UND; all this
++   function's contract that is visible from mod_onu is that it takes a pointer to ONE byte and
++   that a zero return means success (`beqz $2,0x3ffe0` @0x3ffb0). */
++extern int optic_tx_status_get(uint8_t *status);
++
++/* oracle psm+0x94 — the IFXOS_EventWait timeout, in MILLISECONDS.
++   ⛔ LIVE AND STATE-DEPENDENT: re-read on EVERY iteration (`lw $5,0x94($16)` @0x3febc sits
++   between the loop entry @0x3feb4 and the wait @0x3fec8).  psm_init seeds 1000; seven of the
++   eleven handlers rewrite it (50 / 100 / 1000 and two config-sourced values).  A port that
++   hard-codes 1000 polls 20x too slowly in three states. */
++static uint32_t psm_wait_timeout_ms = 1000;
++
++/* oracle psm+0x38 — the reason code the PSM timer will report when it expires.
++   Written by psm_timer_arm and cleared by psm_leave; read by psm_on_timer. */
++static uint32_t psm_timer_reason;
++
++/* oracle *(psm+0xb0)[0..10] — cumulative dwell time per FSM state, in ms.
++   ⚠ NOT DECLARED HERE: our tree ALREADY has this array, as `psm_fsm_time[11]` beside
++   `psm_fsm_time_pick`, and that is the copy `psm_fsm_time_get` / `psm_total_counter_get`
++   hand to userland. Declaring a second one would give the writer and the reader two different
++   arrays and every PSM dwell verb would read back zero forever — the failure would look like
++   "the thread is not running" rather than like a duplicate. The block below is therefore
++   placed AFTER that declaration on purpose; do not move it above it.
++   Width proven two ways: the thread's read-modify-write @0x40040-0x40060, and
++   `psm_fsm_time_pick` @0x413a8, which UNROLLS offsets 0x00..0x28 step 4 (last swl at +0x28 /
++   swr at +0x2b), filling the oracle's 0x2c allocation exactly. */
++
++/* oracle psm+0x114, an 8-bit flag written by psm_rx_set as `!enable` (`sb $2,0x114($19)`
++   @0x3fa64, $2 == 1 from the delay slot @0x3fa50 when enable == 0, else 0 from @0x3fa60).
++   ⚠ ITS ONLY READER IS OUTSIDE THIS FRAGMENT: `lbu $16,0x114($17)` @0x408b4, inside the
++   state-6 (WATCH) handler.  Module-wide census, method stated: every lb/lbu/lh/lhu/lw/sb/sh/sw
++   at displacement 0x114 over the whole of .text is THREE sites, and the third (@0x4bc, in a CLI
++   serial-number parser) is disqualified by the instruction in front of it — `addu $19,$sp,$19`
++   @0x4b8 makes its base STACK-DERIVED.  ⚠ A bare "not $sp" register filter does NOT catch that
++   one; the base has to be traced.  ⇒ two genuine block accesses: this store and that load.
++   Until psm_fsm_s6_watch
++   lands, this static is write-only and GCC may warn.  Do NOT delete the store to silence it —
++   deleting it makes psm_rx_set unfaithful and the s6 handler wrong. */
++static uint8_t psm_rx_off_flag;
++
++/* oracle psm+0x84 / psm+0x44.  Same pair, same order, as the ToD thread above. */
++static IFXOS_event_t      psm_event;
++static IFXOS_ThreadCtrl_t psm_thread_ctx;
++
++/* ⚠ NO `psm_thread_live` GATE HERE, AND THE ABSENCE IS MEASURED, NOT ASSUMED — do not add one
++   by analogy with the ToD block above.  psm_event_set is ALREADY LIVE in this tree
++   (gtc_us_handle calls it on the GTC_USISTAT RANGE interrupt; gpe_omci_send, net_pdu_write and
++   onu_mod_close reach it too), so it really can run before psm_init.  But IFXOS_EventWakeUp
++   validates for us: ifxos_linux_event_drv.c:130-141 tests `pEventId` then
++   IFXOS_EVENT_INIT_VALID (`bValid == IFX_TRUE`, ifxos_event.h:129) and returns IFX_ERROR
++   without touching the wait queue when either fails.  `psm_event` is a file-static, so it is
++   never NULL and its bValid is 0 in .bss until IFXOS_EventInit runs.  ⇒ a guard would be an
++   ours-only branch that can never change an outcome — and, with nothing else reading it, a
++   static_audit DEAD-DECL.  The ToD port needs its flag because that one also gates a teardown.
++   ⚠ IFXOS_EventWakeUp is `wake_up_interruptible()` (same file, :135), which is softirq-safe —
++   the property psm_on_timer's dispatch context requires. */
++
++/* ---- forward declarations -------------------------------------------------------------- */
++
++/* The 11 FSM state handlers.  Bodies land from the sibling decodes; the dispatch table below
++   is the only thing that references them, exactly as the oracle's .rodata+0x1BFF0 is. */
++static enum onu_errorcode psm_fsm_s0_idle(struct onu_control *ctrl);
++static enum onu_errorcode psm_fsm_s1_active(struct onu_control *ctrl);
++static enum onu_errorcode psm_fsm_s2_active_held(struct onu_control *ctrl);
++static enum onu_errorcode psm_fsm_s3_active_free(struct onu_control *ctrl);
++static enum onu_errorcode psm_fsm_s4_asleep(struct onu_control *ctrl);
++static enum onu_errorcode psm_fsm_s5_listen(struct onu_control *ctrl);
++static enum onu_errorcode psm_fsm_s6_watch(struct onu_control *ctrl);
++static enum onu_errorcode psm_fsm_s7_doze_aware(struct onu_control *ctrl);
++static enum onu_errorcode psm_fsm_s8_watch_aware(struct onu_control *ctrl);
++static enum onu_errorcode psm_fsm_s9_sleep_aware(struct onu_control *ctrl);
++static enum onu_errorcode psm_fsm_s10(struct onu_control *ctrl);
++
++/* The engine.  Declared up front so definition order is free and so the handlers (which are
++   the only callers of most of these) can be written in any sibling fragment. */
++static uint16_t           psm_event_is_set(uint16_t mask);
++static void               psm_event_clr(uint16_t mask);
++static void               psm_state_set(uint32_t new_state);
++static void               psm_timer_arm(uint32_t reason, uint32_t timeout);
++static enum onu_errorcode psm_lwi_enable(struct onu_control *ctrl, bool en);
++static enum onu_errorcode psm_leave(struct onu_control *ctrl);
++static enum onu_errorcode psm_rx_set(struct onu_control *ctrl, bool en);
++/* ⚠ NON-STATIC where the oracle's is FUNC LOCAL, and the reason is our FILE LAYOUT, not a
++   behaviour change. The oracle calls it from `onu_timer_exec_PSM` in this same TU; our
++   `onu_timer_exec` lives in drv_onu_common.c, so it needs a cross-TU entry point — the same
++   divergence, with the same justification, as `onu_tod_pin_latch_probe`. Prototype is in
++   drv_onu_gpe_api.h. */
++enum onu_errorcode psm_on_timer(struct onu_control *ctrl);
++
++
++/* Defined below with the two laser handlers; used by six of the eleven. */
++static uint32_t psm_locked_get32(const uint32_t *src);
++/* mod_optic's laser gate. Declared the same way drv_onu_ll_gtc.c:1208 already declares it —
++   an UND import, resolved at module load. */
++extern void optic_tx_enable(bool enable);
++
++/* oracle `psm_locked_memcpy(fsm+0x98, &dst, fsm+off, 4)` collapsed to a locked 4-byte READ:
++   our PSM fields are plain file-statics (PROCESS 17 — the oracle's block sits above the
++   0x10000 line where our onu_control layout diverges), so there is no struct to memcpy out of
++   and only the lock is behaviourally relevant. */
++static uint32_t psm_locked_get32(const uint32_t *src)
++{
++	unsigned long flags = 0;
++	uint32_t v;
++
++	onu_spin_lock_get(&psm_lock, &flags);
++	v = *src;
++	onu_spin_lock_release(&psm_lock, flags);
++	return v;
++}
++
++/* ---- 1. psm_timer_arm — oracle anon@0x3f98c, 84 B ---------------------------------------- */
++
++/** Arm the PSM timer with a reason code the expiry handler will map to an event.
++
++    #FAITHFUL-PORT.  Every branch re-derived:
++      3f99c  beqz  $6, 0x3f9d0     ; a2 == 0  ->  DO ABSOLUTELY NOTHING, not even store
++      3f9a0  sw    $5, 0x1c($sp)   ;   DELAY SLOT: spills `reason` so it can be memcpy'd.
++                                   ;   It runs on the timeout==0 path too, but sp+0x1c is
++                                   ;   then never read, so it is invisible.
++      3f9a8  addiu $5, $2, 0x38    ; dst = psm+0x38          -- the reason field
++      3f9ac  addiu $4, $4, 0x98    ; lock
++      3f9b0  addiu $6, $sp, 0x1c   ; src = &reason
++      3f9b4  jal   0x3f608         ; psm_locked_memcpy(lock, psm+0x38, &reason, 4)
++      3f9b8  addiu $7, $zero, 0x4  ;   DELAY SLOT: n = 4
++      3f9bc  srl   $5, $16, 0x3    ; $5 = timeout >> 3   (LOGICAL, so unsigned)
++      3f9c0  addiu $2, $zero, 0x1
++      3f9c4  addiu $4, $zero, 0x7  ; a0 = the PSM timer slot
++      3f9c8  jal   onu_timer_start
++      3f9cc  movz  $5, $2, $5      ;   DELAY SLOT: if ($5 == 0) $5 = 1  =>  max(t>>3, 1)
++
++    ⚠ BOTH HALVES OF THE ARITHMETIC MATTER AND NEITHER IS OBVIOUS.  `timeout` is in EIGHTHS OF
++    A MILLISECOND — one GPON GTC frame is 125 us — and onu_timer_start takes milliseconds, so
++    the `>> 3` is a unit conversion, not a scaling tweak.  The `movz` floor then makes any
++    non-zero sub-millisecond request arm for 1 ms rather than for 0.  `timeout == 0` is NOT
++    "arm for zero": it is "do not arm at all", and it also leaves the reason field UNCHANGED.
++
++    ⚠ ORDER: the reason is stored BEFORE the timer is armed.  Keep it — inverting it opens a
++    window where the timer can fire against the previous reason, and psm_on_timer runs in
++    softirq so that window is real on our kernel even though it is not on stock's.
++
++    ⚠ RETURNS void.  The oracle sets no $2 on the timeout==0 path (undefined there) and both
++    call sites discard it; our onu_timer_start is void anyway, so there is nothing to
++    propagate.  Do not "helpfully" return 0 — that would invent a contract.
++
++    ⚠ The oracle reaches the reason field through psm_locked_memcpy, i.e. under psm+0x98.  For
++    one aligned word that is a lock, a store and an unlock; written out inline here because a
++    memcpy-under-lock helper would be an OURS-EXTRA callee with no other user in our port.
++*/
++static void psm_timer_arm(uint32_t reason, uint32_t timeout)
++{
++	unsigned long flags = 0;
++	uint32_t ticks;
++
++	if (timeout == 0)			/* oracle @0x3f99c: no store, no arm */
++		return;
++
++	onu_spin_lock_get(&psm_lock, &flags);	/* oracle psm_locked_memcpy(psm+0x98, ...) */
++	psm_timer_reason = reason;
++	onu_spin_lock_release(&psm_lock, flags);
++
++	ticks = timeout >> 3;			/* oracle @0x3f9bc: 1/8 ms -> ms */
++	if (ticks == 0)				/* oracle @0x3f9cc movz: floor of 1 */
++		ticks = 1;
++	onu_timer_start(ONU_TIMER_PSM, ticks);	/* oracle a0 = 7; see PREREQUISITE P1 */
++}
++
++/* ---- 2. psm_lwi_enable — oracle anon@0x3fa88, 104 B -------------------------------------- */
++
++/** Enable or disable LWI (Local Wake-up Indication) by writing one GPE table entry.
++
++    #FAITHFUL-PORT, with the header trap discharged rather than assumed:
++      3fa8c  addiu $6, $zero, 0x54  ; memset LENGTH = 84
++      3faa8  jal   memset           ; memset(&sp[0x10], 0, 84), a1 = 0 in the delay slot
++      3fab0  lw    $4, 0x0($17)     ; a0 = psm->[0x00] == the onu_control back-pointer
++      3fab8  sw    $2, 0x10($sp)    ; entry+0x00 = 0x23
++      3fac0  sw    $2, 0x14($sp)    ; entry+0x04 = 1
++      3fad0  sw    $16,0x20($sp)    ; entry+0x10 = enable
++      3fad4  jal   gpe_table_entry_intcmd
++      3fad8  sw    $2, 0x18($sp)    ;   DELAY SLOT: entry+0x08 = 0x2bc, stored BEFORE the call
++             a1 = &sp[0x10] (@0x3fac4), a2 = 0 (@0x3facc)
++
++    HEADER TRAP (CLAUDE.md METHOD 8): the entry base is sp+0x10 and the payload word sits at
++    sp+0x20, i.e. base+0x10.  Our struct gpe_table_entry has a FOUR-WORD header —
++    {id, instance, index, nil} — so base+0x10 is `data.data[0]`, NOT a raw +0x10 field.  The
++    memset length corroborates the width independently: 0x54 = 0x10 header + 0x44 payload.
++    ⚠ `nil` (entry+0x0c) is a 7.5.1 ABI word the oracle leaves at the memset's zero; the
++    memset below covers it, so do not set it.
++
++    Table 0x23 == 35, and 35 < GPE_TABLE_PE_MIN_ID (64), so this takes the COP arm of
++    gpe_table_entry_intcmd and never touches the PE mailbox.  35 == ((ONU_GPE_COP_MSF << 3) |
++    3) == ONU_GPE_COUNTER_TABLE_ID in our own headers.  The symbolic name is used below so a
++    table renumber cannot silently retarget the write; the oracle's literal is in the comment.
++
++    Returns gpe_table_entry_intcmd's value UNCHANGED — no $2 is written after @0x3fad4.
++*/
++static enum onu_errorcode psm_lwi_enable(struct onu_control *ctrl, bool en)
++{
++	struct gpe_table_entry entry;
++
++	memset(&entry, 0, sizeof(entry));	/* oracle memset(...,0x54) @0x3faa8 */
++	entry.id       = ONU_GPE_COUNTER_TABLE_ID;	/* oracle 0x23 @0x3fab4 */
++	entry.instance = 1;			/* oracle @0x3fabc */
++	entry.index    = 0x2bc;			/* oracle @0x3fac8 (delay-slot store @0x3fad8) */
++	/* oracle entry+0x10 == data word 0.  Spelled through gpe_cop_message.data[], the
++	   file's own raw-word accessor (drv_onu_gpe.c already uses entry.data.message.data[N]
++	   for exactly this), rather than through data.counter.counter_value: the union member
++	   our headers attach to table 0x23 is named for a COUNTER and this word is an ENABLE
++	   flag, so the semantic name would assert something the oracle does not. */
++	entry.data.message.data[0] = en ? 1u : 0u;	/* oracle @0x3fad0 */
++
++	return gpe_table_entry_intcmd(ctrl, &entry, 0);	/* oracle a2 = 0 @0x3facc */
++}
++
++/* ---- 3. psm_event_is_set — oracle anon@0x3f7e4, 112 B ------------------------------------ */
++
++/** Peek at the pending event word.  Read-only: it does NOT clear.
++
++    #FAITHFUL-PORT.  `lhu $17,0x34($17)` @0x3f820 is a SIXTEEN-BIT load taken under the lock;
++    the AND is done AFTER the release (`and $17,$18,$17` @0x3f838, `move $2,$17` @0x3f83c), so
++    the lock covers only the load.  Named by the oracle itself: both release sites pass
++    .rodata+0x1BD80 == "psm_event_is_set" as the hold-time-profiler tag.
++
++    ⚠ Its one caller in the thread passes 0x7fff, i.e. every bit except the reserved 15.
++*/
++static uint16_t psm_event_is_set(uint16_t mask)
++{
++	unsigned long flags = 0;
++	uint16_t pending;
++
++	onu_spin_lock_get(&psm_lock, &flags);
++	pending = psm_event_pending_store;	/* oracle lhu psm+0x34 @0x3f820 */
++	onu_spin_lock_release(&psm_lock, flags);
++
++	return (uint16_t)(mask & pending);	/* oracle @0x3f838, outside the lock */
++}
++
++/* ---- 4. psm_event_clr — oracle anon@0x3f76c, 120 B --------------------------------------- */
++
++/** Clear the given event bits.  `pending &= ~mask`, under the lock.
++
++    #FAITHFUL-PORT: `lhu $2,0x34($16)` @0x3f7a0 · `nor $18,$zero,$18` @0x3f7a8 ·
++    `and $18,$18,$2` @0x3f7ac · `sh $18,0x34($16)` @0x3f7b4.  Tag .rodata+0x1BDA8 ==
++    "psm_event_clr".  Returns literal 0 (`move $2,$zero` @0x3f7d8) — void here, since no
++    caller can distinguish, and psm_leave's tail-return of it is handled at that site.
++
++    ⚠ The `nor` is a 32-bit complement of a value the caller passed in a 32-bit register, but
++    the store is `sh`, so only the low 16 bits survive.  Taking the mask as uint16_t makes that
++    truncation explicit instead of accidental.
++*/
++static void psm_event_clr(uint16_t mask)
++{
++	unsigned long flags = 0;
++
++	onu_spin_lock_get(&psm_lock, &flags);
++	psm_event_pending_store &= (uint16_t)~mask;
++	onu_spin_lock_release(&psm_lock, flags);
++}
++
++/* ---- 5. psm_leave — oracle anon@0x3faf0, 112 B ------------------------------------------- */
++
++/** Tear the power-save session down: stop the timer, forget the reason, drop LWI, and clear
++    every event except the four the FSM must still see.
++
++    #FAITHFUL-PORT, in the oracle's own order:
++      3fb00  jal   onu_timer_stop  ; 3fb04 addiu $4,$zero,0x7   DELAY SLOT
++      3fb0c  addiu $5, $16, 0x38   ; dst = psm+0x38
++      3fb10  addiu $4, $16, 0x98   ; lock
++      3fb14  addiu $6, $6, -0x426c ; src = .rodata+0x1BD94
++      3fb18  jal   0x3f608         ; psm_locked_memcpy(lock, psm+0x38, src, 4)
++      3fb1c  addiu $7, $zero, 0x4  ;   DELAY SLOT
++      3fb24  jal   0x3fa88         ; psm_lwi_enable(psm, 0)
++      3fb28  move  $5, $zero       ;   DELAY SLOT: enable = 0
++      3fb2c  beqz  $2, 0x3fb4c     ; rc == 0 -> skip the print
++      3fb40  jal   onu_debug_print ; print(2, "PSM LWI disable failed, ret=%d", rc)
++      3fb54  addiu $5, $zero, 0x33ff
++      3fb58  j     0x3f76c         ; TAIL JUMP into psm_event_clr(psm, 0x33FF)
++
++    ⭐ THE MEMCPY SOURCE IS A CONSTANT ZERO, not a field.  .rodata+0x1BD94 reads
++    `00 00 00 00` — the four alignment bytes sitting immediately in front of the string
++    "psm_state_set" at +0x1BD98, which GCC reused as a zero word.  So this is
++    `psm->timer_reason = 0`, and reading it as a copy from some other live field is the easy
++    way to get it wrong.  Verified by dumping .rodata file offset 0x06c8a0 + 0x1BD94.
++
++    ⚠ RETURNS ALWAYS 0, AND THAT IS NOT AN OVERSIGHT.  The tail jump means psm_leave returns
++    whatever psm_event_clr returns, and psm_event_clr ends `move $2,$zero` @0x3f7d8.  So an
++    LWI-disable failure is PRINTED at level 2 and then DISCARDED; the caller cannot see it.
++    Do not "improve" this into a propagated error — the FSM handlers are written against a
++    function that cannot fail.
++
++    ⚠ 0x33FF == 0011 0011 1111 1111 clears bits 0-9 and 12-13 and LEAVES bits 10, 11, 14 set
++    (0x400 optic-Tx-status, 0x800 fsm-enable, 0x4000 the state-6 poll).  It is a mask of what
++    to clear, so the surviving three are deliberate.
++*/
++static enum onu_errorcode psm_leave(struct onu_control *ctrl)
++{
++	unsigned long flags = 0;
++	enum onu_errorcode ret;
++
++	onu_timer_stop(ONU_TIMER_PSM);		/* oracle a0 = 7 @0x3fb04; PREREQUISITE P1 */
++
++	onu_spin_lock_get(&psm_lock, &flags);	/* oracle psm_locked_memcpy from a const 0 */
++	psm_timer_reason = 0;
++	onu_spin_lock_release(&psm_lock, flags);
++
++	ret = psm_lwi_enable(ctrl, false);	/* oracle @0x3fb24, a1 = 0 in the delay slot */
++	if (ret != ONU_STATUS_OK)		/* oracle @0x3fb2c */
++		ONU_DEBUG_ERR("PSM LWI disable failed, ret=%d", ret);	/* level 2 */
++
++	psm_event_clr(0x33ff);			/* oracle TAIL JUMP @0x3fb58 */
++	return ONU_STATUS_OK;			/* == psm_event_clr's literal 0 */
++}
++
++/* ---- 6. psm_on_timer — oracle psm_on_timer@0x3fde0, 116 B (a REAL FUNC symbol) ------------ */
++
++/** The PSM timer expiry handler: map the stored reason code to an event and post it.
++
++    ⛔⛔ THIS RUNS IN SOFTIRQ, AND THAT IS THE WHOLE REASON THE LOCKING BELOW MATTERS.  The
++    oracle's timer dispatcher reads a per-slot enable byte at .rodata+0x1d064 + id*8 + 4 and
++    `beqz`-branches to the INLINE arm when it is zero (`4ae94 lbu $5,0x4($5)` / `4ae9c beqz
++    $5,0x4aed4`, and 0x4aed4 is the arm that does the `jalr`).  Slot 7 — PSM — is the ONLY
++    entry in the whole table whose byte is 0x00; the other seven are 0x01 and are handed to a
++    kthread.  So `psm_on_timer` and everything it reaches must be non-sleeping.
++    Our onu_timer_handler() already implements exactly that branch, and its init loop already
++    skips kthread creation for a deferred==0 slot, so no plumbing is needed — only the table
++    entry and the onu_timer_exec arm (PREREQUISITE P1).
++
++    #FAITHFUL-PORT:
++      3fdfc  jal   0x3f608          ; psm_locked_memcpy(psm+0x98, &sp[0x10], psm+0x38, 4)
++                                    ;   NOTE the direction: a1 @0x3fdf4 is the DST (the stack
++                                    ;   slot) and a2 @0x3fdec is the SRC (psm+0x38).  This is
++                                    ;   a locked READ of the reason, not a write.
++      3fe08  sltiu $2, $6, 0x4      ; $2 = (reason < 4)
++      3fe0c  bnez  $2, 0x3fe28      ; reason < 4  -> the table path;  else fall into the error
++      3fe18  jal   onu_debug_print  ; print(2, "PSM unknown timer %u", reason)
++      3fe20  j     0x3fe44 ; 3fe24 addiu $2,$zero,-0x1   DELAY SLOT -> return -1
++      3fe2c  sll   $6, $6, 0x1      ; reason * 2  (u16 table)
++      3fe38  lhu   $5, 0x0($6)      ; tbl[reason]
++      3fe3c  jal   psm_event_set    ; 3fe40 move $4,$16   DELAY SLOT
++
++    The table is .rodata+0x1BE04 and its four halfwords are DATA, read from file offset
++    0x06c8a0 + 0x1BE04: 0x0000, 0x0100, 0x0200, 0x0080.
++    ⚠ Entry [0] is genuinely 0.  psm_event_set(0) ORs nothing in and its `ev != 0` wake test
++    fails, so reason 0 is a complete no-op — not a missing table row.
++
++    Returns psm_event_set's value on the table path (always 0, since none of the four values
++    has bit 15 set) and literal -1 for an out-of-range reason.
++*/
++enum onu_errorcode psm_on_timer(struct onu_control *ctrl)
++{
++	/* oracle .rodata+0x1BE04, four u16, indexed by the reason code. */
++	static const uint16_t psm_timer_event[4] = { 0x0000, 0x0100, 0x0200, 0x0080 };
++	unsigned long flags = 0;
++	uint32_t reason;
++
++	(void)ctrl;			/* the oracle takes psm; ctrl is unused on this path */
++
++	onu_spin_lock_get(&psm_lock, &flags);	/* oracle's locked READ @0x3fdfc */
++	reason = psm_timer_reason;
++	onu_spin_lock_release(&psm_lock, flags);
++
++	if (reason >= 4) {			/* oracle @0x3fe08 sltiu, inverted by the bnez */
++		ONU_DEBUG_ERR("PSM unknown timer %u", reason);	/* level 2 */
++		return ONU_STATUS_ERR;		/* oracle literal -1 @0x3fe24 */
++	}
++
++	return psm_event_set(psm_timer_event[reason]);	/* oracle @0x3fe3c */
++}
++
++/* ---- 7. psm_rx_set — oracle anon@0x3f9e0, 168 B ------------------------------------------ */
++
++/** Enable or disable GPON downstream reception: every valid GEM port, plus IRQ 0x41.
++
++    #FAITHFUL-PORT.  Polarities re-derived one by one, because three of the four branches read
++    backwards from the C you would write:
++      3f9fc  bnez  $5, 0x3fa10      ; en != 0  -> SKIP the remove.  So the remove is the !en arm.
++      3fa08  jal   onu_irq_remove   ; 3fa0c addiu $5,$zero,0x41  DELAY SLOT
++             a0 = `lw $4,0x0($4)` @0x3fa04 == psm->[0x00], the onu_control back-pointer
++      3fa10  move  $16, $zero       ; i = 0
++      3fa14  addiu $17, $zero,0x100 ; bound = 256
++      3fa1c  jal   ictrlg_gem_port_id_get(i, &sp[0x10])
++      3fa24  bnez  $2, 0x3fa44      ; NON-zero return -> skip, i.e. 0 is success
++      3fa28  addiu $16, $16, 0x1    ;   DELAY SLOT: the increment runs on EVERY path
++      3fa2c  jal   ictrlg_gem_port_is_valid(pid)   ; 3fa30 lhu $4,0x10($sp)  DELAY SLOT
++      3fa34  beqz  $2, 0x3fa44      ; NOT valid -> skip
++      3fa38  lhu   $4, 0x10($sp)    ;   DELAY SLOT: reload pid for the next call
++      3fa3c  jal   gtc_port_id_enable(pid, en)     ; 3fa40 move $5,$18  DELAY SLOT
++      3fa44  bne   $16, $17, 0x3fa1c ; loop while i != 256; 3fa48 move $4,$16 DELAY SLOT
++      3fa4c  beqz  $18, 0x3fa64     ; en == 0 -> SKIP the add.  So the add is the `en` arm.
++      3fa50  addiu $2, $zero, 0x1   ;   DELAY SLOT: $2 = 1, and it survives onto the !en path
++      3fa58  jal   onu_irq_add      ; 3fa5c addiu $5,$zero,0x41  DELAY SLOT
++      3fa60  move  $2, $zero        ; the en path overwrites $2 with 0
++      3fa64  sb    $2, 0x114($19)   ; store !en
++      3fa7c  move  $2, $zero        ; return LITERAL 0
++
++    ⭐ THE STORED BYTE IS `!en`, and the mechanism is a delay slot.  `$2` is set to 1 in the
++    delay slot of the `beqz` that tests `en`, so it holds 1 on the en==0 path and is
++    overwritten with 0 on the en!=0 path.  The field therefore means "Rx is currently OFF".
++    Its only reader in the whole module is `lbu $16,0x114($17)` @0x408b4, inside the state-6
++    (WATCH) handler.  A module-wide scan of displacement 0x114 returns three sites; the third
++    @0x4bc is a stack buffer, its base built by `addu $19,$sp,$19` @0x4b8 — so it survives a
++    naive "base is not $sp" filter and has to be excluded by reading the instruction before it.
++
++    ⛔ RETURNS LITERAL 0, UNCONDITIONALLY.  Nothing in the loop can make it fail — a GEM slot
++    that does not resolve or is not valid is silently skipped, and gtc_port_id_enable's return
++    is never even loaded.  ⇒ every "PSM failed to enable/disable Rx" print in the FSM handlers
++    is UNREACHABLE.  That is a fact about the handler fragments, recorded here because this is
++    the function that makes it true.
++
++    ⚠ Loop bound is 256 GEM port INDICES (gpix), not port ids.  The increment sits in a delay
++    slot before the two skip targets, so `continue` semantics are exact.
++*/
++static enum onu_errorcode psm_rx_set(struct onu_control *ctrl, bool en)
++{
++	uint32_t i;
++	uint16_t pid;
++
++	if (!en)				/* oracle @0x3f9fc, polarity inverted by bnez */
++		onu_irq_remove(ctrl, 0x41);	/* oracle @0x3fa08 */
++
++	for (i = 0; i < 0x100; i++) {		/* oracle $17 = 0x100 @0x3fa14 */
++		if (ictrlg_gem_port_id_get(i, &pid) != 0)	/* oracle @0x3fa24 */
++			continue;
++		if (!ictrlg_gem_port_is_valid(pid))		/* oracle @0x3fa34 */
++			continue;
++		gtc_port_id_enable(pid, en ? 1u : 0u);		/* oracle @0x3fa3c */
++	}
++
++	if (en)					/* oracle @0x3fa4c */
++		onu_irq_add(ctrl, 0x41);	/* oracle @0x3fa58 */
++
++	psm_rx_off_flag = en ? 0u : 1u;		/* oracle sb !en @0x3fa64 */
++
++	return ONU_STATUS_OK;			/* oracle literal 0 @0x3fa7c */
++}
++
++/* ---- 8. psm_state_set — oracle anon@0x4011c, 176 B --------------------------------------- */
++
++/** The SOLE runtime writer of the FSM state.  Records the old state, installs the new one, and
++    self-posts event 0x2000 so the thread re-dispatches immediately on the new state.
++
++    Named by the oracle itself: both onu_spin_lock_release sites pass a3 == .rodata+0x1BD98,
++    whose bytes are "psm_state_set\0" (lui $7,0x2 R_MIPS_HI16 .rodata @0x40160/@0x401a4 +
++    addiu $7,$7,-0x4268 R_MIPS_LO16 @0x4016c/@0x401b0; 0x20000 - 0x4268 = 0x1BD98).
++
++    #FAITHFUL-PORT:
++      40148  jal   onu_spin_lock_get ; 4014c sw $zero,0x10($sp)  DELAY SLOT zeroes the flags word
++      40150  lw    $2, 0x3c($16)     ; old = state, INSIDE the lock
++      40158  beq   $2, $18, 0x401a4  ; old == new -> release and leave, NO side effect at all
++      40164  sw    $2, 0x40($16)     ; prev := old
++      40168  sw    $18,0x3c($16)     ; state := new
++      40170  jal   onu_spin_lock_release
++      40178  lw    $6, 0x40($16)     ; RE-READ prev, OUTSIDE the lock
++      4017c  lw    $7, 0x3c($16)     ; RE-READ new,  OUTSIDE the lock
++      40188  jal   onu_debug_print   ; 4018c move $4,$zero DELAY SLOT -> level 0
++      40194  jal   psm_event_set     ; 40198 addiu $5,$zero,0x2000  DELAY SLOT
++
++    ⭐ 0x2000 IS THE "STATE (RE-)ENTERED" SELF-NOTIFICATION and it is what makes a multi-step
++    transition run to completion in one burst instead of one step per timeout: psm_event_set
++    wakes the thread's own IFXOS_EventWait, the thread re-reads the state and dispatches the
++    NEW handler, and that handler tests 0x2000 to decide whether to run its entry action.
++    It can never be rejected (0x2000 & 0x8000 == 0) and the bit-0 masking cannot touch it.
++    ⚠ It CAN be suppressed by the userland event mask (psm+0x36 bit 13): the OR-in is masked,
++    but the wake still happens because psm_event_set's `ev != 0` test uses the PRE-mask value.
++    So a masked state change still wakes the thread; it is merely invisible to the handler.
++
++    ⚠ RETURNS void.  No instruction writes $2 between 0x401b4 and `jr $ra` @0x401c4 on either
++    path, so $2 is left holding whatever the last call returned.  All 31 call sites ignore it.
++    Do not invent a return code.
++
++    ⚠ THE PRINT'S TWO ARGUMENTS ARE RE-READ AFTER THE UNLOCK, so stock can print a torn pair if
++    a concurrent psm_state_set lands between them.  Reproduced exactly (read from the stores,
++    not from the locals) rather than tidied: it is a level-0 diagnostic and the tear is stock's.
++*/
++static void psm_state_set(uint32_t new_state)
++{
++	unsigned long flags = 0;
++	uint32_t old_state;
++	bool changed;
++
++	onu_spin_lock_get(&psm_lock, &flags);
++	old_state = psm_state_store[0];			/* oracle lw +0x3c @0x40150 */
++	changed = (old_state != new_state);		/* oracle beq @0x40158 */
++	if (changed) {
++		psm_state_store[1] = old_state;		/* oracle sw +0x40 @0x40164 */
++		psm_state_store[0] = new_state;		/* oracle sw +0x3c @0x40168 */
++	}
++	onu_spin_lock_release(&psm_lock, flags);
++
++	if (!changed)					/* oracle's release-only arm @0x401a4 */
++		return;
++
++	/* oracle @0x40178/@0x4017c: both operands re-read from the fields, not from the locals */
++	ONU_DEBUG_MSG("PSM state change %u -> %u",
++		      psm_state_store[1], psm_state_store[0]);	/* level 0 */
++
++	(void)psm_event_set(0x2000);			/* oracle @0x40194, a1 in the delay slot */
++}
++
++/* ---- 9. psm_event_set — oracle psm_event_set@0x3fce8, 248 B ------------------------------ *
++ *
++ * ⛔⛔ THIS IS A REPLACEMENT, NOT AN ADDITION.  DELETE the existing psm_event_set body in
++ * drv_onu_gpe.c (the one whose comment ends "no FSM thread to wake here") and put this in its
++ * place.  It must live BELOW the statics above, because it now references psm_event.  Keep the
++ * existing non-static linkage and the drv_onu_api.h prototype — gtc_us_handle calls it.
++ *
++ * WHAT CHANGED versus the version in the tree today, and why each half is needed:
++ *   1. the read-modify-write of the pending word is now under psm_lock.  It has to be: with
++ *      the FSM thread landed, this function races the thread's own tail, and it is itself
++ *      reachable from SOFTIRQ through psm_on_timer.  onu_spin_lock_get is spin_lock_irqsave,
++ *      which is the correct class for that.  No call is made inside the section.
++ *   2. the wake is no longer a comment.  IFXOS_EventWakeUp(&psm_event) is the ONLY way the
++ *      FSM thread is ever woken: the module contains exactly two IFXOS_EventWakeUp
++ *      relocations, @0x3fd7c here and @0x4a884 in an unrelated subsystem against a different
++ *      object, so every wake of this thread goes through this line.
++ *
++ * 🔴 THE BIT-0 BRANCH IS INVERTED IN W160 §5.3 AND THE TREE'S EXISTING CODE IS THE CORRECT ONE.
++ * The spec reads "if (state < 3) goto 0x3fd94 ... else ev &= 0xfffe  <-- bit 0 DROPPED when
++ * state >= 3".  Both halves are backwards.  The binary:
++ *      3fd24  andi  $2, $17, 0x1     ; bit 0 set?
++ *      3fd28  beqz  $2, 0x3fd44      ; no  -> straight to the common OR-in
++ *      3fd30  lw    $2, 0x3c($16)    ; state
++ *      3fd34  sltiu $2, $2, 0x3      ; $2 = (state < 3)
++ *      3fd38  beqz  $2, 0x3fd94      ; $2 == 0, i.e. state >= 3 -> the SECOND arm
++ *      3fd40  andi  $17, $17, 0xfffe ; FALL-THROUGH, i.e. state < 3 -> DROP bit 0
++ * ⇒ bit 0 is dropped when the state is BELOW 3.  Keep it that way.
++ *
++ * ⭐ THE TWO ARMS ARE THE SAME COMPUTATION, and the apparent difference is a register artefact.
++ * Arm 1 @0x3fd44 computes `$2 = ($17 & ~mask) | pending` and stores $2, leaving $17 intact, so
++ * the later `beqz $17,0x3fdc8` @0x3fd74 tests the PRE-mask event word.  Arm 2 @0x3fd94 does
++ * the identical OR-in but accumulates into $17 itself, then `j 0x3fd7c` @0x3fdc0 jumps PAST
++ * that beqz straight into the wake — an unconditional wake.  That is not a second behaviour:
++ * arm 2 is only reached with bit 0 set, so `ev != 0` is true there anyway.  One code path is
++ * therefore exactly equivalent, and writing two would invent a distinction.
++ *
++ * ⚠ THE WAKE TEST USES THE PRE-MASK VALUE.  A bit that psm+0x36 masks away still wakes the
++ * thread; it is simply not visible to psm_event_is_set.  Testing the post-mask value instead
++ * would silently lose wake-ups.  Return set is {0, -5}: -5 (`addiu $2,$zero,-0x5` @0x3fd90)
++ * only for bit 15, which the sibling psm_fsm_event_mask_set rejects the same way.
++ */
++enum onu_errorcode psm_event_set(uint32_t ev)
++{
++	unsigned long flags = 0;
++
++	ev &= 0xffff;					/* oracle andi @0x3fcf0 */
++	if (ev & 0x8000)				/* oracle @0x3fcf4/@0x3fd04 */
++		return ONU751_VALUE_RANGE_ERR;		/* oracle literal -5 @0x3fd90 */
++
++	onu_spin_lock_get(&psm_lock, &flags);		/* oracle @0x3fd1c */
++	if ((ev & 1) && psm_state_store[0] < 3)		/* oracle @0x3fd24-@0x3fd38 */
++		ev &= ~1u;				/* oracle andi 0xfffe @0x3fd40 */
++	psm_event_pending_store = (uint16_t)((ev & ~(uint32_t)psm_event_mask_store) |
++					     psm_event_pending_store);
++	onu_spin_lock_release(&psm_lock, flags);	/* oracle @0x3fd6c, BEFORE the wake */
++
++	if (ev != 0)					/* oracle @0x3fd74, PRE-mask value */
++		(void)IFXOS_EventWakeUp(&psm_event);	/* oracle @0x3fd7c */
++
++	return ONU_STATUS_OK;				/* oracle 0 on both arms */
++}
++
++/* ---- 10. the dispatch table — oracle .rodata+0x1BFF0, 11 entries -------------------------- */
++
++/** The FSM state -> handler table, indexed by psm_state_store[0].
++
++    DATA, read as raw bytes from .rodata file offset 0x06c8a0 + 0x1BFF0 and cross-checked
++    against the 11 consecutive R_MIPS_32 relocations against the .text section symbol there:
++      [0] 0x41084  [1] 0x40fd4  [2] 0x40e3c  [3] 0x40c44  [4] 0x40a6c  [5] 0x4091c
++      [6] 0x406bc  [7] 0x40550  [8] 0x403e4  [9] 0x40278  [10] 0x401cc
++    The 12th word at +0x1c01c is 0x00000000 with NO relocation, which is what bounds the table
++    at exactly eleven.  Note the addresses DESCEND while the index ascends — the bodies are
++    emitted in reverse state order — so reading the table as "first body = state 0" from the
++    address layout alone gets it exactly backwards.  Index order is the state order.
++    Independently corroborated: W163 identifies 0x40a6c as ASLEEP(4) and 0x406bc as WATCH(6),
++    W162 identifies 0x40550 as DOZE_AWARE(7) and 0x40e3c as ACTIVE_HELD(2) — all four land on
++    the slot this table gives them.
++*/
++/* ==========================================================================
++   PSM FSM state handlers 0 / 1 / 3 / 5  --  fragment for drv_onu_gpe.c
++   Written 2026-09-01 from port_scoping/a4_specs/W164_PSM_DOZE_AND_HELPERS.md,
++   with EVERY conditional's polarity re-derived personally from
++   port_scoping/oracle_751/ko/mod_onu.ko (llvm-objdump-18 -d -r, always with '=').
++   Verification log is in the accompanying report; per-branch citations inline.
++
++   BUILD PREREQUISITES (checked against the live drv_onu_gpe.c, --exclude=*.orig):
++     * gtc_dozing_enable  -- ALREADY AVAILABLE.  Declared drv_onu_ll_gtc.h:323 as
++       `int gtc_dozing_enable(const uint32_t enable);`, defined drv_onu_ll_gtc.c:1258,
++       and drv_onu_gpe.c ALREADY does #include "drv_onu_ll_gtc.h" at line 95.
++     * IFXOS_MSecSleep    -- NEEDS AN INCLUDE.  drv_onu_gpe.c does not include
++       "ifxos_time.h" (its include block is lines 21-40 + 95; the header is absent).
++       Add it; drv_onu_ll_eim.c:11 is the precedent.
++     * psm_locked_memcpy  -- MISSING HELPER, see the three marked call sites below.
++     * anon@0x3f9e0 (psm_rx_set) is NOT called by any of these four -- 0 hits for
++       0x3f9e0 across all four spans.  It belongs to other handlers.
++   ========================================================================== */
++
++/* --------------------------------------------------------------------------
++   SHARED NOTES FOR ALL FOUR HANDLERS  (each re-derived from the .ko, not the spec)
++
++   ORACLE SHAPE.  Each handler is `int handler(psm_fsm_t *fsm)`, dispatched from the
++   PSM thread body anon@0x3fe54 as table[fsm->0x3c] (.rodata+0x1bff0, 11 R_MIPS_32
++   entries, no bound check) with the fsm base in a0 (delay slot @0x400a0
++   `move $4,$16`).  The thread prints onu_debug_print(2, "PSM FSM failed, ret=%d")
++   iff the handler returns non-zero (beqz $2 @0x400a4).
++
++   OUR SHAPE.  The oracle's PSM block lives at onu_control+0x13534 -- above the
++   0x10000 line where our onu_control layout diverges -- so per PROCESS 17 the whole
++   block is a set of file-statics.  The single `fsm` argument therefore carries no
++   information and is replaced by `ctrl`, which the oracle reads back out of
++   fsm+0x00 whenever it needs it (anon@0x3fa88 @0x3fab0 `lw $4,0x0($17)`).
++
++   FIELD MAP -- personally verified, NOT taken from the brief:
++     psm_init @0x41678  sw $4,0x3534($16)  ($16 = a0+0x10000)  => fsm+0x00 = ctrl
++     psm_cfg_get @0x3f588/@0x3f58c  $3 = ctrl + 0x13538 = fsm+0x04, 40 bytes copied
++     psm_cfg_set @0x41284/@0x41294  memcmp(ctrl+0x13538, in, 0x28)
++     psm_init @0x41688  sw $zero,0x3538($16)      => fsm+0x04 (cfg.mode) = 0
++     psm_init @0x4168c/@0x41690  0x3560=0x3e8, 0x3564=0x64  => fsm+0x2c=1000, +0x30=100
++     psm_init @0x41694  sw $2,0x35c8($16)         => fsm+0x94 = 1000
++     psm_init @0x4169c  onu_spin_lock_init(fsm+0x98)
++   => the 40-byte config blob is fsm+0x04..fsm+0x2B, i.e.
++        psm_cfg_store[i]  ==  oracle fsm + 0x04 + 4*i
++      and psm_fsm_cfg_store[0]/[1] == fsm+0x2c / fsm+0x30 sit immediately after it.
++      (This REFUTES the "psm+0x08.." reading; there is no separate `psm_word04`.)
++
++   LOCKS.  None of the four takes a lock of its own -- every onu_spin_lock_get in the
++   closure is a matched pair inside one helper body (verified: the only
++   onu_spin_lock_* relocations reachable are 0x3f798/0x3f7c0, 0x3f810/0x3f82c,
++   0x3f638/0x3f660, 0x40148/0x40170/0x401ac).  We keep that: the helpers lock
++   internally, the handlers never do.
++
++   TEST-AND-CLEAR IS DELIBERATELY NOT ATOMIC.  Every handler snapshots the pending
++   word ONCE with psm_event_is_set() at the top and then tests that CACHED copy,
++   clearing bits much later with the lock dropped in between.  The oracle does
++   exactly this (e.g. B keeps the snapshot in $16 @0x40c64 and never re-polls).
++   This is reproduced on purpose and MUST NOT be "fixed" into an atomic
++   read-and-clear -- B's trap 2 below depends on the cached copy going stale.
++
++   BIT 0x2000 = "this state was just entered".  Verified, not assumed: psm_state_set
++   (anon@0x4011c) posts exactly 0x2000 after every accepted change (@0x40194), and
++   in all four handlers the 0x2000 arm is the one that prints the state name and
++   performs the entry action.  CONFIRMED for D, C, A and B individually.
++
++   DEBUG LEVEL MAPPING.  onu_debug_print prints iff level >= onu_debug_lvl
++   (@0x1ef94 `sltu $3,$4,$3` + bnez), and onu_init seeds onu_debug_lvl = 2.  So in
++   stock, oracle level 0 lines are SUPPRESSED and level 2 lines PRINT.  Our tree
++   sets onu_debug_lvl = ONU_DBG_ERR (drv_onu_linux.c:2332), so:
++       oracle level 0  ->  ONU_DEBUG_MSG   (silent in our build, as in stock)
++       oracle level 2  ->  ONU_DEBUG_ERR   (prints in our build, as in stock)
++   That mapping preserves the OBSERVABLE, which is the point; mapping level 0 to
++   ONU_DEBUG_ERR would add dmesg lines stock does not emit.
++   -------------------------------------------------------------------------- */
++
++
++/* ==========================================================================
++   STATE 0 -- IDLE.  Oracle anon@0x41084, 132 B, span [0x41084,0x41108).
++   Table slot 0 (.rodata+0x1bff0).  Entry string $LC35 = "PSM state IDLE".
++
++   RETURN SET = { 0 }.  One exit (jr $ra @0x41100); the only writer of $2 on the
++   path is `move $2,$zero` @0x410fc, and both branch arms converge at 0x410f4,
++   which is BEFORE it.  No negative literal anywhere in the span.
++
++   BRANCH POLARITY, re-derived from the binary (both CONFIRM the spec):
++     @0x410a4 andi $2,$2,0x2000 ; @0x410a8 beqz $2,0x410cc
++        beqz => skip when ZERO => block runs iff (ev & 0x2000) != 0.   if (ev & 0x2000)
++        delay slot @0x410ac `lui $5,HI16($LC35)` always executes: harmless, it only
++        loads the top half of a string pointer that the skipped arm never uses.
++     @0x410cc andi $16,$16,0x800 ; @0x410d0 beqz $16,0x410f4
++        beqz => skip when ZERO => block runs iff (ev & 0x800) != 0.     if (ev & 0x800)
++        delay slot @0x410d4 `lw $ra,0x1c($sp)` is a redundant $ra reload.
++   ========================================================================== */
++static enum onu_errorcode psm_fsm_s0_idle(struct onu_control *ctrl)
++{
++	/* a1 = 0x2800 is set at @0x41088, four instructions ahead of the jal --
++	   NOT in a delay slot.  0x2800 = 0x2000 (entered) | 0x800 (enable request). */
++	uint16_t ev = psm_event_is_set(0x2800);		/* oracle jal 0x3f7e4 @0x41098 */
++
++	if (ev & 0x2000) {				/* entered IDLE */
++		ONU_DEBUG_MSG("PSM state IDLE");	/* oracle level 0 @0x410b4 => silent */
++		/* oracle jal 0x3faf0 @0x410bc, a0 = fsm in the delay slot @0x410c0.
++		   The return value is DISCARDED: $2 is clobbered two instructions later
++		   by `addiu $2,$zero,0x3e8` @0x410c4.  We discard it too.
++		   NOTE the helper is more than "LWI off" -- it also onu_timer_stop(7),
++		   zeroes fsm+0x38 and clears event mask 0x33ff. */
++		(void)psm_leave(ctrl);
++		/* @0x410c4 addiu $2,$zero,0x3e8 ; @0x410c8 sw $2,0x94($17) */
++		psm_wait_timeout_ms = 1000;		/* fsm+0x94, the thread's EventWait timeout */
++	}
++
++	if (ev & 0x800) {				/* enable requested (psm_fsm_enable) */
++		/* @0x410dc jal 0x3f76c, a1 = 0x800 @0x410d8 (set BEFORE the jal),
++		   a0 = fsm in the delay slot @0x410e0. */
++		psm_event_clr(0x800);
++		/* @0x410e8 jal 0x4011c, a1 = 1 in the delay slot @0x410ec. */
++		psm_state_set(1);			/* -> ACTIVE */
++	}
++
++	/* ASYMMETRY WORTH KEEPING (DATA): 0x800 is cleared here explicitly, but 0x2000
++	   never is -- psm_leave() tail-calls psm_event_clr(0x33ff), and 0x33ff covers
++	   bit 13 (0x2000) but NOT bit 11 (0x800).  The two clears are complementary. */
++	return ONU_STATUS_OK;				/* move $2,$zero @0x410fc */
++}
++
++
++/* ==========================================================================
++   STATE 1 -- ACTIVE.  Oracle anon@0x40fd4, 176 B, span [0x40fd4,0x41084).
++   Table slot 1.  Entry string $LC34 = "PSM state ACTIVE".
++
++   RETURN SET = { 0 }.  One exit (jr $ra @0x4107c); the only writer of $2 on the
++   path is `move $2,$zero` @0x41078.  No negative literal in the span.
++
++   BRANCH POLARITY, re-derived from the binary (all three CONFIRM the spec):
++     @0x40ff4 andi $2,$2,0x2000 ; @0x40ff8 beqz $2,0x41048
++        beqz => skip when ZERO => runs iff (ev & 0x2000) != 0.   delay slot = nop.
++     @0x4102c lw $2,0x10($sp)   ; @0x41030 beqz $2,0x41048
++        the loaded word is cfg.mode.  beqz => skip when mode == 0
++        => the inner block runs iff mode != PSM_OFF.  NOT inverted.
++        delay slot @0x41034 `addiu $2,$zero,0x64` executes on BOTH arms, but $2 is
++        consumed only by `sw $2,0x94($17)` @0x41038 on the taken arm, so the skip
++        arm has no side effect.
++     @0x41048 andi $16,$16,0x1000 ; @0x4104c beqz $16,0x41070
++        beqz => skip when ZERO => runs iff (ev & 0x1000) != 0.
++   NESTING, verified rather than assumed: @0x40ff8's target 0x41048 is the START of
++   the 0x1000 test, so the mode test is nested INSIDE the 0x2000 arm while the
++   0x1000 test is a sibling that still runs when 0x2000 is absent.
++   ========================================================================== */
++static enum onu_errorcode psm_fsm_s1_active(struct onu_control *ctrl)
++{
++	uint32_t mode;
++
++	/* a1 = 0x3000 @0x40fd8 (before the jal) = 0x2000 (entered) | 0x1000 (disable). */
++	uint16_t ev = psm_event_is_set(0x3000);		/* oracle jal 0x3f7e4 @0x40fe8 */
++
++	if (ev & 0x2000) {				/* entered ACTIVE */
++		ONU_DEBUG_MSG("PSM state ACTIVE");	/* oracle level 0 @0x41008 => silent */
++		(void)psm_leave(ctrl);			/* oracle jal 0x3faf0 @0x41010, ret discarded */
++
++		/* MISSING HELPER: psm_locked_memcpy -- oracle anon@0x3f608, 124 B,
++		   signature (lock_obj, dst, src, len); it takes fsm+0x98 internally and
++		   returns onu_spin_lock_release's value.  It is NOT on the API contract
++		   I was given, so I have not invented it.  The oracle call site is
++		     @0x41024 jal 0x3f608
++		       a0 = fsm+0x98 @0x41018   a1 = &local @0x4101c
++		       a2 = fsm+0x04 @0x41020   a3 = 4 (delay slot @0x41028)
++		   i.e. a LOCKED 4-byte read of cfg.mode.  fsm+0x04 == psm_cfg_store[0]
++		   ((0x04-4)/4 == 0).  The plain read below is value-equivalent but drops
++		   the lock; substitute the locked form once the helper exists. */
++		mode = psm_locked_get32(&psm_cfg_store[0]);		/* oracle fsm+0x04 = cfg.mode */
++
++		if (mode != 0) {			/* != PSM_OFF; beqz @0x41030 */
++			psm_wait_timeout_ms = 100;	/* @0x41034/@0x41038: fsm+0x94 = 0x64 */
++			psm_state_set(2);		/* -> ACTIVE_HELD; a1 = 2 @0x41044 */
++		}
++	}
++
++	if (ev & 0x1000) {				/* disable requested (psm_fsm_disable) */
++		psm_event_clr(0x1000);			/* @0x41058, a1 = 0x1000 @0x41054 */
++		psm_state_set(0);			/* -> IDLE; a1 = $zero @0x41068 */
++	}
++
++	return ONU_STATUS_OK;				/* move $2,$zero @0x41078 */
++}
++
++
++/* ==========================================================================
++   STATE 5 -- LISTEN.  Oracle anon@0x4091c, 336 B, span [0x4091c,0x40a6c).
++   Table slot 5.  Entry string $LC27 = "PSM state LISTEN".
++   This is the gtc_dozing_enable caller.  It does NOT touch the laser: the only
++   named callees in the whole span are {gtc_dozing_enable x2, onu_debug_print x1},
++   and gtc_dozing_enable's own callee set is {onu_register_read, onu_register_write}
++   -- verified, no optic_tx_enable / gtc_us_tx_control / gtc_tx_control_optic
++   anywhere, and 0 jalr so nothing indirect can hide one.
++
++   RETURN SET = { 0 }.  One exit (jr $ra @0x40a64); the only writer of $2 is
++   `move $2,$zero` @0x40a60, and all four internal arms converge on 0x40a54, which
++   is before it.  No negative literal in the span.
++
++   gtc_dozing_enable POLARITY -- re-derived from the raw encodings, not the mnemonics:
++     @0x56068 `10 80 00 08` beqz $4,0x5608c  => a0 == 0 takes the CLEAR path, which is
++       @0x56094 `24 05 fd ff` addiu $5,$zero,-0x201 (= 0xFFFFFDFF) + @0x560a0 and $5,$2,$5
++     a0 != 0 falls through to @0x56078 `34 45 02 00` ori $5,$2,0x200  => SET.
++     Target is GTC + 0x114 (USCON) bit 9, @0x5606c in the beqz's delay slot.
++   Our gtc_dozing_enable (drv_onu_ll_gtc.c:1258, declared drv_onu_ll_gtc.h:323,
++   `int gtc_dozing_enable(const uint32_t enable)`) has the identical polarity.
++
++   CALL-SITE ARGUMENTS, read out of the delay slots (this is where they live):
++     @0x40988 jal gtc_dozing_enable ; @0x4098c `24 04 00 01` addiu $4,$zero,1 => ENABLE
++     @0x409e0 jal gtc_dozing_enable ; @0x409e4 `00 00 20 21` move  $4,$zero   => DISABLE
++
++   BRANCH POLARITY, re-derived (all six CONFIRM the spec):
++     @0x40940 andi $2,$2,0x2c   ; @0x40944 beqz $2,0x4095c  => runs iff (ev & 0x2c)
++     @0x4095c beqz $2,0x409d8   ($2 = ev & 0x2000)          => runs iff (ev & 0x2000)
++     @0x409a8 bnez $6,0x409cc   ($6 = doze_ext)  => BRANCH TAKEN WHEN NON-ZERO, i.e. the
++        fallback read is SKIPPED when doze_ext != 0  =>  if (iv == 0) iv = max_sleep.
++        This is the one bnez in the function and the one place a transcription could
++        invert; it does not.
++     @0x409d8 beqz $2,0x40a54   ($2 = ev & 0x1251)          => runs iff (ev & 0x1251)
++     @0x409ec beqz $2,0x40a14   ($2 = ev & 0x1000)          => arm 1 iff (ev & 0x1000)
++     @0x40a14 beqz $2,0x40a30   ($2 = ev & 0x51,  set in the delay slot @0x409f0)
++     @0x40a30 beqz $16,0x40a54  ($16 = ev & 0x200, set in the delay slot @0x40a18 --
++        note this OVERWRITES the cached event word in $16, which is safe only because
++        nothing reads $16 afterwards)
++   The three arms are mutually exclusive by construction: arms 1 and 2 leave with an
++   unconditional `j 0x40a54` (@0x40a0c, @0x40a28).  0x1251 == 0x1000|0x200|0x51, so
++   they exactly partition the gate -- the third test is exhaustive yet still emitted,
++   and we reproduce it as a test rather than an unconditional else.
++   ========================================================================== */
++static enum onu_errorcode psm_fsm_s5_listen(struct onu_control *ctrl)
++{
++	uint32_t iv;
++
++	(void)ctrl;	/* A reaches no ctrl-derived state; gtc_dozing_enable uses the
++			   module-global GTC base, exactly as the oracle does. */
++
++	/* a1 = 0x327d @0x40920 (before the jal)
++	   = 0x2000|0x1000|0x200|0x40|0x20|0x10|0x8|0x4|0x1 */
++	uint16_t ev = psm_event_is_set(0x327d);		/* oracle jal 0x3f7e4 @0x40934 */
++
++	/* Gate 1: consume-and-drop.  0x2c = 0x20|0x08|0x04.  No state change, no exit --
++	   control falls into gate 2 either way. */
++	if (ev & 0x2c)
++		psm_event_clr(0x2c);			/* @0x40950, a1 = 0x2c @0x40954 */
++
++	if (ev & 0x2000) {				/* entered LISTEN */
++		ONU_DEBUG_MSG("PSM state LISTEN");	/* oracle level 0 @0x40970 => silent */
++
++		/* @0x40974 `sw $zero,0x10($sp)` sits in the print's delay slot, so the
++		   local is zeroed BEFORE either read.  Reproduced. */
++		iv = 0;
++
++		psm_event_clr(0x2000);			/* @0x4097c, a1 = 0x2000 @0x40978 */
++
++		gtc_dozing_enable(1);			/* @0x40988: SET GTC+0x114 bit 9.
++							   The oracle discards the return
++							   (always 0) and so do we. */
++
++		/* MISSING HELPER: psm_locked_memcpy (oracle anon@0x3f608) -- see the note on
++		   state 1.  Two call sites here, both a LOCKED 4-byte read:
++		     @0x4099c  a0 = $18 = fsm+0x98 (@0x40984)  a2 = fsm+0x18 (@0x40990)  a3 = 4
++		     @0x409bc  a0 = $18                        a2 = fsm+0x08 (@0x409b0)  a3 = 4
++		   fsm+0x18 == psm_cfg_store[5]  ((0x18-4)/4 == 5) = max_sleep_interval_doze_ext
++		   fsm+0x08 == psm_cfg_store[1]  ((0x08-4)/4 == 1) = max_sleep_interval
++		   The plain reads below are value-equivalent but drop the lock. */
++		iv = psm_locked_get32(&psm_cfg_store[5]);			/* oracle fsm+0x18, doze_ext */
++		if (iv == 0)				/* bnez $6 @0x409a8 -> skip when != 0 */
++			iv = psm_locked_get32(&psm_cfg_store[1]);		/* oracle fsm+0x08, max_sleep_interval */
++
++		/* @0x409cc jal 0x3f98c, reason = 2 in the delay slot @0x409d0, interval = $6.
++		   The helper does NOTHING when interval == 0 (beqz $6 @0x3f99c); otherwise it
++		   stores the reason into fsm+0x38 under the lock and starts timer id 7 for
++		   max(interval >> 3, 1) (`srl $5,$16,0x3` @0x3f9bc + `movz $5,$2,$5` @0x3f9cc).
++		   Timer reason 2 posts event 0x200 (.rodata+0x1be04 u16 table), which is
++		   precisely the bit the third leave-arm below consumes.  The oracle IGNORES
++		   this return value -- and on the interval == 0 early exit $2 is never written,
++		   so the oracle returns an uninitialised value there.  Ignoring it is faithful
++		   AND is what keeps that uninitialised read out of our control flow. */
++		psm_timer_arm(2, iv);
++	}
++
++	if (ev & 0x1251) {				/* 0x1000|0x200|0x40|0x10|0x01 */
++		/* Unconditional at the top of the gate, BEFORE the three-way chain --
++		   the doze bit is cleared on ANY leave reason. */
++		gtc_dozing_enable(0);			/* @0x409e0: CLEAR GTC+0x114 bit 9 */
++
++		if (ev & 0x1000) {			/* disable requested */
++			psm_event_clr(0x1000);		/* @0x409f8, a1 in delay slot @0x409fc */
++			psm_state_set(0);		/* -> IDLE; a1 = $zero @0x40a08 */
++		} else if (ev & 0x51) {			/* wake */
++			/* DELIBERATE, and it is DATA not an omission: the oracle performs NO
++			   psm_event_clr on this arm -- 0x51 stays pending.  Do not "fix" it. */
++			psm_state_set(2);		/* -> ACTIVE_HELD; a1 = 2 @0x40a24 */
++		} else if (ev & 0x200) {		/* sleep timer expired */
++			psm_event_clr(0x200);		/* @0x40a3c, a1 = 0x200 @0x40a38 */
++			psm_state_set(7);		/* -> DOZE_AWARE; a1 = 7 @0x40a4c */
++		}
++	}
++
++	/* ASYMMETRY TO REPRODUCE (DATA): the doze bit is SET only under 0x2000 but CLEARED
++	   under all five bits of 0x1251 -- so a psm_fsm_disable() issued while in LISTEN
++	   both clears doze and returns to IDLE, in that order. */
++	return ONU_STATUS_OK;				/* move $2,$zero @0x40a60 */
++}
++
++
++/* ==========================================================================
++   STATE 3 -- ACTIVE_FREE.  Oracle anon@0x40c44, 504 B, span [0x40c44,0x40e3c).
++   Table slot 3.  Entry string $LC29 = "PSM state ACTIVE_FREE".
++
++   ⚠ BUILD NOTE: this handler calls IFXOS_MSecSleep, and drv_onu_gpe.c does NOT
++   currently include "ifxos_time.h" (checked: its include block is lines 21-40 and
++   the header is absent).  Add `#include "ifxos_time.h"` -- drv_onu_ll_eim.c:11 is
++   the precedent in this tree.
++
++   RETURN SET = { 0, psm_lwi_enable()'s error } -- B is the ONLY one of the four with
++   a non-zero return.  One exit (jr $ra @0x40e34), one materialisation
++   (`move $2,$18` @0x40e24), and $18 is written on every path:
++     $18 = 0   @0x40ca8, 0x40cec, 0x40d1c, 0x40d9c, 0x40dc8, 0x40ddc
++     $18 = $16 @0x40e1c, where $16 came from `move $16,$2` @0x40dc0 or @0x40e04
++   I scanned the whole span for `addiu $r,$zero,-` and found NO negative literal, so
++   the non-zero return is entirely PROPAGATED from the LWI actuator
++   (anon@0x3fa88 -> gpe_table_entry_intcmd), never synthesised here.
++   Consequence: the dispatcher then prints level 2 "PSM FSM failed, ret=%d" and
++   continues the loop -- no state change and no retry follow.
++
++   ⭐ NO LOOP, NO RETRY, ONE 10 ms SLEEP, NO LOCK HELD -- verified myself, not taken
++   from the spec.  A back-edge scan over the full span (126 instructions, 19 control
++   transfers) finds exactly ONE address-order back edge, @0x40db0 bnez -> 0x40d7c,
++   and it is NOT a cycle: the target block 0x40d7c..0x40d9c contains only two `jal`s
++   (which return) and terminates in an UNCONDITIONAL `j 0x40e20` @0x40d98, so control
++   can never reach 0x40db0 again.  GCC simply laid the shared error block below its
++   single predecessor -- METHOD 10, address order is not execution order.
++   The probe was run with two positive controls that BOTH fired (psm_fsm_disable's
++   real 100x loop 0x411bc->0x4119c, and the PSM thread's outer loop 0x400d0->0x3feb4)
++   and reported 0 back edges for A, C and D.  A probe that finds nothing everywhere
++   proves nothing; this one discriminates.
++   B itself takes NO lock, so the IFXOS_MSecSleep(10) @0x40dec runs with nothing held
++   -- the nearest lock activity is psm_event_clr @0x40de4, which has already released.
++   (This closes the open item declared in W152_LAN_LOCK_CLASS.md:694.)
++
++   BRANCH POLARITY, re-derived (all eleven CONFIRM the spec):
++     @0x40c68 andi 0x21   ; @0x40c6c beqz -> 0x40c84  => gate 1 iff (ev & 0x21)
++     @0x40c84 beqz -> 0x40cac  ($2 = ev & 0x1000)     => gate 2 iff (ev & 0x1000)
++     @0x40cac beqz -> 0x40cf8  ($2 = ev & 0x2000)     => gate 3 iff (ev & 0x2000)
++     @0x40cf8 beqz -> 0x40d20  ($2 = ev & 0x50)       => gate 4 iff (ev & 0x50)
++     @0x40d20 beqz -> 0x40dd4  ($2 = ev & 0xe)        => gate 5 iff (ev & 0xe)
++     @0x40d34 beqz -> 0x40d54  ($2 = ev & 0x2)        => arm 9 iff (ev & 0x2)
++     @0x40d54 beqz -> 0x40d74  ($2 = ev & 0x8)        => arm 8 iff (ev & 0x8)
++     @0x40d74 bnez -> 0x40da0  ($2 = ev & 0x4)        => arm 7 iff (ev & 0x4)   <-- bnez
++     @0x40db0 bnez -> 0x40d7c  ($16 = residue & 0xe)  => force-IDLE iff residue != 0
++     @0x40dc4 beqz -> 0x40e20  (LWI ret)              => quiet exit iff ret == 0
++     @0x40dd8 beqz -> 0x40e20  ($16 = ev & 0x1)       => gate 6 iff (ev & 0x1)
++     @0x40e00 beqz -> 0x40e20  (LWI ret)              => quiet exit iff ret == 0
++   Every one of the four gates 2/3/4 and both force-IDLE paths leave with an
++   unconditional `j 0x40e20`, so the gates are a genuine if/else-if CASCADE, not a
++   sequence -- gate 1 is the only one that falls through.
++
++   ⚠ THREE TRAPS, all DATA, all reproduced below:
++   1. DOUBLE TRANSITION.  The force-IDLE block runs AFTER psm_state_set(9|8|7) has
++      already executed, so the FSM performs TWO state changes and posts TWO 0x2000
++      events.  Checking for "multiple" BEFORE transitioning would be a divergence.
++   2. BIT 0 IS SEEN TWICE.  Gate 1 clears 0x21 from the PENDING word but not from the
++      cached copy in $16, so gate 6 still sees bit 0 and clears it again (a no-op)
++      before sleeping.  This is the non-atomic test-and-clear working as designed --
++      re-reading `pending` in gate 6 instead of using the snapshot would change
++      behaviour.  DO NOT "fix" it.
++   3. THE POLL-TIME STORE IS IN A DELAY SLOT.  `sw $2,0x94($17)` @0x40cf4 is the delay
++      slot of `j 0x40e20` @0x40cf0, so it executes unconditionally on that arm.
++   ========================================================================== */
++static enum onu_errorcode psm_fsm_s3_active_free(struct onu_control *ctrl)
++{
++	enum onu_errorcode ret;
++	uint32_t t;
++	uint16_t rest;
++
++	/* a1 = 0x307f @0x40c48 = 0x2000|0x1000| bits 0..6 */
++	uint16_t ev = psm_event_is_set(0x307f);		/* oracle jal 0x3f7e4 @0x40c5c */
++
++	/* Gate 1: consumed, no state change, and -- unlike every other gate -- NO exit. */
++	if (ev & 0x21)
++		psm_event_clr(0x21);			/* @0x40c78, a1 = 0x21 @0x40c7c */
++
++	/* Gate 2: disable requested. */
++	if (ev & 0x1000) {
++		psm_event_clr(0x1000);			/* @0x40c90 */
++		psm_state_set(0);			/* -> IDLE; a1 = $zero @0x40ca0 */
++		return ONU_STATUS_OK;			/* $18 = 0 @0x40ca8 (delay slot) */
++	}
++
++	/* Gate 3: entered ACTIVE_FREE. */
++	if (ev & 0x2000) {
++		t = 0;					/* @0x40cc4 sw $zero,0x10($sp), in the
++							   print's delay slot -- dead here
++							   because the read below always writes */
++		ONU_DEBUG_MSG("PSM state ACTIVE_FREE");	/* oracle level 0 @0x40cc0 => silent */
++		psm_event_clr(0x2000);			/* @0x40ccc */
++
++		/* MISSING HELPER: psm_locked_memcpy (oracle anon@0x3f608) -- see state 1.
++		     @0x40ce0  a0 = fsm+0x98 (@0x40cd4)  a1 = &local (@0x40cd8)
++		               a2 = fsm+0x30 (@0x40cdc)  a3 = 4 (delay slot @0x40ce4)
++		   fsm+0x30 is NOT in the 40-byte cfg blob (which ends at fsm+0x2B); it is
++		   psm_fsm_cfg[1] == psm_fsm_cfg_store[1] == active_free_poll_time.
++		   Two independent routes agree that this is the right field: the oracle's own
++		   CLI help names fsm+0x2c/+0x30 watch_poll_time/active_free_poll_time, and
++		   psm_init seeds them 1000/100 (@0x4168c/@0x41690) exactly as our
++		   initializer does.  ACTIVE_FREE reading active_free_poll_time closes it. */
++		t = psm_locked_get32(&psm_fsm_cfg_store[1]);		/* oracle fsm+0x30 */
++
++		psm_wait_timeout_ms = t;		/* @0x40cf4, in the j's delay slot */
++		return ONU_STATUS_OK;			/* $18 = 0 @0x40cec */
++	}
++
++	/* Gate 4. */
++	if (ev & 0x50) {
++		psm_event_clr(0x50);			/* @0x40d04, a1 = 0x50 @0x40d08 */
++		psm_state_set(2);			/* -> ACTIVE_HELD; a1 = 2 @0x40d14 */
++		return ONU_STATUS_OK;			/* $18 = 0 @0x40d1c */
++	}
++
++	/* Gate 5: "local mode switch".  The PSM thread's state-3 pre-hook (@0x3ff18,
++	   the only per-state hook in the dispatcher) posts exactly these three bits from
++	   cfg.mode: PSM_CYCLIC_SLEEP(2)->0x2, PSM_WATCHFUL_SLEEP(4)->0x8, PSM_DOZE(1)->0x4,
++	   and they route to SLEEP_AWARE(9) / WATCH_AWARE(8) / DOZE_AWARE(7) respectively.
++	   Producer and consumer agree, which is the cross-check that validates the whole
++	   state numbering. */
++	if (ev & 0xe) {
++		psm_event_clr(0xe);			/* @0x40d28: ALL THREE at once, before
++							   any of them is acted on */
++
++		/* Each arm masks its own bit out of the cached copy and then re-masks with
++		   0xe, exactly as the oracle does in the two delay slots per arm
++		   (e.g. @0x40d48 andi 0xfffd, then @0x40d50 andi 0xe). */
++		if (ev & 0x2) {				/* CYCLIC_SLEEP */
++			psm_state_set(9);		/* a1 = 9 @0x40d40 */
++			rest = (uint16_t)(ev & 0xeu & ~0x2u);
++		} else if (ev & 0x8) {			/* WATCHFUL_SLEEP */
++			psm_state_set(8);		/* a1 = 8 @0x40d60 */
++			rest = (uint16_t)(ev & 0xeu & ~0x8u);
++		} else if (ev & 0x4) {			/* DOZE */
++			psm_state_set(7);		/* a1 = 7 @0x40da0 */
++			rest = (uint16_t)(ev & 0xeu & ~0x4u);
++		} else {
++			/* PROVABLY UNREACHABLE, and reproduced only so the emitted edge is
++			   not silently dropped: @0x40d74 is `bnez $2,0x40da0`, so when
++			   (ev & 0x4) == 0 the oracle FALLS THROUGH into the force-IDLE block
++			   at 0x40d7c rather than skipping it.  It cannot happen -- gate 5
++			   requires (ev & 0xe) != 0 and 0xe == 0x2|0x4|0x8, so with 0x2 and
++			   0x8 both clear, 0x4 must be set.  A non-zero residue routes us to
++			   the same block the oracle falls into. */
++			rest = 0xe;
++		}
++
++		if (rest) {				/* @0x40db0 bnez $16 */
++			/* TRAP 1: this runs AFTER the transition above -- two state changes. */
++			ONU_DEBUG_ERR("PSM multiple local mode switch events detected, force IDLE");
++			psm_state_set(0);		/* -> IDLE; a1 = $zero @0x40d94 */
++			return ONU_STATUS_OK;		/* $18 = 0 @0x40d9c */
++		}
++
++		/* @0x40db8 jal 0x3fa88, a1 = 1 in the delay slot @0x40dbc => LWI ENABLE.
++		   GPE table id 0x23, instance 1, index 0x2bc, data[0] = 1. */
++		ret = psm_lwi_enable(ctrl, true);
++		if (ret != ONU_STATUS_OK) {		/* beqz $2 @0x40dc4 */
++			ONU_DEBUG_ERR("PSM LWI enable failed, ret=%d", ret);	/* level 2 @0x40e14 */
++			return ret;			/* $18 = $16 @0x40e1c */
++		}
++		return ONU_STATUS_OK;			/* $18 = 0 @0x40dc8 */
++	}
++
++	/* Gate 6: bit 0.  Reached ONLY when (ev & 0xe) == 0 -- it is the fall-through
++	   target of gate 5's beqz @0x40d20, not a sibling of it. */
++	if (ev & 0x1) {					/* @0x40dd4/@0x40dd8 */
++		/* TRAP 2: gate 1 already cleared 0x21 from the pending word; this second
++		   clear is a no-op on bit 0 and is present in the oracle.  Kept. */
++		psm_event_clr(0x1);			/* @0x40de4, a1 = 1 @0x40de0 */
++
++		/* THE only sleep in all four handlers.  10 ms, once, no loop, no retry,
++		   no lock held.  a0 = 0xa in the jal's delay slot @0x40df0. */
++		IFXOS_MSecSleep(10);			/* @0x40dec */
++
++		ret = psm_lwi_enable(ctrl, true);	/* @0x40df8, a1 = 1 @0x40dfc */
++		if (ret != ONU_STATUS_OK) {		/* beqz $2 @0x40e00 */
++			ONU_DEBUG_ERR("PSM LWI enable failed, ret=%d", ret);	/* level 2 */
++			return ret;			/* $18 = $16 @0x40e1c */
++		}
++	}
++
++	return ONU_STATUS_OK;				/* $18 = 0 @0x40ddc; move $2,$18 @0x40e24 */
++}
++
++/* ============================================================================
++ * PSM FSM state handlers — fragment for drv_onu_gpe.c
++ * Oracle: port_scoping/oracle_751/ko/mod_onu.ko (7.5.1, ELF32 REL MIPS BE)
++ * Spec:   port_scoping/a4_specs/W162_PSM_PLOAM_SENDERS.md
++ *
++ * Handlers in this fragment (smallest first):
++ *   state 7  DOZE_AWARE   psm_fsm_s7_doze_aware   <- oracle anon@0x40550, 364 B
++ *   state 2  ACTIVE_HELD  psm_fsm_s2_active_held  <- oracle anon@0x40e3c, 408 B
++ *
++ * Every branch polarity below was re-derived from the binary by this agent with
++ *   llvm-objdump-18 -d -r --start-address=0x... --stop-address=0x... mod_onu.ko
++ * and the confirming instruction address is cited inline.
++ * ==========================================================================*/
++
++/* ---------------------------------------------------------------------------
++   SHARED NOTES FOR BOTH HANDLERS (all re-derived from mod_onu.ko by this agent)
++
++   ORACLE OBJECT -> OUR STORAGE.  The oracle's handlers take one argument, the PSM
++   block base `fsm = onu_control + 0x13534` (psm_init @0x41654/@0x41664:
++   `addiu $17,$16,0x3534` with `$16 = a0 + 0x10000`, then `addu $17,$4,$17`).
++   Every field it touches becomes a file-static here, except fsm+0x00 which IS
++   `onu_control` (psm_init @0x41678 `sw $4,0x3534($16)`) and is our `ctrl` argument.
++
++     oracle fsm+0x00   = onu_control                 -> the `ctrl` parameter
++     oracle fsm+0x04.. = the 40-byte config blob     -> psm_cfg_store[i] == fsm+0x04+4*i
++     oracle fsm+0x10   = config word                 -> psm_cfg_store[3]
++     oracle fsm+0x14   = config word                 -> psm_cfg_store[4]
++     oracle fsm+0x40   = PREVIOUS FSM state          -> psm_state_store[1]
++     oracle fsm+0x94   = thread event-wait period ms -> psm_wait_timeout_ms
++     oracle fsm+0x98   = the PSM lock                -> taken inside the helpers only
++
++   ⭐ THE +0x04 BASE OF THE CONFIG BLOB IS MEASURED, NOT ASSUMED.  psm_cfg_set
++   @0x41270 builds `$18 = 0x10000 + 0x3538` and @0x41284 `addu $17,$17,$18` with
++   `$17 = p_dev->ctrl` (@0x41218 `lw $17,0x2d94($4)`), then `memcmp($17, param, 0x28)`
++   @0x41290/@0x41294 and a 40-byte lwl/lwr+swl/swr copy into that same pointer.
++   0x13538 - 0x13534 = 0x04.  So the blob is fsm+0x04..fsm+0x2B and `psm_cfg_store[0]`
++   is fsm+0x04 (the `mode` word psm_cfg_set range-checks).  There is NO separate
++   "psm_word04" field — do not introduce one.
++
++   ⚠ TEST-AND-CLEAR IS DELIBERATELY NOT ATOMIC.  The oracle reads the whole pending
++   set ONCE through psm_event_is_set() (which does NOT clear) and calls psm_event_clr()
++   for individual bits much later, dropping the lock in between.  Reproduced verbatim.
++   Do NOT "fix" this into a read-and-clear: an event posted between the two would then
++   be swallowed instead of being seen on the next thread tick.
++
++   ⚠ NO LOCK IS TAKEN HERE.  The oracle's handlers take fsm+0x98 only indirectly,
++   inside psm_event_is_set / psm_event_clr / psm_state_set / psm_timer_arm.  Both
++   handlers call ploam_msg_send(), which takes the PLOAM tx lock, so holding the PSM
++   lock across the body would nest two locks for no reason the oracle has.
++
++   ⚠ NEITHER HANDLER TOUCHES THE LASER.  Verified mechanically over both full spans:
++   the complete R_MIPS_26 callee sets are listed per handler below and contain no
++   optic_tx_enable, no gtc_us_tx_control and no gtc_tx_control_optic.  0 `jalr` in
++   either span, so there is no indirect call to hide one.
++
++   ⚠ THE MESSAGE IS 12 BYTES.  ploam_msg_send @0x69d30 logs it with a hard-coded
++   length 0xc (`addiu $6,$zero,0xc` @0x69d5c, the delay slot of `jal onu_ploam_log`)
++   and gtc_ploam_wr writes exactly three 32-bit words to gtc+0x12c/0x130/0x134.
++   `union ploam_up_msg` is 12 bytes in our tree (every member is 12; `uint32_t data[3]`
++   sets the alignment), so it is the right carrier.
++   --------------------------------------------------------------------------- */
++
++/* ORACLE: the Sleep_Request upstream Message-ID octet, `addiu $2,$zero,0xa` @0x405d4 (A)
++   and @0x40f04 (B).  Our drv_onu_ploam_interface.h enumerates PLOAM_UP_* only up to
++   0x09 (ACKNOWLEDGE), so this constant is new.  It BELONGS in that header next to
++   PLOAM_UP_ACKNOWLEDGE; defined here only because this fragment may not edit it. */
++#ifndef PLOAM_UP_SLEEP_REQUEST
++#define PLOAM_UP_SLEEP_REQUEST            0x0A
++#endif
++
++/* ===========================================================================
++   PSM FSM state 7 — DOZE_AWARE
++   #FAITHFUL-PORT  ORACLE anon@0x40550, 364 B, [0x40550,0x406bc).
++
++   Reached from the FSM dispatcher `handler = ((fn*).rodata+0x1BFF0)[fsm->state]`
++   (@0x4008c lw fsm+0x3c / @0x40090 sll 2 / @0x40094 addu / @0x40098 lw / @0x4009c jalr,
++   delay slot @0x400a0 `move $4,$16` = the only argument).  I re-read the table out of
++   the file: word[7] = 0x00040550.  The state NAME is the handler's own string
++   $LC17 (relocation symbol index 1912 -> .rodata.str1.4+0x11e20) = "PSM state DOZE_AWARE".
++
++   COMPLETE CALLEE SET (every R_MIPS_26 in the span, 0 jalr):
++     0x3f7e4 psm_event_is_set  x1  @0x40564
++     0x3f76c psm_event_clr     x4  @0x40580 @0x405ac @0x4064c @0x40690
++     0x4011c psm_state_set     x3  @0x40658 @0x40674 @0x4069c
++     0x3f608 psm_locked_memcpy x1  @0x40624      <- MISSING HELPER, see below
++     0x3f98c psm_timer_arm     x1  @0x40634
++     onu_debug_print           x2  @0x405a0 @0x40610   (BOTH level 0)
++     ploam_msg_send            x1  @0x405f8
++   plus two intra-function `j 0x406a8` (@0x40660, @0x4067c) which are not calls.
++
++   RETURN SET: { ONU_STATUS_OK } and nothing else.  Single epilogue, `move $2,$zero`
++   @0x406b0 immediately before `jr $ra` @0x406b4; no other write to $2 reaches it.
++   =========================================================================== */
++static enum onu_errorcode psm_fsm_s7_doze_aware(struct onu_control *ctrl)
++{
++	union ploam_up_msg msg_up;
++	uint32_t timeout = 0;	/* ORACLE `sw $zero,0x1c($sp)` @0x405a4 (delay slot) */
++	uint16_t m;
++	int ret;
++
++	/* ORACLE @0x40554 `addiu $5,$zero,0x30fd` + @0x40564 jal 0x3f7e4.
++	   psm_event_is_set RETURNS pending & mask and does NOT clear (its body reads
++	   `lhu $17,0x34($17)` @0x3f820 / `and $17,$18,$17` @0x3f838 and stores nothing).
++	   Cross-check: 0x30FD is EXACTLY the union of every bit tested below —
++	   0x2C | 0x2000 | 0x1000 | 0x51 | 0x80 == 0x30FD — so there is no dead test. */
++	m = psm_event_is_set(0x30fd);
++
++	/* ORACLE @0x40570 `andi $2,$2,0x2c` / @0x40574 `beqz $2,0x4058c`: the branch is
++	   taken when the bits are CLEAR, so the clear below runs when they are SET.
++	   Polarity re-derived from the binary (not from the spec).
++	   ⚠ Falls through to the 0x2000 test on BOTH arms — GCC proves it by computing
++	   `andi $2,$16,0x2000` twice, once in the delay slot @0x40578 for the skip path
++	   and once at @0x40588 for the taken path. */
++	if (m & 0x2c)
++		psm_event_clr(0x2c);	/* ORACLE @0x40580, a1=0x2c @0x40584 */
++
++	/* ===== STATE-ENTRY ACTION: bit 0x2000 =====================================
++	   ORACLE @0x4058c `beqz $2,0x40640` with $2 = m & 0x2000 ⇒ this block runs when
++	   0x2000 IS pending.  psm_state_set() self-posts 0x2000 on every real change
++	   (@0x40194 jal psm_event_set, delay `addiu $5,$zero,0x2000` @0x40198), so
++	   0x2000 means "this state was just entered".  CONFIRMED, as the brief asked. */
++	if (m & 0x2000) {
++		/* ORACLE @0x405a0, level 0 == ONU_DBG_MSG == 0.  $LC17 resolved by
++		   relocation SYMBOL INDEX (the $LCnn names are reused ~30x in this
++		   module) -> .rodata.str1.4+0x11e20 = "PSM state DOZE_AWARE". */
++		ONU_DEBUG_MSG("PSM state DOZE_AWARE");
++
++		psm_event_clr(0x2000);	/* ORACLE @0x405ac, a1=0x2000 @0x405b0 */
++
++		/* ORACLE @0x405b8 `addiu $3,$zero,0x32` / @0x405bc `sw $3,0x94($17)`.
++		   fsm+0x94 is the FSM thread's IFXOS_EventWait period (psm_init seeds
++		   0x3e8 = 1000 @0x41694; the thread reads it `lw $5,0x94($16)` @0x3febc).
++		   Dropping to 50 ms polls fast while the OLT answers the Sleep_Request.
++		   ⭐ B does NOT do this — 0 stores to 0x94( over its whole 408 B span. */
++		psm_wait_timeout_ms = 50;
++
++		/* --- build the 12-byte upstream PLOAM -----------------------------
++		   ORACLE stores, and these SEVEN are the complete list of writes into
++		   0x1?($sp) over the whole 364-byte span (mechanically enumerated):
++		     @0x405d8 sw $zero,0x10($sp)   buf[0..3]  = 0
++		     @0x405ec sw $zero,0x14($sp)   buf[4..7]  = 0
++		     @0x405f0 sw $zero,0x18($sp)   buf[8..11] = 0
++		     @0x405f4 sb $3,0x10($sp)      buf[0] = *(u8*)(onu_control+0xE9B4)
++		     @0x405e0 sb $2,0x11($sp)      buf[1] = 0x0A   ($2 from @0x405d4)
++		     @0x405fc sb $2,0x12($sp)      buf[2] = 0x01   ($2 from @0x405e8)
++		     @0x405a4 sw $zero,0x1c($sp)   the u32 local above, not the buffer
++		   ⚠ buf[2] is written in the DELAY SLOT of `jal ploam_msg_send` @0x405f8,
++		   so it executes BEFORE the callee runs.  Reading it as "after the call"
++		   inverts the message.
++		   ⚠ ONU-ID: the oracle loads it from onu_control+0xE9B4 via
++		   `lui $3,0x1` @0x405c0 / `addu $3,$2,$3` @0x405c4 / `lbu $3,-0x164c($3)`
++		   @0x405c8.  onu_control+0xE9A0 is the PLOAM context (ploam_context_init
++		   memsets 0x73C bytes there @0x69994 and seeds +0xE9B4 to 0xFF @0x699c4),
++		   so +0xE9B4 is context byte 0x14.  Our `struct ploam_context` puts
++		   `onu_id` at exactly offset 0x14 (5 x 4-byte fields precede it), and
++		   drv_onu_ploam.c already documents "ctx+0x14 is the ONU's OWN assigned
++		   ONU-ID" — two independent routes to the same field. */
++		memset(&msg_up, 0, sizeof(msg_up));
++		msg_up.message.onu_id = ctrl->ploam_ctx.onu_id;
++		msg_up.message.msg_id = PLOAM_UP_SLEEP_REQUEST;		/* 0x0A */
++		msg_up.message.content[0] = 0x01;			/* mode octet */
++
++		/* ORACLE @0x405f8 jal ploam_msg_send with
++		     a0 = onu_control + 0xE9A0  (@0x405cc ori 0xe9a0 / @0x405d0 addu)
++		     a1 = &buf                  (@0x405dc addiu $5,$sp,0x10)
++		     a2 = 1                     (@0x405e4 addiu $6,$zero,0x1) — an
++		          IMMEDIATE, not a config field.  It is the hardware PLOAM repeat
++		          count: ploam_msg_send masks it (`andi $18,$6,0xff` @0x69d48) and
++		          hands it to gtc_ploam_wr, which ORs it into gtc+0x128[2:0]
++		          (`and $2,$2,-0x8` @0x55434 / `or $5,$2,$17` @0x55440).
++		   Our signature (drv_onu_ploam_api.h:186, drv_onu_ploam.c:139):
++		     int ploam_msg_send(struct ploam_context *ploam_ctx,
++		                        union ploam_up_msg *msg, const uint8_t repeat);
++		   a0 is accepted and ignored by BOTH the oracle (it clobbers $4 at
++		   @0x69d54 before any read) and our copy — passing the real context is
++		   what the oracle does, so pass it rather than NULL. */
++		ret = ploam_msg_send(&ctrl->ploam_ctx, &msg_up, 1);
++
++		/* ORACLE @0x40600 `beqz $2,0x40618`: print only when the send FAILED.
++		   Level 0 (@0x40604 `move $4,$zero`), $LC18 (symidx 1913) =
++		   .rodata.str1.4+0x11e38 = "PSM SR DOZE send failed, ret=%d". */
++		if (ret != 0)
++			ONU_DEBUG_MSG("PSM SR DOZE send failed, ret=%d", ret);
++
++		/* ORACLE @0x40618-@0x40628:
++		     psm_locked_memcpy(fsm+0x98, &tmp, fsm+0x10, 4)
++		   MISSING HELPER: oracle anon@0x3f608 = psm_locked_memcpy(lock,dst,src,n)
++		   — onu_spin_lock_get(a0,1,&flags) @0x3f638, memcpy(a1,a2,a3) @0x3f648,
++		   onu_spin_lock_release @0x3f660.  It is not in the agreed API set, and
++		   with the config blob as a file-static array the address arithmetic it
++		   existed for is gone.  What is NOT reproduced is the LOCKED read; if a
++		   psm_cfg_read_locked() is added later, route this through it.
++		   ⚠ SINGLE FIELD, NO FALLBACK.  Unlike the state-4 sibling (which tries
++		   fsm+0x1c and falls back to fsm+0x08), this handler reads one word and
++		   tests nothing: @0x4061c is followed straight by @0x4062c `lw $6,0x1c($sp)`
++		   and @0x40634 jal, with no conditional in between. */
++		timeout = psm_locked_get32(&psm_cfg_store[3]);	/* oracle fsm+0x10 = 0x04 + 4*3 */
++
++		/* ORACLE @0x40634 jal psm_timer_arm, delay `addiu $5,$zero,0x3` @0x40638
++		   ⇒ REASON 3.  Verified against the reason->event table I read out of the
++		   file at .rodata+0x1BE04: {0x0000, 0x0100, 0x0200, 0x0080}, so reason 3
++		   posts event 0x0080 — which is precisely this handler's own last exit
++		   (0x80 -> LISTEN) below.  Self-consistent; A is reason 3, B is reason 1.
++		   psm_timer_arm does NOTHING when timeout == 0 (`beqz $6,0x3f9d0` @0x3f99c)
++		   and otherwise arms onu_timer_start(7, max(timeout>>3, 1)). */
++		psm_timer_arm(3, timeout);
++
++		/* ⚠ NO `return` HERE, AND THAT IS THE ORACLE.  The block ends at
++		   @0x4063c `andi $2,$16,0x1000` and FALLS INTO the 0x1000 test at
++		   @0x40640 — there is no `j` between @0x405f8 and @0x40640 (the span's
++		   only two `j` are @0x40660 and @0x4067c, both after it).  The duplicated
++		   `andi 0x1000` at @0x40590 (delay slot) and @0x4063c is the compiler
++		   proving the join.  ⛔ REFUTES W162 §2.1's "exactly one of branches 1-4
++		   runs per invocation" — B really is early-exit there, A is not. */
++	}
++
++	/* ===== exits.  These three ARE mutually exclusive (each ends in a `j` to the
++	   epilogue or is the last arm), unlike the entry block above. ============ */
++	if (m & 0x1000) {
++		/* ORACLE @0x40640 `beqz $2,0x40668` ⇒ runs when 0x1000 is SET. */
++		psm_event_clr(0x1000);	/* @0x4064c, a1 @0x40650 */
++		psm_state_set(0);	/* @0x40658, a1=0 @0x4065c  -> IDLE */
++	} else if (m & 0x51) {
++		/* ORACLE @0x40668 `beqz $2,0x40684` with $2 = m & 0x51 (@0x40644). */
++		psm_state_set(2);	/* @0x40674, a1=2 @0x40678 -> ACTIVE_HELD */
++		/* ⚠ DELIBERATELY NO psm_event_clr(0x51) HERE.  The other three arms all
++		   clear their trigger; this one does not (span-bounded: the only four
++		   psm_event_clr sites are @0x40580/0x2c, @0x405ac/0x2000, @0x4064c/0x1000,
++		   @0x40690/0x80).  State 2's own handler opens by clearing 0x51
++		   (psm_fsm_s2_active_held below, oracle @0x40e70).  Adding a clear here
++		   would double-clear and could drop a bit set between the two. */
++	} else if (m & 0x80) {
++		/* ORACLE @0x40684 `beqz $16,0x406a8` — note $16 was OVERWRITTEN with
++		   m & 0x80 at @0x4066c, the delay slot of the previous branch, which
++		   executes on both of its arms. */
++		psm_event_clr(0x80);	/* @0x40690, a1=0x80 set BEFORE the jal @0x4068c */
++		psm_state_set(5);	/* @0x4069c, a1=5 @0x406a0 -> LISTEN */
++	}
++
++	/* ORACLE @0x406b0 `move $2,$zero`.  Literal 0 on every path. */
++	return ONU_STATUS_OK;
++}
++
++/* ===========================================================================
++   PSM FSM state 2 — ACTIVE_HELD
++   #FAITHFUL-PORT  ORACLE anon@0x40e3c, 408 B, [0x40e3c,0x40fd4).
++
++   Dispatch: .rodata+0x1BFF0 word[2] = 0x00040e3c, read out of the file by this agent.
++   Name from its own string $LC32 (relocation symbol index 1927 ->
++   .rodata.str1.4+0x11f9c) = "PSM state ACTIVE_HELD".
++
++   COMPLETE CALLEE SET (every R_MIPS_26 in the span, 0 jalr):
++     0x3f7e4 psm_event_is_set  x1  @0x40e54
++     0x3f76c psm_event_clr     x4  @0x40e70 @0x40e88 @0x40ec4 @0x40f78
++     0x4011c psm_state_set     x2  @0x40e94 @0x40f84
++     0x3faf0 psm_leave         x1  @0x40ecc
++     0x3f608 psm_locked_memcpy x1  @0x40f48      <- MISSING HELPER, see A
++     0x3f98c psm_timer_arm     x1  @0x40f58
++     0x3fa88 psm_lwi_enable    x1  @0x40f90
++     onu_debug_print           x3  @0x40eb8 (lvl 0) @0x40f34 (lvl 0) @0x40fac (lvl 2)
++     ploam_msg_send            x1  @0x40f1c
++   plus two intra-function `j 0x40fb8` (@0x40e9c, @0x40f60).
++
++   RETURN SET: { ONU_STATUS_OK, <whatever psm_lwi_enable returns non-zero> }.
++   $18 holds it: zeroed @0x40ea0, @0x40f64, @0x40f70 (all delay slots) and set to
++   the LWI error at @0x40fb4; `move $2,$18` @0x40fbc.  The oracle's psm_lwi_enable
++   (anon@0x3fa88) returns gpe_table_entry_intcmd's value unchanged, so the concrete
++   non-zero literal is whatever that call yields — I did not enumerate it, and our
++   helper's `enum onu_errorcode` return is propagated verbatim.
++
++   ⚠ B TOUCHES NO LASER EITHER, and psm_leave/psm_lwi_enable are the only two
++   callees that reach hardware: psm_lwi_enable is
++   gpe_table_entry_intcmd(ctrl, {id=0x23, instance=1, index=0x2bc, data[0]=en}, 0)
++   (memset length 0x54 @0x3fa8c proves a 0x10 header, so it is data[0], not +0x10),
++   and psm_leave is onu_timer_stop(7) + timer_reason=0 + LWI(0) + psm_event_clr(0x33FF).
++   Both are GPE/timer, not optics.
++   =========================================================================== */
++static enum onu_errorcode psm_fsm_s2_active_held(struct onu_control *ctrl)
++{
++	union ploam_up_msg msg_up;
++	enum onu_errorcode ret = ONU_STATUS_OK;	/* ORACLE $18, zeroed on every path in */
++	uint32_t timeout = 0;	/* ORACLE `sw $zero,0x1c($sp)` @0x40ebc (delay slot) */
++	uint32_t prev;
++	uint16_t m;
++	int sret;
++
++	/* ORACLE @0x40e40 `addiu $5,$zero,0x3171` + @0x40e54 jal 0x3f7e4.
++	   Cross-check as for A: 0x51 | 0x1000 | 0x2000 | 0x120 == 0x3171 exactly, so
++	   every polled bit is tested and every tested bit is polled.
++	   ⚠ NOT ATOMIC by design — see the shared note at the top of this fragment. */
++	m = psm_event_is_set(0x3171);
++
++	/* ORACLE @0x40e60 `andi $2,$2,0x51` / @0x40e64 `beqz $2,0x40e7c` ⇒ clear when SET.
++	   ⭐ THIS is the clear that state 7's `m & 0x51` arm deliberately omits. */
++	if (m & 0x51)
++		psm_event_clr(0x51);	/* @0x40e70, a1=0x51 @0x40e74 */
++
++	/* ORACLE @0x40e7c `beqz $2,0x40ea4` with $2 = m & 0x1000 (@0x40e68/@0x40e78).
++	   ⚠ UNLIKE A, this arm EARLY-EXITS: @0x40e9c is an unconditional `j 0x40fb8`
++	   with `move $18,$zero` @0x40ea0 in its delay slot. */
++	if (m & 0x1000) {
++		psm_event_clr(0x1000);	/* @0x40e88, a1 @0x40e8c */
++		psm_state_set(0);	/* @0x40e94, a1=0 @0x40e98 -> IDLE */
++		return ONU_STATUS_OK;
++	}
++
++	/* ===== STATE-ENTRY ACTION: bit 0x2000 =====================================
++	   ORACLE @0x40ea4 `beqz $2,0x40f68` with $2 = m & 0x2000 (@0x40e80).  CONFIRMED:
++	   as in A, 0x2000 is what psm_state_set posts, i.e. "just entered this state".
++	   This arm also EARLY-EXITS (`j 0x40fb8` @0x40f60, delay `move $18,$zero`). */
++	if (m & 0x2000) {
++		/* ORACLE @0x40eb8, level 0 == ONU_DBG_MSG. */
++		ONU_DEBUG_MSG("PSM state ACTIVE_HELD");
++
++		psm_event_clr(0x2000);	/* @0x40ec4, a1=0x2000 @0x40ec8 */
++
++		/* ORACLE @0x40ecc jal 0x3faf0, delay `move $4,$17` @0x40ed0.  ***B-ONLY***
++		   — A has no such call.  It stops timer 7, zeroes the timer reason, does
++		   an LWI DISABLE and clears event mask 0x33FF.  Its return is DISCARDED
++		   here (nothing tests $2 after @0x40ecc), so do not propagate it.
++		   ⚠ It runs BEFORE the prev-state guard, i.e. on the skip path too. */
++		(void)psm_leave(ctrl);
++
++		/* ORACLE @0x40ed4 `lw $3,0x40($17)` = fsm+0x40 = the PREVIOUS state
++		   (psm_state_set stores the old state there: `sw $2,0x40($16)` @0x40164).
++		   @0x40ed8 `addiu $2,$zero,-0x3` = ~2, @0x40edc `and $3,$3,$2`,
++		   @0x40ee0 `addiu $2,$zero,0x1`, @0x40ee4 `beq $3,$2,0x40f3c`
++		   ⇒ the branch is taken (SEND IS SKIPPED) when (prev & ~2) == 1.
++		   Polarity re-derived from the binary; `beq` skips on EQUAL.
++		   Enumerated over all 11 states, (prev & ~2) == 1 holds only for
++		   prev == 1 (ACTIVE) and prev == 3 (ACTIVE_FREE).
++		   ⚠ The timer arm below is the JOIN of both paths — 0x40f3c is the target
++		   of this guard AND of the send-failure test @0x40f24, so the timer is
++		   armed whether or not the message goes out. */
++		prev = psm_state_store[1];	/* oracle fsm+0x40 */
++
++		if ((prev & ~2u) != 1u) {
++			/* --- build the 12-byte upstream PLOAM ---------------------
++			   ORACLE stores, and these SIX are the COMPLETE list of writes
++			   into 0x1?($sp) over the whole 408-byte span:
++			     @0x40f0c sw $zero,0x10($sp)   buf[0..3]  = 0
++			     @0x40f10 sw $zero,0x14($sp)   buf[4..7]  = 0
++			     @0x40f14 sw $zero,0x18($sp)   buf[8..11] = 0
++			     @0x40f18 sb $3,0x10($sp)      buf[0] = onu_control+0xE9B4
++			     @0x40f20 sb $2,0x11($sp)      buf[1] = 0x0A  ($2 from @0x40f04)
++			     @0x40ebc sw $zero,0x1c($sp)   the u32 local, not the buffer
++			   ⚠ buf[1] is written in the DELAY SLOT of `jal ploam_msg_send`
++			   @0x40f1c, so it lands before the callee runs.
++			   ⚠⚠ buf[2] IS ZERO BY OMISSION.  There is NO `sb ...,0x12($sp)`
++			   anywhere in the span — the byte survives from the
++			   `sw $zero,0x10($sp)`.  A writes 1 there; B writes nothing.
++			   The explicit assignment below is for the reader; it stores the
++			   same value the oracle leaves behind. */
++			memset(&msg_up, 0, sizeof(msg_up));
++			msg_up.message.onu_id = ctrl->ploam_ctx.onu_id;
++			msg_up.message.msg_id = PLOAM_UP_SLEEP_REQUEST;	/* 0x0A */
++			msg_up.message.content[0] = 0x00;		/* mode octet */
++
++			/* ORACLE @0x40f1c, args: a0 = onu_control+0xE9A0 (@0x40ef0 ori /
++			   @0x40efc addu), a1 = &buf (@0x40f00), a2 = 1 (@0x40f08, an
++			   immediate, the same hardware repeat count as A). */
++			sret = ploam_msg_send(&ctrl->ploam_ctx, &msg_up, 1);
++
++			/* ORACLE @0x40f24 `beqz $2,0x40f3c` ⇒ print only on failure.
++			   Level 0 (@0x40f28 `move $4,$zero`).  $LC33 (symidx 1928) =
++			   .rodata.str1.4+0x11fb4 = "PSM SR AWAKE send failed, ret=%d". */
++			if (sret != 0)
++				ONU_DEBUG_MSG("PSM SR AWAKE send failed, ret=%d",
++					      sret);
++		}
++
++		/* ORACLE @0x40f3c-@0x40f4c: psm_locked_memcpy(fsm+0x98,&tmp,fsm+0x14,4).
++		   MISSING HELPER psm_locked_memcpy = oracle anon@0x3f608 — same note as
++		   in the state-7 handler; the locked-read property is not reproduced.
++		   ⚠ fsm+0x14, NOT A's fsm+0x10 (`addiu $6,$17,0x14` @0x40f40 vs
++		   `addiu $6,$17,0x10` @0x4061c) — a swap here would arm the wrong timeout.
++		   ⚠ SINGLE FIELD, NO FALLBACK: nothing between @0x40f50 and @0x40f58
++		   tests the value. */
++		timeout = psm_locked_get32(&psm_cfg_store[4]);	/* oracle fsm+0x14 = 0x04 + 4*4 */
++
++		/* ORACLE @0x40f58 jal psm_timer_arm, delay `addiu $5,$zero,0x1` @0x40f5c
++		   ⇒ REASON 1, against A's reason 3 @0x40638.  Reason->event table read
++		   from the file at .rodata+0x1BE04 = {0x0000,0x0100,0x0200,0x0080}, so
++		   reason 1 posts 0x0100 — one of the two bits of this handler's own
++		   0x120 exit below.  Self-consistent, and the two reasons are NOT
++		   interchangeable. */
++		psm_timer_arm(1, timeout);
++
++		return ONU_STATUS_OK;	/* ORACLE `move $18,$zero` @0x40f64 then `j` */
++	}
++
++	/* ===== exit to ACTIVE_FREE: BOTH bits of 0x120 ============================
++	   ORACLE @0x40f68 `andi $16,$16,0x120` / @0x40f6c `bne $16,$2,0x40fb8`.
++	   ⚠⚠ $2 IS THE COMPARAND AND IT TRAVELS 0xC0 BYTES IN A DELAY SLOT:
++	   `addiu $2,$zero,0x120` @0x40ea8 is the delay slot of the branch that jumps
++	   TO 0x40f68, and @0x40ea4 is the ONLY transfer to 0x40f68 (@0x40e9c and
++	   @0x40f60 are unconditional `j 0x40fb8`, so nothing falls in).  Therefore
++	   the test is `(m & 0x120) == 0x120` — BOTH 0x100 and 0x20 must be pending,
++	   NOT "either".  Re-derived from the binary; reading @0x40f6c in isolation
++	   gives the wrong answer.
++	   `bne` exits when UNEQUAL, so the body runs when equal. */
++	if ((m & 0x120) == 0x120) {
++		psm_event_clr(0x120);	/* @0x40f78, a1=0x120 @0x40f7c */
++		psm_state_set(3);	/* @0x40f84, a1=3 @0x40f88 -> ACTIVE_FREE */
++
++		/* ORACLE @0x40f90 jal 0x3fa88, delay `addiu $5,$zero,0x1` @0x40f94
++		   ⇒ LWI ENABLE (A never touches the GPE at all). */
++		ret = psm_lwi_enable(ctrl, true);
++
++		/* ORACLE @0x40f98 `beqz $2,0x40fb8` ⇒ on failure only.
++		   @0x40fa4 `addiu $4,$zero,0x2` = level 2 == ONU_DBG_ERR — the ONLY
++		   level-2 print in either handler, so it is the only one that survives
++		   the default onu_debug_lvl.  $LC31 (symidx 1926) =
++		   .rodata.str1.4+0x11f7c = "PSM LWI enable failed, ret=%d".
++		   @0x40f9c `move $16,$2` (delay slot) stashes the error and @0x40fb4
++		   `move $18,$16` makes it the return value — the ONLY non-zero return
++		   this function can produce. */
++		if (ret != ONU_STATUS_OK)
++			ONU_DEBUG_ERR("PSM LWI enable failed, ret=%d", (int)ret);
++	}
++
++	/* ORACLE @0x40fbc `move $2,$18`. */
++	return ret;
++}
++
++/* ═══════════════════════════════════════════════════════════════════════════════════════════
++   PSM FSM state handlers 4 (ASLEEP) and 6 (WATCH) — ⛔ THE ONLY TWO THAT DRIVE THE LASER.
++   #FAITHFUL-PORT of oracle anon@0x40a6c (472 B) and anon@0x406bc (608 B).
++   Decode: a4_specs/W163_PSM_LASER_ACTUATORS.md §3 and §4. Every branch polarity, every actuator
++   argument and every call ORDER below was re-derived from mod_onu.ko personally, not taken from
++   the spec — a sibling spec (W160 §5.3) was found this same day to have an INVERTED branch.
++
++   ⛔⛔ THE ORDERING INVARIANT, and it is the whole safety argument. Do not "tidy" these sequences.
++   · Upstream ingress QUEUES are the OUTERMOST bracket (state 6 only): off FIRST going down,
++     on FIRST coming up. The laser is therefore never armed with the queues already open behind
++     it, and never cut with the queues still feeding it.
++   · `gtc_us_tx_control` is the INNERMOST and is ALWAYS AFTER `optic_tx_enable`, in BOTH
++     directions and in BOTH handlers (oracle A3->A4, A7->A8, B1->B2, B3->B4). `uscon` bit 0 is
++     the GTC's upstream-burst grant, so the laser is armed before, and disarmed after, the block
++     that can make it emit.
++   · POLARITY, proven on the FAR side rather than inferred here: `optic_tx_enable` is defined in
++     mod_optic @0xe3e0 and both its arms `beqz $4` to a `*_tx_disable`. **0 = OFF, 1 = ON, no
++     inversion on either the OMU or the BOSA arm.**
++   ⚠ Neither handler is reachable without an OLT driving PSM over PLOAM, so nothing on this bench
++   exercises them. That is a statement about EVIDENCE; the terminating condition is the oracle.
++   ═══════════════════════════════════════════════════════════════════════════════════════════ */
++
++/* mod_optic's laser gate. Declared the same way drv_onu_ll_gtc.c:1208 already declares it —
++/* ── state 4, ASLEEP ── oracle anon@0x40a6c, 472 B ───────────────────────────────────────── */
++static enum onu_errorcode psm_fsm_s4_asleep(struct onu_control *ctrl)
++{
++	uint16_t e;
++	uint32_t v;
++
++	(void)ctrl;
++	/* @0x40a70 `addiu $5,$zero,0x3203` -> the snapshot mask. Read ONCE; every test below uses
++	   the copy, exactly as the oracle keeps it in $16.
++	   ⚠ DELIBERATELY NOT ATOMIC with the clears further down: the oracle drops the lock inside
++	   psm_event_is_set and re-takes it inside each psm_event_clr, so a psm_event_set racing
++	   from softirq can land between them. Reproduced, not "fixed" — making it atomic would be
++	   an ours-only behaviour change on the FSM's own event ledger. */
++	e = psm_event_is_set(0x3203);
++
++	/* @0x40a90 `andi $2,$2,0x2` / @0x40a94 `beqz -> 0x40aac`: a pure DRAIN of bit 1, no other
++	   action. The clear's argument is in the jal's delay slot @0x40aa4. */
++	if (e & 0x0002)
++		psm_event_clr(0x0002);
++
++	if (e & 0x2000) {
++		/* ── ENTER SLEEP ── @0x40aac `beqz $2,0x40b68`, $2 = E & 0x2000 from delay slot
++		   @0x40aa8. Verified personally against the binary. */
++		ONU_DEBUG_MSG("PSM state ASLEEP");	/* @0x40ac0, oracle level 0 */
++		psm_event_clr(0x2000);			/* @0x40acc */
++
++		/* @0x40ad8, a1 = 0 in the DELAY SLOT @0x40adc. GEM ports off + onu_irq_remove.
++		   ⚠ The oracle's `beqz $2,0x40af4` error print here is DEAD CODE — psm_rx_set
++		   returns a literal 0 on every path (@0x3fa7c). Not ported; noted so the absence
++		   reads as a decision rather than an omission. */
++		(void)psm_rx_set(ctrl, false);
++
++		optic_tx_enable(false);			/* @0x40af4 ⛔ LASER OFF, a0 = 0 @0x40af8 */
++		/* The oracle DOES print on this one (@0x40afc `beqz $2` -> level 2) because
++		   optic_tx_enable is a cross-module import and can genuinely fail. Ours returns
++		   void — mod_optic's own copy is `void` too, so there is no status to test and the
++		   print is unreachable in either build. */
++
++		gtc_us_tx_control(0);			/* @0x40b18 — a0 = 0 on BOTH predecessors
++							   (@0x40b00 and @0x40b14 delay slots) */
++
++		/* @0x40b2c reads fsm+0x1c; @0x40b38 `bnez $6,0x40b5c` -> use it when NONZERO,
++		   else @0x40b4c re-reads fsm+0x8. fsm+0x04 is psm_cfg_store[0], so +0x1c is [6]
++		   and +0x8 is [1].
++		   ⚠ ASYMMETRY WITH STATE 6, reproduce it rather than unifying: state 6 has NO such
++		   fallback and never touches +0x1c at all. */
++		v = psm_locked_get32(&psm_cfg_store[6]);	/* oracle fsm+0x1c */
++		if (v == 0)
++			v = psm_locked_get32(&psm_cfg_store[1]);	/* oracle fsm+0x8 */
++		psm_timer_arm(2, v);			/* @0x40b5c, reason 2 in delay slot @0x40b60 */
++	}
++
++	if (e & 0x1201) {
++		/* ── WAKE ── @0x40b68 `beqz $2,0x40c2c`, $2 = E & 0x1201 from @0x40ab0 or @0x40b64.
++		   ⚠ Reached EITHER by falling out of the enter block OR by the branch that skipped
++		   it, so on the oracle both blocks can run in one call. Kept as two independent
++		   `if`s for exactly that reason — an `else` here would be wrong. */
++		(void)psm_rx_set(ctrl, true);		/* @0x40b74, a1 = 1 @0x40b78 */
++		optic_tx_enable(true);			/* @0x40b90 ⛔ LASER ON, a0 = 1 @0x40b94 */
++		gtc_us_tx_control(1);			/* @0x40bac, a0 = 1 @0x40bb0 */
++
++		/* Transitions. Each clears only its own bit, then psm_state_set re-posts 0x2000 so
++		   the next state runs its entry block. if/else-if: the oracle's three tests are
++		   chained by `j 0x40c2c` at @0x40bd8 and @0x40c00. */
++		if (e & 0x1000) {			/* @0x40bb8 */
++			psm_event_clr(0x1000);		/* @0x40bc4, a1 @0x40bc8 */
++			psm_state_set(0);		/* @0x40bd0, a1 = 0 @0x40bd4 — IDLE */
++		} else if (e & 0x0200) {		/* @0x40be0 — the timer wake */
++			psm_event_clr(0x0200);		/* @0x40bec */
++			psm_state_set(9);		/* @0x40bf8, a1 = 9 @0x40bfc — WATCH_AWARE */
++		} else if (e & 0x0001) {		/* @0x40c08 */
++			psm_event_clr(0x0001);		/* @0x40c14 */
++			psm_state_set(10);		/* @0x40c20 */
++		}
++	}
++	/* @0x40c38 `move $2,$zero` is the ONLY writer of $2 before the single `jr $ra` @0x40c3c:
++	   this handler returns 0 unconditionally, so the thread's "PSM FSM failed" print can never
++	   fire from state 4. */
++	return ONU_STATUS_OK;
++}
++
++/* ── state 6, WATCH ── oracle anon@0x406bc, 608 B ────────────────────────────────────────── */
++static enum onu_errorcode psm_fsm_s6_watch(struct onu_control *ctrl)
++{
++	uint16_t e;
++	uint32_t v;
++
++	(void)ctrl;
++	/* @0x406c0 `addiu $5,$zero,0x727d` — a WIDER mask than state 4's 0x3203. */
++	e = psm_event_is_set(0x727d);
++
++	/* @0x406dc `andi $2,$2,0x2c` / @0x406e0 `beqz -> 0x406f8`: drain bits {2,3,5}, no other
++	   action. Clear argument in the delay slot @0x406f0. */
++	if (e & 0x002c)
++		psm_event_clr(0x002c);
++
++	if (e & 0x2000) {
++		/* ── ENTER WATCH ── @0x406f8 `beqz $2,0x407cc`, $2 = E & 0x2000 from delay slot
++		   @0x406f4. Verified personally.
++		   ⚠ In the oracle this block RECYCLES $16 as the lock pointer (@0x40784), destroying
++		   the snapshot — which is safe only because it leaves via `j 0x40904` @0x407c4
++		   BEFORE the E-tests. That is why this is an if/else-if against state 4's two
++		   independent ifs: here the paths are genuinely exclusive. */
++		ONU_DEBUG_MSG("PSM state WATCH");	/* @0x40710, oracle level 0 */
++		psm_event_clr(0x2000);			/* @0x4071c */
++
++		/* Queues FIRST on the way down — the outermost bracket. */
++		iqm_iqueue_enable_set(5, false);	/* @0x40728, a0 = 5 @0x40724, a1 = 0 @0x4072c */
++		iqm_iqueue_enable_set(6, false);	/* @0x40734, a1 = 0 @0x40730, a0 = 6 @0x40738 */
++
++		(void)psm_rx_set(ctrl, false);		/* @0x40740 */
++		optic_tx_enable(false);			/* @0x4075c ⛔ LASER OFF, a0 = 0 @0x40760 */
++		gtc_us_tx_control(0);			/* @0x40780 — a0 = 0 on both predecessors */
++
++		/* @0x40794 reads fsm+0x8 = psm_cfg_store[1]. NO +0x1c fallback here (state 4 has
++		   one); the absence is the oracle's, measured over the whole 608-byte span. */
++		v = psm_locked_get32(&psm_cfg_store[1]);
++		psm_timer_arm(2, v);			/* @0x407a4, reason 2 */
++
++		/* @0x407b8 reads fsm+0x2c = psm_fsm_cfg_store[0] (the watch poll time, 1000), and
++		   @0x407c8 `sw $2,0x94($17)` stores it into the FSM thread's event-wait timeout.
++		   ⚠ THAT STORE IS IN THE DELAY SLOT of `j 0x40904` @0x407c4, so it EXECUTES. A
++		   porter reading address order alone drops it, and the thread then keeps polling
++		   at the old period. State 4 never writes +0x94 — do not add it there. */
++		psm_wait_timeout_ms = psm_locked_get32(&psm_fsm_cfg_store[0]);
++	} else if (e & 0x1251) {
++		/* ── EXIT WATCH ── @0x407cc `beqz $2,0x408a8`, $2 = E & 0x1251 from delay slot
++		   @0x406fc. Verified personally. Queues FIRST on the way up too. */
++		iqm_iqueue_enable_set(5, true);		/* @0x407d4, a0 = 5 @0x407d0, a1 = 1 @0x407d8 */
++		iqm_iqueue_enable_set(6, true);		/* @0x407e0, a1 = 1 @0x407dc, a0 = 6 @0x407e4 */
++
++		(void)psm_rx_set(ctrl, true);		/* @0x407ec */
++		optic_tx_enable(true);			/* @0x40808 ⛔ LASER ON, a0 = 1 @0x4080c */
++		gtc_us_tx_control(1);			/* @0x40824, a0 = 1 @0x40828 */
++
++		if (e & 0x1000) {			/* @0x40830 */
++			psm_event_clr(0x1000);		/* @0x4083c, a1 @0x40840 */
++			psm_state_set(0);		/* @0x40848, a1 = 0 @0x4084c — IDLE */
++		} else if (e & 0x0051) {		/* @0x40858 */
++			psm_event_clr(0x0051);		/* @0x40864, a1 @0x40868 */
++			psm_state_set(10);		/* @0x40870, a1 = 10 @0x40874 */
++		} else if (e & 0x0200) {		/* @0x40880 — the timer wake */
++			psm_event_clr(0x0200);		/* @0x4088c, a1 @0x40890 */
++			psm_state_set(8);		/* @0x40898, a1 = 8 @0x4089c — SLEEP_AWARE */
++		}
++		/* The oracle's fall-through past all three (@0x40880 -> 0x408ac) is LOGICALLY
++		   UNREACHABLE: 0x1251 == 0x1000 | 0x51 | 0x200 exactly, so one test must fire.
++		   GCC could not see it. Not ported as a live arm. */
++	} else if (e & 0x4000) {
++		/* ── TOGGLE ── @0x408a8/@0x408ac. NO laser call, and that is the safety-relevant
++		   half: the FSM thread posts 0x4000 unconditionally on every poll while the state
++		   is 6 (@0x3ff08 `beq $17,6` -> @0x3ff94 psm_event_set(0x4000)), so this arm runs
++		   ~once per poll period. It is the receiver duty-cycling of watchful sleep.
++		   @0x408b4 `lbu $16,0x114($17)` reads the "Rx is currently OFF" flag that
++		   psm_rx_set itself stores as !enable, and @0x408bc `sltu $16,$zero,$16` normalises
++		   it to 0/1 before passing it straight back — so reading 1 ("off") RE-ENABLES and
++		   reading 0 DISABLES. It is a genuine toggle, not a retry. */
++		bool en = (psm_rx_off_flag != 0);
++
++		(void)psm_rx_set(ctrl, en);		/* @0x408c0, a1 in delay slot @0x408c4 */
++		psm_event_clr(0x4000);			/* @0x408fc, a1 @0x40900 */
++	}
++	/* @0x40910 `move $2,$zero` before the single `jr $ra` @0x40914 — returns 0 unconditionally,
++	   same as state 4. */
++	return ONU_STATUS_OK;
++}
++
++/* ------------------------------------------------------------------------
++   #FAITHFUL-PORT: PSM FSM state handlers 8, 9 and 10.
++
++   Fragment for drv_onu_gpe.c, to be placed after the psm_* file-statics and
++   after the shared PSM helpers (psm_event_is_set / psm_event_clr /
++   psm_state_set / psm_timer_arm), which another patch defines.
++
++   Oracle: port_scoping/oracle_751/ko/mod_onu.ko, decoded personally with
++   `llvm-objdump-18 -d -r --section=.text --start-address=0x... --stop-address=0x...`.
++   Spec: port_scoping/a4_specs/W161_PSM_DISPATCH_PLOAM.md (§1 = state 10, §2 =
++   state 9, §3 = state 8). Every branch polarity below was re-derived from the
++   binary; W161's decode was confirmed instruction-for-instruction.
++
++   THE DISPATCH THESE THREE HANG OFF (context, not ported here). The PSM thread
++   anon@0x3fe54 selects a handler with, @0x4008c-0x400a0:
++       lw $2,0x3c($16) ; sll $2,$2,0x2 ; addu $2,$2,$22 ; lw $2,0x0($2) ; jalr $2
++   with `move $4,$16` in the jalr's delay slot, so the handler's ONLY argument is
++   the PSM block pointer and the selector is the raw u32 state at psm+0x3c. $22 is
++   .rodata+0x1BFF0, an 11-entry x 4 B function-pointer table whose addends I read
++   out of the file at 0x6c8a0+0x1bff0 and cross-checked against 11 R_MIPS_32 .text
++   relocations at .rel.rodata 0x1bff0..0x1c018 (0x1c01c is raw 0 with NO relocation,
++   so the table is exactly 11 long):
++       [0]=0x41084 [1]=0x40fd4 [2]=0x40e3c [3]=0x40c44 [4]=0x40a6c [5]=0x4091c
++       [6]=0x406bc [7]=0x40550 [8]=0x403e4 [9]=0x40278 [10]=0x401cc
++   The handler's return is tested by the thread at `beqz $2,0x400bc` @0x400a4; a
++   NONZERO return prints $LC10 at level 2. All three handlers below return 0 on
++   every path, so that print is unreachable from them.
++
++   🔴🔴 THE FUNCTION NAMES BELOW CONTRADICT THE ORACLE'S OWN STRINGS. READ THIS.
++   The brief specified these three names verbatim and I have kept them so the
++   wiring compiles, but the *_aware suffixes are SWAPPED with respect to the
++   announcement string each handler actually prints. Measured, not inferred --
++   I resolved each R_MIPS_HI16/LO16 to its symbol index with `readelf -rW`, took
++   the .rodata.str1.4 offset from the symbol table, and read the bytes at
++   file offset 0x8b620 + that offset:
++       0x401cc (state 10) prints $LC12 @+0x11d8c = "PSM state WAIT"
++       0x40278 (state  9) prints $LC13 @+0x11d9c = "PSM state SLEEP_AWARE"
++       0x403e4 (state  8) prints $LC15 @+0x11ddc = "PSM state WATCH_AWARE"
++   ⇒ psm_fsm_s8_watch_aware() is the oracle's WATCH_AWARE handler and
++     psm_fsm_s9_sleep_aware() is the oracle's SLEEP_AWARE handler.
++   The STATE NUMBERS in the names are CORRECT (8 <-> 0x403e4, 9 <-> 0x40278);
++   only the descriptive halves are inverted. Renaming to psm_fsm_s8_watch_aware /
++   psm_fsm_s9_sleep_aware is a two-line sed and is what the binary supports.
++
++   ARGUMENT MODEL. The oracle's single argument is the PSM block base
++   (onu_control+0x13534). Ours is a set of file-statics (PROCESS 17: the block
++   lives above the 0x10000 line where our onu_control layout diverges), so these
++   take `ctrl` instead -- which is exactly what the oracle reads from psm+0x00
++   (`lw $2,0x0($17)` @0x402dc / @0x40448, the onu_control back-pointer written by
++   psm_init `sw $4,0x3534($16)` @0x41678).
++
++   PSM-BLOCK OFFSET MAP used below (re-derived, see the report):
++     psm+0x04..0x2B -> psm_cfg_store[0..9]   (psm_cfg_get @0x3f580 builds
++                       ctrl+0x13538 = base+0x04 and copies 40 B from +0x00 of it;
++                       psm_fsm_cfg_get @0x3f684 takes base+0x2c for 8 B, so the
++                       two are exactly contiguous -- 0x04+40 == 0x2C)
++     psm+0x10       -> psm_cfg_store[3]      ((0x10-0x04)/4 == 3)
++     psm+0x34       -> psm_event_pending_store   (inside the event helpers)
++     psm+0x38       -> psm_timer_reason          (inside psm_timer_arm)
++     psm+0x3c/0x40  -> psm_state_store[0]/[1]    (inside psm_state_set)
++     psm+0x94       -> psm_wait_timeout_ms
++     psm+0x98       -> the block lock (taken INSIDE each helper, never here)
++
++   ⚠ DELIBERATELY NOT ATOMIC. The oracle reads its whole event set ONCE at the
++   top with psm_event_is_set() -- which does NOT clear (`and $17,$18,$17` @0x3f838
++   then `move $2,$17`; there is no `sh` to +0x34 anywhere in its 112-byte body) --
++   and clears individual bits MUCH later, dropping the lock in between. Every
++   branch below therefore tests the SNAPSHOT `ev`, not live state. This is
++   reproduced on purpose; do NOT "fix" it into an atomic read-and-clear.
++
++   ⚠ NO LOCK IS TAKEN HERE, matching the oracle: all four helpers acquire
++   psm+0x98 themselves and release it before returning.
++
++   ⚠ EVENT BITS these three use (0x2000 established from the binary: its only
++   producer is psm_state_set's own `jal psm_event_set` @0x40194 with
++   `addiu $5,$zero,0x2000` @0x40198 in the delay slot, so a state CHANGE self-posts
++   it and every handler consumes it to run its entry action):
++     0x2000 state (re-)entered     0x1000 FSM disable requested
++     0x0400 downstream re-acquired with Tx healthy (posted by the THREAD)
++     0x0080 the timer these handlers arm has expired
++
++   ⛔ BUILD PREREQUISITE, MEASURED: drv_onu_gpe.c does NOT include
++   drv_onu_ploam_api.h and has no other ploam_* call site, so ploam_msg_send is
++   UNDECLARED there today. Add `#include "drv_onu_ploam_api.h"` with the other
++   includes or this fragment will not compile. `union ploam_up_msg` and
++   `struct ploam_context` ARE already visible (drv_onu_api.h:57 pulls in
++   drv_onu_ploam_interface.h), as are memset and ONU_DEBUG_MSG.
++   ------------------------------------------------------------------------ */
++
++/**
++   PSM FSM state 10 -- the oracle's "PSM state WAIT" handler.
++
++   ORACLE anon@0x401cc, 172 B [0x401cc,0x40278), dispatch table index [10].
++   NOT a dispatcher: 8 R_MIPS_26 in the span, of which one (`j 0x40264` @0x40238,
++   encoded 08 01 00 99) is an INTRA-FUNCTION jump to the epilogue and the other
++   seven are `jal` hitting only three distinct targets. Zero `jalr`, zero switch.
++
++   Sends no PLOAM and touches no hardware. Its only three callees are the PSM
++   event/state helpers; the sole named relocation in the whole span is
++   onu_debug_print.
++
++   \param ctrl Device control structure (the oracle's psm+0x00 back-pointer)
++
++   \return ONU_STATUS_OK, unconditionally -- the oracle has ONE exit
++           (`jr $ra` @0x40270) preceded by `move $2,$zero` @0x4026c, and no other
++           instruction writes $2 on any path into that epilogue.
++*/
++static enum onu_errorcode psm_fsm_s10(struct onu_control *ctrl)
++{
++	uint16_t ev;
++
++	/* The oracle performs ZERO loads or stores against its psm argument in
++	   this function -- it only forwards it to the three helpers -- so there is
++	   nothing for ctrl to do here. Kept for a uniform handler signature. */
++	(void)ctrl;
++
++	/* @0x401d0 `addiu $5,$zero,0x3400`, @0x401e0 `jal 0x3f7e4`. 0x3400 is
++	   exactly 0x2000|0x1000|0x400, the union of the three masks tested below:
++	   the whole event set is read in ONE call. Derived, not hard-coded. */
++	ev = psm_event_is_set(0x3400);
++
++	/* @0x401ec `andi $2,$2,0x2000` / @0x401f0 `beqz $2,0x40218`: the branch is
++	   taken when the bit is CLEAR, so this arm runs when it is SET. It is
++	   INDEPENDENT of the two below -- both paths converge on the 0x1000 test. */
++	if (ev & 0x2000) {
++		/* @0x40200 with `move $4,$zero` @0x40204 in the delay slot => level 0.
++		   ONU_DBG_MSG is 0 in our enum (drv_onu_debug.h), so ONU_DEBUG_MSG is
++		   the faithful macro. */
++		ONU_DEBUG_MSG("PSM state WAIT");
++		psm_event_clr(0x2000);				/* @0x4020c, a1=0x2000 @0x40210 */
++	}
++
++	/* @0x40218 `beqz $2,0x40240` (0x1000) and @0x40240 `beqz $16,0x40264`
++	   (0x400). These two are MUTUALLY EXCLUSIVE: the 0x1000 arm ends in
++	   `j 0x40264` @0x40238, which skips the 0x400 test entirely. */
++	if (ev & 0x1000) {
++		psm_event_clr(0x1000);				/* @0x40224, a1=0x1000 @0x40228 */
++		psm_state_set(0);				/* @0x40230, a1=0 @0x40234 -> IDLE */
++	} else if (ev & 0x400) {
++		psm_event_clr(0x400);				/* @0x4024c, a1=0x400 @0x40248 */
++		psm_state_set(2);				/* @0x40258, a1=2 @0x4025c -> ACTIVE_HELD */
++	}
++
++	/* @0x4026c `move $2,$zero` */
++	return ONU_STATUS_OK;
++}
++
++/**
++   PSM FSM state 9 -- the oracle's "PSM state SLEEP_AWARE" handler.
++   ⚠ The name says watch_aware; the oracle's own string says SLEEP_AWARE. See the
++   file header. The STATE NUMBER 9 is correct.
++
++   ORACLE anon@0x40278, 364 B [0x40278,0x403e4), dispatch table index [9].
++   15 R_MIPS_26 in the span: 13 `jal` + 2 intra-function `j` to the epilogue
++   (`08 01 00 f4` @0x40388 and @0x403a4, both -> 0x403d0). Zero `jalr`.
++   Named relocations in the span, exhaustively: ploam_msg_send x1,
++   onu_debug_print x2, $LC13/$LC14. Nothing else -- in particular NO optic_*,
++   NO gtc_us_tx_control, NO gtc_tx_control_optic: this handler does not touch
++   the laser. (Method: every .rel.text relocation whose offset falls in
++   [0x40278,0x403e4), grouped by symbol. Positive control: the same sweep DOES
++   return ploam_msg_send and onu_debug_print, so it is not silently empty.)
++
++   \param ctrl Device control structure (the oracle's psm+0x00 back-pointer)
++
++   \return ONU_STATUS_OK, unconditionally. Every arm converges on 0x403d0;
++           `move $2,$zero` @0x403d8, `jr $ra` @0x403dc. ⚠ ploam_msg_send's -1 is
++           printed and DISCARDED -- it is never propagated to the thread.
++*/
++static enum onu_errorcode psm_fsm_s9_sleep_aware(struct onu_control *ctrl)
++{
++	uint16_t ev;
++	union ploam_up_msg msg;
++	int ret;
++
++	/* @0x4027c a1=0x30f3, @0x4028c jal. 0x22|0x2000|0x1000|0x51|0x80 == 0x30F3:
++	   again exactly the union of the masks tested below. */
++	ev = psm_event_is_set(0x30f3);
++
++	/* @0x40298 `andi $2,$2,0x22` / @0x4029c `beqz $2,0x402b4` -> runs when SET.
++	   Consume-only: no state change, no side effect beyond the clear. */
++	if (ev & 0x22)
++		psm_event_clr(0x22);				/* @0x402a8, a1=0x22 @0x402ac */
++
++	/* @0x402b4 `beqz $2,0x40368` -> the entry action runs when 0x2000 is SET.
++	   INDEPENDENT of the three arms below; both paths reach the 0x1000 test. */
++	if (ev & 0x2000) {
++		ONU_DEBUG_MSG("PSM state SLEEP_AWARE");	/* @0x402c8, level 0 @0x402c4 */
++		psm_event_clr(0x2000);				/* @0x402d4, a1=0x2000 @0x402d8 */
++
++		/* @0x402e0 `addiu $3,$zero,0x32` / @0x402e4 `sw $3,0x94($17)`.
++		   psm_init seeds psm+0x94 to 1000 (`sw $2,0x35c8($16)` @0x41694) and the
++		   thread loads it into IFXOS_EventWait's a1 (`lw $5,0x94($16)` @0x3febc,
++		   `jal IFXOS_EventWait` @0x3fec8), so entering this state shortens the
++		   FSM poll period. The two stores are DATA; "poll period" is inference. */
++		psm_wait_timeout_ms = 50;
++
++		/* --- the 12-byte upstream PLOAM, byte for byte from the binary ---
++		   The oracle builds it on its own stack at sp+0x10..sp+0x1b and writes,
++		   in program order: sw $zero @0x40300 (bytes 0-3), sb 0x0A @0x40308
++		   (byte 1), sw $zero @0x40314 (4-7), sw $zero @0x40318 (8-11),
++		   sb ONU-ID @0x4031c (byte 0), and sb 0x02 @0x40324 (byte 2).
++		   ⚠ That last store sits in the DELAY SLOT of `jal ploam_msg_send`
++		   @0x40320, so it lands BEFORE the callee runs -- reading it as
++		   post-call would make byte 2 zero. Net content is order-independent,
++		   so memset + three field stores is byte-identical.
++		   Length 12 is proven inside the callee, not assumed from the three
++		   stores: ploam_msg_send @0x69d30 calls onu_ploam_log with
++		   `addiu $6,$zero,0xc` @0x69d5c in the jal's delay slot. */
++		memset(&msg, 0, sizeof(msg));
++		/* byte 0 = ONU-ID. Oracle `lbu $3,-0x164c($3)` @0x402f0 with
++		   $3 = ctrl+0x10000, i.e. *(u8*)(onu_control+0xE9B4). That IS
++		   ploam_ctx->onu_id: a0 to ploam_msg_send is ctrl+0xE9A0 (@0x402f4/
++		   @0x402f8) and 0xE9A0+0x14 == 0xE9B4, while ploam_ack_send @0x69dbc
++		   reads its own ctx+0x14 (`move $17,$4` @0x69dd8, `lbu $5,0x14($17)`
++		   @0x69df0) into the ack's ONU-ID byte, and ploam_context_init writes
++		   0xFF there (`sb $2,-0x164c($16)` @0x699c4, $2 = -1 @0x699bc). */
++		msg.message.onu_id = ctrl->ploam_ctx.onu_id;
++		/* byte 1 = 0x0A, the message ID. `addiu $2,$zero,0xa` @0x402fc.
++		   ⚠ No PLOAM_UP_* constant exists for 0x0A in our headers (they stop at
++		   0x09 ACKNOWLEDGE), so the literal stands. G.984.3 calls ID 10
++		   Sleep_Request; that name is INFERENCE, the byte is DATA. */
++		msg.message.msg_id = 0x0a;
++		/* byte 2 = 0x02, the requested mode. `addiu $2,$zero,0x2` @0x40310.
++		   Cross-site ladder in the oracle's own strings: 0x00 AWAKE
++		   (anon@0x40e3c, which emits NO store and relies on the zero-fill),
++		   0x01 DOZE (@0x405e8), 0x02 CYCLIC SLEEP (here), 0x03 WATCHFUL SLEEP
++		   (state 8). Bytes 3..11 stay 0. */
++		msg.message.content[0] = 0x02;
++
++		/* a0 = ctrl+0xE9A0 @0x402f4/0x402f8, a1 = &msg @0x40304,
++		   a2 = 1 @0x4030c. ⚠ a0 is DEAD inside the oracle's callee ($4 is
++		   overwritten at 0x69d54 / 0x69d68 with no reader before it), and ours
++		   ignores it too, but it costs nothing to pass the real context. */
++		ret = ploam_msg_send(&ctrl->ploam_ctx, &msg, 1);
++		/* @0x40328 `beqz $2,0x40340`: the print runs iff the send FAILED.
++		   ⚠ Level 0 (`move $4,$zero` @0x4032c), i.e. ONU_DEBUG_MSG, NOT ERR --
++		   verified in the binary. Do not "promote" it: mod_onu runs at
++		   onu_debug_lvl = ONU_DBG_ERR, so stock is silent here and so are we. */
++		if (ret != 0)
++			ONU_DEBUG_MSG("PSM SR CYCLIC SLEEP send failed, ret=%d", ret);
++
++		/* @0x4034c psm_locked_memcpy(psm+0x98, &tmp, psm+0x10, 4) then
++		   @0x4035c the timer arm with a1=3 @0x40360 and a2=tmp @0x40354.
++		   psm+0x10 is psm_cfg_store[3]. Reason 3 maps to event 0x80 through the
++		   4-entry u16 table at .rodata+0x1BE04 = {0x0000,0x0100,0x0200,0x0080}
++		   that psm_on_timer indexes (`sltiu $2,$6,0x4` @0x3fe08 bounds it), so
++		   the timer this arms is exactly what the 0x80 arm below waits for.
++		   ⚠ psm_timer_arm does NOTHING when the timeout is 0 (`beqz $6,0x3f9d0`
++		   @0x3f99c) and otherwise arms timer 7 for max(timeout >> 3, 1)
++		   (`srl $5,$16,0x3` @0x3f9bc, `movz $5,$2,$5` @0x3f9cc with $2 = 1).
++		   The guard belongs to the helper -- the oracle's handler has none, so
++		   neither does this one. */
++		psm_timer_arm(3, psm_locked_get32(&psm_cfg_store[3]));
++	}
++
++	/* @0x40368 (0x1000), @0x40390 (0x51), @0x403ac (0x80). All three MUTUALLY
++	   EXCLUSIVE: the first two end in `j 0x403d0`. */
++	if (ev & 0x1000) {
++		psm_event_clr(0x1000);				/* @0x40374, a1=0x1000 @0x40378 */
++		psm_state_set(0);				/* @0x40380, a1=0 @0x40384 -> IDLE */
++	} else if (ev & 0x51) {
++		/* ⚠ FAITHFUL: 0x51 is deliberately NOT cleared. There is no
++		   psm_event_clr between 0x40398 and the `j 0x403a4`; the bits stay
++		   pending for the next state's handler. Do not "fix" this. */
++		psm_state_set(2);				/* @0x4039c, a1=2 @0x403a0 -> ACTIVE_HELD */
++	} else if (ev & 0x80) {
++		psm_event_clr(0x80);				/* @0x403b8, a1=0x80 @0x403b4 */
++		psm_state_set(4);				/* @0x403c4, a1=4 @0x403c8 -> ASLEEP */
++	}
++
++	/* @0x403d8 `move $2,$zero` */
++	return ONU_STATUS_OK;
++}
++
++/**
++   PSM FSM state 8 -- the oracle's "PSM state WATCH_AWARE" handler.
++   ⚠ The name says sleep_aware; the oracle's own string says WATCH_AWARE. See the
++   file header. The STATE NUMBER 8 is correct.
++
++   ORACLE anon@0x403e4, 364 B [0x403e4,0x40550), dispatch table index [8].
++   Structurally identical to state 9. I diffed the two 364-byte spans at BOTH the
++   byte and the relocation level, because a byte diff alone cannot see a string
++   swap in a REL object (both halves of the lui/addiu pair carry immediate 0):
++   FIVE semantic differences and nothing else --
++     initial mask 0x30f3 -> 0x30fd    (@0x4027c vs @0x403e8)
++     consume mask 0x22   -> 0x2c      (@0x40298/@0x402ac vs @0x40404/@0x40418)
++     PLOAM byte 2 0x02   -> 0x03      (@0x40310 vs @0x4047c)
++     timer-expiry state 4 -> 6        (@0x403c8 vs @0x40534)
++     the two strings $LC13/$LC14 -> $LC15/$LC16
++   Everything else -- the 0x2000/0x1000/0x51/0x80 masks, the IDLE and ACTIVE_HELD
++   targets, psm+0x94 := 50, reason 3, msg[1] = 0x0A, a2 = 1, the ONU-ID
++   arithmetic and all four clear sites -- is byte-for-byte identical.
++   Same relocation census as state 9: ploam_msg_send x1, onu_debug_print x2,
++   $LC15/$LC16, and no laser symbol of any kind.
++
++   \param ctrl Device control structure (the oracle's psm+0x00 back-pointer)
++
++   \return ONU_STATUS_OK, unconditionally (`move $2,$zero` @0x40544,
++           `jr $ra` @0x40548). ploam_msg_send's -1 is printed and DISCARDED.
++*/
++static enum onu_errorcode psm_fsm_s8_watch_aware(struct onu_control *ctrl)
++{
++	uint16_t ev;
++	union ploam_up_msg msg;
++	int ret;
++
++	/* @0x403e8 a1=0x30fd, @0x403f8 jal. 0x2c|0x2000|0x1000|0x51|0x80 == 0x30FD. */
++	ev = psm_event_is_set(0x30fd);
++
++	/* @0x40404 `andi $2,$2,0x2c` / @0x40408 `beqz $2,0x40420` -> runs when SET. */
++	if (ev & 0x2c)
++		psm_event_clr(0x2c);				/* @0x40414, a1=0x2c @0x40418 */
++
++	/* @0x40420 `beqz $2,0x404d4` -> the entry action runs when 0x2000 is SET. */
++	if (ev & 0x2000) {
++		ONU_DEBUG_MSG("PSM state WATCH_AWARE");	/* @0x40434, level 0 @0x40430 */
++		psm_event_clr(0x2000);				/* @0x40440, a1=0x2000 @0x40444 */
++
++		/* @0x4044c `addiu $3,$zero,0x32` / @0x40450 `sw $3,0x94($17)` */
++		psm_wait_timeout_ms = 50;
++
++		/* Same 12-byte upstream PLOAM as state 9 with byte 2 = 0x03.
++		   Oracle stores: sw $zero @0x4046c (bytes 0-3), sb 0x0A @0x40474
++		   (byte 1), sw $zero @0x40480 (4-7), sw $zero @0x40484 (8-11),
++		   sb ONU-ID @0x40488 (byte 0), sb 0x03 @0x40490 (byte 2, in the DELAY
++		   SLOT of `jal ploam_msg_send` @0x4048c, so it lands before the call). */
++		memset(&msg, 0, sizeof(msg));
++		/* `lbu $3,-0x164c($3)` @0x4045c, $3 = ctrl+0x10000 => ctrl+0xE9B4 */
++		msg.message.onu_id = ctrl->ploam_ctx.onu_id;
++		msg.message.msg_id = 0x0a;			/* @0x40468 */
++		msg.message.content[0] = 0x03;			/* @0x4047c: WATCHFUL SLEEP */
++
++		/* a0 = ctrl+0xE9A0 @0x40460/0x40464, a1 = &msg @0x40470, a2 = 1 @0x40478 */
++		ret = ploam_msg_send(&ctrl->ploam_ctx, &msg, 1);
++		/* @0x40494 `beqz $2,0x404ac`: prints only on failure, at level 0
++		   (`move $4,$zero` @0x40498) => ONU_DEBUG_MSG, not ERR. */
++		if (ret != 0)
++			ONU_DEBUG_MSG("PSM SR WATCHFUL SLEEP send failed, ret=%d", ret);
++
++		/* @0x404b8 psm_locked_memcpy(psm+0x98, &tmp, psm+0x10, 4);
++		   @0x404c8 timer arm, a1=3 @0x404cc, a2=tmp @0x404c0. psm+0x10 is
++		   psm_cfg_store[3]; reason 3 -> event 0x80 on expiry. */
++		psm_timer_arm(3, psm_locked_get32(&psm_cfg_store[3]));
++	}
++
++	/* @0x404d4 (0x1000), @0x404fc (0x51), @0x40518 (0x80): mutually exclusive,
++	   the first two ending in `j 0x4053c`. */
++	if (ev & 0x1000) {
++		psm_event_clr(0x1000);				/* @0x404e0, a1=0x1000 @0x404e4 */
++		psm_state_set(0);				/* @0x404ec, a1=0 @0x404f0 -> IDLE */
++	} else if (ev & 0x51) {
++		/* ⚠ FAITHFUL: 0x51 deliberately NOT cleared, same as state 9. */
++		psm_state_set(2);				/* @0x40508, a1=2 @0x4050c -> ACTIVE_HELD */
++	} else if (ev & 0x80) {
++		psm_event_clr(0x80);				/* @0x40524, a1=0x80 @0x40520 */
++		/* ⚠ THE ONE TRANSITION THAT DIFFERS FROM STATE 9: 6 (WATCH), not 4
++		   (ASLEEP). `addiu $5,$zero,0x6` @0x40534. */
++		psm_state_set(6);				/* @0x40530 */
++	}
++
++	/* @0x40544 `move $2,$zero` */
++	return ONU_STATUS_OK;
++}
++
++static enum onu_errorcode (* const psm_fsm_handler[11])(struct onu_control *ctrl) = {
++	psm_fsm_s0_idle,		/* oracle 0x41084 */
++	psm_fsm_s1_active,		/* oracle 0x40fd4 */
++	psm_fsm_s2_active_held,		/* oracle 0x40e3c */
++	psm_fsm_s3_active_free,		/* oracle 0x40c44 */
++	psm_fsm_s4_asleep,		/* oracle 0x40a6c */
++	psm_fsm_s5_listen,		/* oracle 0x4091c */
++	psm_fsm_s6_watch,		/* oracle 0x406bc */
++	psm_fsm_s7_doze_aware,		/* oracle 0x40550 */
++	psm_fsm_s8_watch_aware,		/* oracle 0x403e4 */
++	psm_fsm_s9_sleep_aware,		/* oracle 0x40278 */
++	psm_fsm_s10,			/* oracle 0x401cc */
++};
++
++/* ⛔ THE ORACLE DOES NOT BOUND THE STATE INDEX AND NEITHER DO WE — see the header block for the
++   absence proof and its positive control.  These two assertions are the compensation: they
++   cost nothing at runtime, change no behaviour, and turn "someone added a twelfth state and
++   the dwell array or the table is now short" into a BUILD failure instead of a wild jalr.
++   Same idiom the file already uses for the ToD wire structs. */
++typedef char psm_fsm_handler_is_11[
++	(sizeof(psm_fsm_handler) / sizeof(psm_fsm_handler[0]) == 11) ? 1 : -1];
++typedef char psm_state_time_is_11[
++	(sizeof(psm_fsm_time) / sizeof(psm_fsm_time[0]) == 11) ? 1 : -1];
++
++/* ---- 11. psm_fsm_thread — oracle anon@0x3fe54, 712 B ------------------------------------- */
++
++/** The PSM FSM kernel thread.
++
++    ⚠ SIGNATURE DEVIATES FROM THE BRIEF, DELIBERATELY.  The brief specified
++    `static int psm_fsm_thread(void *arg)`, but IFXOS_ThreadInit's third parameter is typed
++    `IFXOS_ThreadFunction_t` == `IFX_int32_t (*)(IFXOS_ThreadParams_t *)` (ifxos_thread.h:114,
++    :199-207).  A `void *` form would be an incompatible-pointer argument — a bug-class warning
++    that gate 4c fails on — and it would also lose the typed access to bRunning/bShutDown that
++    the loop test needs.  This matches the ToD thread in the same file exactly.
++
++    ⛔ THE LOOP TEST IS EMITTED AT THE BOTTOM AND JUMPED TO FIRST.  `0x3feac j 0x400bc` is
++    unconditional, so the body is entered only through the test: this is a `while`, and a
++    `do {} while` would run one iteration too many.  Both conditions, with their polarities:
++      400bc  lw    $17, 0x18($19)   ; bRunning
++      400c0  addiu $2, $zero, 0x1
++      400c4  bne   $17, $2, 0x400dc ; bRunning != 1 -> STOP
++      400cc  lw    $2, 0x1c($19)    ; bShutDown
++      400d0  beqz  $2, 0x3feb4      ; CONTINUE only when bShutDown == 0
++    ⛔ Do not "simplify" the pair into one test.  W113's finding, recorded above this file's
++    ToD thread, is that IFXOS_ThreadDelete reaches an UNINTERRUPTIBLE wait_for_completion, so a
++    body that ignores bShutDown hangs module unload forever.
++
++    ⭐ THE THREE-WAY WAIT OUTCOME, and the residual W160 flagged is now CLOSED from our own
++    header rather than inferred:
++      3fed0  beqz  $2, 0x40014      ; EventWait returned 0 (the event fired) -> SKIP the poll
++      3fed4  lw    $2, 0x14($sp)    ;   DELAY SLOT: rc = *pRetCode
++      3fed8  bne   $2, $17, 0x400d8 ; rc != 1 -> STOP.  $17 still holds the literal 1 the loop
++                                    ;   test compared against — register reuse, not a reload.
++    W160 §8 item 1 calls the meaning of rc "the load-bearing INFERENCE in this whole report"
++    because IFXOS_EventWait is UND in mod_onu.  Our own ifxos_event.h:186-196 settles it as
++    DATA: "For timeout the return code is set to 1", and IFX_ERROR is returned "on error or
++    timeout".  ⇒ the POLL BLOCK really is the TIMEOUT path, and the inference stands.
++
++    ⭐ THE TIMEOUT IS RE-READ EVERY ITERATION.  `lw $5,0x94($16)` @0x3febc sits between the
++    loop entry @0x3feb4 and the wait @0x3fec8, so it is inside the body.  Seven handlers
++    rewrite it.  Hard-coding 1000 would poll 20x too slowly in three states.
++
++    ⚠ THE STATE IS RE-READ AFTER THE PRINT.  `lw $2,0x3c($16)` @0x4008c re-loads it rather than
++    reusing the copy taken at @0x4003c for the dwell accumulator.  Reproduced: the print can
++    sleep, and a psm_event_set from softirq plus a handler-driven psm_state_set can move the
++    state in between, so the two reads are genuinely two reads.
++
++    Returns literal 0 on every path (`move $2,$zero` @0x40110; no other write to $2 reaches an
++    exit).
++*/
++static int32_t psm_fsm_thread(IFXOS_ThreadParams_t *param)
++{
++	struct onu_control *ctrl = (struct onu_control *)param->nArg1;
++	unsigned long flags = 0;
++	uint32_t t0, elapsed, state, mode;
++	uint16_t pending;
++	uint8_t optic_tx;
++	int32_t rc;
++	enum onu_errorcode ret;
++
++	ONU_DEBUG_MSG("PSM thread started...");		/* oracle @0x3fe9c, level 0, once */
++
++	while (param->bRunning == IFX_TRUE && param->bShutDown == IFX_FALSE) {
++
++		t0 = (uint32_t)IFXOS_ElapsedTimeMSecGet(0);	/* oracle @0x3feb4 */
++		rc = 0;					/* oracle @0x3feb8, BEFORE the wait */
++
++		/* oracle @0x3fec8: the timeout operand is the LIVE field, re-read here. */
++		if (IFXOS_EventWait(&psm_event, psm_wait_timeout_ms, &rc) != IFX_SUCCESS) {
++			if (rc != 1)			/* oracle @0x3fed8: not a timeout */
++				break;
++
++			/* ===== POLL BLOCK — oracle 0x3fee0..0x40010, TIMEOUT PATH ONLY ===== */
++			state = psm_state_store[0];	/* oracle @0x3fee0 */
++
++			/* oracle @0x3fedc addiu $2,$zero,-0x3 (== ~2) / @0x3fee4 and /
++			   @0x3fee8 beqz  =>  skip for state 0 and state 2, and ONLY those.
++			   ⚠ Read as ~3 the set would be {0,1,2,3} and the state-3 arm below
++			   would be unreachable — that arm exists, which is what discriminates
++			   the two readings. */
++			if ((state & ~2u) != 0 && state != 4) {	/* oracle @0x3fef4 */
++
++				/* ⚠ The oracle zeroes this byte in the DELAY SLOT @0x3feec, so
++				   it runs on the {0,2} path too.  Unobservable — its only reader
++				   @0x3fff4 lives inside the state-10 arm — so it is set here
++				   instead of hoisted out. */
++				optic_tx = 0;
++
++				/* oracle @0x3fefc: unconditional for every state that reaches
++				   here, i.e. {1,3,5,6,7,8,9,10}.  Takes NO argument — its own
++				   body loads the gtc base from the global, so the stale $4 left
++				   over from the caller is harmless (verified @0x57660). */
++				gtc_frm_reset();
++
++				if (state == 6) {	/* oracle @0x3ff08 */
++					(void)psm_event_set(0x4000);	/* @0x3ff94 */
++				} else if (state == 10) {		/* oracle @0x3ff10 */
++					/* PREREQUISITE P3: mod_optic export.  a0 is a pointer
++					   to ONE byte (@0x3ffac); zero return == success. */
++					if (optic_tx_status_get(&optic_tx) != 0) {
++						/* oracle @0x3ffb8, level 0 */
++						ONU_DEBUG_MSG("PSM Optic Tx status get failed");
++						/* oracle @0x3ffcc, level 2, and the -1 is a
++						   LITERAL in the delay slot @0x3ffd0 — not a
++						   propagated status. */
++						ONU_DEBUG_ERR("PSM event poll failed, ret=%d", -1);
++					} else if (gtc_ll_ds_sf_state_get() == 3 && optic_tx != 0) {
++						/* oracle @0x3ffec and @0x3fff8, both must hold */
++						(void)psm_event_set(0x400);	/* @0x40000 */
++					}
++				} else if (state == 3) {		/* oracle @0x3ff18 */
++					/* oracle psm_locked_memcpy(psm+0x98, &sp[0x10],
++					   psm+0x04, 4) @0x3ff30 — a LOCKED read of the PSM
++					   MODE, which is psm_cfg_store[0]. */
++					onu_spin_lock_get(&psm_lock, &flags);
++					mode = psm_cfg_store[0];
++					onu_spin_lock_release(&psm_lock, flags);
++
++					/* The oracle re-loads the stack copy before each test
++					   (@0x3ff38/@0x3ff54/@0x3ff70) but nothing writes it in
++					   between, so at most one arm can fire: an else-if chain
++					   is exact.  Order and values from the three delay slots
++					   @0x3ff50 / @0x3ff6c / @0x3ff84. */
++					if (mode == 2)
++						(void)psm_event_set(0x0002);
++					else if (mode == 4)
++						(void)psm_event_set(0x0008);
++					else if (mode == 1)
++						(void)psm_event_set(0x0004);
++				}
++			}
++			/* ===== end POLL BLOCK ===== */
++		}
++
++		/* ===== TAIL — oracle 0x4001c..0x400b8, EVERY iteration ===== */
++
++		/* oracle @0x4001c with a0 = t0 in the delay slot: elapsed ms since t0. */
++		elapsed = (uint32_t)IFXOS_ElapsedTimeMSecGet((IFX_time_t)t0);
++
++		/* oracle @0x40034..@0x40064: read-modify-write of the per-state dwell
++		   accumulator, under the lock, release tag "psm_fsm_time_update".
++		   ⚠ NO call inside this section, exactly as in the oracle. */
++		onu_spin_lock_get(&psm_lock, &flags);
++		psm_fsm_time[psm_state_store[0]] += elapsed;
++		onu_spin_lock_release(&psm_lock, flags);
++
++		pending = psm_event_is_set(0x7fff);	/* oracle @0x40070; 0x7fff = all but 15 */
++		if (pending != 0) {			/* oracle @0x40078 */
++			/* oracle @0x40084, level 0.  The %04X and the width are the oracle's. */
++			ONU_DEBUG_MSG("PSM got event(s) 0x%04X", pending);
++
++			state = psm_state_store[0];	/* oracle @0x4008c: a genuine RE-READ */
++
++			/* oracle @0x40098 lw / @0x4009c jalr, a0 = psm in the delay slot.
++			   The handler's sole argument. */
++			ret = psm_fsm_handler[state](ctrl);
++
++			if (ret != ONU_STATUS_OK)	/* oracle @0x400a4 */
++				/* oracle @0x400b4, level 2 — with the level-0 lines silent at
++				   the runtime debug level, this and the poll-failure line are
++				   the only two this loop can ever emit. */
++				ONU_DEBUG_ERR("PSM FSM failed, ret=%d", ret);
++		}
++	}
++
++	ONU_DEBUG_MSG("PSM thread stopped");		/* oracle @0x400e0, level 0 */
++	return 0;					/* oracle @0x40110 */
++}
++
++/* ---- 12. psm_init / psm_exit — oracle psm_init@0x41644 (288 B), psm_exit@0x41764 (8 B) ---- */
++
++/** Bring the PSM block up and start the FSM thread.
++
++    #FAITHFUL-PORT.  With $16 == ctrl+0x10000 and $17 == ctrl+0x13534, psm_init's seeds are:
++      41678  sw $4, 0x3534($16)  ; psm+0x00 = ctrl        -- no counterpart, see the header
++      4167c  sw $zero,0x3570($16); psm+0x3c = 0           -- state
++      41680  sw $zero,0x3574($16); psm+0x40 = 0           -- previous state
++      41684  sw $zero,0x356c($16); psm+0x38 = 0           -- timer reason
++      41688  sw $zero,0x3538($16); psm+0x04 = 0           -- cfg[0], the MODE
++      4168c  sw $2,   0x3560($16); psm+0x2c = 0x3e8 = 1000
++      41690  sw $3,   0x3564($16); psm+0x30 = 0x64  = 100
++      41694  sw $2,   0x35c8($16); psm+0x94 = 0x3e8 = 1000  -- the event-wait timeout
++    then onu_spin_lock_init(psm+0x98) -> -1 on failure; IFXOS_MemAlloc(0x2c) -> -2 on failure;
++    memset(p,0,0x2c); IFXOS_EventInit(psm+0x84) -> -1; IFXOS_ThreadInit -> -1; else 0.
++    The IFXOS_ThreadInit argument set, all DATA:
++      a0 = psm+0x44 (@0x41718) · a1 = $LC38 == "psm" · a2 = .text+0x3FE54 (lui $6,0x4
++      R_MIPS_HI16 .text @0x41708 + addiu $6,$6,-0x1ac R_MIPS_LO16 @0x41720 => 0x40000-0x1ac)
++      · a3 = 0x1000 stack, in the DELAY SLOT @0x41728 · sp+0x10 = 5 (priority, loaded @0x416ec
++      which is itself the delay slot of the EventInit test) · sp+0x14 = psm (nArg1) ·
++      sp+0x18 = 0 (nArg2).
++    All four failure strings are DATA, read from .rodata.str1.4: $LC39 "PSM failed to allocate
++    state time context", $LC40 "PSM wakeup event init failed!", $LC41 "PSM thread init
++    failed!", each printed at level 2.
++
++    ⚠ THE SEEDS ARE RE-APPLIED HERE EVEN THOUGH THE STATIC INITIALISERS ALREADY CARRY THEM.
++    That is the oracle's own shape and it is not redundant: psm_cfg_set can have run from
++    userland before this, and a re-init must land on the documented defaults rather than on
++    whatever was left behind.  They are written UNLOCKED, as the oracle does — every one
++    precedes onu_spin_lock_init.
++
++    ⚠ THE MemAlloc AND ITS -2 ARE ABSENT BY DESIGN — psm_fsm_time is a static array.  See
++    the header block.  This makes psm_init's return set {0,-1} against the oracle's {0,-1,-2};
++    that is an ORACLE-ONLY const:-2 for ret_set, expected, not an omission.
++
++    ⚠ NON-STATIC so the wiring in PREREQUISITE P4 needs only a prototype.  Add prototypes for
++    both to a header (drv_onu_gpe_api.h is where the other cross-TU GPE entry points live).
++*/
++int psm_init(struct onu_control *ctrl)
++{
++	/* oracle @0x4167c-@0x41694, all before the lock init */
++	psm_state_store[0]    = 0;
++	psm_state_store[1]    = 0;
++	psm_timer_reason      = 0;
++	psm_cfg_store[0]      = 0;
++	psm_fsm_cfg_store[0]  = 1000;
++	psm_fsm_cfg_store[1]  = 100;
++	psm_wait_timeout_ms   = 1000;
++
++	if (onu_spin_lock_init(&psm_lock, "psm") != 0)		/* oracle @0x41698 */
++		return -1;					/* oracle @0x416a4 */
++
++	/* oracle: IFXOS_MemAlloc(0x2c) + memset here.  psm_fsm_time is .bss instead. */
++
++	if (IFXOS_EventInit(&psm_event) != IFX_SUCCESS) {	/* oracle @0x416e0 */
++		ONU_DEBUG_ERR("PSM wakeup event init failed!");	/* $LC40, level 2 */
++		return -1;					/* oracle @0x41704 */
++	}
++
++	if (IFXOS_ThreadInit(&psm_thread_ctx, "psm", psm_fsm_thread,
++			     0x1000, 5, (ulong_t)ctrl, 0) != IFX_SUCCESS) {
++		ONU_DEBUG_ERR("PSM thread init failed!");	/* $LC41, level 2 */
++		return -1;					/* oracle @0x41744 */
++	}
++
++	return 0;						/* oracle @0x41730 */
++}
++
++/* ⛔ `psm_exit` IS NOT PORTED, AND THAT IS A MEASUREMENT, NOT AN OMISSION.
++   The oracle's psm_exit @0x41764 is EIGHT BYTES — `jr $ra` + `move $2,$zero` in the delay slot
++   — and `readelf -rW` finds **ZERO relocations of any kind** targeting it, R_MIPS_26 or
++   otherwise (positive control: psm_init in the same sweep has one, from onu_device_init).
++   So stock compiles it and never calls it. Porting it would add unreachable code.
++
++   ⚠ THE REAL ISSUE IT POINTS AT IS NOT PSM-SPECIFIC AND IS FILED, NOT SILENTLY ACCEPTED:
++   nothing tears this thread down on module unload, and the SAME is already true of the ToD
++   thread in this file — `tod_thread_live` is commented "ours: gates the wake and the
++   teardown" but the teardown was never written, and `IFXOS_ThreadDelete`'s only two call
++   sites in all of src/ are for `onu_control[i].worker_ctx`. On stock that is latent because
++   nothing there ever unloads mod_onu; we do unload it during bring-up.
++   ⇒ ToD and PSM need ONE teardown story, not one each, and it has to respect the hazard this
++   file already records at the ToD thread: `IFXOS_ThreadDelete` reaches an UNCONDITIONAL,
++   UNINTERRUPTIBLE `wait_for_completion`, so a body that ignores `bShutDown` hangs unload
++   forever. Our loop below tests both `bRunning` and `bShutDown` every iteration — which is
++   what makes a future teardown possible — but with a wait timeout of up to 1000 ms it would
++   also need an `IFXOS_EventWakeUp` first to be prompt. Filed as its own task. */
++
+ /* ------------------------------------------------------------------------
+    #FAITHFUL-PORT (task #69): counter-engine GET totals (TOTALS_COUNTER_MAP.md). Read twins of the reset
+    leaves above — same block base globals (octrlg/ictrlg/gtc) + register offsets, .ko-verified vs
+diff -urN a/src/drv_onu_linux.c b/src/drv_onu_linux.c
+--- a/src/drv_onu_linux.c	2026-09-01 15:27:27.418466577 +0100
++++ b/src/drv_onu_linux.c	2026-09-01 15:27:27.419673584 +0100
+@@ -302,7 +302,17 @@
+ 	[ONU_TIMER_LAN_PORT_POLL] = 1,	/* oracle idx 6 */
+ 	[ONU_TIMER_AGING_TRIG]	= 1,	/* oracle idx 4 */
+ 	[ONU_TIMER_STUCK_WD]	= 1,	/* oracle idx 5 */
+-	/* the oracle's idx 7 = PSM, its ONLY deferred=0 entry, has no counterpart here (#122) */
++	/** #FAITHFUL-PORT(999zzzzb3) — oracle idx 7, and it is the oracle's ONLY zero.
++	    ⛔ THE ZERO IS THE WHOLE POINT AND IT IS NOT A DISABLE. W163 §2.6: the dispatcher at
++	    `0x4ae9c beqz $5,0x4aed4` sends enable==0 to the arm that does the `jalr` ITSELF, in
++	    the timer callback, and the enable!=0 arm to the one that tail-jumps to `complete()`.
++	    So a 0 means "run this one INLINE, in SOFTIRQ", not "never run it" — reading it as a
++	    disable is what W123 item 7 got wrong.
++	    ⇒ psm_on_timer and everything it reaches must never sleep. It takes psm_lock (a real
++	    spin_lock_irqsave here, where the oracle's mode-1 lock is only a hold-time profiler)
++	    and calls psm_event_set, whose only outward call is IFXOS_EventWakeUp =
++	    wake_up_interruptible — softirq-safe. */
++	[ONU_TIMER_PSM]		= 0,	/* oracle idx 7 */
+ };
+ 
+ static uint32_t get_cp0_count(void);
+@@ -2561,6 +2571,16 @@
+ 	   result in ctrl+0x1364C. Our onu_device_init is merged into this function, so the tail
+ 	   belongs here. Without it the latch stays 0 and gpe_tod_pin_cfg_set takes the OPPOSITE
+ 	   branch from stock — it accepts a pin configuration stock refuses. */
++	/* #FAITHFUL-PORT(999zzzzb3): the oracle calls psm_init from onu_device_init, and its
++	   ordered callee list puts it directly between the second IFXOS_MutexInit and the
++	   gpio_request that opens the GPIO5 probe below. Our onu_device_init is merged into this
++	   function, so that is here. Init ORDER is FINISH_PLAN §0 row 6 — the axis a callee-SET
++	   diff is structurally blind to — so the position is asserted, not chosen.
++	   ⚠ Its failure is NOT fatal in the oracle either: @0x204f0 the return is only printed
++	   (`"psm init failed"`, level 2) and onu_device_init carries on to the GPIO probe. */
++	if (psm_init(&onu_control[0]) != 0)
++		ONU_DEBUG_ERR("psm init failed");
++
+ 	onu_tod_pin_latch_probe();
+ 
+ 	return 0;
+diff -urN a/src/drv_onu_timer.h b/src/drv_onu_timer.h
+--- a/src/drv_onu_timer.h	2026-09-01 15:27:27.418542530 +0100
++++ b/src/drv_onu_timer.h	2026-09-01 15:27:27.418871407 +0100
+@@ -47,8 +47,17 @@
+ #define ONU_TIMER_AGING_TRIG		0x06
+ /** Data stuck watchdog  */
+ #define ONU_TIMER_STUCK_WD		0x07
++/** #FAITHFUL-PORT(999zzzzb3): the PSM FSM timer — the oracle's dispatch-table entry 7.
++    ⚠ THE INDEX DELIBERATELY DIFFERS FROM THE ORACLE'S, and that is not a slip. The oracle's
++    eight slots are {TO0,TO1,TO2,COUNTER,AGING_TRIG,STUCK_WD,LAN_PORT_POLL,PSM} and ours are
++    {TO0,TO1,TO2,COUNTER,LAN_POLL,LAN_PORT_POLL,AGING_TRIG,STUCK_WD} — we already diverge from
++    index 4 on, because we carry a 4.5.0-only LAN_POLL the oracle has no counterpart for. The
++    slot number is internal (`onu_timer_start(id, ms)`, never on any wire), so APPENDING is the
++    minimal change; renumbering to match would touch every timer user for zero behaviour.
++    ⛔ Hardcoding the oracle's literal 7 would arm ONU_TIMER_STUCK_WD instead. Use the macro. */
++#define ONU_TIMER_PSM			0x08
+ /** Maximum of used timers */
+-#define ONU_MAX_TIMER			0x08
++#define ONU_MAX_TIMER			0x09
+ /** Default PLOAM TO1 timeout value */
+ #define ONU_DEFAULT_TIMER_TO1_VALUE    (11*1000)
+ /** Default PLOAM TO2 timeout value */

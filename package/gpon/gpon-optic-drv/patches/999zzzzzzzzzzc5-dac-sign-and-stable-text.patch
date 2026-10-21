@@ -1,0 +1,101 @@
+Two MPD diagnostics: restore the DAC sign-mismatch warning, and stop shouting
+where stock whispers.
+
+A. optic_ll_mpd_dac_get — the coarse/fine SIGN DISAGREEMENT warning is missing.
+
+   The P0/P1 LEVEL registers carry two independent 9-bit sign-magnitude fields.
+   7.5.1 extracts each sign separately and compares them:
+
+       16864  ext $19,$18,0x11,0x1    fine sign  (bit 17)
+       16868  ext $18,$18,0x8,0x1     coarse sign (bit 8)
+       16870  beq $19,$18,0x168d8     AGREE -> straight to sign application
+       16880  addiu $4,$zero,0x1      LEVEL 1
+       16888  jal optic_debug_print   $LC4 '%s: different signs in P0 DAC'
+                                      a2 = .rodata+0x5990 'optic_ll_mpd_dac_get'
+
+   and the same at 0x168b8/0x168d0 for P1 ($LC5).  ⚠ The TIA_OFFSET arm has NO
+   such check — @0x16848 jumps unconditionally to the sign application — so this
+   goes in the two LEVEL arms only.  Level 1 is below the module's default level
+   of 2, so it is silent on stock; it is restored for fidelity, not for noise.
+
+   ⭐ The sign APPLICATION was already right, and this patch does not touch it.
+   Re-verified while decoding: LEVELFINE is bits [17:9] (mask 0x3FE00) and
+   LEVELCOARSE bits [8:0] (mask 0x1FF), so a1 receives coarse and a2 fine on
+   both sides — the argument order matches, which was the thing worth checking
+   before adding anything here.
+
+B. optic_mpd_stable_get — two OURS-ONLY KERN_ERR announcements.
+
+   Ours emitted "bias regulated out of range (%d percentage) -> reset" at level
+   2, which PRINTS at the module default.  The oracle emits the bare literal
+   $LC18 'bias out of range (%d percentage)' at LEVEL 0:
+
+       c084  move $4,$zero            LEVEL 0
+       c08c  jal  optic_debug_print   $LC18
+       c184  move $4,$zero            LEVEL 0   ($LC19 'mod out of range …')
+
+   So on a laser drifting past resetthreshold, stock says nothing and we filled
+   the kernel log — the same shape as the ssb_data_write pair that 999zzzzc6
+   removed.  Text and level both corrected; the reset arm's behaviour (clearing
+   stable[], incrementing err_cnt, setting *reset) is untouched.
+
+#FAITHFUL-999zzzzzzzzzzc5
+
+diff -urN a/src/drv_optic_ll_mpd.c b/src/drv_optic_ll_mpd.c
+--- a/src/drv_optic_ll_mpd.c	2026-09-06 02:17:28.891772781 +0100
++++ b/src/drv_optic_ll_mpd.c	2026-09-06 02:17:28.913085130 +0100
+@@ -2695,6 +2695,14 @@
+ 	                         PMA_P0LEVEL_LEVELFINE_OFFSET);
+ 		*off_c = ((reg & PMA_P0LEVEL_LEVELCOARSE_MASK) >>
+ 	                         PMA_P0LEVEL_LEVELCOARSE_OFFSET);
++		/* #FAITHFUL-999zzzzzzzzzzc5 oracle @0xb870 (`beq $19,$18' on the two
++		   ext'ed sign bits) — announce a coarse/fine sign DISAGREEMENT.  Level
++		   1, so it is silent at the module's default level of 2.  ⚠ The TIA arm
++		   deliberately has NO such check: @0x16848 jumps straight to the sign
++		   application, and only the two LEVEL arms compare. */
++		if (!!(reg & (1u << (PMA_P0LEVEL_LEVELFINE_OFFSET + 8))) !=
++		    !!(reg & (1u << (PMA_P0LEVEL_LEVELCOARSE_OFFSET + 8))))
++			OPTIC_DEBUG_WRN("%s: different signs in P0 DAC", __func__);
+ 		break;
+ 	case OPTIC_DAC_P1_LEVEL:
+ 		reg = pma_r32 ( gpon_bfd_slice_pdi_p1level );
+@@ -2703,6 +2711,11 @@
+ 	                         PMA_P1LEVEL_LEVELFINE_OFFSET);
+ 		*off_c = ((reg & PMA_P1LEVEL_LEVELCOARSE_MASK) >>
+ 	                         PMA_P1LEVEL_LEVELCOARSE_OFFSET);
++		/* #FAITHFUL-999zzzzzzzzzzc5 oracle @0x168b8, the exact mirror of the P0
++		   arm above.  Same level, same shape, its own literal. */
++		if (!!(reg & (1u << (PMA_P1LEVEL_LEVELFINE_OFFSET + 8))) !=
++		    !!(reg & (1u << (PMA_P1LEVEL_LEVELCOARSE_OFFSET + 8))))
++			OPTIC_DEBUG_WRN("%s: different signs in P1 DAC", __func__);
+ 		break;
+ 	default:
+ 		return OPTIC_STATUS_POOR;
+diff -urN a/src/drv_optic_mpd.c b/src/drv_optic_mpd.c
+--- a/src/drv_optic_mpd.c	2026-09-06 02:17:28.891918324 +0100
++++ b/src/drv_optic_mpd.c	2026-09-06 02:17:28.925467896 +0100
+@@ -3003,8 +3003,10 @@
+ 			   stable[] WITHOUT touching err_cnt -- do not hoist this. */
+ 			cal->err_cnt[OPTIC_BIAS]++;
+ 			*reset = true;
+-			OPTIC_DEBUG_ERR("bias regulated out of range (%d percentage)"
+-					" -> reset", temp);
++			/* #FAITHFUL-999zzzzzzzzzzc5 oracle @0xc084: LEVEL 0 and the bare
++			   literal $LC18.  Ours announced at level 2 — which PRINTS at the
++			   module default — and added "regulated" and " -> reset". */
++			OPTIC_DEBUG_MSG("bias out of range (%d percentage)", temp);
+ 		} else {
+ 			/* variation new average <-> old average */
+ 			temp = abs(abias_average_new - abias_average_old);
+@@ -3055,8 +3057,9 @@
+ 			   stable[] WITHOUT touching err_cnt -- do not hoist this. */
+ 			cal->err_cnt[OPTIC_MOD]++;
+ 			*reset = true;
+-			OPTIC_DEBUG_ERR("mod regulated out of range (%d percentage)"
+-					" -> reset", temp);
++			/* #FAITHFUL-999zzzzzzzzzzc5 oracle @0xc184 ($LC19), the mirror of the
++			   bias arm above. */
++			OPTIC_DEBUG_MSG("mod out of range (%d percentage)", temp);
+ 		} else {
+ 			/* variation new average <-> old average */
+ 			temp = abs(amod_average_new - amod_average_old);

@@ -1,0 +1,170 @@
+mod_optic: four real defects found by adjudicating the 36 WEAK return-set rows
+
+The WEAK pile on mod_optic had never been adjudicated (onu had 32 written ret_set verdicts,
+optic had three, all STRONG). Adjudicating all 36 produced 33 written verdicts and THREE
+REAL-DIVERGENCE rows; a control run alongside it found a fourth defect. ⛔ WEAK is not
+exoneration — that is now demonstrated on this module and not just recorded.
+
+1. optic_register_read — `uint32_t value;` was UNINITIALISED, so a failed FCSI read handed
+   userland stack garbage. The oracle tail-jumps to optic_ll_fcsi_read and returns its -1
+   sentinel = 0xFFFFFFFF; our own other two failure arms in the same function already use
+   0xFFFFFFFF. Found as the CONTROL of the FCSI sweep, not as one of its targets.
+
+2. optic_calc_thresh_current — an 8x SCALE ERROR. The oracle shifts by 8
+   (`addiu $5,$zero,0x8` @0x6a88, in the shift helper's jal DELAY SLOT); we computed 11 from
+   VOLTAGE_FINE + PSCALREF - POWER. The three #defines are deliberately NOT touched (52/6/7
+   other uses); the fix is a local constant, as the mm_cfg FLOAT2INTSHIFT defect was fixed.
+   The call is now routed through the checked helper and its error propagated, as the oracle
+   does. Sibling shifts were checked and are correct, so the probe discriminates.
+
+3. optic_calc_gain_correct — WHERE STOCK REPORTS AN ERROR WE REPORTED SUCCESS. It used
+   optic_int_div_rounded, the 4.5.0 wrapper that discards the checked helper's out-param, then
+   returned OK unconditionally. The swap to optic_div_round_i32 is VALUE-IDENTICAL by
+   construction (the wrapper is literally that call with the error dropped), so this restores
+   the report and changes no arithmetic.
+
+4. optic_mpd_cint_set — on an out-of-range coefficient stock returns OK and writes nothing, a
+   SILENT NO-OP; we returned -4001, and optic_mpd_integration treats non-OK as fatal and
+   abandons the channel's tick. The oracle's 4-instruction stub leaves $2 = 0 on exactly the
+   branching edge. Reachable: three call sites pass an unbounded value and nothing bounds
+   range.intcoeff_max. The BOUND was already right — only the return value differed, which is
+   why every coverage instrument read the function as correct.
+
+⚠ NOT fixed here, deliberately: optic_ll_dcdc_apd_voltage_set (ours returns 4501/4502/4503 from
+a software ramp the oracle's leaf has no counterpart for — stock's ramp decision lives in the
+CALLER and is -4604; a two-function decode, left open and still failing gate 6u), and the three
+non-divide checked-arith conversions in gain_correct (a rounding change on three operations,
+unlike the value-neutral divide swap).
+diff -urN a/src/drv_optic_calc.c b/src/drv_optic_calc.c
+--- a/src/drv_optic_calc.c	2026-09-01 20:38:46.653139086 +0100
++++ b/src/drv_optic_calc.c	2026-09-01 20:38:46.655172108 +0100
+@@ -2243,6 +2243,12 @@
+ {
+ 	int32_t temp;
+ 	int32_t dcal_ref;
++	/* #FAITHFUL-PORT(999zzzzzzzz2): added for the checked divide below.
++	   ⚠ THIRD TIME IN THIS CLUSTER a converted function turned out to have no `ret' local
++	   (optic_mm_calibrate was the first, optic_calc_thresh_current the second — its own
++	   comment records that). The compiler caught all three, which is the point: this is a
++	   build error, never a silent one. */
++	enum optic_errorcode ret = OPTIC_STATUS_OK;
+ 	int16_t shift = OPTIC_FLOAT2INTSHIFT_CORRFACTOR -
+ 		        OPTIC_FLOAT2INTSHIFT_COARSEFINERATIO;
+ 	enum optic_powerlevel pl = p_ctrl->calibrate.powerlevel;
+@@ -2298,7 +2304,25 @@
+ 
+ 	temp *= (1 << OPTIC_FLOAT2INTSHIFT_DREF);
+ 
+-	*gain_correct = (uint16_t) optic_int_div_rounded ( temp, dcal_ref );
++	/* 🔴 #FAITHFUL-PORT(999zzzzzzzz2): PROPAGATE THE DIVIDE'S ERROR. We called
++	   `optic_int_div_rounded`, the 4.5.0 wrapper that DISCARDS the checked helper's out-param
++	   (see its body: it declares a local `ret`, passes `&ret` and then throws it away), and
++	   then returned OPTIC_STATUS_OK unconditionally.
++	   ⇒ WHERE STOCK REPORTS AN ERROR WE REPORTED SUCCESS. The oracle @0x559c makes four
++	   checked calls and returns the error slot; `-4701` (division by zero) is genuinely
++	   reachable here because the divisor is `dcal_ref`, loaded with a SIGNED 16-bit `lh`.
++	   ⭐ THE SWAP IS VALUE-IDENTICAL BY CONSTRUCTION, which is what keeps it minimal and safe:
++	   `optic_int_div_rounded(a,b)` is literally `return optic_div_round_i32(a, b, &ret);` with
++	   `ret` dropped. Same helper, same half-away-from-zero rounding, same quotient — the ONLY
++	   change is that the error is now reported.
++	   ⚠ STATED RESIDUAL, not hidden: the oracle also routes the two shifts and the multiply
++	   above through checked helpers and propagates those too; ours still uses bare `<<`/`*`
++	   there. Converting them is a rounding-behaviour change on three more operations and is
++	   NOT value-neutral the way this one is, so it is left as a separate, measured decision
++	   rather than smuggled into a fix for the reporting bug. */
++	*gain_correct = (uint16_t) optic_div_round_i32 ( temp, dcal_ref, &ret );
++	if (ret != OPTIC_STATUS_OK)
++		return ret;
+ 
+ 	return OPTIC_STATUS_OK;
+ }
+@@ -4024,11 +4048,29 @@
+ 	I: [mA] << OPTIC_FLOAT2INTSHIFT_CURRENT_FINE
+ 	*/
+ 
+-	shift = OPTIC_FLOAT2INTSHIFT_VOLTAGE_FINE +
+-		OPTIC_FLOAT2INTSHIFT_PSCALREF -
+-		OPTIC_FLOAT2INTSHIFT_POWER;
++	/* 🔴 #FAITHFUL-PORT(999zzzzzzzz2): THE SHIFT IS 8, AND OURS WAS 11 — an 8x SCALE ERROR on
++	   the received-power threshold current.
++	   ORACLE @0x6a50: `jal 0x3e14` @0x6a84 is `optic_shift_u32` (the shared body — a `jal` to
++	   the BODY under `R_MIPS_26 .text`, not to the named stub, which is why a name-keyed
++	   callee scan misses it), and its shift amount is `addiu $5,$zero,0x8` @0x6a88 **IN THE
++	   jal's DELAY SLOT**. The result is checked: `lw $2,0x10($sp)` @0x6a90 reads the helper's
++	   error out-param and `bnez $2,0x6ad8` @0x6a94 returns it.
++	   OURS emitted `sll $5,$5,0xb` @0x6a24 — 11, from
++	   `VOLTAGE_FINE(14) + PSCALREF(11) - POWER(14)`. The formula is plausible and wrong; the
++	   binary says 8.
++	   ⛔ THE THREE `#define`s ARE NOT TOUCHED, DELIBERATELY — they have 52 / 6 / 7 other uses
++	   between them, and this tree has already been burned once by widening a constant that
++	   turned out to have two meanings (the r123 incident, whose blast radius landed in a
++	   DIFFERENT module and no gate saw it). The fix is a LOCAL constant at this one site,
++	   exactly as the mm_cfg FLOAT2INTSHIFT defect was fixed.
++	   ⚠ Sibling shifts CHECKED rather than assumed, which is what makes this discriminating:
++	   `optic_calc_temperature_int` is 10 == 10 ✓ and `optic_calc_voltage` is 10/11 and 13/14
++	   ✓ — so the probe distinguishes a real error from the family. */
++	shift = 8;
+ 
+-	temp = threshold << shift;
++	temp = optic_shift_u32 ( threshold, (int8_t) shift, &ret );
++	if (ret != OPTIC_STATUS_OK)
++		return ret;
+ 
+ 	/* #FAITHFUL (checked-arith CONVERT-SAFE, checked_arith_sweep.py): the oracle calls
+ 	   optic_div_round_u32 DIRECTLY here and propagates its error; we reached it through the
+diff -urN a/src/drv_optic_linux.c b/src/drv_optic_linux.c
+--- a/src/drv_optic_linux.c	2026-09-01 20:38:46.653028779 +0100
++++ b/src/drv_optic_linux.c	2026-09-01 20:38:46.653436465 +0100
+@@ -264,7 +264,19 @@
+ {
+ 	vuint32_t *addr = (vuint32_t *) ((ulong_t) reg | KSEG1);
+ 	unsigned long flags;
+-	uint32_t value;
++	/* 🔴 #FAITHFUL-PORT(999zzzzzzzz2): INITIALISED. It was a bare `uint32_t value;` and on a
++	   FAILED FCSI read nothing ever wrote it, so this verb handed userland STACK GARBAGE.
++	   ORACLE: its `optic_register_read` TAIL-JUMPS to `optic_ll_fcsi_read` (`j` @0x1a3b4,
++	   delay slot `addiu $sp,$sp,0x18`), so a failed read returns that function's `-1`
++	   sentinel = 0xFFFFFFFF; its out-of-range arm returns `addiu $2,$zero,-0x1` @0x1a3a8,
++	   also 0xFFFFFFFF. ⇒ stock publishes 0xFFFFFFFF on failure and we published whatever was
++	   on the stack.
++	   ⭐ Our OWN other two failure arms in this same function already use 0xFFFFFFFF
++	   (`value = 0xFFFFFFFF` further down), so this arm was the odd one out in our own code —
++	   which is what makes it a slip rather than a design choice.
++	   ⚠ FOUND BY A CONTROL, NOT BY THE TASK: it fell out of the FCSI `-4101` family sweep,
++	   where it was the control function rather than one of the twelve under test. */
++	uint32_t value = 0xFFFFFFFF;
+ 
+ 	spin_lock_irqsave(&reg_lock, flags);
+ 
+diff -urN a/src/drv_optic_mpd.c b/src/drv_optic_mpd.c
+--- a/src/drv_optic_mpd.c	2026-09-01 20:38:46.653243122 +0100
++++ b/src/drv_optic_mpd.c	2026-09-01 20:38:46.654705240 +0100
+@@ -3867,8 +3867,27 @@
+ 			return OPTIC_STATUS_POOR;
+ 		saturation = 1 << (7 - intcoeff);
+ 	} else {
++		/* 🔴 #FAITHFUL-PORT(999zzzzzzzz2): OUT OF RANGE, STOCK RETURNS **OK** AND WRITES
++		   NOTHING — a SILENT NO-OP. We returned OPTIC_STATUS_POOR (-4001).
++		   ORACLE stub @0xccf4, all four instructions:
++		     ccf4  andi  $6,$6,0xff        ; intcoeff &= 0xff
++		     ccf8  sltiu $2,$6,0xb         ; $2 = (intcoeff < 11)
++		     ccfc  beqz  $2,0xcd0c         ; out of range -> 0xcd0c
++		     cd0c  jr    $ra               ; and NOTHING at 0xcd0c writes $2
++		   ⭐ The `sltiu` LEFT `$2 = 0` on exactly the edge that branches, so the oracle's
++		   out-of-range return is literally 0 = OPTIC_STATUS_OK. That is not an inference
++		   about intent; it is the register's value on that path.
++		   ⇒ WHY IT MATTERS: `optic_mpd_integration` treats a non-OK as fatal and ABANDONS
++		   the channel's tick. Reachable — three call sites pass an unbounded value
++		   (`drv_optic_mpd.c:3924`, `:3952`, `drv_optic_common.c:2269`) and nothing in our
++		   tree bounds `range.intcoeff_max`; `drv_optic_goi.c:264` copies it raw off the
++		   ioctl. So an out-of-range coefficient from userland silently stopped the MPD
++		   integration loop on stock's own inputs.
++		   ⚠ The BOUND itself was already right (`> 10` == the oracle's `< 11`); only the
++		   return value differed, which is why every coverage instrument read this function
++		   as present and correct. */
+ 		if (intcoeff > 10)
+-			return OPTIC_STATUS_POOR;
++			return OPTIC_STATUS_OK;
+ 		saturation = 1 << (10 - intcoeff);
+ 	}
+ 	if (saturation > 32)

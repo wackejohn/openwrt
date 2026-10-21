@@ -1,0 +1,194 @@
+optic_alarm_state_reset: announce the latched alarms before clearing them, and make optic_alarm return a status
+
+Oracle `optic_alarm_state_reset` @0x13368 is 376 B; ours was a 68-byte one-liner that called
+`optic_ll_int_reset` and **announced nothing**. Every consumer of the alarm event FIFO (id 4) was
+therefore missing the whole "these alarms were latched and are now being cleared" sequence stock
+emits — on a state change (`optic_state_set` @0x18b0), on an alarm-status clear
+(`bosa_alarm_status_clear` @0xf308), and on TX enable (`optic_bosa_tx_enable` @0xf5c8). All three
+oracle callers pass a0 only and all three CHECK the return.
+
+⭐ THE MAP IS DOUBLY ESTABLISHED. W73 re-derived all twelve `(bit, code)` pairs individually from the
+twelve `ext`/`li` pairs that build the oracle's compile-time-unrolled 12-entry stack table
+(`sp+0x10..sp+0x70`, stride 8, `{u8 flag; u32 code}` — there is no `.rodata` table, so the constants
+ARE the instructions) and **CONFIRMED the 2026-08-09 OPTIC_ALARM_SUBSYSTEM spec in full: 18 of 18
+claims, 0 refuted.**
+
+🔴🔴 THE CLEAR IS CONDITIONAL, AND IT IS THE ONE THING A PORT GETS WRONG. The error path
+`j 0x134c0` @0x13490 **jumps past** the clear, so a non-zero `optic_alarm` return leaves the bitmap
+**intact**; only loop completion (`beq $16,$17,0x134ac`) reaches it. Hence `return ret;` from inside
+the loop and the clear only after it finishes.
+
+🔴 AND THE CLEAR IS ALL 32 BITS, not the ten announced. Four `sb $zero` stores at 0x8f4..0x8f7
+(@0x134ac-0x134b8) wipe the 20 bits the table never announces too — so the whole latch struct is
+reset, not ten fields.
+
+⭐ `optic_alarm` HAD TO GAIN A RETURN, and that is what made the conditional expressible. W73 §8:
+the oracle's `optic_alarm` @0x132f4 is straight-line with ONE exit and ZERO return literals, so `$2`
+at `jr $ra` is `optic_fifo_write`'s value verbatim — the set is exactly **{0, -1}**, -1 = ring full.
+Everything else in ours was already byte-faithful: same `"signal: alarm %d,%d"` string, same level 1
+(WRN, silent at the default), same FIFO id 4, same 8-byte `{code, val}` payload with `val` truncated
+to 8 bits. **Only the discarded return diverged.** Its ~10 existing callers ignore the result and
+need no change.
+
+⬜ TEN ROWS, NOT TWELVE, and the omission is deliberate and behaviour-preserving. The oracle's table
+also carries bit 18 → code 13 (`rogue_onu_p0`) and bit 17 → code 14 (`rogue_onu_p1`), but W73's
+per-bit write census — method and span stated, all eight writers examined — finds **bits 17, 18, 19
+and 21 are NEVER WRITTEN by 7.5.1**, so codes 13 and 14 are unreachable there and those slots can
+never fire. We have no producer for them either, so including them would add two rows whose flag is
+always false. Stated rather than silently dropped.
+⚠ Bit 20's row IS kept: it is written (`optic_ll_int_bosa_handle`, `pma_inttx` status bit 2) and its
+own string is `"P0 Intraburst Alarm -> TX Disabled"`. It has no ABI status field, which is why it
+belongs here and not in `struct optic_bosa_alarm`.
+
+diff -urN a/src/drv_optic_common.c b/src/drv_optic_common.c
+--- a/src/drv_optic_common.c	2026-08-23 18:42:08.602935070 +0100
++++ b/src/drv_optic_common.c	2026-08-23 18:42:08.624418700 +0100
+@@ -1243,9 +1243,9 @@
+    ⚠ Level is **WRN**, not MSG: the oracle passes literal 1 and OPTIC_DBG_WRN == 1
+    (OPTIC_DBG_MSG == 0). Our previous open-coded site used OPTIC_DEBUG_MSG.
+ */
+-void optic_alarm ( struct optic_control *p_ctrl,
+-		   const uint32_t code,
+-		   const uint8_t val )
++enum optic_errorcode optic_alarm ( struct optic_control *p_ctrl,
++				   const uint32_t code,
++				   const uint8_t val )
+ {
+ 	uint32_t msg[2];
+ 
+@@ -1255,12 +1255,18 @@
+ 	msg[1] = val;
+ 
+ #ifndef OPTIC_LIBRARY
+-	(void) optic_fifo_write ( &(p_ctrl->event_worker),
++	/* #FAITHFUL-PORT the RETURN, oracle @0x13348-0x13350: the `jal optic_fifo_write' is the last
++	   call and its `$2' is never touched again, so this function's status IS the ring write's.
++	   Everything else here was already byte-faithful — same "signal: alarm %d,%d" string, same
++	   level 1 (WRN, silent at the default), same FIFO id 4, same 8-byte {code, val} payload with
++	   `val' truncated to 8 bits.  ONLY the discarded return diverged. */
++	return optic_fifo_write ( &(p_ctrl->event_worker),
+ 				  &(p_ctrl->fifo_worker),
+ 				  OPTIC_FIFO_ALARM,
+ 				  (void *) msg, sizeof(msg) );
+ #else
+ 	(void) p_ctrl;
++	return OPTIC_STATUS_OK;
+ #endif
+ }
+ 
+diff -urN a/src/drv_optic_common.h b/src/drv_optic_common.h
+--- a/src/drv_optic_common.h	2026-08-23 18:42:08.602751773 +0100
++++ b/src/drv_optic_common.h	2026-08-23 18:42:08.603535947 +0100
+@@ -1933,9 +1933,16 @@
+ void optic_register_los_pin_update ( void (*cb)(uint32_t los) );
+ /** register the laser-age update callback (7.5.1 optic_register_laser_age_update @0x12da0) */
+ void optic_register_laser_age_update ( void (*cb)(uint32_t *seconds) );
+-void optic_alarm ( struct optic_control *p_ctrl,
+-		   const uint32_t code,
+-		   const uint8_t val );
++/** Announce one alarm transition to userland.
++    #FAITHFUL-PORT 7.5.1 `optic_alarm` @0x132f4 (116 B) RETURNS A STATUS, and it is not cosmetic:
++    the function is straight-line with ONE exit and ZERO return literals, so `$2` at `jr $ra` is
++    `optic_fifo_write`'s value passed through verbatim — the set is exactly {0, -1}, with -1
++    meaning the event ring was full.  `optic_alarm_state_reset` BRANCHES on it and skips its own
++    32-bit bitmap clear when it is non-zero, so a `void` return makes that conditional
++    inexpressible.  (W73 §8, decoded instruction by instruction.) */
++enum optic_errorcode optic_alarm ( struct optic_control *p_ctrl,
++				   const uint32_t code,
++				   const uint8_t val );
+ /** add device to internal list */
+ enum optic_errorcode optic_devicelist_add ( struct optic_control *p_ctrl,
+ 					    struct optic_device *p_dev );
+diff -urN a/src/drv_optic_ll_int.c b/src/drv_optic_ll_int.c
+--- a/src/drv_optic_ll_int.c	2026-08-23 18:42:08.603055477 +0100
++++ b/src/drv_optic_ll_int.c	2026-08-23 18:42:08.625087216 +0100
+@@ -97,8 +97,89 @@
+    (optic_state_set) wiring are DEFERRED (optic_alarm absent; caller-wiring out of
+    scope) — see OPTIC_PORT_DRAFT.md. This gives the clear its oracle name.
+ */
++/** One row of the oracle's compile-time-unrolled announce table.
++    7.5.1 builds a 12-entry `{u8 flag; u32 code}` array on the STACK (`sp+0x10..sp+0x70`, stride 8)
++    from the single 32-bit shadow word at `ctrl+0x8f4`; there is no `.rodata` table, so the map can
++    only be read off the twelve `ext`/`li` pairs.  W73 re-derived all twelve individually and
++    CONFIRMED the earlier OPTIC_ALARM_SUBSYSTEM spec's map, 18 of 18 claims, 0 refuted. */
++struct optic_alarm_announce {
++	/** offsetof() into struct optic_interrupts — the bool this bit lives in on our side */
++	unsigned int member_off;
++	/** the alarm code 7.5.1 announces for it */
++	uint32_t code;
++	/** the oracle's bit position in ctrl+0x8f4, for the record */
++	unsigned int bit;
++};
++
++#define OPTIC_ALARM_ROW(m, c, b) \
++	{ (unsigned int) offsetof(struct optic_interrupts, m), (c), (b) }
++
++/* The order is the ORACLE's table order (stack slot ascending), not bit order — the slots run
++   14, 13, 29, 26, 25, 24, 23, 16, 22, 20 and it announces them in exactly that sequence. */
++static const struct optic_alarm_announce optic_alarm_table[] = {
++	OPTIC_ALARM_ROW(temp_alarm_yellow,      5, 14),
++	OPTIC_ALARM_ROW(temp_alarm_red,         6, 13),
++	OPTIC_ALARM_ROW(signal_lost,           12, 29),
++	OPTIC_ALARM_ROW(rx_threshold_high,     10, 26),
++	OPTIC_ALARM_ROW(rx_threshold_low,      11, 25),
++	OPTIC_ALARM_ROW(tx_threshold_high,      8, 24),
++	OPTIC_ALARM_ROW(tx_threshold_low,       9, 23),
++	OPTIC_ALARM_ROW(tx_bias_limit,          7, 16),
++	OPTIC_ALARM_ROW(tx_p0_interburst_alarm, 3, 22),
++	OPTIC_ALARM_ROW(tx_p0_intraburst_alarm, 1, 20),
++};
++
++/**
++	Announce every latched alarm, then clear the whole latch set.
++
++	#FAITHFUL-PORT 7.5.1 `optic_alarm_state_reset` @0x13368 (376 B).  Ours was a 68-byte
++	one-liner that called `optic_ll_int_reset` and announced NOTHING — so every consumer of the
++	alarm event FIFO (id 4) missed the whole "these alarms were latched and are now being
++	cleared" sequence that stock emits on a state change, an alarm-status clear, and a TX enable.
++	Callers in the oracle: `optic_state_set` @0x18b0, `bosa_alarm_status_clear` @0xf308,
++	`optic_bosa_tx_enable` @0xf5c8 — all pass a0 only and all CHECK the return.
++
++	🔴🔴 THE CLEAR IS CONDITIONAL, AND THIS IS THE ONE THING A PORT GETS WRONG.  The error path
++	`j 0x134c0` @0x13490 **jumps PAST** the clear, so a non-zero `optic_alarm` return (ring full,
++	-1) leaves the bitmap **INTACT** — only loop completion (`beq $16,$17,0x134ac`) reaches it.
++	⇒ `return ret;` from inside the loop, and clear ONLY after it finishes.
++
++	🔴 AND THE CLEAR IS ALL 32 BITS, not the announced ten.  The oracle does FOUR byte stores
++	`sb $zero` at 0x8f4/0x8f5/0x8f6/0x8f7 (@0x134ac-0x134b8), which wipes the 20 bits the table
++	never announces as well.  Clearing only the announced ones diverges — hence the memset of the
++	whole struct rather than ten assignments.
++
++	⬜ TEN ROWS, NOT TWELVE, and the omission is deliberate and behaviour-preserving.  The oracle's
++	table also carries bit 18 -> code 13 (`rogue_onu_p0`) and bit 17 -> code 14 (`rogue_onu_p1`),
++	but W73's per-bit write census (method and span stated, all 8 writers examined) finds
++	**bits 17, 18, 19 and 21 are NEVER WRITTEN by 7.5.1** — so codes 13 and 14 are UNREACHABLE
++	there and those two slots can never fire.  We have no producer for them either, so including
++	them would add two rows whose flag is always false: identical behaviour, two more lines.
++	Stated rather than silently dropped.
++	⚠ Bit 20's row IS kept: it is written (`optic_ll_int_bosa_handle`, `pma_inttx` status bit 2)
++	and its string is "P0 Intraburst Alarm -> TX Disabled".  It has NO ABI status field, which is
++	why it appears here and not in `struct optic_bosa_alarm`.
++*/
+ enum optic_errorcode optic_alarm_state_reset ( struct optic_control *p_ctrl )
+ {
++	enum optic_errorcode ret;
++	unsigned int i;
++
++	for (i = 0; i < ARRAY_SIZE(optic_alarm_table); i++) {
++		const bool *flag = (const bool *) ((const char *)
++				&(p_ctrl->state.interrupts)
++				+ optic_alarm_table[i].member_off);
++
++		if (*flag == false)
++			continue;
++
++		/* oracle @0x13464-0x1346c: val = 0 (`move $6,$zero'), a1 = the row's code in the
++		   jal's DELAY SLOT.  The stack element is NOT written back. */
++		ret = optic_alarm ( p_ctrl, optic_alarm_table[i].code, 0 );
++		if (ret != OPTIC_STATUS_OK)
++			return ret;		/* the clear is SKIPPED — see the header */
++	}
++
+ 	return optic_ll_int_reset ( &(p_ctrl->state.interrupts) );
+ }
+ 

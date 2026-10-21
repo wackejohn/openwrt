@@ -1,0 +1,114 @@
+Faithful 7.5.1: optic_calc_voltage's denominator chain REPORTS — the checked shift and the
+checked divide both propagate, so a zeroed gain-calibration row returns -4701 instead of "0 mV, OK"
+
+⭐ HOW THIS WAS FOUND, because the route is the reusable part. It was NOT found by reading the
+code. `./ret_set.py --oracle … --ours … --fn optic_calc_voltage --diff` reports:
+      oracle buckets: const=3 unk=1        ours buckets: const=3
+      ORACLE-ONLY : unk:load
+"unk:load" means the oracle can return a value LOADED FROM MEMORY — its `err` slot — and we can
+only ever return one of three compile-time constants. One line of tool output, no disassembly, and
+it names the exact defect class. This is gate 6u's whole purpose (A4, FINISH_PLAN §0 row 3).
+
+⭐ THE ORACLE'S DENOMINATOR CHAIN, @0x62c0-0x630c:
+    62c8  bnez  $3, 0x62dc        ; $3 = gain->factor
+    62cc  movn  $5, $2, $4        ; DELAY SLOT: $5 = 11 if (type ^ 12) != 0
+    62d0  sw    $zero, 0x10($sp)  ; [factor == 0] err = 0
+    62d4  j     0x62f8            ; ...and SKIP the shift entirely
+    62d8  move  $5, $zero         ; DELAY SLOT
+    62e0  jal   0x3e14            ; [factor != 0] optic_shift_u32 ( factor, shift, &err )
+    62e4  move  $6, $20           ; DELAY SLOT: &err, so it IS argument 3
+    62e8  move  $5, $2            ; the shifted factor becomes the DIVISOR
+    62f0  bnez  $2, 0x6358        ; the SHIFT's error is returned
+    62fc  jal   optic_div_round_i32                    [R_MIPS_26]
+    630c  bnez  $2, 0x6358        ; the DIVIDE's error is returned
+
+⭐ THE factor == 0 ARM IS REACHABLE, and it is the userland-visible half. The oracle jumps PAST
+the shift with $5 = 0, so the divide is handed a ZERO DIVISOR and answers
+OPTIC_STATUS_DIV_BY_ZERO (-4701), which the caller returns. `gain->factor` is one byte of the
+mm-gain calibration row out of mtd1, so an unwritten or zeroed row takes this path. Our old code
+computed `0 << shift` = 0, divided by it, DISCARDED the -4701, and published
+`*voltage = abs(0) = 0` while returning OPTIC_STATUS_OK — userland was told that 0 mV was a
+valid measurement. That is the silent failure shape, which is the worse one.
+
+⚠ THE CODE IS -4701, NOT -4700. DIV_BY_ZERO = -4701, DIV_SIGN_LOSS = -4702,
+DIV_OVERFLOW = -4703 (drv_optic_error.h:251-255); the shift helper adds SHIFT_SIGN_LOSS = -4706
+and SHIFT_OVERFLOW = -4707. I had it off by one from memory and read the header instead of
+guessing — recorded because a patch header carrying a wrong constant is how the next session
+inherits it.
+
+⚠ THE SKIP-THE-CALL BRANCH IS DELIBERATELY NOT PORTED. It is an optimisation, not a semantic:
+`optic_shift_u32(0, shift, &err)` returns 0 with err OK, so both spellings hand the divide a zero
+divisor and produce the same code. Porting the branch would be asserting the EMISSION (METHOD 9)
+and would hand GCC a constant it can fold — the #110-D7-Part-B failure mode.
+
+⭐ WHAT WAS ALREADY RIGHT, recorded so a later faithfulness sweep does not "fix" it. W48 checked
+two things I had assumed were defects and both were already correct in our tree:
+  · the Vref add is ASYMMETRIC in the oracle too — the `type == 12` add @0x6328 is UNGUARDED
+    while the other arm tests `vref != 0`. Our unguarded VDD_HALF arm plus
+    `if (vref > OPTIC_VREF_0MV)` on the else arm already matches.
+  · the 10-vs-11 denominator shift matches (13/14 + CORRFACTOR − VOLTAGE_FINE), which is the
+    same fact as the oracle's `movn $5,$2,$4` selecting 11 for type != 12.
+
+⚠ SCOPE: this changes the RETURN-CODE SET, not the arithmetic. On every input where the old code
+produced a number, the new code produces the same number. Its observable is gate 6u's diff going
+from "1 of 1 shared functions differ / ORACLE-ONLY unk:load" to "0 of 1".
+
+diff -urN a/src/drv_optic_calc.c b/src/drv_optic_calc.c
+--- a/src/drv_optic_calc.c	2026-08-21 14:39:56.334484361 +0100
++++ b/src/drv_optic_calc.c	2026-08-21 14:39:56.334975227 +0100
+@@ -2486,8 +2486,53 @@
+ 			OPTIC_FLOAT2INTSHIFT_VOLTAGE_FINE;
+ 	}
+ 
+-	factor = gain->factor << shift;
+-	temp = optic_int_div_rounded ( temp, (uint32_t) factor );
++	/* 🔴 #FAITHFUL (W48 D8): THE SHIFT AND THE DIVIDE BOTH REPORT, AND BOTH ERRORS ARE
++	   RETURNED. Same class as W40 D7 one function over, and found the same way -- by the
++	   return-set instrument rather than by reading the code.
++	     ORACLE optic_calc_voltage, the denominator chain @0x62c0-0x630c:
++	       62c8  bnez  $3, 0x62dc        ; $3 = gain->factor
++	       62cc  movn  $5, $2, $4        ; DELAY SLOT: $5 = 11 if (type ^ 12) != 0
++	       62d0  sw    $zero, 0x10($sp)  ; [factor == 0 path] err = 0
++	       62d4  j     0x62f8            ; ...and SKIP the shift entirely
++	       62d8  move  $5, $zero         ; DELAY SLOT
++	       62dc  move  $4, $3            ; [factor != 0 path]
++	       62e0  jal   0x3e14            ; optic_shift_u32 ( factor, shift, &err )
++	       62e4  move  $6, $20           ; DELAY SLOT: &err -- so it IS argument 3
++	       62e8  move  $5, $2            ; the shifted factor becomes the DIVISOR
++	       62ec  lw    $2, 0x10($sp)
++	       62f0  bnez  $2, 0x6358        ; the shift's error is RETURNED
++	       62fc  jal   optic_div_round_i32   [R_MIPS_26]
++	       6300  move  $6, $20           ; DELAY SLOT: &err
++	       6308  lw    $2, 0x10($sp)
++	       630c  bnez  $2, 0x6358        ; the divide's error is RETURNED
++	   ⭐ WHY THE factor == 0 ARM MATTERS, and it is REACHABLE not theoretical: the oracle
++	   deliberately jumps PAST the shift with $5 = 0, so `optic_div_round_i32' is handed a
++	   ZERO DIVISOR and answers OPTIC_STATUS_DIV_BY_ZERO (-4701), which the caller then
++	   returns. `gain->factor' is one byte of the mm-gain calibration row out of mtd1, so a
++	   zeroed or unwritten row takes this path. Our old code computed `0 << shift' = 0,
++	   divided by it, DISCARDED the resulting -4701 and published `*voltage = abs(0) = 0'
++	   while returning OPTIC_STATUS_OK -- i.e. userland was told 0 mV was a valid reading.
++	   ⚠ NOT PORTED AS A BRANCH, ON PURPOSE: the oracle's skip-the-call arm is an
++	   optimisation, not a semantic. `optic_shift_u32(0, shift, &err)' returns 0 with err OK,
++	   so both spellings hand the divide a zero divisor and produce the same code. Asserting
++	   the branch would be asserting the EMISSION (METHOD 9); the property is that the divide
++	   sees a zero divisor and that its verdict is returned.
++	   ⚠ THE CODE IS -4701, NOT -4700. OPTIC_STATUS_DIV_BY_ZERO = -4701,
++	   _DIV_SIGN_LOSS = -4702, _DIV_OVERFLOW = -4703 (drv_optic_error.h:251-255), and the
++	   shift helper adds _SHIFT_SIGN_LOSS = -4706 / _SHIFT_OVERFLOW = -4707. I had this off by
++	   one from memory before reading the header -- do not re-guess it.
++	   ⭐ ALREADY CORRECT AND LEFT ALONE, so a later sweep does not "tidy" it: the Vref add
++	   below is ASYMMETRIC in the oracle too -- the `type == 12' add @0x6328 is UNGUARDED
++	   while the other arm tests `vref != 0' @0x6314-0x6334. Our `if (vref > OPTIC_VREF_0MV)'
++	   guard on the else arm and the unguarded VDD_HALF arm already match that exactly. The
++	   10-vs-11 denominator shift matches too (13/14 + CORRFACTOR - VOLTAGE_FINE). */
++	factor = optic_shift_u32 ( gain->factor, (int8_t) shift, &ret );
++	if (ret != OPTIC_STATUS_OK)
++		return ret;
++
++	temp = optic_div_round_i32 ( temp, (int32_t) factor, &ret );
++	if (ret != OPTIC_STATUS_OK)
++		return ret;
+ 
+ 	if (type == OPTIC_MEASURE_VDD_HALF) {
+ 		temp += (vref << OPTIC_FLOAT2INTSHIFT_VOLTAGE_FINE);

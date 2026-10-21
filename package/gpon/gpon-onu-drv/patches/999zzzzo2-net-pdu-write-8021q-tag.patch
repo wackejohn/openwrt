@@ -1,0 +1,203 @@
+Subject: [999zzzzo2] net_pdu_write: the ORACLE's three 802.1Q tag sources and the hdr/tag arguments (#365)
+
+ORACLE net_pdu_write @0x67bd8. `$9` (the tag) has THREE producers, in the order the code
+evaluates them (every address re-read from port_scoping/oracle_751/ko/mod_onu.ko):
+  1. 0             — 0x67c84 `move $9,$zero`, the DELAY SLOT of 0x67c80 `beqz $10`, so it
+                     always executes. This is the default.
+  2. desc.f1c      — 0x67c88 `lw $9,0x1c($2)`, taken iff desc.f18 & 1.
+  3a. 0x81000000|tci — 0x67d68 `lhu $9,-0xee($6)` + 0x67d6c `lui $2,0x8100` + 0x67d74
+                     `or $9,$9,$2` (delay slot of the `j 0x67d90`), taken iff
+                     desc.f04 == 1 (0x67d28) AND u8 @ctrl+0xFF11+uni*292 != 0 (0x67d5c/60).
+  3b. u32 @ctrl+0x12FAC — 0x67d8c `lw $9,0x2fac($3)`, taken iff desc.f04 == 1 AND 3a's
+                     enable is 0 AND u8 @ctrl+0x12FA8+uni != 0 (0x67d7c/80).
+Address arithmetic re-derived: 0x67d34/0x67d38 are R_MIPS_HI16/LO16 `onu_control` with
+in-place addend 0; `lui $5,0x1` @0x67d54 supplies the +0x10000; the stride is
+((uni<<6)+(uni<<3)+uni)<<2 = uni*292 (0x67d3c..0x67d4c); `uni = (int8_t)desc.f08`
+(0x67d30 `lb`, SIGNED). The tag reaches the hardware as ARG7 of ssb_{i,e}queue_write
+(0x67e80 `sw $9,0x18($sp)`), with ARG6 = &descriptor A (0x67e78/0x67e7c) on the ingress arm
+and &descriptor B (0x67e94/0x67e98) on the egress arm.
+
+Resolved per port from the oracle's OWN 8-row table, re-dumped from .rodata FILE BYTES
+(file offset 0x6c8a0 + 0x1E2A4, stride 0x20): only idx 7 (`dbc`) has f18=1/f1c=0x81000000,
+and only idx 1-4 (`lct0..3`) have f04=1. Ports 0 (`host`), 5 (`exc`) and 6 (`dbg`) take no
+tag at all — which is why every path into `ssb_iqueue_write` passes tag = 0 with the shipped
+table, and why the wire-visible insertion lands on `ssb_equeue_write`.
+
+OURS: no tag at all, and a 5-argument call. Our LAN0..3 cases ARE the oracle's lct0..3 rows
+(net_uni_get returns exactly the descriptor's f08), and we already hold both configuration
+sources — lan_lct_vlan_cfg[] (lan_port_lct_vlan_cfg_set, oracle @0x460dc) and
+gpe_vinax_tag_shadow[] + gpe_vinax_tag_word (999zzzzo1). So sources 3a/3b are a wiring job,
+not new state.
+
+WHY FAITHFUL: binding rule 2, and the RX side already implements the exact mirror
+(mod_onu_netdev `netdev_util_remove_vlan_tag`: `p[12]==0x81 && p[13]==0x00`, shift 12 bytes
+by 4, `skb_pull(skb,4)` — PUNT_RX_DELIVERY_SPEC.md:377/:395). Our TX half stripped nothing
+and inserted nothing, so an LCT-VLAN-configured unit would send untagged frames upstream
+while its own RX path expects the tag.
+
+REPRODUCED ORACLE BUG, called out because it now has functional behaviour: ssb_data_write
+adds 4 for any non-zero tag (0x5facc) while the segment writer skips the insertion when
+len < 12 (0x5e8e0/0x5e8f4) or space < 16 (0x5e8d8/0x5e8dc). On a 1..11-byte payload with the
+LCT VLAN enabled the SSB command therefore claims 4 bytes that were never written. This is
+reachable — the only length reject in net_pdu_write is `plen == 0`. Reproduced exactly; a
+guard would be a divergence and needs a DEVIATIONS §D row first.
+
+RESIDUAL, stated not hidden: source 2 (desc.f18/f1c) is carried as the oracle's own two-column
+data but is INERT in our tree, because ports 6 (`dbg`) and 7 (`dbc`) have no `case` in our
+switch and no registered netdev. Porting the full 8-row descriptor table is a separate,
+larger reconciliation (it also owns the `a1`/pix selection and the per-port queue constants).
+
+GATE CLAUSE (two-binary):
+  (a) `ret_set.py --diff` on net_pdu_write: the return set must not change ({0,-1} plus the
+      writer's rc). A new return value here would mean the tag block took an early exit.
+  (b) `re_callees` on OUR unstripped mod_onu.ko: net_pdu_write's callee multiset must be
+      UNCHANGED by this patch — the tag block adds loads, never a call. The oracle's own
+      set for 0x67bd8 is the reference.
+  (c) a source clause (rebuild_gate marker): `0x81000000` must appear in drv_onu_lan.c at
+      exactly TWO sites (the descriptor constant and the LCT-VLAN OR), and
+      `ssb_write(qid, pix, GPE_PDU_TYPE_ETH, len, pkt)` (the 5-argument form) at ZERO.
+  ⚠ Do NOT gate on an `lui 0x8100` count in the emitted code: GCC merges the two constants,
+    and the count would then read 1 on correct code. Assert the OUTCOME, not the emission.
+
+BLAST RADIUS:
+  · PUNT_RX_DELIVERY_SPEC.md — this is the TX half of the punt/exception chain that spec
+    owns, and in its terms: (i) the EXC arm (port 5) is UNTOUCHED — desc.f04 == 0 there, so
+    tag stays 0 and the frame layout, the exception-header strip and the payload offset are
+    byte-for-byte what they were; (ii) the LAN0..3 egress arm now inserts 4 bytes at frame
+    offset 12 when the LCT VLAN or the VINAX tag is configured, and the SSB command's PLEN
+    grows by 4 to match (999zzzzo0) — the exact inverse of the RX strip the spec documents;
+    (iii) nothing changes with the DEFAULT configuration, because both enables are 0 until
+    userland sets them (lan_port_lct_vlan_cfg_set / gpe_vinax_tag_cfg_set). ⇒ the punt-RX
+    regression risk is confined to a unit that has been given an LCT VLAN.
+  · reg_effect (6t): no MMIO address or value changes; the tag is data written into the SSB
+    segment RAM, which is not a register block.
+  · arg_diff (6ap) / caller_diff (6af): net_pdu_write's own arity is unchanged; its two
+    outgoing calls gain the two arguments 999zzzzo0 declared. No new edge.
+  · byte_account / ko_audit sizes: net_pdu_write grows; two new ours-only `const` arrays
+    land in .rodata (8 + 32 bytes) — pre-register 2 static rows.
+  · Depends on 999zzzzo0 (prototypes) and 999zzzzo1 (the three externs). Land all three.
+
+diff -urN a/src/drv_onu_lan.c b/src/drv_onu_lan.c
+--- a/src/drv_onu_lan.c	2026-09-09 13:13:08.929712268 +0100
++++ b/src/drv_onu_lan.c	2026-09-09 13:13:08.933561624 +0100
+@@ -4793,6 +4793,34 @@
+    drv_onu_common.c 0x800/0x1000). */
+ #define PSM_EVENT_EGRESS_TRAFFIC            0x1
+ 
++/* #FAITHFUL-999zzzzo2 (#365): the two columns of the ORACLE's own 8-row port-descriptor
++   table at .rodata+0x1E2A4 (stride 0x20, indexed sll $19,$19,0x5 @0x67c44) that
++   net_pdu_write reads for its FIRST tag source. Dumped from the oracle's FILE BYTES
++   (.rodata file offset 0x6c8a0 + 0x1E2A4), big-endian u32:
++     idx  +04 (f04)  +08 (f08=uni)  +18 (f18)  +1c (f1c)
++      0 host    2        0            0        0
++      1 lct0    1        0            0        0
++      2 lct1    1        1            0        0
++      3 lct2    1        2            0        0
++      4 lct3    1        3            0        0
++      5 exc     0        0            0        0
++      6 dbg     0        0            0        0
++      7 dbc     2        0            1        0x81000000
++   `tag = f1c` iff `f18 & 1` (0x67c80 beqz $10 / 0x67c88 lw $9,0x1c($2), the `move
++   $9,$zero` at 0x67c84 being the beqz's DELAY SLOT and therefore the unconditional
++   default). Only idx 7 sets it, so only `dbc` takes a CONSTANT tag; lct0-3 take the
++   configured one via the f04 == 1 block below (0x67d28 bne $3,$2(=1)) and ports 0/5/6
++   take none. Held as two arrays rather than one, because f18 and f1c are two independent
++   fields and a "non-zero f1c means enabled" shortcut would silently mis-handle a future
++   row with f18=1 and f1c=0.
++   ⚠ RESIDUAL, stated not hidden: ports 6 (`dbg`) and 7 (`dbc`) have no `case` in the
++     switch below (ONU_NET_NETDEV_TAP_PORT / _FE_PORT exist in drv_onu_lan_api_intern.h
++     but no netdev is registered for them), so the idx-7 row is INERT in our tree today.
++     It is carried here because it is the oracle's data and because the port-descriptor
++     table itself is a separate, larger reconciliation. */
++static const uint8_t  net_pdu_desc_tag_en[8] = { 0, 0, 0, 0, 0, 0, 0, 1 };
++static const uint32_t net_pdu_desc_tag[8]    = { 0, 0, 0, 0, 0, 0, 0, 0x81000000U };
++
+ int net_pdu_write(const uint8_t netdev_port, const uint32_t plen,
+ 		  const uint8_t *data)
+ {
+@@ -4804,6 +4832,15 @@
+ 	union u_onu_exception_pkt_hdr hdr_aligned;
+ 	const uint8_t *pkt = data;
+ 	uint32_t len = plen, hdr_len;
++	/* #FAITHFUL-999zzzzo2 (#365): the ORACLE's ARG6/ARG7 to ssb_{i,e}queue_write.
++	   `ssb_hdr` stands for descriptor A/B at sp+0x2c / sp+0x20: A's word0 is written
++	   exactly once, `sw $zero,0x2c($sp)` @0x67bf4, and B's becomes 2 only when
++	   desc.f18 & 8 — which NO shipped row sets — so hdr[0] is 0 on every reachable
++	   path and the prepend is a no-op (ssb_seg_write_hdr_tag re-tests it at the
++	   oracle's own 0x5e8a4). It is passed NON-NULL because the oracle passes a
++	   pointer, and the two are behaviourally identical only because word0 is 0. */
++	uint32_t ssb_hdr = 0;
++	uint32_t tag = 0;			/* oracle $9, 0x67c84 move $9,$zero */
+ 
+ 	if(data == NULL || plen == 0)
+ 		return -1;
+@@ -4811,6 +4848,13 @@
+ 	if (!onu_is_initialized())
+ 		return -1;
+ 
++	/* #FAITHFUL-999zzzzo2: tag source 1 — the per-port constant. Evaluated BEFORE the
++	   port switch because the oracle evaluates it first (0x67c80) and lets the f04 == 1
++	   block below OVERRIDE it (0x67d28..0x67d90). No shipped row sets both. */
++	if (netdev_port < ARRAY_SIZE(net_pdu_desc_tag_en) &&
++	    net_pdu_desc_tag_en[netdev_port])
++		tag = net_pdu_desc_tag[netdev_port];
++
+ 	switch (netdev_port) {
+ 	case ONU_NET_NETDEV_WAN_PORT:
+ 		/* assuming that the IP Host was connected by pseudo LAN 4*/
+@@ -4825,6 +4869,37 @@
+ 	case ONU_NET_NETDEV_LAN3_PORT:
+ 		qid = net_uni_get(netdev_port) * 8 + 0x80;
+ 		ssb_write = ssb_equeue_write;
++		/* #FAITHFUL-999zzzzo2 (#365): tag sources 2 and 3, the ORACLE's f04 == 1
++		   arm — entered only for descriptor rows 1..4, i.e. lct0..3, i.e. exactly
++		   these four cases (0x67d28 bne $3,$2(=1) -> skip). `uni` is
++		   (int8_t)desc.f08 (0x67d30 lb, SIGNED) = 0..3 = net_uni_get(netdev_port).
++		     · LCT VLAN:  if (u8 @ctrl+0xFF11+uni*292)
++		                      tag = 0x81000000 | (u16 @ctrl+0xFF12+uni*292)
++		       0x67d5c lbu $8,-0xef($6) / 0x67d60 beqz / 0x67d68 lhu $9,-0xee($6) /
++		       0x67d6c lui $2,0x8100 / 0x67d74 or $9,$9,$2 (delay slot of the j).
++		       The base is `onu_control + 0x10000 + uni*292` (HI16/LO16 onu_control
++		       with addend 0 @0x67d34/0x67d38; lui $5,0x1 @0x67d54 supplies the
++		       0x10000; the stride is ((uni<<6)+(uni<<3)+uni)<<2 = 292). Ours holds
++		       the same two fields in lan_lct_vlan_cfg[] (lan_port_lct_vlan_cfg_set).
++		       ⚠ The FULL 16 bits go on the wire as the TCI — the 0xFFF mask in
++		         onu_gpe_egress_cpu_port_handle is the RX comparison, not this.
++		     · else VINAX: if (u8 @ctrl+0x12FA8+uni) tag = u32 @ctrl+0x12FAC
++		       0x67d7c lbu $2,0x2fa8($2) / 0x67d80 beqz / 0x67d8c lw $9,0x2fac($3).
++		       Ours: gpe_vinax_tag_shadow[] and gpe_vinax_tag_word (999zzzzo1). The
++		       word is NOT indexed by uni — one global, default 0x8100000a.
++		   ⚠ The index asymmetry is the oracle's: TX indexes the LCT-VLAN array by
++		     the descriptor's own uni, RX (onu_gpe_egress_cpu_port_handle @0x68468)
++		     maps through lport2pport first. Do not "harmonise" them. */
++		{
++			const uint8_t uni = (uint8_t)net_uni_get(netdev_port);
++
++			if (uni < ARRAY_SIZE(lan_lct_vlan_cfg) &&
++			    lan_lct_vlan_cfg[uni].enable)
++				tag = 0x81000000U | lan_lct_vlan_cfg[uni].vlan;
++			else if (uni < ARRAY_SIZE(gpe_vinax_tag_shadow) &&
++				 gpe_vinax_tag_shadow[uni])
++				tag = gpe_vinax_tag_word;
++		}
+ 		break;
+ 
+ 	case ONU_NET_NETDEV_EXC_PORT:
+@@ -4908,7 +4983,16 @@
+ 	}
+ 
+ 	if (ret == 0 && net_is_port_up(netdev_port)) {
+-		ret = ssb_write(qid, pix, GPE_PDU_TYPE_ETH, len, pkt);
++		/* #FAITHFUL-999zzzzo2 (#365): the ORACLE's own ARG6/ARG7 — net_pdu_write
++		   @0x67e80 `sw $9,0x18($sp)` (tag) and @0x67e7c/0x67e98 `sw $2,0x14($sp)`
++		   (&descriptor A on the ingress arm, &descriptor B on the egress arm).
++		   ⚠ REPRODUCED ORACLE BUG (999zzzzo0's header, DEVIATIONS §D style): with a
++		     1..11-byte payload and a non-zero tag, ssb_data_write still adds 4 to the
++		     length it programs (0x5facc) while the segment writer skips the insertion
++		     (sltiu $3,$18,0xc @0x5e8e0). Reachable here — the only length reject above
++		     is plen == 0. Not guarded, deliberately. */
++		ret = ssb_write(qid, pix, GPE_PDU_TYPE_ETH, len, pkt,
++				&ssb_hdr, tag);
+ 
+ 		/* #FAITHFUL D-wave8b: oracle @0x67eb8 makes psm_event_set the LAST
+ 		   call in net_pdu_write, and it is tightly conditioned:

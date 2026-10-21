@@ -1,0 +1,78 @@
+#182 INSTRUMENT FIX — goi_range_cfg_get never assigned the three over-current thresholds, so
+`optic goircg` reported a clean, plausible ZERO for values the driver had stored correctly.
+
+🔴 WHAT THIS CORRECTS IS A DIAGNOSIS, NOT JUST A FIELD.
+The r137 resume box concluded: "the parse is proven correct end to end, therefore the zeros are
+in the SOURCE DATA, not in our parsing", and filed the remaining work as an overlay/config gap
+(#111 territory) -- "our bring-up never supplies the three thresholds". That inference was WRONG,
+and it was wrong because the instrument could not tell NOT-CONFIGURED from NOT-REPORTED.
+
+MEASURED 2026-08-10, and the config-path theory is refuted at every link:
+  * `/etc/config/goi_defaults` in OUR overlay is md5 2f145f2e196fd4d2e2ca0fcdabd7ca01 --
+    BYTE-IDENTICAL to stock's, and carries the values at lines 48-50:
+        option Overcurrent_Ibias_Thr     "60"
+        option Overcurrent_Imod_Thr      "80"
+        option Overcurrent_IbiasImod_Thr "100"
+  * `/opt/lantiq/bin/optic.real` is md5 b5296a957bdbec4bc283e2a7cf53cde1 -- byte-identical to
+    stock's binary; it reads BOTH /etc/config/goi_config and /etc/config/goi_defaults and carries
+    the literal UCI keys `ranges.Overcurrent_Ibias_Thr` / `_Imod_Thr` / `_IbiasImod_Thr`.
+  * The SPARE's own stock `/etc/config/goi_config` has an EMPTY `config goi 'ranges'` section, so
+    on stock these values come from goi_defaults via the fallback -- the same file we ship.
+  * Our `/etc/init.d/optic.sh` differs from stock's by exactly ONE line (a boot-marker echo) and
+    still ends in `optic config_apply`.
+  ⇒ Same config files, same userland binary, same call. The data was never missing.
+
+THE ACTUAL DEFECT, and it is three absent assignments:
+  goi_range_cfg_set (drv_optic_goi.c:218-220) stores all three into config.MONITOR --
+  deliberately, because MPD is what consumes them (its own comment says so).
+  goi_range_cfg_get does `memset(param, 0, sizeof(...))` and then assigns 20 of the 23 output
+  fields. The three oc_* were simply never written back, so every read returned the memset zero.
+
+ORACLE AUTHORITY -- the oracle's own usage[] block for the verb lists them as OUTPUT:
+    Long Form: goi_range_cfg_get / Short Form: goircg
+    Output Parameter: ... - uint8_t sat_min - uint8_t sat_max
+                      - uint16_t oc_imod_thr        (payload 0x20)
+                      - uint16_t oc_ibias_thr       (payload 0x22)
+                      - uint16_t oc_ibias_imod_thr  (payload 0x24)
+                      - uint16_t power_report_min   (payload 0x26)
+STOCK, measured on the spare this session:
+    oc_imod_thr=80  oc_ibias_thr=60  oc_ibias_imod_thr=100
+  ⚠ Note these are RAW mA, NOT <<8 scaled -- unlike ibias_max=15360 (=60*256) in the same
+  payload. Do not "correct" them with a shift.
+
+⚠ WHAT THIS PATCH DOES **NOT** CLAIM.
+It fixes the REPORTING only. Whether optic_mpd_init's -4016 guard still fires is now a SEPARATE,
+newly-answerable question: with the getter honest, `optic goircg` becomes a valid instrument for
+it for the first time. Do not read a non-zero goircg as proof that the FSM is fixed -- read it as
+the instrument finally working. The pre-registered falsification for the next boot is written in
+port_scoping/r138_prediction_2026-08-10.txt.
+
+FOUND BY: ./getter_field_check.py (new this session, gated as build_verify check 6o). The whole
+class was invisible to every existing auditor -- a forgotten assignment changes no payload size,
+no callee set, no arity and no emitted-size ratio, and a sizeof compile-assert passes because the
+STRUCT is correct and only the CODE is incomplete.
+
+--- a/src/drv_optic_goi.c
++++ b/src/drv_optic_goi.c
+@@ -321,6 +321,21 @@
+ 	/* #FAITHFUL-800: vcore/vddr left the wire; power_report_min and iavg_max joined it. */
+ 	param->power_report_min      = range->power_report_min;
+ 
++	/* #FAITHFUL-810: the three over-current thresholds are OUTPUT parameters of this verb in
++	   the oracle's own usage[] block (payload 0x20/0x22/0x24), and this getter never assigned
++	   them -- so `optic goircg` returned the memset ZERO for all three while
++	   goi_range_cfg_set (:218-220) had been storing them correctly the whole time.
++	   ⚠ They live in config.MONITOR, not config.range: the setter puts them there because MPD
++	   is what consumes them (see its comment at :216). Read them back from the SAME place, or
++	   this getter reports a different variable than the setter wrote.
++	   🔴 This was a BROKEN INSTRUMENT, not a missing value: the zero it printed was read for
++	   a whole session as evidence that the config path never supplied the thresholds, and a fix
++	   was nearly written into the overlay for a defect that was never there. A probe that
++	   cannot distinguish "not configured" from "not reported" must never render a verdict. */
++	param->oc_imod_thr           = p_ctrl->config.monitor.oc_imod_thr;
++	param->oc_ibias_thr          = p_ctrl->config.monitor.oc_ibias_thr;
++	param->oc_ibias_imod_thr     = p_ctrl->config.monitor.oc_ibias_imod_thr;
++
+ 	return OPTIC_STATUS_OK;
+ }
+ 

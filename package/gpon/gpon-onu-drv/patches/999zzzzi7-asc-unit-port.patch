@@ -1,0 +1,363 @@
+ASC1 transmit unit: the putc and puts the ToD thread has been feeding a no-op (task #345)
+
+Closes DEVIATIONS B18 and re-states B1.  Spec: port_scoping/a4_specs/W257_RECONCILE_ASC_UNIT.md.
+Drafted against the frozen snapshot port_scoping/snapshots/src_r487/gpon_onu_drv-4.5.0/src.
+LC_ALL=C order: 999zzzzhw < 999zzzzi6 < 999zzzzi7, so this applies after the existing series.
+
+WHAT THE ORACLE DOES.  mod_onu 7.5.1 drives ASC1 with a three-function unit, all in one TU
+(readelf -sW; the span [0x6747c,0x678e0) is fully accounted for, W102 section 1):
+
+    onu_asc_init   @0x67560  832 B  LOCAL   -- the 25 MMIO accesses, ALREADY PORTED by 999zzzv5
+    anon           @0x674a0  192 B  NO SYM  -- the per-character putc
+    onu_asc1_puts  @0x678a0   60 B  LOCAL   -- while (*s) putc(*s++)
+
+Re-verified here against port_scoping/oracle_751/ko/mod_onu.ko with
+`llvm-objdump-18 -d -r --start-address=0x674a0 --stop-address=0x67560' (and the same for
+0x678a0..0x678e0).  The putc, instruction for instruction:
+
+    674b0  lw   $18,-0x3110($16)  R_MIPS_LO16 .bss   $18 = asc_cur_base  (.bss+0x2CEF0)
+    674c8  bne  $19,$3(=10),0x674dc                  if (c == '\n')
+    674d0  jal  0x674a0 ; 674d4 addiu $4,$zero,0xd       putc('\r')  -- direct recursion
+    674e0  jal  onu_register_read ; 674e4 addiu $4,$4,0x48
+    674e8  and  $2,$2,$17($17=0x3F000000)
+    674ec  beqz $2,0x674e0 ; 674f0 lw $4,-0x3110($16)    UNBOUNDED spin, base reloaded each turn
+    674f4  andi $19,$19,0xff
+    674f8  sb   $19,0x23($18)                       <<< RAW 8-BIT STORE, base+0x23
+    674fc  jal  onu_register_read ; 67500 addiu $4,$4,0x14
+    67504  ext  $2,$2,0x14,0x1                          TOE = bit 20 of base+0x14
+    67508  beqz $2,0x67548                              clear -> return
+    6751c  jal  onu_register_read (base+0x18)
+    6753c  ori  $5,$2,0x40 ; 67540 j onu_register_write  base+0x18 |= 0x40   (CLRTOE)
+
+and onu_asc1_puts is a 15-instruction loop whose only callee is that unnamed body
+(`jal 0x674a0' @0x678b4, R_MIPS_26 against .text), with a SIGNED `lb' @0x678bc and the
+character passed sign-extended in the branch delay slot @0x678c8.  It performs no MMIO itself.
+
+The live call site is the ToD kthread: the unnamed 548-byte function at .text+0x27A30 reads
+`ser_pin_mode' from ctrl+0x12EFC @0x27bb8 and dispatches
+`tod_asc_handle(&nmea_ctx, onu_asc1_puts)' @0x27bec for mode 1.
+
+WHAT OURS DID.  drv_onu_ll_tod_asc.h gates the real body on ONU_TOD_ASC1, which
+drv_onu_config.h:96 leaves `/* #undef ONU_TOD_ASC1 */', so the whole TU contributes 0 bytes and
+the `#else' arm supplied `static inline void onu_asc1_puts(const char *s) { };'.  That empty
+body was NOT inlined away -- tod_nmea_thread takes its address -- so our build emitted
+`onu_asc1_puts @0x17120  8 B  LOCAL  FUNC', an 8-byte no-op with a live caller.  Every NMEA
+sentence for ser_pin_mode 1 was formatted, copied into the event payload, and then handed to a
+function that returns immediately.  That is DEVIATIONS B18.
+
+AND A SECOND, UNRECORDED DEFECT FOUND WHILE RECONCILING, WITHOUT WHICH THE FIRST FIX IS INERT.
+drv_onu_gpe.c declared `static volatile uint32_t tod_ser_pin_mode' with NO WRITER ANYWHERE IN
+THE TREE (grep over the whole snapshot: one declaration, one read).  Its own comment said the
+writer was "a SEPARATE unported row" -- but that row, gpe_tod_pin_cfg_set, IS ported, in the
+same file, and commits its 20-byte payload into `tod_pin_store'.  The oracle has ONE storage:
+tod_pin_store is ctrl+0x12EF8 (memcpy @0x25d68) and the selector is ctrl+0x12EFC, i.e. shadow
+word 1.  So the dispatch could only ever reach its default arm, and mode 1 would have stayed
+dead even with a working sink.
+
+WHY THIS IS FAITHFUL.  Both bodies are transcribed operation for operation from the addresses
+above, with the four hazards W102 flags reproduced rather than "fixed":
+  - the byte store is a raw volatile 8-bit write at base+0x23 (big-endian: the LOW byte of the
+    32-bit TBUF at base+0x20), not a 32-bit onu_register_write;
+  - the FIFO poll waits for the 6-bit TX-FREE count at bits 29:24 to be NON-zero and is
+    UNBOUNDED, with no ours-only cap added;
+  - the base is `asc_cur_base' (oracle .bss+0x2CEF0), NEVER asc_base[idx] -- which is what makes
+    the store onu_asc_init does in its delay slot @0x6760c load-bearing;
+  - the character is passed sign-extended, as the oracle's `lb'+`move $4,$2' does.
+No NULL guard is added: asc_cur_base is written only by a successful onu_asc_init, and
+gpe_tod_pin_cfg_set commits ser_pin_mode only after that call returns 0, so mode 1 implies a
+valid base by construction -- exactly the oracle's own invariant.
+
+CONTEXT SAFETY.  The only chain is tod_nmea_thread -> tod_asc_handle -> onu_asc1_puts ->
+asc_putc.  tod_nmea_thread is an IFXOS kthread and holds no lock at the dispatch site, so the
+unbounded poll cannot block a spinlock holder or an interrupt.  TASKS #279 removed a 4.5.0 body
+that called this path from a hard IRQ handler; nothing in this patch reintroduces that edge.
+DTS corroboration that the block is clocked and unclaimed: falcon.dtsi's serial1@100b00 (ASC1)
+is `status = "disabled"' and is not re-enabled by falcon_lantiq_falcon-sfp.dts, so mainline's
+lqasc driver never binds it and our __request_region succeeds; its `clocks = <&clock_sys1 11>'
+is bit 11 = 0x800, independently confirming the oracle's asc_reset_mask[1] and the
+ltq_sysctl_reboot(0, 0x800) that onu_asc_init already issues to ungate it.
+
+B1 IS UNCHANGED AND IS NOT CLOSED BY THIS PATCH.  ser_pin_mode 3 (ASC0) still takes the
+oracle's own "can't initialize ASC0" / -1 arm.  Two independent reasons, both measured:
+  (a) onu_asc0_puts @0x4ddb4 is NOT printk-backed -- `jal strlen' @0x4ddc0 then a TAIL
+      `j lqasc_console_puts' @0x4dddc with a0=0, a1=s, a2=strlen(s)+1.  lqasc_console_puts does
+      not exist on 6.12 (coverage_ledger_onu.txt: 0 hits in Module.symvers and System.map,
+      positive control ltq_sysctl_reboot = 1 in both).  That is FINISH_PLAN section 0 row 7.
+  (b) mode 3 also runs onu_asc_init(0,...), which reprograms ASC0's mode word, fractional
+      divider and run bit -- ASC0 is our serial console.  Whether ToD-on-ASC0 is wanted at the
+      LIVE site is a user decision, not a code decision; it is stated in W257 section 3.
+
+GATE CLAUSE PROPOSED (assert the PROPERTY on the EMITTED code):
+  1. `./reg_effect.py --diff --union --oracle port_scoping/oracle_751/ko/mod_onu.ko --ours
+     <fresh mod_onu.ko>' must not gain an ORACLE-ONLY row for a base+0x48 or base+0x14 read or a
+     base+0x18 read-modify-write; the per-function form (`--fn onu_asc_init') is a SPOT CHECK
+     only and cannot see the new sites, because the oracle's putc carries no FUNC symbol and
+     ours may be inlined into onu_asc1_puts.  Use --union, which is immune to both.
+  2. Two-binary emission clause, the one that cannot be satisfied by accident: in OUR unstripped
+     module, the code reachable from `onu_asc1_puts' must contain (i) exactly one `sb' with
+     displacement 0x23, (ii) an `and'/`andi'-family mask of 0x3F000000 feeding a backward
+     branch, and (iii) an `ori ...,0x40' feeding onu_register_write.  Assert the three PROPERTIES
+     at operand position, never a literal instruction sequence: `sb' vs `sb' after a `srl' are
+     both legal for (i), and GCC may or may not inline asc_putc.
+  3. `readelf -sW' must still show a LOCAL FUNC named `onu_asc1_puts', and its size must be
+     GREATER THAN 8 -- the ratchet on the exact defect this patch closes.
+  4. `./caller_diff.py --module onu' must not report onu_register_read/onu_register_write as
+     newly oracle-only from this TU.
+
+BLAST RADIUS (baselines and ledgers that MOVE -- each must be re-adjudicated, not re-baselined):
+  - ko_audit.py LEDGER ("MISSING-CALLEE", "onu_asc1_puts") is now STALE and must be rewritten or
+    retired: our onu_asc1_puts gains the oracle's callee (its putc), and transitively
+    onu_register_read/write.  The row's whole text is "config-gated, not compiled" -- no longer
+    true.  ko_audit auto-retires stale rows; do not let it retire silently.
+  - static_audit.py LEDGER ("drv_onu_gpe.c", "asc_cur_base") says "WRITE-ONLY BY CONSTRUCTION,
+    AND THE WRITE IS THE POINT".  It now has a READER.  Rewrite the row; the "do not delete the
+    store" prohibition stays, for the reason it always had.
+  - byte_account.py uses the literal string "onu_asc1_puts" as a selftest positive control for
+    its in-source importer (clauses around 16d).  The name still occurs in our source, now in
+    drv_onu_gpe.c instead of drv_onu_ll_tod_asc.c, so the control should still pass -- VERIFY
+    IT DOES, because the control's own directory arguments are what it is testing.
+  - byte_account DELIBERATE bytes shrink by the two bodies (oracle 192 + 60 = 252 B).
+  - coverage_ledger_onu.txt: no row exists for onu_asc1_puts or for the unnamed putc, so nothing
+    flips there.  onu_asc0_puts and onu_asc0_tx_block stay DELIBERATE-KAPI-UNPORTABLE.
+  - string_diff: no literal is added or removed by this patch.
+  - The symbol count changes by +1 at most (asc_putc, if GCC does not inline it into
+    onu_asc1_puts); onu_asc1_puts itself grows from 8 bytes.  Any symbol-keyed axis that
+    baselined the 8-byte body must be re-read rather than re-written.
+
+RISKS.
+  - If ONU_TOD_ASC1 is ever defined, drv_onu_ll_tod_asc.c's own onu_asc1_init would ioremap
+    0x1E100B00 a second time into its own `asc' pointer.  This patch removes that file's putc
+    and puts so there is only one transmit implementation, but the duplicate init remains and is
+    recorded as a residual, not fixed here.
+  - The unbounded poll is faithful and safe on the one call path that exists.  It would NOT be
+    safe from atomic context; the ban is written at the definition site.
+
+#FAITHFUL-999zzzzi7
+diff -urN a/src/drv_onu_gpe.c b/src/drv_onu_gpe.c
+--- a/src/drv_onu_gpe.c	2026-09-08 17:34:14.507114378 +0100
++++ b/src/drv_onu_gpe.c	2026-09-08 17:34:14.513309619 +0100
+@@ -5227,6 +5227,91 @@
+ 
+ 	return 0;					/* @0x67868 */
+ }
++
++/* ═══════════════════════════════════════════════════════════════════════════════════════════
++ * #FAITHFUL-999zzzzi7 — the REST of the oracle's ASC transmit unit (task #345, DEVIATIONS B18).
++ *
++ * 999zzzv5 ported onu_asc_init (above) but stopped at the register programming: the two
++ * functions that actually PUT BYTES on ASC1 stayed unported, so ser_pin_mode 1 assembled an
++ * NMEA sentence and handed it to an 8-byte empty body. Both are here now.
++ *
++ *   anon@0x674a0, 192 B, NO FUNC SYMBOL  ->  asc_putc()        (name is ours; the oracle has none)
++ *   onu_asc1_puts @0x678a0, 60 B, LOCAL  ->  onu_asc1_puts()
++ *
++ * ⭐ WHY HERE AND NOT IN drv_onu_ll_tod_asc.c: same reason onu_asc_init is here (see its banner).
++ * That file is gated on ONU_TOD_ASC1, which drv_onu_config.h:96 leaves `#undef`, so it
++ * contributes ZERO bytes; its 4.5.0 onu_asc1_putc/onu_asc1_puts pair is deleted by this patch
++ * so there is only one implementation. This file owns `asc_cur_base`, which the putc reads, and
++ * it owns the ToD thread, which is the only caller.
++ *
++ * ⛔ FOUR THINGS A PORT MUST NOT GET WRONG (W102 §2.4, all re-verified against the .ko here):
++ *   1. The byte store is `sb $19,0x23($18)` @0x674f8 — a RAW 8-BIT store at base+0x23, NOT a
++ *      32-bit onu_register_write. On this BIG-ENDIAN target byte 3 of the word at base+0x20 is
++ *      the LEAST significant byte, i.e. the low byte of TBUF. A little-endian transcription
++ *      (base+0x20) would write the MSB and transmit nothing.
++ *   2. The FIFO poll at base+0x48 spins while `(v & 0x3F000000) == 0` — it waits for the 6-bit
++ *      TX-FREE count at bits 29:24 to be NON-zero. It is a free-space count, not a fill level.
++ *   3. The poll is UNBOUNDED: `beqz $2,0x674e0` @0x674ec with no counter anywhere in the 192-byte
++ *      span. Faithful, and safe HERE only because the single caller is the ToD kthread (see the
++ *      context note below). ⛔ Never call this from hard IRQ — TASKS #279 removed exactly that.
++ *   4. It reads `asc_cur_base` (oracle .bss+0x2CEF0), NEVER `asc_base[idx]`. So the transmit path
++ *      always targets whichever ASC was initialised LAST. Do NOT "improve" it to asc_base[1]:
++ *      that is W102 faithfulness trap 2, and it is also what makes the store in onu_asc_init
++ *      load-bearing rather than bookkeeping.
++ *
++ * CONTEXT / LOCKING (checked before writing this): the only caller chain is
++ * tod_nmea_thread -> tod_asc_handle -> onu_asc1_puts -> asc_putc. tod_nmea_thread is an IFXOS
++ * kthread; at the dispatch site it holds NO lock (the switch sits after event_add returns) and
++ * is not in atomic context, so the unbounded poll cannot deadlock a spinlock holder and cannot
++ * stall an interrupt. lock_audit / irq_context_audit therefore see no new sleep-under-lock and
++ * no new IRQ-context reachability.
++ *
++ * NULL SAFETY, and the oracle has no guard either: asc_cur_base is written ONLY by a successful
++ * onu_asc_init, and ser_pin_mode is committed by gpe_tod_pin_cfg_set ONLY after that same call
++ * returns 0 (the shadow memcpy is skipped on every failure path). So mode 1 implies a valid
++ * base by construction. Adding a NULL test would be an ours-only branch.
++ * ═══════════════════════════════════════════════════════════════════════════════════════════ */
++
++/** #FAITHFUL-999zzzzi7: oracle anon@0x674a0, 192 B, no FUNC symbol, reached only by `jal`
++    (0x674d0 = its own recursion, 0x678b4 = onu_asc1_puts). Tail-calls onu_register_write. */
++static void asc_putc(const int c)
++{
++	unsigned char *b = (unsigned char *)asc_cur_base;	/* @0x674b0, $18, ONCE at entry */
++
++	if (c == '\n')						/* @0x674c8 bne $19,$3(=10) */
++		asc_putc('\r');				/* @0x674d0, a0=13 in the slot */
++
++	/* @0x674e0..@0x674f0 — base RELOADED from asc_cur_base on every spin, and the reload is
++	   the branch's delay slot so it also runs on the exit path. */
++	while ((onu_register_read((unsigned char *)asc_cur_base + 0x48) & 0x3F000000u) == 0)
++		;
++
++	/* @0x674f4 andi 0xff, @0x674f8 sb — see trap 1. */
++	*(volatile unsigned char *)(b + 0x23) = (unsigned char)c;
++
++	/* @0x674fc read base+0x14, @0x67504 ext bit 20 (TOE), @0x67508 beqz -> return. */
++	if (onu_register_read((unsigned char *)asc_cur_base + 0x14) & (1u << 20)) {
++		void *p = (unsigned char *)asc_cur_base + 0x18;	/* @0x67514/@0x67518 */
++		onu_register_write(p, onu_register_read(p) | 0x40u);	/* @0x6751c/@0x67540 */
++	}
++}
++
++/** #FAITHFUL-999zzzzi7: oracle onu_asc1_puts @0x678a0, 60 B, LOCAL FUNC. STATIC here because
++    the oracle's is LOCAL and its only user is in this file; it survives as a symbol anyway
++    because the ToD thread takes its address.
++    ⚠ The oracle loads the character with `lb` @0x678bc — SIGNED — and passes it sign-extended
++    (`move $4,$2` in the branch delay slot @0x678c8). Harmless (asc_putc masks with 0xff before
++    the store and compares against +10), but reproduced. It performs NO MMIO itself. */
++static void onu_asc1_puts(const char *s)
++{
++	signed char c;
++
++	while ((c = *(const signed char *)s) != 0) {	/* @0x678bc lb / @0x678c4 bnez */
++		s++;					/* @0x678c0 addiu $16,$16,1 */
++		asc_putc(c);				/* @0x678b4 jal 0x674a0 */
++	}
++}
++
+ static uint8_t  ntr_pin_store[8];		/* oracle ctrl+0x12f0c */
+ static uint32_t synce_status_word;		/* oracle ctrl+0x1352c */
+ /* ⚠ GLOBAL since 999y — onu_gtc_ds_handle (drv_onu_common.c) reads the mode field at
+@@ -14439,12 +14524,28 @@
+ 
+ /** oracle ctrl+0x12EFC = `ser_pin_mode`, `abi_string`-grade (W112 §6.1): the oracle's own help
+     text names it and its enum NA 0 / ASC1 1 / MIX 2 / ASC0 3.
+-    ⚠ `volatile` DELIBERATELY, and this is the r282 lesson applied pre-emptively: its only writer
+-    is `gpe_tod_pin_cfg_set`'s 20-byte payload copy, which is a SEPARATE unported row. A
+-    file-static with no writer is as good as `const` to GCC — it folded four arms out of
+-    `synce_los_pin_hold` that way — so without `volatile` the whole dispatch below would collapse
+-    to its default arm. */
+-static volatile uint32_t tod_ser_pin_mode;
++
++    🔴 #FAITHFUL-999zzzzi7 — THIS USED TO BE A SEPARATE `static volatile uint32_t
++    tod_ser_pin_mode` WITH NO WRITER ANYWHERE IN THE TREE, so the dispatch below could only ever
++    take its default arm. Its own comment said the writer was "a SEPARATE unported row"; that row
++    (`gpe_tod_pin_cfg_set`) IS ported, in this same file, and commits its 20-byte payload into
++    `tod_pin_store`. The oracle has ONE storage, not two: it reads
++    `lw $2,0x2efc($2)` @0x27bb8 off `ctrl + 0x10000`, i.e. `ctrl + 0x12EFC`, and
++    `gpe_tod_pin_cfg_set` memcpys the 20-byte payload to `ctrl + 0x12EF8` @0x25d68 — so
++    +0x12EFC IS shadow word 1, `tod_pin_store[4..7]`. Reading the shadow is therefore the
++    faithful shape AND it removes the missing-writer defect in one move.
++    ⚠ `volatile` is gone with the duplicate: `tod_pin_store` has a real writer in this TU, so
++    GCC cannot const-fold the dispatch (the r282 hazard the old comment guarded against).
++    ⚠ memcpy, not a cast: the payload arrives from an ioctl buffer and the wire struct is
++    PACKED; a `*(uint32_t *)` through a uint8_t array is UB on MIPS. Big-endian makes the byte
++    order identical to the oracle's `lw`. */
++static uint32_t tod_ser_pin_mode_get(void)
++{
++	uint32_t mode;
++
++	memcpy(&mode, &tod_pin_store[4], sizeof(mode));	/* oracle @0x27bb8 */
++	return mode;
++}
+ 
+ /** oracle `.bss+0x59bc` — the PTP callback an external module registers (W115 §5). */
+ static void (*tod_ptp_event_cb)(uint32_t sec_tai);
+@@ -14541,8 +14642,12 @@
+ 
+ 		(void)event_add(ctrl, ONU_EVENT_TOD, payload, sizeof(payload));	/* @0x27bac */
+ 
+-		switch (tod_ser_pin_mode) {			/* @0x27bb8 */
++		switch (tod_ser_pin_mode_get()) {		/* @0x27bb8 */
+ 		case 1:						/* ASC1 */
++			/* #FAITHFUL-999zzzzi7: the sink is REAL now. onu_asc1_puts was an empty
++			   8-byte body until this patch (DEVIATIONS B18) because the header's
++			   `#else` arm stubbed it out; it is a file-static above, beside the
++			   onu_asc_init that fills the base it writes through. */
+ 			tod_asc_handle(&tod_nmea_ctx, onu_asc1_puts);
+ 			break;
+ 		case 2:						/* MIX -> the kernel log */
+diff -urN a/src/drv_onu_ll_tod_asc.c b/src/drv_onu_ll_tod_asc.c
+--- a/src/drv_onu_ll_tod_asc.c	2026-09-08 17:34:14.507596795 +0100
++++ b/src/drv_onu_ll_tod_asc.c	2026-09-08 17:34:14.514732056 +0100
+@@ -251,37 +251,23 @@
+ 	return 0;
+ }
+ 
+-static void onu_asc1_putc(const char c)
+-{
+-	u32 txFl = 0;
+-#ifdef __BIG_ENDIAN
+-	u8 * tbuf8 = ((u8 *)(&asc->asc_tbuf)) + 3;
+-#else
+-	u8 * tbuf8 = ((u8 *)(&asc->asc_tbuf));
+-#endif
+-	if (c == '\n')
+-		onu_asc1_putc ('\r');
+-	/* check do we have a free space in the TX FIFO */
+-	/* get current free level */
+-	do {
+-		txFl = ( asc_readl(asc_fstat) & ASCFSTAT_TXFREEMASK ) >>
+-							     ASCFSTAT_TXFREEOFF;
+-	}
+-	while ( txFl == 0 );
+-
+-	/* write char to Transmit Buffer Register */
+-	__raw_writeb(c, tbuf8);
++/* #FAITHFUL-999zzzzi7: the 4.5.0 `onu_asc1_putc` / `onu_asc1_puts` pair THAT USED TO CLOSE THIS
++   FILE IS DELETED, and the deletion is what makes the port single-implementation.
+ 
+-	/* check for errors */
+-	if ( asc_readl(asc_state) & ASCSTATE_TOE ) {
+-		SET_BIT(asc_whbstate, ASCWHBSTATE_CLRTOE);
+-		return;
+-	}
+-}
++   It was never compiled (this whole TU is gated on ONU_TOD_ASC1, `#undef` in
++   drv_onu_config.h:96, so the file contributes 0 bytes), but it was a landmine: it drove its
++   own `static struct onu_reg_asc *asc` — filled by the 4.5.0 `onu_asc1_init` above, which
++   ioremaps 0x1E100B00 a SECOND time and does its own pin claim — whereas the faithful port
++   drives `asc_cur_base`, the oracle's .bss+0x2CEF0 slot that `onu_asc_init` fills. Defining
++   ONU_TOD_ASC1 would have produced two mappings of one window and two putc implementations.
+ 
+-void onu_asc1_puts(const char *s)
+-{
+-	while (*s)
+-		onu_asc1_putc (*s++);
+-}
++   The faithful pair now lives in drv_onu_gpe.c: `asc_putc` (oracle anon@0x674a0, 192 B) and
++   `onu_asc1_puts` (oracle @0x678a0, 60 B). ⭐ The deleted body was ALREADY behaviourally
++   right — CR injection, the same `(fstat & 0x3F000000) == 0` spin, `__raw_writeb` to
++   tbuf+3 on big-endian, the same TOE test and the same CLRTOE write-hardware-bit — which
++   is corroboration that W102's decode of the unnamed 192-byte body is correct, from a source
++   the oracle RE never read. What it could not supply was the BASE.
++   ⚠ `onu_asc1_init` and the serial_divs/serial_setbrg helpers are left in place: they are
++   still referenced by tod_init() through the header's inline stub, and removing them is a
++   different row (see W257 §4). */
+ #endif
+diff -urN a/src/drv_onu_ll_tod_asc.h b/src/drv_onu_ll_tod_asc.h
+--- a/src/drv_onu_ll_tod_asc.h	2026-09-08 17:34:14.507546120 +0100
++++ b/src/drv_onu_ll_tod_asc.h	2026-09-08 17:34:14.514686600 +0100
+@@ -15,12 +15,16 @@
+ */
+ int onu_asc1_init(void);
+ 
+-/** Print string to ASC1
+-
+-   \param[in] s String to print
+-*/
+-void onu_asc1_puts(const char *s);
+ #else
+ static inline int onu_asc1_init(void) { return 0; }
+-static inline void onu_asc1_puts(const char *s) { };
+ #endif
++
++/* #FAITHFUL-999zzzzi7: `onu_asc1_puts` IS NO LONGER DECLARED HERE, in either arm.
++   The oracle's copy (@0x678a0, 60 B, LOCAL FUNC) and the raw-MMIO putc it drives
++   (anon@0x674a0, 192 B, no symbol) are ported as file-statics in drv_onu_gpe.c, beside the
++   `onu_asc_init` that fills the `asc_cur_base` they write through and beside their only
++   caller, the ToD thread.
++   ⚠ THE `#else` ARM USED TO READ `static inline void onu_asc1_puts(const char *s) { };`.
++   That empty body was not inlined away — the ToD thread takes its address as the
++   ser_pin_mode 1 sink, so GCC emitted a real 8-byte no-op function. That was DEVIATIONS B18:
++   a LIVE call site feeding a silent sink. */

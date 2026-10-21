@@ -1,0 +1,187 @@
+# #152 BUNDLE A -- ploam_fsm_cleanup: three missing callees, two new ll_gtc leaves, and A1's LAST
+# alarm store. Every oracle address below read in the .ko myself.
+#
+# ⭐ HOW THE TARGET WAS IDENTIFIED, because it is a name-stripped static and the method is the
+# reusable part. `ctx_access.py 0x734` found a SUF set at @0x698E0 that we do not have. The
+# containing function has no symbol: `ploam_fsm_active_get` @0x6972C is only 8 bytes, and the real
+# body starts at .text+0x69754 with a -0xb8 frame. Diffing its callee set against ours settled it
+# -- 11 of 14 match (gem_port_remove, octrlg_tcont_delete, octrlg_epn_get, gtc_tcont_delete,
+# gpe_enqueue_enable, gtc_trace_enabled, gtc_ploam_flush, onu_udelay, onu_debug_print, and the
+# three added here). Its only two remaining .text relocations are bare `j` intra-function jumps,
+# NOT hidden calls, so that callee set is complete. ⇒ .text+0x69754 IS `ploam_fsm_cleanup`.
+#
+# 1. THREE CALLEES WE NEVER HAD, oracle order @0x697B0 / @0x697B8 / @0x697C0:
+#      gtc_bip_interval_set(0)      -- stop BER measurement
+#      gtc_bip_value_reset()        -- zero the BIP error counter
+#      gtc_ll_sw_bwmode_enable(0)   -- drop the upstream framer out of software bandwidth mode
+#    Together they are the counter half of tearing the PON association down. Without them a stale
+#    BIP count and an armed BER interval survive into the next activation, so the first BER report
+#    after re-ranging carries errors accumulated before the ONU was even deactivated.
+#    ⚠ `gtc_bip_interval_set(0)` returns -2 and clamps to GTC_BERRINTV_MIN in BOTH implementations
+#    (patch 980 made ours byte-identical at 132 B). Stock ignores that return here; so do we.
+#
+# 2. TWO NEW ll_gtc LEAVES, both tiny and both decoded end to end:
+#    · `gtc_bip_value_reset` @0x56EFC, 20 B — a TAIL CALL to `onu_register_write(gtc + 0x7C, 0)`
+#      with the +0x7C in the jump's DELAY SLOT @0x56F0C. GTC+0x7C is `downstr_gtc_berrcnt`.
+#    · `gtc_ll_sw_bwmode_enable` @0x57588, 96 B — a READ-MODIFY-WRITE of bit 20 (0x00100000) in
+#      `gtc + 0x144` = `upstr_gtc_ustest`; set when the argument is non-zero, cleared when zero.
+#    ⭐ NEITHER OFFSET IS A GUESS: in both cases our own register header names the field and the
+#    bit after the function -- `downstr_gtc_berrcnt` for a *bip_value_reset*, and
+#    `GTC_USTEST_BWMOD_SW` for a *sw_bwmode_enable*. Two independent confirmations.
+#    ⚠ The bwmode write is RMW, not absolute: every other bit of USTEST is preserved.
+#
+# 3. A1's LAST ALARM STORE — the layer is now 21/21. ORACLE @0x698D8-@0x698E0, `lw/ori 0x40/sw` on
+#    ploam_ctx+0x734 as the final three instructions before the epilogue: tearing the O5
+#    association down IS a startup failure from the OLT's point of view, so stock raises SUF as the
+#    closing act.
+#    🔴 AND THE PLAN OF RECORD WAS WRONG ABOUT THIS LAYER IN THREE WAYS, all corrected by counting
+#    rather than reading. Measured: the oracle has **21 stores to ctx+0x734 = 16 SET + 5 CLEAR**,
+#    not "13 sets + 8 clears"; **we already had 20 of 21** (996 landed all three non-SUF clears, so
+#    the recorded "an alarm latches and never clears until reboot" was stale); and the "five
+#    `andi ...,0x60` mask-clears" do not exist -- @0x6A1DC is a TEST of the EVENT word at ctx+0x10
+#    feeding a `beqz`, and its companion `-0x61` @0x6A1E8 CLEARS event bits 5-6. Wrong word, wrong
+#    operation, wrong role. Following the plan as written would have corrupted event state.
+#
+# ⚠ ONE OURS-EXTRA KEPT AND LEDGERED RATHER THAN REMOVED: `gtc_downstream_imask_set`. The oracle
+# updates the dsimask SHADOW here (@0x69784/@0x6979C/@0x697A8) but never pushes it -- and that is
+# a real absence, not a naming artefact, because `gtc_downstream_imask_set` IS a named oracle
+# symbol (0x56F48, 20 B) and simply does not appear in this function. I could not establish what
+# re-syncs the hardware mask afterwards, and dropping a hardware write on an unsettled question is
+# the riskier direction: it would leave BERINTV armed in hardware while the shadow reads clear.
+# Kept, flagged, and left for whoever settles the mask-push policy.
+#
+# ⬜ DEFERRED, NOT FORGOTTEN: the oracle calls `gtc_tx_control(0, 1)` @0x697D0 where we call
+# `gtc_tx_enable(false)`. `gtc_tx_control` is 192 B and does not exist in our tree (already noted
+# by #150). It is its own port, and it belongs with #151's gtc.c residue rather than here.
+#
+# ⛔ NO IN-BAND TEST. `ploam_fsm_cleanup` runs on O1/O2 exit, which fiber-less never happens.
+# Acceptance is gate 2am plus the oracle reads above.
+#
+# ⚠ FILENAME `999e-`, not `1001-`: OpenWrt applies patches in LEXICAL order. See the 999a header.
+#
+diff -ru a/src/drv_onu_ll_gtc.c b/src/drv_onu_ll_gtc.c
+--- a/src/drv_onu_ll_gtc.c
++++ b/src/drv_onu_ll_gtc.c
+@@ -1447,6 +1447,33 @@
+ 	return ret;
+ }
+ 
++/* #FAITHFUL-PORT (patch 999e): ORACLE gtc_bip_value_reset @0x56EFC, 20 B.
++     lui/lw   -> a0 = the mapped GTC base
++     move $5, $zero                                  -> a1 = 0
++     j onu_register_write ; addiu $4,$4,0x7c         (tail call, +0x7C in the DELAY SLOT)
++   GTC+0x7C is `downstr_gtc_berrcnt`, the BIP error counter — the register name and the
++   function name agree independently. Unmasked write of 0, no clamp, no log, no return. */
++void gtc_bip_value_reset(void)
++{
++	gtc_w32(0, downstr_gtc_berrcnt);
++}
++
++/* #FAITHFUL-PORT (patch 999e): ORACLE gtc_ll_sw_bwmode_enable @0x57588, 96 B.
++     reg = gtc + 0x144                               @0x575A0 `addiu $16,$16,0x144`
++     val = onu_register_read(reg)                    @0x575A8
++     if (arg & 0xff)  onu_register_write(reg, val | 0x00100000)   @0x575B8/@0x575CC/@0x575D0
++     else             onu_register_write(reg, val & 0xFFEFFFFF)   @0x575B4/@0x575D8/@0x575DC
++   GTC+0x144 is `upstr_gtc_ustest` and bit 20 is `GTC_USTEST_BWMOD_SW` in our own header —
++   both names match the function name, so neither the offset nor the bit is a guess.
++   ⚠ Read-modify-write, NOT an absolute store: every other bit of USTEST is preserved. */
++void gtc_ll_sw_bwmode_enable(const bool enable)
++{
++	if (enable)
++		gtc_w32_mask(0, GTC_USTEST_BWMOD_SW, upstr_gtc_ustest);
++	else
++		gtc_w32_mask(GTC_USTEST_BWMOD_SW, 0, upstr_gtc_ustest);
++}
++
+ struct onu_threshold_value {
+ 	uint32_t window;
+ 	uint32_t detect_fec_off;
+diff -ru a/src/drv_onu_ll_gtc.h b/src/drv_onu_ll_gtc.h
+--- a/src/drv_onu_ll_gtc.h
++++ b/src/drv_onu_ll_gtc.h
+@@ -358,6 +358,24 @@
+ */
+ int gtc_bip_interval_set(const uint32_t err_interval);
+ 
++/** Reset the BIP (bit-interleaved parity) error counter.
++
++   ORACLE gtc_bip_value_reset @0x56EFC, 20 B: a single unmasked
++   `onu_register_write(gtc + 0x7C, 0)` reached as a TAIL CALL, with the +0x7C in the
++   jump's delay slot @0x56F0C. GTC+0x7C is `downstr_gtc_berrcnt` — the register name
++   and the function name agree, which is the corroboration that the offset is right. */
++void gtc_bip_value_reset(void);
++
++/** Enable or disable SOFTWARE bandwidth mode in the upstream test register.
++
++   ORACLE gtc_ll_sw_bwmode_enable @0x57588, 96 B: read-modify-write of bit 20
++   (0x00100000) in `gtc + 0x144` = `upstr_gtc_ustest`, set when the argument is
++   non-zero and cleared when it is zero. Our header already names that exact bit
++   `GTC_USTEST_BWMOD_SW`, a second independent confirmation of the decode.
++   ⚠ The oracle masks its argument with `andi 0xff` @0x5759C, i.e. it is a byte. `bool`
++   is behaviourally identical for the 0/1 the only caller passes. */
++void gtc_ll_sw_bwmode_enable(const bool enable);
++
+ /** Set threshold values
+ 
+    \return 0
+diff -ru a/src/drv_onu_ploam.c b/src/drv_onu_ploam.c
+--- a/src/drv_onu_ploam.c
++++ b/src/drv_onu_ploam.c
+@@ -2926,8 +2926,32 @@
+ 	ploam_ctx->ds_msg_repeat = 0;
+ 	ploam_ctx->event &= ~PLOAM_BER_EXPIRED;
+ 	ploam_ctx->dsimask &= ~GTC_DSIMASK_1_BERINTV;
++	/* ⚠ OURS-EXTRA, DELIBERATELY KEPT AND LEDGERED — the oracle updates the dsimask SHADOW
++	   here (@0x69784/@0x6979C/@0x697A8, `and` with 0xFFFF7FFF) but does NOT push it to the
++	   hardware: `gtc_downstream_imask_set` IS a named oracle symbol (0x56F48, 20 B) and it
++	   does not appear anywhere in this function. I could not establish what re-syncs the
++	   hardware mask afterwards, and DROPPING a hardware write on an unsettled question is
++	   the riskier direction — it would leave BERINTV armed in hardware while the shadow
++	   says it is clear. Kept, flagged, and left for whoever settles the mask-push policy. */
+ 	gtc_downstream_imask_set(ploam_ctx->dsimask);
+ 
++	/* #FAITHFUL-PORT (patch 999e): three callees this function never had. ORACLE order,
++	   @0x697B0 / @0x697B8 / @0x697C0, all three between the mask work and the tx gate:
++	     gtc_bip_interval_set(0)      a0 = 0 in the jal's delay slot @0x697B4's neighbour
++	     gtc_bip_value_reset()        no arguments
++	     gtc_ll_sw_bwmode_enable(0)   a0 = `move $4,$zero` @0x697C4, the jal's DELAY SLOT
++	   Together they stop BER measurement, zero the BIP error counter and drop the upstream
++	   framer out of software bandwidth mode — i.e. the counter half of tearing the PON
++	   association down. Without them a stale BIP count and an armed BER interval survive
++	   into the next activation, so the first BER report after re-ranging would carry
++	   errors accumulated before the ONU was even deactivated.
++	   ⚠ `gtc_bip_interval_set(0)` returns -2 and clamps to GTC_BERRINTV_MIN — in BOTH
++	   implementations, since patch 980 made ours byte-identical to the oracle's 132 B. The
++	   oracle ignores that return here and so do we; it is not an error path. */
++	(void)gtc_bip_interval_set(0);
++	gtc_bip_value_reset();
++	gtc_ll_sw_bwmode_enable(false);
++
+ 	if (forceO0 == false) {
+ 		/* don't disable the framer to keep the trace data valid */
+ 		gtc_tx_enable(false);
+@@ -2964,6 +2988,24 @@
+ 	}
+ 	ploam_ctx->sn_mode = false;
+ 	gtc_ploam_flush();
++
++	/* #FAITHFUL-PORT (patch 999e): THE LAST OF THE 21 ALARM STORES — A1 is now 21/21.
++	   ORACLE @0x698D8-@0x698E0, `lw/ori 0x40/sw` on ploam_ctx+0x734, the final three
++	   instructions before the epilogue. Tearing the O5 association down IS a startup
++	   failure from the OLT's point of view, so stock raises SUF as the closing act.
++	   ⭐ THE FUNCTION WAS IDENTIFIED, NOT GUESSED: the oracle's body here is a
++	   name-stripped static at .text+0x69754 (frame -0xb8), and 11 of its 14 callees match
++	   ours exactly — gem_port_remove, octrlg_tcont_delete, octrlg_epn_get, gtc_tcont_delete,
++	   gpe_enqueue_enable, gtc_trace_enabled, gtc_ploam_flush, onu_udelay, onu_debug_print,
++	   plus the three added above. Both of its remaining .text relocations are bare `j`
++	   intra-function jumps, not hidden calls, so that callee set is complete.
++	   ⚠ Counted, not assumed: the oracle has 21 stores to ctx+0x734 = 16 SET + 5 CLEAR.
++	   The plan of record said 13 sets + 8 clears and described five of the clears as
++	   `andi ...,0x60`; both were wrong. The `andi 0x60` instruction (@0x6A1DC) is a TEST of
++	   the EVENT word at ctx+0x10 feeding a `beqz`, and the companion `-0x61` @0x6A1E8
++	   CLEARS event bits 5-6 — a different word, a different operation and a different role
++	   from the alarm mask it was recorded as. */
++	ploam_ctx->alarm |= PLOAM_ALARM_SUF;
+ }
+ 
+ void link_data_request(const uint8_t idx);

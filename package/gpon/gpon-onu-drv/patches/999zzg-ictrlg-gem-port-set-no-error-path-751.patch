@@ -1,0 +1,75 @@
+#227 — ictrlg_gem_port_set must NOT fail an upstream-only GEM port.
+
+THE DEFECT. Our ictrlg_gem_port_set returned -1 when the DOWNSTREAM bit was clear in
+data_direction. The oracle never returns anything but 0, and structurally CANNOT return an
+error: `ictrlg_gem_port_set` @0x588e8 has exactly two branches across its whole 208-byte span
+(`beqz $17` @0x58954 = this test, `bne $18,$2` @0x5895c = the omci test), no negative
+immediate, no slt, and one epilogue `move $2,$zero` @0x589ac / `jr $ra` @0x589b0.
+
+THE CONSEQUENCE, which is why this is PON-critical and not cosmetic. gpe_direction is
+UPSTREAM=1, DOWNSTREAM=2, BIDIRECTIONAL=3, so `dir & DOWNSTREAM` is false for exactly one
+input: an UPSTREAM-ONLY GEM port. Our caller gem_port_add() (drv_onu_gpe.c) does
+
+    error = ictrlg_gem_port_set(gem_port_id, is_omci, is_mc, gpix, dir);
+    if (error == 0)
+            error = octrlg_gem_port_set(gem_port_id, gpix, dir);
+    return error;
+
+so on an upstream-only GEM port we (a) reported failure to userland and (b) short-circuited
+octrlg_gem_port_set — octrlg being the OUTPUT/egress engine, i.e. exactly the direction such a
+port exists to carry. Stock configures it and returns success.
+
+WHAT IS NOT CHANGED, deliberately: the downstream-gated block itself. The ictrlg ingress
+config and the GPT valid bit ARE downstream-only in the oracle, which is what the old comment
+("the entry in gpt is essential for delete & get operation") was really observing. Skipping
+that work for an upstream-only port is correct; turning the skip into an ERROR was not.
+
+CONFIRMED FAITHFUL WHILE HERE, so this patch does not touch them: both ictrlg_gpix_config_set
+call sites match the oracle exactly. Oracle omci arm = (gpix, 7, 3); ours =
+(gpix, ONU_GPE_INGRESS_QUEUE_OMCI, GPE_PDU_TYPE_OMCI) and the defines are 7 and 3. Oracle else
+arm = (gpix, is_mc ? 6 : 5, 0); ours = (gpix, GEM_MC/GEM_UC, GPE_PDU_TYPE_ETH) = 6/5 and 0.
+The `is_falcon_chip_a2x()` branch folds to `true` in this build (CONFIG_WITH_FALCON_A2X), so
+only the OMCI arm survives — 2 config_set sites emitted, matching the oracle's 2 exactly.
+
+⚠ NOT BENCH-OBSERVABLE. There are no GEM ports without a PON, so no fiber-less probe can see
+this. The oracle disassembly is the evidence, per §"the oracle must be SUFFICIENT".
+
+Source: port_scoping/ICTRLG_GEM_PORT_WIRING_SPEC_2026-08-14.md
+
+diff -urN a/src/drv_onu_ll_ictrlg.c b/src/drv_onu_ll_ictrlg.c
+--- a/src/drv_onu_ll_ictrlg.c	2026-08-14 00:45:36.864179144 +0100
++++ b/src/drv_onu_ll_ictrlg.c	2026-08-14 00:45:36.864300541 +0100
+@@ -261,11 +261,29 @@
+ 			    << ICTRLG_GPIX_GEM_ID_SHIFT)
+ 			   | ((uint32_t)data_direction & ICTRLG_GPIX_DIR_MASK));
+ 
+-	if (((uint8_t)data_direction &
+-				(uint8_t)GPE_DIRECTION_DOWNSTREAM) == 0)
+-		/* the entry in gpt is essential for delete & get operation */
+-		return -1;
++	/* #FAITHFUL-PORT (#227): ICTRLG_GEM_PORT_SET_HAS_NO_ERROR_PATH.
++	   🔴 WE USED TO `return -1` HERE WHEN THE DOWNSTREAM BIT WAS CLEAR. The oracle does not,
++	   and it CANNOT: `ictrlg_gem_port_set` @0x588e8 contains exactly two branches in its whole
++	   208-byte span — `beqz $17` @0x58954 (this very test) and `bne $18,$2` @0x5895c (the omci
++	   test) — with NO negative immediate, NO slt, and a single epilogue
++	   `move $2,$zero` @0x589ac / `jr $ra`. It always returns 0.
+ 
++	   WHY THAT MATTERED, and it is not cosmetic. gpe_direction is UPSTREAM=1, DOWNSTREAM=2,
++	   BIDIRECTIONAL=3, so `& GPE_DIRECTION_DOWNSTREAM` is false for exactly one input: an
++	   UPSTREAM-ONLY GEM port. Our caller is
++	       gem_port_add():  error = ictrlg_gem_port_set(...);
++	                        if (error == 0)
++	                                error = octrlg_gem_port_set(gem_port_id, gpix, dir);
++	                        return error;
++	   ⇒ on an upstream-only GEM port we returned -1 to userland AND SHORT-CIRCUITED
++	   `octrlg_gem_port_set` — octrlg being the OUTPUT/egress engine, i.e. precisely the
++	   direction such a port exists to carry. Stock configures it; we skipped it and reported
++	   failure. Fiber-only, so no bench probe can see this; the oracle is the evidence.
++
++	   The block below is unchanged and already carries the gating the oracle has: the ictrlg
++	   ingress config and the GPT valid bit are DOWNSTREAM-only, which is what the comment
++	   about "essential for delete & get" was really observing. Skipping them is correct;
++	   turning that skip into an ERROR was not. */
+ 	if ((uint8_t)data_direction & (uint8_t)GPE_DIRECTION_DOWNSTREAM) {
+ 		if (gem_port_is_omci == true) {
+ 			if(is_falcon_chip_a2x()) {

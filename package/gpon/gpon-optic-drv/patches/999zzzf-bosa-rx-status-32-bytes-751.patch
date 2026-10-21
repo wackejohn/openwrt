@@ -1,0 +1,193 @@
+optic_bosa_rx_status: rebuild the payload to the oracle's 32 bytes (was 14) + its CLI printer
+
+FIO_BOSA_RX_STATUS_GET (bosa slot 12) declared size_out 14 against the oracle's 32 -- an 18-byte
+shortfall on a STATUS GETTER the stock userland reads (omcid, monitoptic.sh), so stock was handed a
+truncated reply with every field after the first misplaced. Decoded 2026-08-19 ->
+port_scoping/a4_specs/W19_RSSI_1490_STORAGE_AND_REPLY.md §1.
+
+THE SIZE IS TRIPLY WITNESSED, from three places read independently of each other:
+  bosa_function_table slot 12 raw entry .rodata+0xddc = id 0x4020cf0c, size_in 0, size_out 32
+  _IOC_SIZE(0x4020cf0c) decodes to 0x20 = 32 on its own
+  bosa_rx_status_get+0x20 = `jal memset` with `addiu $6,$zero,0x20` in its DELAY SLOT
+
+THE SIX CHANGES, each with its proving store:
+  +0x00  rx_enable             bool -> uint32_t   swl/swr @0xf43c/0xf440
+  +0x04  meas_power_1490_rssi  u16  -> uint32_t   lw 0x584($17) @0xf444, then swl/swr -- a BARE COPY
+  ----   is_positive           DELETED (ours-only; it shifted every later field by one byte)
+  +0x10  loss_of_signal        bool -> uint32_t   ext $3,$3,0x1d,0x1 @0xf494  (bit 29)
+  +0x14  loss_of_lock          bool -> uint32_t   ext $3,$3,0x1c,0x1 @0xf4a4  (bit 28)
+  +0x18  power_threshold_high  ADDED   uint32_t   ext $3,$3,0x1a,0x1 @0xf4b4  (bit 26)
+  +0x1c  power_threshold_low   ADDED   uint32_t   ext $3,$3,0x19,0x1 @0xf4c4  (bit 25)
+4+4+2+2+2+2+4+4+4+4 = 32, and there is NO padding -- the handler writes every byte.
+
+THE TWO NEW BITS ARE CORROBORATED BY A SECOND, INDEPENDENT FUNCTION, which is what makes naming them
+safe rather than a guess: optic_check_rx_alarm @0x13650 sets bit 26 from sltu(ctrl[0x74c], rssi) with
+optic_alarm(ctrl, 0xa, on/off), and bit 25 from sltu(rssi, ctrl[0x750]) with alarm id 0xb. So bit 26 is
+the HIGH threshold and 25 the LOW one, assigned from the RSSI thresholds themselves. On our side the
+matching fields already exist and drv_optic_common.h already says they are "Maintained ONLY by
+optic_check_rx_alarm" -- the same function. No new plumbing was invented.
+
+⛔ THE RSSI FIELD IS NOT NARROWED ANYWHERE, so do not "restore" a 16-bit form. optic_ctrl+0x584 is a
+genuine uint32_t (init/reset clear it with `sw` between the `sh` clears of 0x580 and 0x582; 9 readers,
+all `lw`; unsigned per eight sltu sites) surfaced UNTRANSFORMED as 32-bit in every payload that carries
+it. ⚠ Slot 47's 2-byte reply is a DIFFERENT PHYSICAL QUANTITY -- its handler never reads 0x584 at all;
+it is round_half_up(Σ samples, number) over optic_calc_current_1490 samples, which the oracle's own
+printer calls `measure_average`. "1490 rssi" names two different measurements.
+
+⛔ DO NOT GATE ON swl/swr. The oracle emits the unaligned idiom because its struct is packed; every
+offset here is naturally aligned, so an unpacked declaration yields identical BYTES with different
+instructions. W19 §1.2 marks the packed-ness as an inference from emission, not a measured property.
+
+THE CLI PRINTER IS IN THE SAME PATCH ON PURPOSE (#207: no gate compares a printer's conversion list
+against its payload, and 999o already shipped a setter writing uninitialised stack through that hole).
+🔴 AND MY FIRST ATTEMPT AT THAT HUNK EDITED THE WRONG FUNCTION. I anchored on a format string that is
+UNIQUE in drv_optic_cli.c -- patch_gen's count==1 guard passed -- but it belongs to
+cli_omu_rx_status_get, a different verb that prints textually identical text. UNIQUENESS IS NOT
+IDENTITY. Only the compiler caught it, as eight "struct optic_omu_rx_status_get has no member named
+..." errors. The landed anchor is bosa-specific (it contains meas_power_1490_rssi=%hu, grep -c == 1).
+
+⚠ SCOPE, STATED: this is ONE of the two short status payloads. optic_ext_status (goi slot 15) is 62
+against the oracle's 92 and is NOT touched here -- W19's own residual list leaves two questions open on
+it (whether +0x1b is a real uint8_t field or padding, RU-4; and its unpacked-ness, RU-7). Landing the
+determined half and leaving the uncertain half explicitly open beats inventing five padding bytes.
+
+diff -urN a/src/drv_optic_bosa.c b/src/drv_optic_bosa.c
+--- a/src/drv_optic_bosa.c	2026-08-19 19:07:22.633132568 +0100
++++ b/src/drv_optic_bosa.c	2026-08-19 19:07:22.633913709 +0100
+@@ -531,13 +531,21 @@
+ 	param->meas_power_1490_rssi   = cal->meas_power_1490_rssi;
+ 	param->meas_voltage_1490_rssi = cal->meas_voltage_1490_rssi;
+ 	param->meas_current_1490_rssi = cal->meas_current_1490_rssi;
+-	param->meas_current_1490_rssi_is_positive =
+-				cal->meas_current_1490_rssi_is_positive;
++	/* #FAITHFUL-999zzzf: is_positive is GONE from this payload -- the oracle has no such member and
++	   ours shifted every later field by a byte. The sign information is not lost to userland: the
++	   current value itself is what the oracle reports, and cal->..._is_positive still exists for the
++	   internal consumers that need it. */
+ 	param->meas_voltage_1550_rssi = cal->meas_voltage_1550_rssi;
+ 	param->meas_voltage_1550_rf   = cal->meas_voltage_1550_rf;
+ 
+ 	param->loss_of_signal = irq->signal_lost;
+ 	param->loss_of_lock = irq->rx_lock_lost;
++	/* #FAITHFUL-999zzzf: the two fields we were short. The oracle reads bits 26 and 25 of
++	   optic_ctrl+0x8f4; our equivalents are these two, and drv_optic_common.h already records that
++	   they are "Maintained ONLY by optic_check_rx_alarm" -- the very function the oracle sets those
++	   bits in. So this is the same source of truth reached by our own field names. */
++	param->power_threshold_high = irq->rx_threshold_high;
++	param->power_threshold_low  = irq->rx_threshold_low;
+ 
+ 	return ret;
+ }
+diff -urN a/src/drv_optic_cli.c b/src/drv_optic_cli.c
+--- a/src/drv_optic_cli.c	2026-08-19 19:07:22.633195597 +0100
++++ b/src/drv_optic_cli.c	2026-08-19 19:07:22.634479945 +0100
+@@ -3234,7 +3234,21 @@
+ 		return ret;
+ 	}
+ 	fct_ret = bosa_rx_status_get(p_dev, &param);
+-	return sprintf(p_out, "errorcode=%d rx_enable=%u meas_power_1490_rssi=%hu meas_voltage_1490_rssi=%hu meas_current_1490_rssi=%hu meas_current_1490_rssi_is_positive=%u meas_voltage_1550_rf=%hu meas_voltage_1550_rssi=%hu loss_of_signal=%u loss_of_lock=%u " OPTIC_CRLF, (int)fct_ret, param.rx_enable, param.meas_power_1490_rssi, param.meas_voltage_1490_rssi, param.meas_current_1490_rssi, param.meas_current_1490_rssi_is_positive, param.meas_voltage_1550_rf, param.meas_voltage_1550_rssi, param.loss_of_signal, param.loss_of_lock);
++	/* #FAITHFUL-999zzzf: three changes, every one forced by the struct rebuild and every one of the
++	   kind #207 says NO gate checks -- a printer conversion against its payload width:
++	     meas_power_1490_rssi     %hu -> %u   (the member is uint32_t now)
++	     is_positive              REMOVED     (the member is gone; the oracle never had it)
++	     power_threshold_high/low ADDED as %u (we were 18 bytes short; these are the two)
++	   The result matches the oracle's own $LC57 (.rodata.str1.4+0x4214) field for field AND
++	   conversion for conversion: %u on the five uint32_t members, %hu on the four uint16_t ones.
++	   ⚠ errorcode is the RETURN value, not a struct member -- first in the format, absent from the
++	   payload, passed in $6 from the oracle's sprintf DELAY SLOT at 0x1f07c.
++	   🔴 AND A WARNING FOR THE NEXT EDITOR OF THIS FILE: my first attempt at this hunk anchored on
++	   cli_omu_rx_status_get's format string, which is UNIQUE in drv_optic_cli.c -- patch_gen's
++	   count==1 guard passed -- but belongs to a DIFFERENT verb that prints the same text. Uniqueness
++	   is not identity. Only the compiler caught it. Anchor on a field name that is specific to the
++	   struct you mean. */
++	return sprintf(p_out, "errorcode=%d rx_enable=%u meas_power_1490_rssi=%u meas_voltage_1490_rssi=%hu meas_current_1490_rssi=%hu meas_voltage_1550_rf=%hu meas_voltage_1550_rssi=%hu loss_of_signal=%u loss_of_lock=%u power_threshold_high=%u power_threshold_low=%u " OPTIC_CRLF, (int)fct_ret, param.rx_enable, param.meas_power_1490_rssi, param.meas_voltage_1490_rssi, param.meas_current_1490_rssi, param.meas_voltage_1550_rf, param.meas_voltage_1550_rssi, param.loss_of_signal, param.loss_of_lock, param.power_threshold_high, param.power_threshold_low);
+ }
+ 
+ /** Handle command
+diff -urN a/src/include/drv_optic_bosa_interface.h b/src/include/drv_optic_bosa_interface.h
+--- a/src/include/drv_optic_bosa_interface.h	2026-08-19 19:07:22.633039012 +0100
++++ b/src/include/drv_optic_bosa_interface.h	2026-08-19 19:07:22.633734642 +0100
+@@ -176,21 +176,55 @@
+ /** GPON optical layer hardware receiver status information.
+     Used by \ref FIO_BOSA_RX_STATUS_GET.
+ */
++/* #FAITHFUL-999zzzf — REBUILT to the oracle's 32-byte wire layout (was 14).
++   Spec: port_scoping/a4_specs/W19_RSSI_1490_STORAGE_AND_REPLY.md §1, which gives every field with a
++   proving store instruction AND a second independent site (the CLI printer's load width).
++
++   ⭐ THE SIZE IS TRIPLY WITNESSED: bosa_function_table slot 12's raw entry at .rodata+0xddc is
++      id=0x4020cf0c with size_out=32, _IOC_SIZE(id) decodes to 0x20 independently, and
++      bosa_rx_status_get+0x20 is `jal memset` with `addiu $6,$zero,0x20` in its DELAY SLOT.
++
++   WHAT CHANGED, and every one of the six is measured, not tidied:
++     rx_enable            bool -> uint32_t   (+0x00, swl/swr at 0xf43c/0xf440)
++     meas_power_1490_rssi u16  -> uint32_t   (+0x04, a BARE COPY of optic_ctrl+0x584 at 0xf444 —
++                                             no transform; there is no 16-bit wire form of it anywhere)
++     is_positive          DELETED            (ours-only; no counterpart in the oracle's usage[] list,
++                                             and its presence shifted every later field by one byte)
++     loss_of_signal       bool -> uint32_t   (+0x10, bit 29 of optic_ctrl+0x8f4)
++     loss_of_lock         bool -> uint32_t   (+0x14, bit 28)
++     power_threshold_high ADDED  uint32_t    (+0x18, bit 26) -- we were 18 bytes short
++     power_threshold_low  ADDED  uint32_t    (+0x1c, bit 25)
++   4+4+2+2+2+2+4+4+4+4 = 32, with NO padding: every byte is written by the handler.
++
++   ⚠ THE TWO NEW BITS ARE CORROBORATED BY A SECOND SITE, which is why they are safe to name:
++     optic_check_rx_alarm @0x13650 sets bit 26 from `sltu(ctrl[0x74c], rssi)` and bit 25 from
++     `sltu(rssi, ctrl[0x750])`, each paired with optic_alarm(ctrl, 0xa/0xb, on/off). So bit 26 is the
++     HIGH threshold and bit 25 the LOW one, assigned from the RSSI thresholds themselves.
++
++   ⚠ FIELD ORDER IS NOT STORE ORDER. The oracle writes +0x0e (0xf470) BEFORE +0x0c (0xf480). Do not
++     re-order these members to match a disassembly listing.
++
++   ⚠ `errorcode` IS NOT A MEMBER. The oracle's usage[] and CLI format both start with it, but it is the
++     handler's RETURN value, passed in $6 from the sprintf delay slot at 0x1f07c. It occupies no byte.
++
++   ⛔ DO NOT GATE ON `swl`/`swr`. The oracle emits the unaligned idiom because its struct is packed, but
++     every offset here is naturally aligned anyway, so an unpacked declaration produces identical BYTES
++     with different instructions. W19 §1.2 flags the packed-ness as an inference from emission. */
+ struct optic_bosa_rx_status {
+ 	/** Receiver enable,
+ 	    indicates if the optical transmitter has been enabled by
+ 	    \ref FIO_BOSA_RX_ENABLE. */
+-	bool rx_enable;
++	uint32_t rx_enable;
+ 	/** Measured RSSI 1490 receive power ->  [mW]
+-	    << OPTIC_FLOAT2INTSHIFT_POWER */
+-	uint16_t meas_power_1490_rssi;
++	    << OPTIC_FLOAT2INTSHIFT_POWER
++	    ⚠ 32-bit, copied verbatim from optic_ctrl+0x584. NOT narrowed anywhere. */
++	uint32_t meas_power_1490_rssi;
+ 	/** Measured RSSI 1490 voltage -> for receive power calculation [V]
+ 	    << OPTIC_FLOAT2INTSHIFT_VOLTAGE */
+ 	uint16_t meas_voltage_1490_rssi;
+ 	/** Measured RSSI 1490 current -> for receive power calculation [mA]
+ 	    << OPTIC_FLOAT2INTSHIFT_VOLTAGE */
+ 	uint16_t meas_current_1490_rssi;
+-	bool meas_current_1490_rssi_is_positive;
+ 	/** Measured RF 1550 voltage -> for receive power calculation [V]
+ 	    << OPTIC_FLOAT2INTSHIFT_VOLTAGE */
+ 	uint16_t meas_voltage_1550_rf;
+@@ -199,12 +233,18 @@
+ 	uint16_t meas_voltage_1550_rssi;
+ 	/** Loss of signal,
+ 	    the optical signal is insufficient, detected by the on-chip
+-	    optical receiver. */
+-	bool loss_of_signal;
++	    optical receiver.  (bit 29 of optic_ctrl+0x8f4) */
++	uint32_t loss_of_signal;
+ 	/** Receive CDR status (Clock and Data Recovery),
+-		- false: The CDR is locked.
+-		- true:  The CDR is unlocked. */
+-	bool loss_of_lock;
++		- 0: The CDR is locked.
++		- non-zero:  The CDR is unlocked.  (bit 28) */
++	uint32_t loss_of_lock;
++	/** RSSI receive power above the HIGH threshold (bit 26 of optic_ctrl+0x8f4).
++	    Set by optic_check_rx_alarm from sltu(ctrl[0x74c], rssi), alarm id 0xa. */
++	uint32_t power_threshold_high;
++	/** RSSI receive power below the LOW threshold (bit 25).
++	    Set by optic_check_rx_alarm from sltu(rssi, ctrl[0x750]), alarm id 0xb. */
++	uint32_t power_threshold_low;
+ } __PACKED__;
+ 
+ /** GPON optical layer hardware transmit status information.

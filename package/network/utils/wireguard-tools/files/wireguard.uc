@@ -67,6 +67,8 @@ function load_peers(cursor, iface) {
 		let peer_a_ips = peer_section.allowed_ips;
 		let peer_p_ka = peer_section.persistent_keepalive;
 		let peer_psk = peer_section.preshared_key;
+		let peer_obf = peer_section.obfuscate;
+		let peer_transport = peer_section.transport;
 
 		if (!peer_key)
 			return;
@@ -75,6 +77,8 @@ function load_peers(cursor, iface) {
 			public_key: peer_key,
 			preshared_key: peer_psk,
 			endpoint_host: peer_eph,
+			obfuscate: peer_obf,
+			transport: peer_transport,
 			endpoint_port: peer_port,
 			allowed_ips: peer_a_ips,
 			persistent_keepalive: peer_p_ka,
@@ -96,6 +100,12 @@ function proto_setup(proto) {
 
 	let iface = proto.iface;
 	let config = proto.config;
+
+	if (config.delay && !fs.access(sprintf('/tmp/%s_first', iface), fs.F_OK)) {
+		let f = fs.open(sprintf('/tmp/%s_first', iface), 'w');
+		if (f) f.close();
+		system(sprintf('sleep %d', int(config.delay)));
+	}
 
 	system(sprintf('ip link add dev %s type wireguard 2>/dev/null || true', iface));
 
@@ -123,11 +133,30 @@ function proto_setup(proto) {
 		if (peer.preshared_key)
 			wg_config += sprintf('PresharedKey=%s\n', peer.preshared_key);
 
+		if (peer.obfuscate == '1' || peer.obfuscate == 'true' || peer.obfuscate == 'on') {
+			wg_config += 'Obfuscate=true\n';
+		} else if (peer.obfuscate != null) {
+			wg_config += 'Obfuscate=false\n';
+		}
+
+		if (peer.transport)
+			wg_config += sprintf('Transport=%s\n', peer.transport);
+
 		if (peer.endpoint_host) {
 			let eph = peer.endpoint_host;
 			if (index(eph, ':') >= 0 && substr(eph, 0, 1) != '[')
 				eph = sprintf('[%s]', eph);
-			wg_config += sprintf('Endpoint=%s:%s\n', eph, peer.endpoint_port);
+			let actual_port = peer.endpoint_port;
+			if (index(actual_port, '-') >= 0) {
+				let proc = fs.popen(sprintf('/usr/bin/shuf -i %s -n 1', actual_port));
+				if (proc) {
+					let random_port = rtrim(proc.read('all'));
+					proc.close();
+					if (random_port) actual_port = random_port;
+				}
+			}
+			wg_config += sprintf('Endpoint=%s:%s\n', eph, actual_port);
+
 		}
 
 		if (peer.allowed_ips) {
@@ -231,6 +260,13 @@ function proto_setup(proto) {
 	}
 
 	proto.update_link(true, link_data);
+
+	if (config.defaultroute != '0' && config.gateway && config.metric) {
+		system(sprintf('ip route add default via %s dev %s proto static metric %d', config.gateway, iface, int(config.metric)));
+	}
+	if (config.defaultip6gw == '1' && config.ip6gw && config.ip6subnet && config.metric6) {
+		system(sprintf('ip -6 route add default from %s via %s dev %s proto static metric %d pref medium', config.ip6subnet, config.ip6gw, iface, int(config.metric6)));
+	}
 }
 
 function proto_teardown(proto) {

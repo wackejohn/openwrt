@@ -1,0 +1,245 @@
+Close the last gtc_us_handle gaps: BWMAP flags -> PSM event, and the REQE SN counter (#120)
+
+Finishes task #120. ⭐ gtc_us_handle is now FULLY CONVERGED with the oracle: arity 1v1 and BOTH
+callee-delta sets EMPTY, measured on the built .ko by ko_audit.py.
+
+1. gtc_ll_bwmap_flags_get() — NEW, oracle @0x5761C, transcribed:
+       if ((idx & 0xff) >= 0x20) return 0;
+       return onu_register_read(gtc + ((idx + 0x76) << 2)) & 0xFFF;
+   (0x76 << 2) == 0x1D8 == upstr_gtc_bwmaprh[0] in our OWN register header, 32 entries matching
+   the 0x20 bound. That is an independent cross-check of the decode: the header came from the
+   datasheet, the oracle from the silicon, and they agree. Verified fully converged (arity 1v1,
+   both callee deltas empty).
+
+2. GTC_USISTAT_RANGE (0x200) now raises the PSM event stock raises, oracle @0x3F508-0x3F534:
+       if (gtc_ll_bwmap_flags_get(0) & 0x40) psm_event_set(<psm ctx>, 0x10);
+   This bit was left UNHANDLED by patch 730, which deleted the 4.5.0 sstart_min tracking that had
+   occupied it. psm_event_post() was de-static'd so gtc_us_handle can call it directly, exactly as
+   the oracle calls psm_event_set straight out of gtc_us_handle. Safe from IRQ context: that
+   function writes no hardware register, it ORs into the pending mask (see the retracted
+   IRQ-92-storm theory in CLAUDE.md).
+
+3. RENAMED psm_event_post -> psm_event_set to match the oracle. This removes the last
+   gtc_us_handle divergence, which was purely a NAME difference (ours-extra ['psm_event_post'] /
+   missing ['psm_event_set']). Renaming was chosen over ledgering deliberately: a LEDGER key
+   suppresses ALL findings for a function (#121), so ledgering would have blinded the gate to any
+   future real change in gtc_us_handle.
+
+4. REQE serial-number-request counter, oracle @0x3F39C-0x3F3EC:
+       if (onu_id == BROADCAST) { ...random delay...
+               if (threshold != 0xFF) count++; }            /* 0x3F39C-0x3F3B4 */
+       onu_serial_number_send(...);                          /* 0x3F3C8, merge point */
+       if (!(count < threshold)) count = 0;                  /* 0x3F3D0-0x3F3EC */
+   count = ploam_ctx+0x72C (new field sn_request_count, zeroed in fsm_o2 @0x6AFEC),
+   threshold = ploam_ctx+0x730 = serial_number_request_threshold.
+   The oracle codes the threshold test as `beq threshold, onu_id`, reusing the register that
+   already holds 0xFF on that path — i.e. threshold == 255 disables counting.
+   ⚠ BE HONEST ABOUT THIS ONE: the counter has NO downstream consumer anywhere in the oracle
+   (ctx_access.py: 5 accesses total, all in gtc_us_handle plus the fsm_o2 zeroing). The serial
+   number is sent UNCONDITIONALLY — this does NOT throttle SN requests. It is ported for FIDELITY
+   ONLY. Its one real significance: it is the SOLE reader of serial_number_request_threshold, the
+   field patch 690 wired to the wire ABI and that had no known consumer until now. Made uint32 to
+   match the oracle, since a uint8 count could never reach a threshold above 255.
+   (The pre-existing uint8 `snrequest_count` is the 4.5.0 stub for the same concept and is never
+   read or written anywhere in our tree; left untouched.)
+
+FOUND WHILE DOING THIS, recorded not fixed: renaming to psm_event_set made ko_audit compare our
+function against the oracle's, which immediately showed we omit its tail call to
+IFXOS_EventWakeUp(base+0x84). That is NOT a new defect — it is already documented in-code and is
+the visible tip of our PSM port (#67, marked "completed") having implemented the state/event
+STORES ONLY, with no FSM thread to wake. Ledgered in ko_audit.py with that verdict; the real fix
+is porting the PSM FSM thread, filed as its own task.
+
+⬜ ALSO DELIBERATELY NOT DONE HERE: promoting IFXOS_ into ko_audit's CROSS_MODULE class, which is
+where it belongs (a missing IFXOS call is behavioural, not toolchain noise). Doing so re-buckets
+existing debt from MISSING-CALLEE-KAPI to MISSING-CALLEE; since the baseline is keyed (kind,name)
+those rows then read as NEW and fail the build, needing a re-seed. A re-seed must not be mixed
+into an image that also changes code, or a genuinely new finding gets absorbed silently.
+Sequenced under #121. Rationale recorded in ko_audit.py next to the regex.
+
+⛔ ACCEPTANCE IS ZERO-REGRESSION. All three paths need an OLT: the RANGE and REQE interrupts do
+not fire fiber-less, and the counter only moves while the ONU-ID is broadcast during ranging.
+Bars: both ping directions, SSH, rx_dropped=0, IRQ-92 delta 0, no panic, omcid+monitomcid alive.
+
+--- a/src/drv_onu_api.h
++++ b/src/drv_onu_api.h
+@@ -190,8 +190,21 @@
+ 	uint8_t vendor_sn[8];
+ 	/** GEM-Port-ID */
+ 	uint8_t gem_port_id;
+-	/** Counter for Serial_Number_request events in the O3 State */
++	/** ⛔ 4.5.0 stub for the same concept as sn_request_count below, but NEVER READ OR WRITTEN
++	    anywhere in our tree. Left alone; sn_request_count is the ported one. */
+ 	uint8_t snrequest_count;
++	/** ⭐ Serial_Number_request counter, ORACLE ploam_ctx+0x72C (patch 750). Incremented in
++	    gtc_us_handle's REQE path while the ONU-ID is still broadcast, and wrapped back to 0
++	    once it reaches serial_number_request_threshold (ploam_ctx+0x730). Zeroed in fsm_o2
++	    (oracle 0x6AFEC).
++	    ⚠ FIDELITY ONLY — be honest about this: the oracle has NO downstream consumer for this
++	    count (ctx_access shows 5 accesses, all in gtc_us_handle plus the fsm_o2 zeroing). It
++	    does NOT gate whether the serial number is sent; SN goes out unconditionally. Its one
++	    real significance is being the SOLE reader of serial_number_request_threshold, the
++	    field patch 690 wired to the wire ABI that had no known consumer until now.
++	    32-bit to match the oracle: the threshold is uint32, so a uint8 count could never
++	    reach a threshold above 255. */
++	uint32_t sn_request_count;
+ 	/** Number of guard bits */
+ 	uint16_t guard_bits;
+ 	/** Number of type 1 preamble bits */
+@@ -379,6 +392,10 @@
+ int32_t onu_spin_lock_init(onu_lock_t *id, const char *p_name);
+ int32_t onu_spin_lock_delete(onu_lock_t *id);
+ int32_t onu_spin_lock_get(onu_lock_t *id, ulong_t *flags);
++/* PSM event post (patch 750). ORACLE psm_event_set @0x3FCE8 — ORs the event into the pending
++   mask and wakes the PSM FSM; it writes NO hardware register (see the retracted IRQ-92-storm
++   theory in CLAUDE.md). Called directly from gtc_us_handle on GTC_USISTAT_RANGE. */
++enum onu_errorcode psm_event_set(uint32_t ev);
+ int32_t onu_spin_lock_release(onu_lock_t *id, ulong_t flags);
+ #endif
+ 
+--- a/src/drv_onu_gpe.c
++++ b/src/drv_onu_gpe.c
+@@ -1175,7 +1175,10 @@
+    event_mask), with a bit0 debounce while FSM state1 < 3. The FSM tick that would consume
+    pending events / advance the state words is NOT ported (bench-inert, fiber-less), so state
+    stays idle(0) and this is a faithful config-plane store. .ko-verified. */
+-static enum onu_errorcode psm_event_post(uint32_t ev)
++/* Not static since patch 750: gtc_us_handle raises a PSM event directly on the GTC_USISTAT
++   RANGE interrupt, exactly as the oracle does (psm_event_set called from gtc_us_handle
++   @0x3F530). Declared in drv_onu_api.h. */
++enum onu_errorcode psm_event_set(uint32_t ev)
+ {
+ 	ev &= 0xffff;
+ 	if (ev & 0x8000)				/* oracle @0x3fcf4: bit15 invalid */
+@@ -1282,7 +1285,7 @@
+ enum onu_errorcode psm_fsm_event_set(struct onu_device *p_dev, void *buf)
+ {
+ 	(void)p_dev;				/* oracle @0x41388: tail psm_event_set(base, *in & 0xffff) */
+-	return psm_event_post(*(const uint32_t *)buf & 0xffffu);
++	return psm_event_set(*(const uint32_t *)buf & 0xffffu);
+ }
+ 
+ enum onu_errorcode psm_fsm_enable(struct onu_device *p_dev)
+@@ -1290,7 +1293,7 @@
+ 	(void)p_dev;				/* oracle @0x41108 */
+ 	if (psm_state_store[0] != 0)		/* not idle -> reject */
+ 		return ONU_STATUS_ERR;		/* -1 */
+-	psm_event_post(0x800);			/* enable event (oracle discards the return) */
++	psm_event_set(0x800);			/* enable event (oracle discards the return) */
+ 	return ONU_STATUS_OK;
+ }
+ 
+@@ -1301,7 +1304,7 @@
+ 		return ONU_STATUS_OK;
+ 	/* oracle posts 0x1000 then polls state->0 up to 100x10ms (else -1); the FSM tick is
+ 	   not ported so state never leaves idle(0) — this path is unreachable. Post + OK. */
+-	psm_event_post(0x1000);
++	psm_event_set(0x1000);
+ 	return ONU_STATUS_OK;
+ }
+ 
+--- a/src/drv_onu_ll_gtc.h
++++ b/src/drv_onu_ll_gtc.h
+@@ -383,6 +383,10 @@
+ */
+ uint32_t gtc_bip_value_get(void);
+ 
++/** Read the 12-bit flag field of BWMAP entry idx (0..31); 0 if out of range.
++    ORACLE gtc_ll_bwmap_flags_get @0x5761C — reads gtc+((idx+0x76)<<2) == upstr_gtc_bwmaprh[idx]. */
++uint32_t gtc_ll_bwmap_flags_get(const uint8_t idx);
++
+ /** Enable / disable downstream GTC interrupts
+ */
+ void gtc_downstream_imask_set(const uint32_t dsimask);
+--- a/src/drv_onu_ll_gtc.c
++++ b/src/drv_onu_ll_gtc.c
+@@ -1292,6 +1292,30 @@
+ }
+ 
+ /**
++   Read the 12-bit flag field of one BWMAP entry.
++
++   ORACLE gtc_ll_bwmap_flags_get @0x5761C, transcribed:
++       idx &= 0xFF;
++       if (idx >= 0x20) return 0;                       // sltiu 0x20 @0x57620
++       return onu_register_read(gtc + ((idx + 0x76) << 2)) & 0xFFF;
++   (0x76 << 2) == 0x1D8, which is exactly upstr_gtc_bwmaprh[0] in our own register header — an
++   independent cross-check of the decode, since that header came from the datasheet and the
++   oracle from the silicon. 32 entries, matching the 0x20 bound.
++
++   Consumed by gtc_us_handle on GTC_USISTAT_RANGE: bit 6 (0x40) of entry 0 raises a PSM event.
++
++   \param idx BWMAP entry index, 0..31
++   \return The entry's low 12 bits, or 0 if idx is out of range
++*/
++uint32_t gtc_ll_bwmap_flags_get(const uint8_t idx)
++{
++	if (idx >= 0x20)
++		return 0;
++
++	return gtc_r32(upstr_gtc_bwmaprh[idx]) & 0xFFF;
++}
++
++/**
+    Recompute the upstream TX FIFO size and the laser bit-delay.
+ 
+    This is THE function that positions our upstream burst inside the OLT's grant,
+--- a/src/drv_onu_gtc.c
++++ b/src/drv_onu_gtc.c
+@@ -966,11 +966,30 @@
+ 			if(ploam_ctx->onu_id == ONU_ID_VALUE_BROADCAST) {
+ 				ploam_ctx->rand_delay = onu_random_get(0, 0xF3);
+ 				gtc_random_delay_set(ploam_ctx->rand_delay);
++				/* ORACLE @0x3F39C-0x3F3B4: count Serial_Number_request
++				   events while the ONU-ID is still broadcast, unless the
++				   threshold is 255. (The oracle codes that test as
++				   `beq threshold, onu_id` — reusing the register that
++				   already holds 0xFF on this path, so it literally means
++				   "threshold == 255 disables counting".) */
++				if (ploam_ctx->serial_number_request_threshold !=
++				    ONU_ID_VALUE_BROADCAST)
++					ploam_ctx->sn_request_count++;
+ 			} else {
+ 				ploam_ctx->rand_delay = 0;
+ 				gtc_random_delay_set(0);
+ 			}
+ 			onu_serial_number_send(ploam_ctx, 1);
++			/* ORACLE @0x3F3D0-0x3F3EC: wrap the counter at the threshold.
++			   Reached from BOTH arms above (0x3F3C8 is the merge point).
++			   ⚠ The SN is sent UNCONDITIONALLY — this counter gates
++			   nothing in the oracle and has no other reader anywhere; it
++			   is ported for fidelity and because it is the sole consumer
++			   of serial_number_request_threshold. Do not mistake it for
++			   SN-request throttling. */
++			if (!(ploam_ctx->sn_request_count <
++			      ploam_ctx->serial_number_request_threshold))
++				ploam_ctx->sn_request_count = 0;
+ 		}
+ 	}
+ 
+@@ -1043,11 +1062,20 @@
+ 	   which is strong independent evidence that the sstart_min/offset_o5 mechanism was a
+ 	   4.5.0 invention: stock spends this interrupt on PSM, not on offset bookkeeping.
+ 
+-	   ⬜ NOT YET PORTED, and deliberately left visible rather than silently dropped: the PSM
+-	   event needs gtc_ll_bwmap_flags_get(), which does not exist in our tree. Tracked as its
+-	   own task alongside the other gtc_us_handle divergences (EMPTY -> ploam_msg_send vs our
+-	   gtc_ploam_wr, and the REQE serial-number-request counter/threshold at
+-	   ploam_ctx+0x72C/0x730). */
++	   ✅ NOW PORTED (patch 750). gtc_ll_bwmap_flags_get() was added to drv_onu_ll_gtc.c and
++	   psm_event_set() de-static'd so it can be called from here, exactly as the oracle calls
++	   psm_event_set() straight out of gtc_us_handle @0x3F530. */
++	if (upstr_gtc_usistat & GTC_USISTAT_RANGE) {
++		/* ORACLE @0x3F508-0x3F534: entry 0's flag bit 6 raises PSM event 0x10.
++		   The oracle passes its PSM context as a0; ours keeps the PSM state
++		   file-static in drv_onu_gpe.c, so psm_event_set() takes the mask
++		   alone. psm_event_set writes NO hardware register (it ORs into the
++		   pending mask and wakes the FSM) — see the retracted IRQ-92-storm
++		   theory in CLAUDE.md, which is why this is safe to raise from IRQ
++		   context. */
++		if (gtc_ll_bwmap_flags_get(0) & 0x40)
++			psm_event_set(0x10);
++	}
+ 	/* ORACLE @0x3F538-0x3F54C: acknowledge only the bits that are unmasked, i.e.
+ 	   write(usistat, usistat & usimask). Ours already matched byte-for-byte. */
+ 	gtc_w32(upstr_gtc_usistat & gtc_r32(upstr_gtc_usimask),

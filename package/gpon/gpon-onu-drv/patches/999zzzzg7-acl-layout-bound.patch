@@ -1,0 +1,67 @@
+Restore the ACL layout capacity bound (sum <= 128 -> -3012), and its +2 accumulation
+
+Found by Phase 1a. The oracle gpe_acl_table_init @0x3b03c has THREE arms; we had two.
+
+  sum == 0               -> level-0 print, seed all four ports with 30, init      (we had this)
+  sum != 0 && sum <= 128 -> init                                                  (we had this)
+  sum != 0 && sum >  128 -> return -0xbc4 (-3012) SILENTLY                        (MISSING)
+
+sltiu $5,$5,0x81 @0x3b0d0 is the bound; the reject is j 0x3b12c @0x3b0dc with
+addiu $2,$zero,-0xbc4 in the DELAY SLOT, and there is no onu_debug_print on that arm.
+
+The accumulation was also wrong. The oracle loop is beqz $3 / addiu $6,$5,0x2 (delay slot,
+always executes) / addu $5,$6,$3 (skipped when the entry is 0), i.e. each NON-ZERO entry
+contributes entry+2. Our plain sum is 2x(number of non-zero ports) too small, so adding the
+bound without fixing the accumulation would apply the wrong threshold.
+
+The sum == 0 test is unaffected by that difference, which is why the default arm was already
+correct and the omission invisible.
+
+Neither arm is observable: the reject is silent and its sibling prints at level 0, below the
+default threshold of 2. No boot could surface this -- the string axis had to.
+
+diff -urN a/src/drv_onu_gpe.c b/src/drv_onu_gpe.c
+--- a/src/drv_onu_gpe.c	2026-09-05 19:11:49.928430359 +0100
++++ b/src/drv_onu_gpe.c	2026-09-05 19:11:49.929810444 +0100
+@@ -535,13 +535,38 @@
+ 	enum onu_errorcode ret;
+ 	uint32_t port, sum = 0;
+ 
+-	/* Oracle: if the per-port end-index array is unset (sum 0), default each
+-	   to ONU_GPE_ACL_FILTER_TABLE_SIZE-2 (=30). */
++	/* #FAITHFUL-PORT 7.5.1 gpe_acl_table_init @0x3b03c (276 B), all three arms. Decoded from
++	   the binary; the accumulation and the bound were BOTH missing here before (TASKS #277).
++
++	   ⚠ THE SUM IS NOT A PLAIN SUM. The oracle's loop @0x3b070-0x3b090 is
++	       beqz  $3, 0x3b08c        ; entry == 0 -> contribute nothing
++	       addiu $6, $5, 0x2        ; DELAY SLOT, so it ALWAYS executes
++	       addu  $5, $6, $3         ; SKIPPED when entry == 0
++	     so each NON-ZERO entry contributes `entry + 2`, and a zero entry contributes 0. A plain
++	     sum is 2x(number of non-zero ports) too small and would apply the wrong threshold.
++	   ⚠ THE `sum == 0` TEST IS UNAFFECTED by that difference (all-zero sums to 0 either way, any
++	     non-zero entry makes both forms non-zero), which is why the default arm below was already
++	     correct and why the omission was invisible.
++
++	   ARM ORDER, from `bnez $5,0x3b0d0` @0x3b094 then `sltiu $5,$5,0x81` @0x3b0d0:
++	     sum == 0                -> print at level 0, seed all four ports with 30, then init
++	     sum != 0 && sum <= 128  -> init
++	     sum != 0 && sum >  128  -> return -0xbc4 (-3012) SILENTLY
++
++	   ⚠ THE REJECT HAS NO VOICE and we give it none: the oracle's arm is
++	     `j 0x3b12c` @0x3b0dc with `addiu $2,$zero,-0xbc4` in the DELAY SLOT and no
++	     onu_debug_print anywhere on it. Its sibling's print is level 0, i.e. below the default
++	     threshold of 2, so NEITHER arm is observable in dmesg on either side — which is why no
++	     boot could ever have surfaced this and the string axis had to. */
++#define ACL_LAYOUT_SUM_MAX 128
+ 	for (port = 0; port < 4; port++)
+-		sum += gpe_acl_end_idx[port];
++		if (gpe_acl_end_idx[port] != 0)
++			sum += gpe_acl_end_idx[port] + 2;
+ 	if (sum == 0) {
+ 		for (port = 0; port < 4; port++)
+ 			gpe_acl_end_idx[port] = ONU_GPE_ACL_FILTER_TABLE_SIZE - 2;
++	} else if (sum > ACL_LAYOUT_SUM_MAX) {
++		return GPE_STATUS_CONFIG_MISMATCH;	/* -3012, oracle @0x3b0dc, silent */
+ 	}
+ 
+ 	for (port = 0; port < 4; port++) {

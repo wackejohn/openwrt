@@ -1,0 +1,187 @@
+FIO_GPE_ICTRLC_WRITE: the payload carries data[16] INLINE, not a pointer (task #361, spec W272)
+
+ORACLE gpe_iqueue_write_debug @0x28ee0 (132 B) reads a 28-byte payload entirely INLINE: qid at
+param+0x0 and pdu_type at +0x4 and plen at +0x8 (unaligned lwl/lwr pairs @0x28f24/0x28f28/0x28efc),
+and the data address is formed as addiu $2,$16,0xc @0x28f2c and stored as ARG5 by sw $2,0x10($sp)
+@0x28f3c. It never loads a pointer out of the payload. The call is
+ssb_iqueue_write(qid, 0xff, pdu_type, plen, param+0xc, NULL, 0) and the return is that value
+verbatim (move $3,$2 @0x28f4c). The oracle's own CLI help blob (.rodata@0xa608) documents the same
+four fields and ends "- uint8_t data[16]", and wire_layout_check already read that: its onu row
+"WIDTH-DRIFT gpe_iqueue_write_debug -- data: oracle uint8_t(16B) vs ours uint8_t(1B)".
+
+OURS declared the 4th member as `uint8_t *data' -- a pristine 4.5.0 shape. The ioctl dispatcher
+copies size_in = 28 wire bytes straight into p_dev->io_buf (drv_onu_linux.c onu_io_copy; the live
+row is GE(0x801c045e, "FIO_GPE_ICTRLC_WRITE", 28, 0, 0, gpe_iqueue_write_debug, 0) in
+drv_onu_abi751_tables.c), so wire bytes 12..15 became a kernel address, which ssb_iqueue_write
+handed to ssb_data_write and ssb_segm_write DEREFERENCED. That is an unprivileged ioctl choosing
+the address the kernel reads from (#346 class). The oracle does not do this, so the fix is a
+RESTORATION and needs no DEVIATIONS row.
+
+Two more oracle behaviours in the same 132 bytes were missing and are ported here: sltiu $2,$7,0x11
+@0x28f04 lets plen <= 16 through, and the other arm calls onu_debug_print with a0 = 1 (WRN, so
+SILENT at the boot default) on $LC119@0xc934 "gpe_iqueue_write_debug() supports plen <= %d" with
+a2 = 16 @0x28f1c, then clamps with addiu $7,$zero,0x10 @0x28f20. Our body was 88 B with callees
+{onu_is_initialized, ssb_iqueue_write}; the oracle's third callee is exactly the missing
+onu_debug_print (ko_audit_baseline_onu.txt:295 MISSING-CALLEE gpe_iqueue_write_debug).
+
+The CLI wrapper 999zzzzl4 added is corrected in the same patch, because it could never succeed:
+onu_cli_sscanf counts array ELEMENTS (ret is incremented inside the per-element loop of every width
+arm in drv_onu_cli_core.c), so "%u %u %u %bu[16]" returns 19, and the ORACLE wrapper @0x9ee0
+compares against exactly 19 (addiu $3,$zero,0x13 @0x9f4c / beq $2,$3 @0x9f50) while ours tested 4
+and always fell into the usage text. With data[16] inline, `struct ictrlc_write' IS the wire layout,
+so the wrapper now parses into one struct and passes its address -- the oracle's own shape
+(a1 = addiu $5,$sp,0x18 @0x9f74 into jal @0x9f78) -- and the compile-time == 28 assertion moves onto
+the real type.
+
+WHY THIS IS FAITHFUL: every value, order and argument above is read from the oracle binary; the
+in-range behaviour of the verb is the oracle's. sizeof(struct ictrlc_write) goes 16 -> 28, so
+FIO_GPE_ICTRLC_WRITE (_IOW(GPE_MAGIC,0x63,...)) becomes 0x801c0463; that macro is referenced in
+exactly one place, gpe_function_table_dead450[] (never dispatched, METHOD 17). The LIVE table row is
+a literal 0x801c045e with size_in 28 and is untouched, so ioc_size_check (6z) must NOT move.
+
+GATE: wire_layout_check (6p) row wire_layout_baseline_onu.txt:237 "WIDTH-DRIFT
+gpe_iqueue_write_debug" must go STALE -- the oracle side of that row comes from the oracle's own
+usage[], so the row disappearing is a two-binary assertion. Retire it by hand (cp, delete, diff);
+never --write-baseline. ko_audit_baseline_onu.txt:295 "MISSING-CALLEE gpe_iqueue_write_debug" must
+also go stale: our callee set becomes the oracle's {onu_is_initialized, onu_debug_print,
+ssb_iqueue_write}. New source-shape clause proposed in W272 section 3: a struct named by a live
+GE() row must declare NO pointer member, because the dispatcher copy_from_user()s into it.
+Ratchet: --expect 1 (gpe_iqueue_write_debug 88 B -> ~132 B, one new callee).
+
+BLAST RADIUS: ko_audit (one callee set), string_diff 6ao (one NEW string, and it is the oracle's own
+$LC119 literal, so this moves toward the oracle), arg_diff 6ap (one extra print argument),
+byte_account / size censuses (one function grows ~44 B; .rodata grows 44 B plus the dead450 size
+word 16 -> 28), wire_layout_check (one row retires). reg_effect does not move (no MMIO added);
+ret_set does not move (the return expression is unchanged); cli_fmt_check 6y stays green (%bu still
+stores into a uint8_t member, resolved from the interface header).
+
+NOT FIXED HERE, both in W272 section 4: (1) thirteen OTHER wave-4 CLI wrappers compare their sscanf
+result against the ARGUMENT count where the format has an array specifier, so those verbs are
+likewise unreachable -- a class, and it wants its own task plus a mechanical clause, since
+cli_fmt_check explicitly does not check argument count; (2) our ssb_iqueue_write takes 5 parameters
+where the oracle takes 7 (the trailing hdr/tag that both of this caller's sites pass as NULL/0),
+which is a change to a shared low-level function with a second caller.
+diff -urN a/src/drv_onu_cli.c b/src/drv_onu_cli.c
+--- a/src/drv_onu_cli.c	2026-09-09 07:56:11.444298230 +0100
++++ b/src/drv_onu_cli.c	2026-09-09 07:56:11.450298040 +0100
+@@ -3124,13 +3124,12 @@
+    @0x9ee0 (220 B). usage[] text, sscanf format and reply format are
+    the ORACLE's own literals; payload sizes cross-checked against the live ioctl
+    table (drv_onu_abi751_tables.c, in=28 out=0, slot p1). */
+-struct cli_gpe_iqueue_write_debug_in {
+-	uint32_t qid;
+-	uint32_t pdu_type;
+-	uint32_t plen;
+-	uint8_t data[16];
+-} __attribute__((packed));
+-typedef char cli_gpe_iqueue_write_debug_in_is_28[(sizeof(struct cli_gpe_iqueue_write_debug_in) == 28) ? 1 : -1];
++/* #FAITHFUL-999zzzzm8 (task #361): the ORACLE's wrapper @0x9ee0 parses into ONE 28-byte
++   struct on its own stack at sp+0x18 and hands that address straight to the ioctl-layer
++   function (jal gpe_iqueue_write_debug @0x9f78 with a1 = addiu $5,$sp,0x18 @0x9f74).
++   `struct ictrlc_write' now carries data[16] inline, so it IS the wire layout: no second
++   struct, and no copy. The size assertion moves onto the real type. */
++typedef char cli_gpe_iqueue_write_debug_ictrlc_write_is_28[(sizeof(struct ictrlc_write) == 28) ? 1 : -1];
+ 
+ static int cli_gpe_iqueue_write_debug(
+ 	struct onu_device *p_dev,
+@@ -3140,7 +3139,7 @@
+ {
+ 	int ret = 0;
+ 	enum onu_errorcode fct_ret = (enum onu_errorcode) 0;
+-	struct cli_gpe_iqueue_write_debug_in in;
++	struct ictrlc_write in;
+ 
+ #ifndef ONU_DEBUG_DISABLE
+ 	static const char usage[] =
+@@ -3166,20 +3165,15 @@
+ 	}
+ 	memset(&in, 0, sizeof(in));
+ 	ret = onu_cli_sscanf(p_cmd, "%u %u %u %bu[16]", &in.qid, &in.pdu_type, &in.plen, &in.data[0]);
+-	if (ret != 4) {
++	/* #FAITHFUL-999zzzzm8 (task #361): onu_cli_sscanf counts array ELEMENTS, not specifiers
++	   (drv_onu_cli_core.c increments ret inside the per-element loop of every width arm), so
++	   this format yields 3 + 16 = 19. The ORACLE compares against exactly that:
++	   addiu $3,$zero,0x13 @0x9f4c / beq $2,$3 @0x9f50. The previous 4 could never match, so
++	   the verb always printed its usage text. */
++	if (ret != 19) {
+ 		return onu_cli_check_help("-h", usage, bufsize_max, p_out);
+ 	}
+-	{
+-		/* #FAITHFUL-999zzzzl4 -- the 28-byte WIRE layout parsed above carries data[16] INLINE (the
+-		   oracle's FIO_GPE_ICTRLC_WRITE payload, 0x801c045e = 28 B), while OUR internal
+-		   `struct ictrlc_write' (drv_onu_gpe_interface.h) carries a `uint8_t *data' POINTER --
+-		   a 4.5.0 shape. The CLI hands the internal function what it expects: the parsed bytes
+-		   by address. ⚠ The ioctl path copies the 28 wire bytes straight into that pointer-bearing
+-		   struct, which reads the inline data as a pointer -- TASKS #361, not fixed here. */
+-		struct ictrlc_write w = { .qid = in.qid, .pdu_type = in.pdu_type, .plen = in.plen,
+-					  .data = in.data };
+-		fct_ret = gpe_iqueue_write_debug(p_dev, &w);
+-	}
++	fct_ret = gpe_iqueue_write_debug(p_dev, &in);
+ 	return sprintf(p_out, "errorcode=%d " ONU_CRLF,
+ 		       (int)fct_ret);
+ }
+diff -urN a/src/drv_onu_gpe.c b/src/drv_onu_gpe.c
+--- a/src/drv_onu_gpe.c	2026-09-09 07:56:11.443905315 +0100
++++ b/src/drv_onu_gpe.c	2026-09-09 07:56:11.445891231 +0100
+@@ -17662,13 +17662,31 @@
+ enum onu_errorcode gpe_iqueue_write_debug(struct onu_device *p_dev,
+ 					  const struct ictrlc_write *param)
+ {
++	uint32_t plen;
++
+ 	/* avoid early access on Ethernet start to ONU resources */
+ 	if (!onu_is_initialized())
+ 		return ONU_STATUS_OK;
+ 
++	/* #FAITHFUL-999zzzzm8 (task #361): ORACLE gpe_iqueue_write_debug @0x28ee0, 132 B.
++	   plen is the payload word at +0x8 (lwl $7,0x8 @0x28efc / lwr $7,0xb @0x28f00).
++	   sltiu $2,$7,0x11 @0x28f04 lets plen <= 16 through; the other arm calls
++	   onu_debug_print with a0 = 1 (WRN) @0x28f18 and then clamps the length with
++	   addiu $7,$zero,0x10 @0x28f20 before the write. The literal is $LC119@0xc934. */
++	plen = param->plen;
++	if (plen > 16) {
++		ONU_DEBUG_WRN("gpe_iqueue_write_debug() supports plen <= %d", 16);
++		plen = 16;
++	}
++
++	/* #FAITHFUL-999zzzzm8: the oracle passes the payload BY ADDRESS from inside the
++	   28-byte wire struct -- addiu $2,$16,0xc @0x28f2c, stored as ARG5 by
++	   sw $2,0x10($sp) @0x28f3c -- with a1 = 0xff @0x28f38, ARG6 = 0 @0x28f40 and
++	   ARG7 = 0 @0x28f48. `param->data' is now that inline array, so it decays to
++	   param + 12 exactly as the oracle computes it. */
+ 	return (enum onu_errorcode)ssb_iqueue_write(param->qid, 0xFF,
+ 						    param->pdu_type,
+-						    param->plen, param->data);
++						    plen, param->data);
+ }
+ 
+ enum onu_errorcode
+diff -urN a/src/include/drv_onu_gpe_interface.h b/src/include/drv_onu_gpe_interface.h
+--- a/src/include/drv_onu_gpe_interface.h	2026-09-09 07:56:11.443732091 +0100
++++ b/src/include/drv_onu_gpe_interface.h	2026-09-09 07:56:11.444943198 +0100
+@@ -1991,6 +1991,15 @@
+ } __PACKED__;
+ 
+ /** Structure for write access to the ICTRLC interface.
++
++    #FAITHFUL-999zzzzm8 (task #361): the payload is 28 bytes with the data INLINE.
++    ORACLE gpe_iqueue_write_debug @0x28ee0 reads qid at param+0x0, pdu_type at +0x4 and
++    plen at +0x8 (unaligned lwl/lwr pairs) and forms the data address as addiu $2,$16,0xc
++    @0x28f2c -- it never loads a pointer out of the payload. The oracle's own CLI help blob
++    (.rodata@0xa608) documents the same four fields, ending "- uint8_t data[16]".
++    This member used to be a `uint8_t *data' POINTER, a pristine 4.5.0 shape: the ioctl
++    dispatcher copies size_in = 28 wire bytes straight into this struct, so wire bytes
++    12..15 became the kernel address ssb_data_write then read from.
+ */
+ struct ictrlc_write {
+ 	/** Queue ID.*/
+@@ -2000,7 +2009,7 @@
+ 	/** Packet length.*/
+ 	uint32_t plen;
+ 	/** Packet data.*/
+-	uint8_t *data;
++	uint8_t data[16];
+ }  __PACKED__;
+ 
+ /** PE index.

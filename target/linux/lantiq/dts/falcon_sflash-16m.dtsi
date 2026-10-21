@@ -1,15 +1,192 @@
 
 &ebu_cs0 {
+	/*
+	 * #FAITHFUL-105 (r45 boot evidence): this node must be a PURE SPI CONTROLLER
+	 * node. Three things were wrong and ALL THREE are required — adding
+	 * "jedec,spi-nor" to the flash child (see below) was necessary but NOT
+	 * sufficient, as r45 proved on hardware.
+	 *
+	 * (1) "simple-bus" MUST NOT be in this compatible list.
+	 *     "simple-bus" is in of_default_bus_match_table, so
+	 *     of_platform_default_populate_init() (an arch_initcall_sync) RECURSES into
+	 *     this node and creates a *platform* device for the flash child, which sets
+	 *     OF_POPULATED on that node. Later — always later, since spi-falcon is a
+	 *     module_platform_driver i.e. device_initcall — spi_register_controller()
+	 *     calls of_register_spi_devices(), which does:
+	 *         for_each_available_child_of_node(ctlr->dev.of_node, nc)
+	 *             if (of_node_test_and_set_flag(nc, OF_POPULATED))
+	 *                     continue;        <-- silently skips flash@0
+	 *     (drivers/spi/spi.c:2548-2551, linux-6.12.94). So no SPI device is ever
+	 *     created, spi-nor never probes, and NOTHING is logged.
+	 *     MEASURED on r45: /sys/class/spi_master/spi0 existed and sflash-falcon WAS
+	 *     bound to 10000000.localbus, yet /sys/bus/spi/devices was EMPTY and there
+	 *     was a platform device literally named "10000000.flash" — the smoking gun.
+	 *
+	 * (2) #size-cells must be 0, and the child's reg must be a SINGLE cell.
+	 *     On an SPI bus, reg IS the chip select. of_spi_parse_dt() does
+	 *         rc = of_property_read_variable_u32_array(nc, "reg", &cs[0], 1,
+	 *                                                 SPI_CS_CNT_MAX);
+	 *         if (rc > ctlr->num_chipselect) { dev_err(...); return -EINVAL; }
+	 *     (spi.c:2452-2463). rc is the NUMBER OF CELLS READ. With #size-cells = <1>
+	 *     the old `reg = <0 0>` is TWO cells => rc = 2, while spi-falcon never sets
+	 *     num_chipselect so it keeps the default 1 (spi.c:3096) => -EINVAL.
+	 *     So fixing only (1) would have failed the very next boot, just with a
+	 *     different silent-ish error.
+	 *
+	 * (3) `ranges` is deleted: it only means anything for a bus, and with
+	 *     #size-cells = <0> an inherited ranges triple is self-inconsistent.
+	 *     spi-falcon does not need it — it reaches the hardware through the global
+	 *     ltq_ebu_w32()/SFCMD accessors, not through this node's address space, and
+	 *     its probe() never calls platform_get_resource(). The node's own `reg`
+	 *     (from falcon.dtsi) is kept: it is sized by the ROOT's cells, not by these,
+	 *     and it is what names the platform device.
+	 *
+	 * NB this .dtsi is shared with falcon_lantiq_easy98000-sflash; the change is a
+	 * correctness fix for the same driver there too.
+	 */
 	#address-cells = <1>;
-	#size-cells = <1>;
-	compatible = "lantiq,sflash-falcon", "simple-bus";
+	#size-cells = <0>;
+	/delete-property/ ranges;
+	compatible = "lantiq,sflash-falcon";
 
 	flash@0 {
-		compatible = "spansion,s25fl129p0", "spansion,s25fl129p1";
-		reg = <0 0>;
+		/*
+		 * #FAITHFUL-105: the "jedec,spi-nor" fallback is MANDATORY on 6.x.
+		 *
+		 * Without it spi-nor NEVER PROBES on this board, and the failure is
+		 * completely silent. Mechanism, checked against linux-6.12.94:
+		 *   - drivers/mtd/spi-nor/core.c spi_nor_of_table[] (line 3871) matches
+		 *     ONLY "jedec,spi-nor". A per-part compatible like
+		 *     "spansion,s25fl129p0" does NOT match via OF.
+		 *   - the modalias fallback spi_nor_dev_ids[] (line 3826, used as
+		 *     .id_table) is a SHORT legacy list kept for old DTs, and
+		 *     s25fl129p0/p1 are NOT in it (nearest are s25fl256s1, s25fl512s,
+		 *     s25sl12801).
+		 * => no OF match, no modalias match, no probe, and therefore NO
+		 *    /dev/mtd* AT ALL.
+		 *
+		 * That single omission explains four separate symptoms we had attributed
+		 * elsewhere: the "Cannot open /dev/mtd1" at preinit; recover_goi.sh
+		 * failing every boot (so per-unit laser calibration is never restored and
+		 * /etc/config/goi_config stays an empty skeleton); every
+		 * fw_printenv-derived value silently taking its DEFAULT; and a flashed
+		 * image being unable to find its own rootfs.
+		 *
+		 * The part is real and supported: U-Boot on the spare reports
+		 * "SF: Detected S25FL129P_64K with page size 64 KiB, total 16 MiB", and
+		 * drivers/mtd/spi-nor/spansion.c:883 carries an s25fl129p0 entry. The
+		 * chip is detected by JEDEC READ ID (0x9F), which is exactly what
+		 * "jedec,spi-nor" asks the driver to do. The per-part compatibles are
+		 * kept ahead of it for documentation and for any future per-part fixups.
+		 * (NB: CLAUDE.md previously described this flash as a Winbond W25Q128FV;
+		 * that was wrong -- corrected there too.)
+		 */
+		compatible = "spansion,s25fl129p0", "spansion,s25fl129p1",
+			     "jedec,spi-nor";
+		/* SPI chip select 0 — ONE cell (see (2) in the parent's comment). */
+		reg = <0>;
 		spi-max-frequency = <80000000>;
 		m25p,fast-read;
 
+		/*
+		 * #FLASHABLE-D3 (2026-09-15, W320): NAME THE MTD MASTER "sflash" — this
+		 * is what lets U-Boot's mtdparts= win over the table below, exactly as it
+		 * does on stock's 3.10 kernel.
+		 *
+		 * Read by 902-mtd-spi-nor-name-from-device-tree.patch (spi_nor_set_mtd_info);
+		 * without that patch this property is INERT and the old behaviour returns.
+		 *
+		 * WHY IT MATTERS. parse_mtd_partitions() tries "cmdlinepart" BEFORE "ofpart"
+		 * (default_mtd_part_types[] in drivers/mtd/mtdpart.c) and returns on the
+		 * first parser that finds anything. parse_cmdline_partitions() matches the
+		 * <mtd_id> before the ':' against master->name. Unpatched, spi_nor_probe()
+		 * sets that name from spi_mem_get_name() = dev_name(&spi->dev) = "spi0.0",
+		 * so "sflash:" never matched and U-Boot's table was silently discarded.
+		 * U-Boot names the slots per boot from ${committed_image}:
+		 *   addmtdparts0 = ...,7424k(linux),8192k(image1)   <- booting 0xC0000
+		 *   addmtdparts1 = ...,7424k(image0),8192k(linux)   <- booting 0x800000
+		 * i.e. the partition called "linux" is ALWAYS the slot being booted, which
+		 * is what CONFIG_MTD_SPLIT_FIRMWARE_NAME="linux" needs. With the DTS table
+		 * winning, a unit whose ${committed_image} is 1 split and mounted the OTHER
+		 * slot (measured: wake_logs/bootlog_nand.txt — kernel loaded from 0x800000,
+		 * rootfs mounted from the 0xC0000 slot's foreign firmware).
+		 *
+		 * ⚠ The fixed-partitions table below STAYS and is still load-bearing: it is
+		 * the whole partition map whenever the boot loader passes no mtdparts= —
+		 * which is every RAM boot we do (ramboot_bootargs.txt carries none).
+		 */
+		linux,mtd-name = "sflash";
+
+		/*
+		 * #FLASHABLE-D1 (2026-09-03): THE SLOT WE BOOT MUST BE LABELLED "linux".
+		 * Only the label changed below; the geometry is U-Boot's and is fixed.
+		 *
+		 * WHY THE LABEL IS THE WHOLE MECHANISM. OpenWrt's mtdsplit hook
+		 * (target/linux/generic/pending-6.12/400-mtd-mtdsplit-support.patch,
+		 * mtd_partition_split() added to drivers/mtd/mtdpart.c) selects the firmware
+		 * partition BY NAME:
+		 *     if (IS_ENABLED(CONFIG_MTD_SPLIT_FIRMWARE) &&
+		 *         !strcmp(part->name, SPLIT_FIRMWARE_NAME) &&
+		 *         !of_property_present(mtd_get_of_node(part), "compatible"))
+		 *             split_firmware(master, part);
+		 * SPLIT_FIRMWARE_NAME is CONFIG_MTD_SPLIT_FIRMWARE_NAME, which
+		 * falcon/config-6.12 sets to "linux" (CONFIG_MTD_SPLIT_FIRMWARE=y comes from
+		 * lantiq/config-6.12). With the old labels image0/image1 NO partition was
+		 * called "linux", so the hook never fired, mtdsplit never ran, and there was
+		 * no "kernel"/"rootfs"/"rootfs_data" -- i.e. no kernel-visible rootfs and no
+		 * writable overlay. Labelling the slot "linux" is the entire fix.
+		 * Upstream falcon already uses this label: falcon_lantiq_easy98000-nor.dts
+		 * calls its firmware partition "linux" too.
+		 *
+		 * WHAT THE SPLIT THEN PRODUCES (all names from
+		 * target/linux/generic/files/drivers/mtd/mtdsplit/mtdsplit.h):
+		 *   "linux"  ->  "kernel" + "rootfs"          (mtdsplit_uimage.c, uimage-fw,
+		 *                                              MTD_PARSER_TYPE_FIRMWARE;
+		 *                                              CONFIG_MTD_SPLIT_UIMAGE_FW=y)
+		 *   "rootfs" ->  + "rootfs_data"              (mtdsplit_squashfs.c,
+		 *                                              MTD_PARSER_TYPE_ROOTFS;
+		 *                                              CONFIG_MTD_SPLIT_SQUASHFS_ROOT=y)
+		 * and hack-6.12/420-mtd-support-OpenWrt-s-MTD_ROOTFS_ROOT_DEV.patch then sets
+		 * ROOT_DEV from the partition literally named "rootfs"
+		 * (CONFIG_MTD_ROOTFS_ROOT_DEV=y in generic/config-6.12), which is why no
+		 * "root=" bootarg is needed -- U-Boot's flashargs only sets
+		 * "rootfstype=squashfs,jffs2".
+		 *
+		 * ⛔ DO NOT ADD A "compatible" PROPERTY TO THE "linux" PARTITION NODE.
+		 * The third clause of the hook above is !of_property_present(..., "compatible"):
+		 * any compatible string on that node SILENTLY DISABLES the name-keyed split.
+		 * (compatible = "denx,uimage" would re-enable it through the ofpart
+		 * subpartition route instead -- an equivalent design, but do not have both.)
+		 *
+		 * ⭐ WHICH SLOT THIS TABLE DESCRIBES IS A FALLBACK, NOT A HARDCODE — REWRITTEN
+		 * 2026-09-15 (W320). This paragraph used to read "THIS HARDCODES WHICH SLOT WE
+		 * BOOT, and that cannot be avoided here", on the (correct at the time) ground
+		 * that U-Boot's mtdparts= could never match master->name = "spi0.0". It CAN be
+		 * avoided, and now is: `linux,mtd-name = "sflash"` above plus
+		 * patches-6.12/902-mtd-spi-nor-name-from-device-tree.patch make cmdlinepart
+		 * match, and cmdlinepart is tried BEFORE ofpart.
+		 *
+		 * ⇒ WHEN U-BOOT PASSES mtdparts= (every FLASH boot), THESE LABELS ARE NOT USED.
+		 * The names come from the cmdline, so "linux" is whichever slot is booting and
+		 * mtdsplit follows the boot loader instead of the build. cmdlinepart still walks
+		 * this node (search_fixed_partition() in drivers/mtd/parsers/cmdlinepart.c) and
+		 * adopts a DT child whose label AND offset AND size all match, purely so nvmem
+		 * cells keep working; a name-only match with a different offset is rejected.
+		 *
+		 * ⇒ WHEN IT DOES NOT (every RAM boot — ramboot_bootargs.txt carries no
+		 * mtdparts=), cmdlinepart finds no definition, returns 0, and THIS TABLE is the
+		 * entire partition map. So it must stay, and it must stay correct: deleting it
+		 * would leave ONE unpartitioned 16 MB mtd0 (mtdcore.c mtd_device_parse_register:
+		 * "else if (!device_is_registered(...)) ret = add_mtd_device(mtd)"), with no
+		 * rootfs and no /dev/mtd1 for fw_printenv.
+		 *
+		 * ⚠ In that fallback the labels below describe the committed_image=0 layout
+		 * (ours at 0xC0000 called "linux"). To make the FALLBACK describe the other
+		 * slot instead, swap the two labels (put "linux" on partition@800000 and
+		 * "image0" on partition@c0000) and change PART_NAME in
+		 * falcon/base-files/lib/upgrade/platform.sh to match. PART_NAME=linux is right
+		 * either way on a flash boot, because there U-Boot names the booting slot.
+		 */
 		partitions {
 			compatible = "fixed-partitions";
 			#address-cells = <1>;
@@ -21,16 +198,55 @@
 				read-only;
 			};
 
+			/*
+			 * mtd1 BY INDEX is load-bearing: package/boot/uboot-tools/
+			 * uboot-envtools/files/lantiq (case lantiq,falcon-sfp, #370) emits
+			 * "/dev/mtd1 0x0 0x10000 0x10000" + "/dev/mtd1 0x40000 0x10000
+			 * 0x10000" into /etc/fw_env.config, and this partition holds the ONLY
+			 * copy of this unit's goi_config laser calibration. Never insert a
+			 * partition before it. The index is 1 under BOTH parsers, because the
+			 * cmdline table has the same first two entries.
+			 *
+			 * ⭐ THE NAME IS "uboot_env", NOT "u-boot-env" — CHANGED 2026-09-15
+			 * (W320). The old comment here said the difference from stock was
+			 * "only cosmetically -- nothing addresses it by name". That is REFUTED:
+			 * package/gpon/gpon-stack-config/files/etc/init.d/fw_env.sh has
+			 * part_names="uboot_env Env" and greps /proc/mtd for it, so with the
+			 * old label that vendor script matched nothing. Aligning the fallback
+			 * label with U-Boot's own name also makes the two parsing paths agree.
+			 * (Nothing in the tree reads THIS board's env by the old label: the
+			 * lantiq uboot-envtools case uses /dev/mtd1 by index, and the only
+			 * ubootenv_add_mtd "u-boot-env" call is the buffalo,wbmr-300hpd case.)
+			 */
 			partition@40000 {
 				reg = <0x40000 0x80000>;
-				label = "u-boot-env";
+				label = "uboot_env";
 			};
 
+			/*
+			 * ALTERNATE LAYOUT -- OURS IN image0 (0xC0000, 7424k = U-Boot
+			 * kernel0_offs). "linux" is what arms mtdsplit; see the block above.
+			 * Chosen when the FIRST flash should not disturb the running system:
+			 * on the spare, committed_image=1, so image0 is the slot U-Boot does
+			 * NOT boot -- writing it leaves stock running and makes activation an
+			 * explicit, separately reversible "setenv committed_image 0".
+			 * ⚠ 7424k, matching IMAGE_SIZE, so Build/check-size already bounds the
+			 *   artefact to this slot -- but the fwtool metadata trailer is appended
+			 *   AFTER check-size, so platform_check_image re-checks at runtime.
+			 */
 			partition@c0000 {
 				reg = <0xc0000 0x740000>;
-				label = "image0";
+				label = "linux";
 			};
 
+			/*
+			 * image1 @0x800000, 8192k -- U-Boot kernel1_offs. STOCK LIVES HERE on
+			 * the spare (committed_image=1) and stays bootable: it is the fallback.
+			 * Kept as a plain named partition so it can be read/backed up from
+			 * Linux, and because the 7.5.1 omcid resolves the active slot by
+			 * looking for an "image0"/"image1" name in /proc/mtd. Deliberately NOT
+			 * "linux", so mtdsplit does not try to parse stock's uImage.
+			 */
 			partition@800000 {
 				reg = <0x800000 0x800000>;
 				label = "image1";

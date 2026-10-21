@@ -1,0 +1,211 @@
+Port three fully-decoded 7.5.1 leaf functions: gtc_frm_reset, gtc_us_tx_control,
+ictrlg_gem_port_is_valid.
+
+All three were PORT-PENDING rows in coverage_ledger_onu.txt with complete decodes already in
+hand; each is a small MMIO accessor whose every constant is confirmed against OUR OWN register
+headers. Decoded personally against the oracle 2026-08-27 with
+`llvm-objdump-18 -d -r --section=.text --start-address=/--stop-address=` (the `=` forms — the
+space form exits 0 with an EMPTY dump), full bodies, no inference:
+
+  gtc_frm_reset            @0x57660  56 B  GTC+0x2DC |= 0x30   (RST_MIN|RST_MAX), tail write
+  gtc_us_tx_control        @0x55fa4  84 B  GTC+0x114 bit 0 set-or-clear (USCON.USEN), tail write
+  ictrlg_gem_port_is_valid @0x58794  68 B  return !!(ICTRLG.GPT[id] & VALID)
+
+Three faithfulness details that a "tidier" version would get wrong, each stated at its site:
+
+  * gtc_frm_reset uses `ori`, so it is a PURE SET-MASK preserving all 31 other bits — hence
+    gtc_w32_mask(0, ...) rather than gtc_w32.
+  * gtc_us_tx_control reads its argument with NO andi and NO seb and tests `sltu $zero,$17`, so
+    ANY non-zero enables. Truncating to 8 bits, or comparing against 1, would both diverge.
+  * ictrlg_gem_port_is_valid TRUNCATES TO 16 BITS BEFORE the range check, so id == 0x10000
+    reads GPT[0] instead of being rejected — the order is observable on a reachable input. Its
+    `ext $2,$2,0x8,0x1` also returns 0/1, not the 0x100 mask.
+
+And two merges that would each be a defect, both blocked by comments at the site:
+gtc_us_tx_control is NOT our gtc_tx_control (the oracle holds both; ours ports the other one and
+adds gtc_ploam_request_only_enable + onu_udelay(1000), side effects the PSM path must not
+incur), and ictrlg_gem_port_is_valid is NOT part of ictrlg_gpix_get (the oracle has its own
+gpix_get, and this reads real MMIO while its sibling ictrlg_gem_port_id_get reads a .bss
+shadow).
+
+ictrlg_gem_port_id_get, the fourth row in this cluster, is deliberately NOT in this patch: it is
+blocked on a real data-model change (our `free_gpix[]` stores only the direction, where the
+oracle's shadow packs the 12-bit gem_port_id at bits [13:2]), which is a writer change at
+drv_onu_ll_ictrlg.c and not a leaf port.
+
+diff -urN a/src/drv_onu_ll_gtc.c b/src/drv_onu_ll_gtc.c
+--- a/src/drv_onu_ll_gtc.c	2026-08-27 17:35:00.624797733 +0100
++++ b/src/drv_onu_ll_gtc.c	2026-08-27 17:35:00.625393638 +0100
+@@ -2207,6 +2207,76 @@
+ 	   One read of GTC_BWMSTAT (0xBDC002E0) returned RAW: a0 <- gtc+0x2e0 in the DELAY
+ 	   SLOT @0x57570 of `j onu_register_read` @0x5756c — no mask, no shift, so
+ 	   onu_register_read's $2 is the return value directly. */
++/**
++   Reset the upstream BW-map SSTART-min / SSTOP-max trackers.
++
++   #FAITHFUL-PORT of the 7.5.1 oracle `gtc_frm_reset` @0x57660 (56 B), decoded personally
++   2026-08-27 with `llvm-objdump-18 -d -r --section=.text`:
++
++       57664  lui   $2, gtc              (R_MIPS_HI16 gtc)
++       5766c  lw    $16, 0x0($2)         (R_MIPS_LO16 gtc)   -> the gtc base pointer
++       57674  addiu $16, $16, 0x2dc                          -> GTC + 0x2DC
++       57678  jal   onu_register_read  [delay: move $4,$16]
++       5768c  ori   $5, $2, 0x30
++       57690  j     onu_register_write [delay: addiu $sp,$sp,0x18]   <- TAIL CALL
++
++   ⭐ `0x30` decodes against OUR OWN header as GTC_BWMT_CTRL_RST_MIN (0x20) |
++   GTC_BWMT_CTRL_RST_MAX (0x10) — drv_onu_reg_gtc.h:2152/2158 — and 0x2DC is
++   `upstr_gtc_bwmt_ctrl` (drv_onu_reg_gtc.h:231). So this resets the BW-map min/max
++   trackers (GTC_FRM_RANGE.MIN -> 0xFFFF, .MAX -> 0x0000).
++
++   ⚠ IT IS A PURE SET-MASK. The oracle uses `ori`, so every other bit is PRESERVED and
++   nothing in the 56-byte body ever clears one — hence `gtc_w32_mask(0, ..., reg)` and not a
++   plain `gtc_w32`. Our tree already owns this register but wrote ONLY bit 0 (TRACE_EN) at
++   drv_onu_gtc.c:1180/1184/1205; those sites are untouched by this function.
++
++   ⚠ The oracle takes NO arguments and tail-calls the register write, so its return value IS
++   the write's. Our `gtc_w32_mask` is void, which is the same observable behaviour on this
++   platform (reg_w32_mask cannot fail); the void return is deliberate, not an oversight.
++*/
++void gtc_frm_reset(void)
++{
++	gtc_w32_mask(0, GTC_BWMT_CTRL_RST_MIN | GTC_BWMT_CTRL_RST_MAX,
++		     upstr_gtc_bwmt_ctrl);
++}
++
++/**
++   Enable or disable the upstream transmitter (GTC_USCON.USEN).
++
++   #FAITHFUL-PORT of the 7.5.1 oracle `gtc_us_tx_control` @0x55fa4 (84 B), decoded personally
++   2026-08-27. The oracle is BRANCH-FREE; the whole point of the sequence is a bit-0
++   set-or-clear that preserves the other 31 bits:
++
++       55fbc  addiu $16, $16, 0x114        -> GTC + 0x114 = upstr_gtc_uscon
++       55fc4  jal   onu_register_read  [delay: move $4,$16]
++       55fcc  sltiu $3, $17, 0x1           -> $3 = (arg == 0)
++       55fd0  sltu  $5, $zero, $17         -> $5 = (arg != 0)
++       55fdc  nor   $3, $zero, $3          -> $3 = ~(arg == 0)
++       55fe8  and   $2, $2, $3             -> clear bit 0 iff arg == 0
++       55fec  or    $5, $2, $5             -> set   bit 0 iff arg != 0
++       55ff0  j     onu_register_write [delay: addiu $sp,$sp,0x20]   <- TAIL CALL
++
++   ⇒ `reg = (reg & ~USEN) | (enable ? USEN : 0)`, i.e. exactly gtc_w32_mask's contract.
++   0x114 is `upstr_gtc_uscon` and bit 0 is GTC_USCON_USEN (drv_onu_reg_gtc.h:1714).
++
++   ⚠ ANY NON-ZERO ENABLES. The argument is read at 0x55fb8 with NO `andi` and NO `seb`, and
++   the test is `sltu $zero, $17` on the FULL 32-bit word — so 0x100 enables, and truncating
++   the parameter to 8 bits or comparing against 1 would both diverge. The `int` parameter and
++   the `!= 0` test below reproduce that.
++
++   ⛔⛔ THIS IS NOT OUR `gtc_tx_control`, AND MERGING THEM WOULD BE A DEFECT. The oracle holds
++   BOTH symbols: `gtc_tx_control` @0x56E3C (192 B) does its own read/write pair, and
++   re_callees shows it does NOT call this one. Our `gtc_tx_control` (232 B) is the port of
++   THAT function (#158 / patch 999n) and additionally calls
++   `gtc_ploam_request_only_enable()` and `onu_udelay(1000)` — side effects the PSM path must
++   not incur. Keep the two separate.
++*/
++void gtc_us_tx_control(const int enable)
++{
++	gtc_w32_mask(GTC_USCON_USEN, (enable != 0) ? GTC_USCON_USEN : 0,
++		     upstr_gtc_uscon);
++}
++
+ uint32_t gtc_ll_bwmstat_get(void)
+ {
+ 	return gtc_r32(upstr_gtc_bwmstat);
+diff -urN a/src/drv_onu_ll_gtc.h b/src/drv_onu_ll_gtc.h
+--- a/src/drv_onu_ll_gtc.h	2026-08-27 17:35:00.624917888 +0100
++++ b/src/drv_onu_ll_gtc.h	2026-08-27 17:35:00.625552225 +0100
+@@ -549,6 +549,13 @@
+ 
+ /** Get GTC BW-Map Interrupt Status Register
+ */
++/** Reset the upstream BW-map min/max trackers (oracle gtc_frm_reset @0x57660). */
++void gtc_frm_reset(void);
++
++/** Enable/disable the upstream transmitter, GTC_USCON.USEN (oracle
++    gtc_us_tx_control @0x55fa4). ⛔ NOT gtc_tx_control — see the body comment. */
++void gtc_us_tx_control(const int enable);
++
+ uint32_t gtc_ll_bwmstat_get(void);
+ 
+ /** Set GTC BW-Map Interrupt Status Register
+diff -urN a/src/drv_onu_ll_ictrlg.c b/src/drv_onu_ll_ictrlg.c
+--- a/src/drv_onu_ll_ictrlg.c	2026-08-27 17:35:00.624967200 +0100
++++ b/src/drv_onu_ll_ictrlg.c	2026-08-27 17:35:00.625626003 +0100
+@@ -185,6 +185,61 @@
+ 	return 0;
+ }
+ 
++/**
++   Is this GEM port id marked VALID in the ICTRLG GEM-port table?
++
++   #FAITHFUL-PORT of the 7.5.1 oracle `ictrlg_gem_port_is_valid` @0x58794 (68 B), decoded
++   personally 2026-08-27 — the whole body, no tail call:
++
++       58794  andi  $4, $4, 0xffff                  <- TRUNCATE TO 16 BITS *FIRST*
++       58798  sltiu $3, $4, 0x1000
++       5879c  beqz  $3, 0x587d0  [delay: move $2,$zero]
++       587a8  lw    $2, 0x0($2)                     (R_MIPS_HI16/LO16 ictrlg)
++       587ac  addiu $4, $4, 0x1000
++       587b0  sll   $4, $4, 0x2                     -> byte offset (id + 0x1000) * 4
++       587bc  jal   onu_register_read  [delay: addu $4, $2, $4]
++       587cc  ext   $2, $2, 0x8, 0x1                -> return BIT 8
++
++   ⭐ `(id + 0x1000) * 4` == `0x4000 + id * 4`, and our own map says
++   `unsigned int gpt[4096]` lives at 0x00004000 (drv_onu_reg_ictrlg.h:89) — so the address is
++   exactly `ICTRLG.GPT[gem_port_id]`. Bit 8 is ICTRLG_GPT_VALID (0x100,
++   drv_onu_reg_ictrlg.h:496). ⇒ `return !!(GPT[id] & VALID)`.
++
++   ⚠ THE `ext` RETURNS 0 OR 1, NOT THE MASK. Returning `GPT[id] & VALID` would hand callers
++   0x100 where stock hands them 1. Hence the `!!`.
++
++   ⚠⚠ THE TRUNCATION HAPPENS BEFORE THE BOUND CHECK, AND THE ORDER IS OBSERVABLE. The oracle
++   masks to 16 bits at 0x58794 and only then compares against 0x1000, so id == 0x10000
++   truncates to 0 and reads GPT[0] rather than being rejected. Bound-checking the full 32-bit
++   argument first would return 0 there instead — a real divergence on a reachable input, so
++   the `& 0xffff` below is load-bearing and must stay ahead of the range test.
++
++   ⚠ `move $2,$zero` at 0x587a0 is the `beqz` DELAY SLOT, so it executes unconditionally and
++   the out-of-range answer is 0 (METHOD 10 — a delay slot belongs to its branch).
++
++   ⛔ DO NOT MERGE THIS INTO `ictrlg_gpix_get`. The oracle has its own `ictrlg_gpix_get`
++   (96 B) and ours is the port of THAT one; the full ictrlg symbol diff is oracle 19 vs
++   ours 17, the two missing being exactly this and `ictrlg_gem_port_id_get`. Note also that
++   this reads real MMIO while `ictrlg_gem_port_id_get` reads a .bss software shadow — they are
++   not two halves of one accessor.
++*/
++int ictrlg_gem_port_is_valid(const uint32_t gem_port_id)
++{
++	const uint32_t id = gem_port_id & 0xffff;
++
++	/* ⭐ The bound is derived from THE VERY ARRAY BEING INDEXED, not written as a
++	   literal 0x1000 and not borrowed from a register-field #define. There is no
++	   ONU_GPE_MAX_GEM_PORT_ID in this tree (checked), and every constant that happens to
++	   equal 0x1000 here is an unrelated bit mask — GTC_RST_ROGUE_EN, EIM_MDIO_CTRL_MBUSY,
++	   TMU_QMTC_QCW — so reusing one would be the documented "constant with two meanings"
++	   hazard that already broke the bench once (r123). ARRAY_SIZE ties the check to
++	   `gpt[4096]` itself, so the bound cannot drift from the array. */
++	if (id >= ARRAY_SIZE(ictrlg->gpt))
++		return 0;
++
++	return (ictrlg_r32(gpt[id]) & ICTRLG_GPT_VALID) ? 1 : 0;
++}
++
+ int ictrlg_gpix_get(const uint32_t gem_port_id, uint16_t *gem_port_index)
+ {
+ 	*gem_port_index = ictrlg_r32(gpt[gem_port_id]);
+diff -urN a/src/drv_onu_ll_ictrlg.h b/src/drv_onu_ll_ictrlg.h
+--- a/src/drv_onu_ll_ictrlg.h	2026-08-27 17:35:00.625023976 +0100
++++ b/src/drv_onu_ll_ictrlg.h	2026-08-27 17:35:00.625662291 +0100
+@@ -61,6 +61,10 @@
+ 	- -1 on error
+ 	- 0 on success
+  */
++/** Is gem_port_id marked VALID in ICTRLG.GPT? Returns 0/1 (oracle
++    ictrlg_gem_port_is_valid @0x58794). */
++int ictrlg_gem_port_is_valid(const uint32_t gem_port_id);
++
+ int ictrlg_gpix_get(const uint32_t gem_port_id, uint16_t *gem_port_index);
+ 
+ /**

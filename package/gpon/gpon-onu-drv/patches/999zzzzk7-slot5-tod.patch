@@ -1,0 +1,151 @@
+Lock CALL-GRAPH parity 8/8: ALL SIX slot-5 (+0x78) ToD sites -- a THIRD slot with no object, which W244 §2.2 missed (task #348)
+
+W244 §0 item 8 says "TWO oracle global_onu_locks slots have no counterpart object on our side at
+all" (9 and 11).  There are THREE: slot 5 (+0x78, 6 sites) is the ToD slot and our tree has no
+object for it either -- three source comments in drv_onu_ll_tod.c say in as many words that the
+oracle brackets these bodies with it and we do not.  999zzzzk0 adds `tod_lock'.
+  tod_sync_get       (ours tod_sync_get)       get @0x66de0  rel @0x66e20  a3 .rodata+0x1e234
+  tod_reload_update  (ours tod_reload_update)  get @0x66e90  rel @0x67160  a3 .rodata+0x1e220
+  tod_reload_get     (ours tod_reload_hw_get)  get @0x671cc  rel @0x67224  a3 .rodata+0x1e210
+The third needs the explicit literal: OUR `tod_reload_get' is a different 4-argument pure-
+computation helper (the file says so), and the oracle's function of that name is our
+tod_reload_hw_get.  In tod_reload_update the get goes after the shadow read (oracle @0x66e80) and
+before gtc_preassigned_delay_get (@0x66EA4), which is where the oracle puts it; one exit, one
+release, on both sides.
+⚠ APPLY-ORDER NOTE: the tod-asc1-scaffold-removed patch (another agent, same wave) edits
+drv_onu_ll_tod.c at lines 11 and 43.  This patch deliberately anchors nothing in that range -- its
+first hunk was moved off the #include block for exactly that reason.
+
+ORACLE, and it is the same fact behind every patch in this series (W238 §2.1, re-read here against
+port_scoping/oracle_751/ko/mod_onu.ko): onu_spin_lock_get @0x4cc7c takes (lock, MODE, flags) and at
+MODE 1 the `beq $5,$2,0x4cca8' @0x4cc8c jumps STRAIGHT PAST `jal local_bh_disable' to `mfc0 $3,$9'
++ `sw $3,0x8($16)' + return 0.  It acquires nothing, disables nothing and calls nothing.  199 of
+the oracle's 201 spin sites are mode 1; the two that are not are cop_message (mode 4), which we
+already have.  Since 999zzzzi0 our primitive dispatches on the same mode and 999zzzzi9 made the
+object the oracle's 24-byte profiler slot, so an oracle lock call is now transcribable VERBATIM.
+
+HAZARD REVIEW (every added site): mode = ONU_LOCK_MODE_NONE at every one, zero at ONU_LOCK_MODE_BH.
+No exclusion is created, so no lock-order and no sleep-under-lock question arises; `lock_audit'
+cannot change verdict because there is no critical section to walk.  The one region with a real
+history (gpe_egress_queue_cfg_set, #69) is handled in its own later patch, with its own note.
+
+GATE / BLAST RADIUS: as 999zzzzk2, three more callers; string_diff gains "tod_sync_get",
+"tod_reload_update", "tod_reload_get" (all three currently ORACLE-ONLY).
+
+diff -urN a/src/drv_onu_ll_tod.c b/src/drv_onu_ll_tod.c
+--- a/src/drv_onu_ll_tod.c	2026-09-08 21:12:23.248280015 +0100
++++ b/src/drv_onu_ll_tod.c	2026-09-08 21:12:23.249484390 +0100
+@@ -254,6 +254,17 @@
+    ✅ CORRECTED 2026-09-02: it IS ported (816 B, 3 callers — fsm_o5_rng_adj, fsm_o5_rng_time_handle, gpe_tod_sync_set).  See the shadow note
+    below and task #118. */
+ 
++
++/* #FAITHFUL-999zzzzk7 (task #348): the oracle's global_onu_locks SLOT 5 (+0x78), 6 sites, all three of
++   them in this file -- tod_sync_get, tod_reload_update, tod_reload_get.  Our port had no object
++   for this slot at ALL, which is why every one of the six sites was missing; 999zzzzk0 adds
++   `tod_lock' in drv_onu_linux.c, uninitialised, like every other global slot (the oracle calls
++   onu_spin_lock_init on exactly two objects and neither is a global slot -- W238 §1).
++   ⚠ W244 §2.2 lists only slots 9 and 11 as having no counterpart object; slot 5 is a THIRD, and
++   this file is where it lives.  Mode 1 acquires nothing (7.5.1 @0x4cc8c), so nothing below
++   changes what runs. */
++extern onu_lock_t tod_lock;			/* oracle global_onu_locks+0x78 */
++
+ /** Read the TOD reload registers.
+ 
+     #FAITHFUL-PORT: oracle tod_reload_get@0x6719c (172 B). Fills a 12-byte struct:
+@@ -270,21 +281,24 @@
+     clear-on-read, so the order should not matter — but "should not" is not a reason
+     to reorder a hardware access sequence, and keeping it costs nothing.
+ 
+-    ⚠ NO LOCK IS TAKEN, and that IS the faithful choice. The oracle brackets this
+-    body with onu_spin_lock_get(&global_onu_locks+0x78, 1, &hold) /
+-    onu_spin_lock_release. Per task #124, the oracle's onu_spin_lock_get is NOT a
+-    spinlock: with its second argument == 1 it does NOTHING but read CP0-Count to
+-    measure hold time (a1==4 would be local_bh_disable; anything else returns -1
+-    WITHOUT locking). So the oracle acquires no mutual exclusion here whatsoever.
+-    OUR onu_spin_lock_get(id, flags) is a real spin_lock_irqsave with a different
+-    signature, so calling it would be STRICTLY STRONGER than stock — the exact
+-    divergence class #124 was raised to remove, and a gratuitous IRQs-off window on
+-    a box that has to meet upstream burst timing. The rest of this file takes no
+-    locks either, which is consistent. */
++    #FAITHFUL-999zzzzk7 (task #348): THE LOCK IS TAKEN NOW, AND THE PARAGRAPH THAT USED TO SIT HERE
++    IS RETIRED.  It read "NO LOCK IS TAKEN, and that IS the faithful choice … OUR
++    onu_spin_lock_get(id, flags) is a real spin_lock_irqsave with a different signature, so
++    calling it would be STRICTLY STRONGER than stock".  Its premise was true when written and
++    stopped being true at 999zzzzi0/999zzzzi1: our primitive now takes the oracle's MODE, and at
++    ONU_LOCK_MODE_NONE (the oracle's 1, which is what all six slot-5 sites pass) it disables
++    nothing and acquires nothing — it stamps CP0-Count into the profiler slot and returns 0.
++    So the call is transcribable verbatim and its absence was a call-graph gap, not a safety
++    margin.  ORACLE tod_reload_get @0x6719c: get @0x671cc, release @0x67224, a3 "tod_reload_get"
++    (.rodata+0x1e210) — passed as an explicit literal because OUR symbol is tod_reload_hw_get
++    (our `tod_reload_get' is a different, 4-argument pure-computation helper, as the note above
++    this function already says). */
+ void tod_reload_hw_get(struct tod_reload_hw *rld)
+ {
+ 	uint32_t rldns;
++	unsigned long flags = 0;
+ 
++	onu_spin_lock_get(&tod_lock, ONU_LOCK_MODE_NONE, &flags);
+ 	rldns		= tod_rldns_get();	/* oracle @0x671d8: tod+0x10 read FIRST */
+ 	rld->sec	= tod_rlds_get();	/* oracle @0x671e8 -> sw rld+0x00 @0x671f0 */
+ 	/* oracle @0x671f8 ext $2,$19,0x10,0xe = bits 16..29 -> sh rld+0x04 @0x6720c */
+@@ -292,6 +306,8 @@
+ 	/* oracle @0x671fc andi $19,0x7fff = bits 0..14 -> sh rld+0x06 @0x67200 */
+ 	rld->nsec_low	= (rldns & TOD_RLDNS_RLDNSLO_MASK) >> TOD_RLDNS_RLDNSLO_OFFSET;
+ 	rld->sfcc	= tod_sfcc_get();	/* oracle @0x67208 -> sw rld+0x08 @0x67218 */
++	(onu_spin_lock_release)(&tod_lock, ONU_LOCK_MODE_NONE, flags,
++				"tod_reload_get");
+ }
+ 
+ /** The TOD sync shadow: what was last handed to gpe_tod_sync_set.
+@@ -328,14 +344,23 @@
+     #FAITHFUL-PORT: oracle tod_sync_get@0x66dbc (128 B). A straight 16-byte copy of
+     the static above into the caller's struct (oracle stores at 0x66dfc/0x66e0c/
+     0x66e18/0x66e1c; the four stores are independent so their order carries no
+-    meaning). Same no-lock reasoning as tod_reload_hw_get above — the oracle's
+-    lock call is the type-1 no-op.
++    meaning).
++
++    #FAITHFUL-999zzzzk7 (task #348): the lock is taken, for the reason spelled out on
++    tod_reload_hw_get above (this paragraph used to say "Same no-lock reasoning … the oracle's
++    lock call is the type-1 no-op" — true about the oracle, no longer a reason to omit the call).
++    ORACLE tod_sync_get @0x66dbc: get @0x66de0, release @0x66e20, a3 "tod_sync_get"
++    (.rodata+0x1e234) = __func__ here, so no explicit literal is needed.
+ 
+     ⚠ The oracle leaves $2 holding the last word it loaded rather than setting a
+     return value, and BOTH its callers ignore the result, so this is void. */
+ void tod_sync_get(struct tod_sync_shadow *out)
+ {
++	unsigned long flags = 0;
++
++	onu_spin_lock_get(&tod_lock, ONU_LOCK_MODE_NONE, &flags);
+ 	*out = tod_sync_state;
++	onu_spin_lock_release(&tod_lock, ONU_LOCK_MODE_NONE, flags);
+ }
+ 
+ /* ===== #FAITHFUL-PORT (patch 999l, #153): ORACLE tod_reload_update @0x66E3C, 864 B =====
+@@ -409,10 +434,16 @@
+ 	int64_t dlt;
+ 	int32_t dlt_ns, nsec_val, sec_val, q, rem;
+ 	int ret = 0;
++	unsigned long flags = 0;
+ 
+ 	/* oracle @0x66E74: a NULL source means "reuse the last values" */
+ 	s = src ? *src : tod_sync_state;
+ 
++	/* #FAITHFUL-999zzzzk7 (task #348): ORACLE get @0x66e90 -- AFTER the shadow read @0x66e80 and
++	   BEFORE gtc_preassigned_delay_get @0x66EA4, which is exactly this position -- and a single
++	   release @0x67160, a3 "tod_reload_update" (.rodata+0x1e220) = __func__.  One release for
++	   one exit on both sides. */
++	onu_spin_lock_get(&tod_lock, ONU_LOCK_MODE_NONE, &flags);
+ 	pre  = gtc_preassigned_delay_get();		/* oracle @0x66EA4 -> $22 (delay slot) */
+ 	resp = gtc_onu_resp_time_ds_bit_get();		/* oracle @0x66EAC -> $3  */
+ 
+@@ -481,6 +512,7 @@
+ 	if (src)
+ 		memmove(&tod_sync_state, src, sizeof(tod_sync_state));
+ 
++	onu_spin_lock_release(&tod_lock, ONU_LOCK_MODE_NONE, flags);	/* oracle @0x67160 */
+ 	return ret;
+ }
+ 

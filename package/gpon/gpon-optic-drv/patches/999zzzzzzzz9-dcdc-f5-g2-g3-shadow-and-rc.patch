@@ -1,0 +1,101 @@
+mod_optic: DCDC APD F5 + G2 + G3 — the shadow consistency test, and stop leaking the rc
+
+G2/G3: 7.5.1 discards optic_ll_dcdc_apd_get`s rc and then applies a SHADOW CONSISTENCY TEST we
+never ported, at two sites — optic_dcdc_apd_voltage_get (@0x129dc/@0x129ec/@0x129f8) and
+dcdc_apd_status_get (@0x12aa8/@0x12ab4/@0x12ac4). dcdc_apd_shadow holds the INVERSE of the
+hardware state, so shadow == readback means they have fallen OUT OF STEP and -1 is the error.
+The same test is already ported in optic_dcdc_apd_get; these were the sites we had missed.
+⭐ G3 de-risks G2: stock already returns -1 to userland from a status verb on a shadow desync,
+so this is not new to the ABI.
+⛔ Do NOT invert the test — reading the shadow as "the current state" turns every healthy
+converter into a permanent failure, as our own dcdc_apd_shadow comment warns.
+
+F5: the caller`s `default: break` propagated the leaf`s rc, so checked-arithmetic codes and an
+ours-only -1 escaped to userland. The oracle discards it at BOTH call sites. ⚠ The failure is
+still visible in dmesg (the leaf prints at level 2, and optic_debug_level starts at 2) — only
+the userland-visible CODE is dropped, which is exactly what the oracle drops.
+⚠ Reach measured, not feared: the only escape was cal slot 44 (0x8002d02c) — 1 hit in ocal, 0 in
+omcid/onu/optic, so the omcid crash-loop hazard does not apply.
+
+⛔ G1 is NOT in this patch and stays deferred: adding the shadow gate to _voltage_get`s CALLER
+chain can abort optic_bosa_init. G2 is safe because its -1 fires only on a genuine desync and
+both bosa_init arms write the shadow two statements earlier.
+
+diff -urN a/src/drv_optic_dcdc_apd.c b/src/drv_optic_dcdc_apd.c
+--- a/src/drv_optic_dcdc_apd.c	2026-09-01 23:22:37.478980914 +0100
++++ b/src/drv_optic_dcdc_apd.c	2026-09-01 23:22:37.501223546 +0100
+@@ -221,9 +221,23 @@
+ 
+ 	memset ( param, 0, sizeof(struct optic_dcdc_apd_status) );
+ 
+-	ret = optic_ll_dcdc_apd_get ( &mode );
+-	if (ret != OPTIC_STATUS_OK)
+-		return ret;
++	/* 🔴 #FAITHFUL-PORT(999zzzzzzzz9): 7.5.1 DISCARDS THIS RETURN CODE, then applies a SHADOW
++	   CONSISTENCY TEST we never ported. Oracle `dcdc_apd_status_get`: @0x12aa8 `jal`, rc discarded @0x12ab0, then
++	   @0x12ab4 `lw $3,0x5d8($17)` / @0x12ab8 `bne` / @0x12ac4 `addiu -0x1`.
++	   ⭐ THIS SITE DE-RISKS THE OTHER: stock ALREADY returns -1 to userland from a status verb
++	   on a shadow desync, so the behaviour is not new to the ABI — it was simply missing here.
++	   ⭐ `p_ctrl->dcdc_apd_shadow` holds the INVERSE of the hardware state — "the value that
++	   must next be REQUESTED to cause a change" — so **shadow == readback means the two have
++	   fallen OUT OF STEP**, and -1 is the error. The identical test is already ported in
++	   `optic_dcdc_apd_get` (oracle @0x12d88 `xor`/`sltiu`/`negu`); these were the sites we had
++	   missed.
++	   ⛔ DO NOT INVERT IT. Reading the shadow as "the current state" turns every healthy
++	   converter into a permanent failure — the hazard our own `dcdc_apd_shadow` comment in
++	   drv_optic_common.h spells out. */
++	(void) optic_ll_dcdc_apd_get ( &mode );			/* rc discarded, as the oracle does */
++
++	if (p_ctrl->dcdc_apd_shadow == (uint32_t) mode)
++		return OPTIC_STATUS_ERR;			/* -1 */
+ 
+ 	param->enable = (mode == OPTIC_ENABLE)? true : false;
+ 
+@@ -492,6 +506,20 @@
+ 		ret = OPTIC_STATUS_OK;
+ 		break;
+ 	default:
++		/* 🔴 #FAITHFUL-PORT(999zzzzzzzz9 / F5): 7.5.1 DISCARDS the leaf's return value at
++		   BOTH of its call sites — @0x128ec clobbers $2 with `lhu 0x5ac($16)`, and @0x1295c
++		   loads -0x11fc into it in the `j`'s delay slot. Our `default: break` PROPAGATED it,
++		   so the checked-arithmetic codes (-4701/-4703/-4704/-4705/-4707) and an ours-only
++		   -1 escaped to userland. The oracle's ARM A / ARM B return 0, -4604, or a SEARCH
++		   failure — never an arithmetic code from the codeword conversion.
++		   ⚠ THE FAILURE IS STILL VISIBLE, which is what makes this safe rather than a
++		   silent swallow: the leaf prints at level 2 (`OPTIC_DEBUG_ERR`) before returning
++		   and `optic_debug_level` initialises to 2, so a conversion failure still reaches
++		   dmesg. What is dropped is the userland-visible CODE — exactly what the oracle drops.
++		   ⚠ REACH, measured rather than feared: the only escape was `cal` slot 44, id
++		   0x8002d02c — 1 hit in `ocal`, 0 in omcid/onu/optic. The omcid crash-loop hazard
++		   does not apply to this path. */
++		ret = OPTIC_STATUS_OK;
+ 		break;
+ 	}
+ 
+@@ -524,9 +552,23 @@
+ 	enum optic_errorcode ret;
+ 	enum optic_activation mode;
+ 
+-	ret = optic_ll_dcdc_apd_get(&mode);
+-	if (ret != OPTIC_STATUS_OK)
+-		return ret;
++	/* 🔴 #FAITHFUL-PORT(999zzzzzzzz9): 7.5.1 DISCARDS THIS RETURN CODE, then applies a SHADOW
++	   CONSISTENCY TEST we never ported. Oracle `optic_dcdc_apd_voltage_get`: @0x129dc `jal`, @0x129e4 `lw $2,0x18($sp)` — the rc in
++	   $2 is overwritten by the read-back before anything tests it, and the delay slot @0x129e0
++	   is a `move $19,$6`, not a save. The shadow test then runs at @0x129ec, BEFORE the mode
++	   branch at @0x12a2c, returning -1 @0x129f8.
++	   ⭐ `p_ctrl->dcdc_apd_shadow` holds the INVERSE of the hardware state — "the value that
++	   must next be REQUESTED to cause a change" — so **shadow == readback means the two have
++	   fallen OUT OF STEP**, and -1 is the error. The identical test is already ported in
++	   `optic_dcdc_apd_get` (oracle @0x12d88 `xor`/`sltiu`/`negu`); these were the sites we had
++	   missed.
++	   ⛔ DO NOT INVERT IT. Reading the shadow as "the current state" turns every healthy
++	   converter into a permanent failure — the hazard our own `dcdc_apd_shadow` comment in
++	   drv_optic_common.h spells out. */
++	(void) optic_ll_dcdc_apd_get ( &mode );			/* rc discarded, as the oracle does */
++
++	if (p_ctrl->dcdc_apd_shadow == (uint32_t) mode)
++		return OPTIC_STATUS_ERR;			/* -1 */
+ 
+ 	if (mode == OPTIC_ENABLE) {
+ 		ret = optic_ll_dcdc_apd_voltage_get ( fuses->offset_dcdc_apd,

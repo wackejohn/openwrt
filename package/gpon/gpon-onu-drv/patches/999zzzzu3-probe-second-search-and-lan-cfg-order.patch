@@ -1,0 +1,150 @@
+#408 (W331) and W326 §4(b)/(c) — the multicast engine's shared probe resolves the KEY, not the bucket head; lan_cfg_set
+activates the MDIO block before programming its clock rate; lan_cfg_get reads no per-port PHY address.
+
+  1. sub359e4_probe (our port of the oracle's unnamed body anon@0x359e4, 1004 B, ~15 callers = the whole MC engine): the
+     oracle issues gpe_table_entry_intresp mode 5 (GET) TWICE -- search #1 on the HASH id (@0x35abc), then search #2 on the
+     LIST id at the bucket index (bits[29:16] of search #1's data[0]) with the caller's key words re-copied (@0x35b44-0x35b68)
+     -- requires rc == 0 and entry.result == 8 after each (@0x35ad4, @0x35b98 -> -0x1020), and publishes search #2's
+     entry.index (@0x35ba8 -> caller_row+0x8). cop_tbl_cfg[10]/[27] are COP_LLIST and the worker sends 2 <= type < 5 to
+     cop_searchr, so search #2 is a key-matched walk of the bucket chain. Ours did search #1 and then READ the bucket HEAD:
+     on a hash collision every caller (ipv6_reduction_lookup, sub36c24_full, commit_long_fwd_row, the MC port workers, the
+     long-fwd handlers) resolved another key's row. The folded READ stays -- the oracle's probe path publishes and returns,
+     its callers read; ours has 7 callers that consume out_row->data. W331 also corrects W327 §4.4: a2 is tested only
+     against 0xb, and the checked word is entry.result, not data[16].
+  2. lan_cfg_set: oracle order ltq_sysctl_clkdis(1,0x80) @0x42c44 -> ltq_sysctl_activate(1,0x80) @0x42c50 -> MSecSleep(10)
+     @0x42c58 -> eim_mdio_clock_rate_set @0x42c64, unconditional. Ours programmed the rate while the block was deactivated
+     and gated activate+sleep on `mdio_en || a2x`.
+  3. lan_cfg_get: the oracle's GET (@0x42de0) has a 3-function callee closure and the module has no phy-address reader;
+     ours filled mdio_dev_addr[] from phy_addr_get. The 7.5.1 wire (struct lan_cfg_751) carries no per-port address.
+
+Fibre relevance: 1 is every multicast add/delete/lookup once two groups share a hash bucket (IPTV with more than a handful
+of groups); 2 and 3 run on every boot through `onu lancs`.
+Generator: port_scoping/patch_scripts/gen_999zzzzu3_probe_second_search_lan_cfg_order.py. Specs: a4_specs/W331, W326.
+
+diff -urN a/src/drv_onu_gpe.c b/src/drv_onu_gpe.c
+--- a/src/drv_onu_gpe.c	2026-09-16 16:45:41.467740257 +0100
++++ b/src/drv_onu_gpe.c	2026-09-16 16:45:41.472152402 +0100
+@@ -2824,8 +2824,25 @@
+ 
+ /**
+  * sub359e4_probe — resolve `key` (key_bits wide, big-endian bytes) against
+- * `hash_id` (a HASH-type cop_tbl_cfg row), then fetch the full row it points
+- * to from `list_id` (a LIST/LLIST-type row) into *out_row.
++ * `hash_id` (a HASH-type cop_tbl_cfg row), then resolve the SAME key in
++ * `list_id` (a LIST/LLIST-type row) starting at the bucket the hash named,
++ * and fetch that row into *out_row.
++ *
++ * #FAITHFUL-999zzzzu3 (W331, task #408): the oracle body anon@0x359e4 [0x359e4,0x35dd0)
++ * issues gpe_table_entry_intresp mode 5 (GET) TWICE -- search #1 on the
++ * HASH id (@0x35abc, index 0, key in data[0..]), then search #2 on the LIST
++ * id (@0x35b68) with entry.index = bits[29:16] of search #1's data[0]
++ * (@0x35ad8/0x35b04/0x35b48) and the caller's key words RE-COPIED into
++ * data[0..] (@0x35b4c-0x35b6c). It requires rc == 0 and entry.result == 8
++ * after EACH (@0x35ad4, @0x35b98 -> -0x1020), and the index it publishes
++ * (`lw $2,0x18($sp)` @0x35ba8 -> caller_row+0x8, the only non-stack stores
++ * in the body) is the one search #2 leaves behind. cop_tbl_cfg[10]/[27] are
++ * type 3 (COP_LLIST) and the worker dispatches 2 <= type < 5 to
++ * cop_searchr, so search #2 is a KEY-MATCHED walk of the bucket chain.
++ * Until 999zzzzu3 ours did search #1 and then a plain READ of the bucket
++ * HEAD: on a hash collision every MC-engine caller got another key's row.
++ * The oracle's 0xb (probe) path does NO READ -- its callers read; ours folds
++ * that READ in because 7 callers consume out_row->data (W331 §4.2).
+  *
+  * Mechanism (re-derived from drv_onu_ll_cop.c, see note (A)/(B)):
+  *   1. entry.id=hash_id, entry.data.message.data[0..key_words-1] = key
+@@ -2863,24 +2880,40 @@
+ 	struct gpe_table_entry probe;
+ 	enum onu_errorcode ret;
+ 	uint32_t key_words = (key_bits + 16) / 32;	/* mirrors cop_table_entry_searchr's own rounding */
+-	uint32_t i, idx;
++	uint32_t i, bucket;
+ 
+ 	memset(&probe, 0, sizeof(probe));
+-	probe.id = hash_id;
++	probe.id = hash_id;				/* oracle @0x35a74 */
+ 	probe.instance = ONU_GPE_ALL_PE_MASK;		/* don't-care for COP tables, see §0 note below */
+ 	for (i = 0; i < key_words && i < 8; i++)
+-		probe.data.message.data[i] = mc_be32_at(key + i * 4);
++		probe.data.message.data[i] = mc_be32_at(key + i * 4);	/* @0x35a9c-0x35ab4 */
+ 
++	/* search #1: the HASH id, index 0 -- oracle @0x35abc, a2 = 5 */
+ 	ret = gpe_table_entry_intresp(ctrl, &probe, ONU_GPE_COP_GET);
+ 	if (ret != ONU_STATUS_OK)
+-		return ret;				/* GPE_STATUS_COP_ENTRY_NOT_FOUND on miss */
++		return ret;				/* @0x35ac4; GPE_STATUS_COP_ENTRY_NOT_FOUND on miss */
++	if (probe.result != COP_STATUS_SUCCESS)
++		return GPE_STATUS_COP_ENTRY_NOT_FOUND;	/* @0x35ad4 -> -0x1020: result must be 8 */
+ 
+-	idx = (probe.data.message.data[0] >> 16) & 0x3fffu;	/* fwd_table_pointer, note (B) */
++	bucket = (probe.data.message.data[0] >> 16) & 0x3fffu;	/* fwd_table_pointer, note (B); @0x35ad8/0x35b04 */
+ 
++	/* #FAITHFUL-999zzzzu3: search #2 -- the LIST id at the bucket, SAME key (W331 §1.4). */
+ 	memset(out_row, 0, sizeof(*out_row));
+-	out_row->id = list_id;
++	out_row->id = list_id;				/* @0x35b44 */
+ 	out_row->instance = ONU_GPE_ALL_PE_MASK;
+-	out_row->index = idx;
++	out_row->index = bucket;			/* @0x35b48 */
++	for (i = 0; i < key_words && i < 8; i++)
++		out_row->data.message.data[i] = mc_be32_at(key + i * 4);	/* @0x35b4c-0x35b6c */
++	ret = gpe_table_entry_intresp(ctrl, out_row, ONU_GPE_COP_GET);	/* @0x35b68, a2 = 5 */
++	if (ret != ONU_STATUS_OK) {
++		ONU_DEBUG_MSG("Error occoured: %d", ret);	/* @0x35b84, level 0 = MSG (silent at ERR) */
++		return ret;				/* @0x35b90 */
++	}
++	if (out_row->result != COP_STATUS_SUCCESS)
++		return GPE_STATUS_COP_ENTRY_NOT_FOUND;	/* @0x35b98 -> -0x1020 */
++
++	/* out_row->index now holds the KEY-MATCHED list index -- what the oracle publishes
++	   (@0x35ba8 -> caller_row+0x8) and then returns. Its callers READ; ours does it here. */
+ 	return gpe_table_entry_intresp(ctrl, out_row, ONU_GPE_COP_READ);
+ }
+ /* NOTE on `instance` above: gpe_table_entry_intresp/intcmd RECOMPUTE
+diff -urN a/src/drv_onu_lan.c b/src/drv_onu_lan.c
+--- a/src/drv_onu_lan.c	2026-09-16 16:45:41.468255284 +0100
++++ b/src/drv_onu_lan.c	2026-09-16 16:45:41.473101794 +0100
+@@ -546,7 +546,16 @@
+ 	sys_eth_gphy_boot_addr_set(0, gphy_fw_addr);
+ 	sys_eth_gphy_boot_addr_set(1, gphy_fw_addr);
+ 
+-	sys_eth_hw_clk_disable(SYS_ETH_CLKCLR_MDIO_CLR);
++	sys_eth_hw_clk_disable(SYS_ETH_CLKCLR_MDIO_CLR);	/* oracle ltq_sysctl_clkdis(1,0x80) @0x42c44 */
++
++	/* #FAITHFUL-999zzzzu3 (W326 §4b): the oracle re-activates the MDIO block and sleeps BEFORE it programs the
++	   clock rate -- clkdis @0x42c44 -> ltq_sysctl_activate(1,0x80) @0x42c50 -> MSecSleep(10) @0x42c58 ->
++	   eim_mdio_clock_rate_set @0x42c64, with NO conditional between them. Ours programmed the rate
++	   while the block was still deactivated and put activate+sleep behind `mdio_en || a2x`, a
++	   4.5.0 gate the oracle does not have. */
++	sys_eth_hw_activate(SYS_ETH_ACT_MDIO);
++	/* ...sleep a little bit, otherwise 1st MDIO access fails */
++	IFXOS_MSecSleep(10);
+ 
+ 	/* #178/999zv: the ORACLE calls the EIM block here (@0x42b18 -> eim_mdio_clock_rate_set),
+ 	   not the SYS_ETH one. sys_eth_mdio_clock_rate_set is A1x-only and has been a no-op on
+@@ -575,12 +584,6 @@
+ 		}
+ 	}
+ 
+-	if (param->mdio_en || is_falcon_chip_a2x()) {
+-		sys_eth_hw_activate(SYS_ETH_ACT_MDIO);
+-		/* ...sleep a little bit, otherwise 1st MDIO access fails */
+-		IFXOS_MSecSleep(10);
+-	}
+-
+ 	for (i = 0; i < ONU_GPE_MAX_ETH_UNI; i++) {
+ 		/* #FAITHFUL-999zzzzo3 writer 0 -- oracle `sb $23,0x0($2)' @0x42c9c, the
+ 		   FIRST store in this same four-port loop (0x42c94-0x42d54), before the
+@@ -664,8 +667,11 @@
+ 	param->mdio_short_preamble_en = false;
+ 
+ 	for (i = 0; i < ONU_GPE_MAX_ETH_UNI; i++) {
+-		/* get PHY address*/
+-		param->mdio_dev_addr[i] = phy_addr_get(ctrl, i);
++		/* #FAITHFUL-999zzzzu3 (W326 §4c): the oracle's GET (@0x42de0) has a 3-function callee closure --
++		   eim_short_preamble_enable_get, eim_mdio_clock_rate_get, sys_eth_mdio_is_active -- and
++		   the module has no phy-address reader at all; the 7.5.1 wire (struct lan_cfg_751) carries
++		   no per-port address. The internal field is left at its not-configured value. */
++		param->mdio_dev_addr[i] = ONU_LAN_MDIO_ADDR_NULL;
+ 		/* get short preamble setting*/
+ 		eim_short_preamble_enable_get(i, &short_preamble_en);
+ 		/* check if at least one port has an enabled short preamble*/

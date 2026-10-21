@@ -1,0 +1,91 @@
+# #FAITHFUL-PORT — THE BFD LDO REGULATOR FIELD WAS PROGRAMMED TO 2 WHERE 7.5.1 PROGRAMS 3.
+# Real functional defect on the analog receive front-end, in 2 of the 3 FCSI init tables.
+#
+# `optic_ll_fcsi_init` programs the FCSI analog bus at init from a per-manage-mode table of
+# (register, value) pairs. FCSI index 0x12 is BFD_CTRL1, whose bits [9:8] are the LDO field
+# (`BFD_CTRL1_LDO_MASK` 0x0300, `BFD_CTRL1_LDO_OFFSET` 8). We wrote 0x0200 (LDO = 2); 7.5.1
+# writes 0x0300 (LDO = 3). BFD is the Bias Feedback Detector — the same analog block whose GVS
+# gain register r239 had just wired up, so this is the second real defect found in that block.
+#
+# HOW IT WAS FOUND, because the route matters more than the value: `ko_audit` flagged
+# OURS-EXTRA-CALLEE on `optic_ll_fcsi_init` ("we call optic_ll_fcsi_write, the oracle never does").
+# ⛔ THAT ROW IS A PURE INLINING ARTEFACT AND ITS FIRST READING WAS WRONG. The oracle keeps the
+# table walker out-of-line as an UNNAMED function at `.text+0x13eec` (it has no FUNC symbol and
+# llvm-objdump annotates it `<optic_ll_fcsi_write+0x148>`, which is the stub/body-split shape, not
+# a call into fcsi_write); we compile `optic_ll_fcsi_mode_set` inline at all 8 of its call sites,
+# and each inlined copy contains the one `jal optic_ll_fcsi_write` from its loop. 8 sites = 8
+# calls. I first read "8 calls vs the oracle's 3" as us open-coding 8 writes against a table-driven
+# stock, which was backwards: BOTH sides are table-driven.
+# ⭐ But chasing the artefact is what surfaced the real defect one level down, in the DATA. The
+# lesson generalises: an artefact row is still worth opening when the function it names owns
+# hardware values, because the callee-set axis cannot see values at all.
+#
+# ORACLE DECODE — the walker at `.text+0x13eec` (all DATA):
+#     13f08  j    0x13f30              ; loop entry
+#     13f30  sll  $2, $16, 0x3         ; STRIDE 8 -> entries are {u32 reg; u32 val;}
+#     13f34  sltu $3, $16, $17         ; i < count, count is a u8 (`andi $16,$16,0xff` @0x13f2c)
+#     13f10  lw   $4, 0x0($2)          ; arg1 = reg
+#     13f14  jal  optic_ll_fcsi_write
+#     13f18  lw   $5, 0x4($2)          ; arg2 = val, in the DELAY SLOT so it loads before the call
+#     13f1c  bnez $2, 0x13f48          ; any error -> return -0xfa2, ABORTING the rest of the table
+#     13f24  jal  optic_udelay         ; a1 = 0x3e8 = 1000 us AFTER EVERY WRITE (22 entries = 22 ms)
+# and `optic_ll_fcsi_init(mode)` is an 84-byte 3-way switch with NO CHIP TEST:
+#     mode 1 -> .rodata+0x18b8 (22 entries) · mode 0 -> +0x1968 (22) · mode 2 -> +0x1800 (23)
+#     anything else -> -0xfa1
+# ⭐ THE THREE TABLES ARE CONTIGUOUS (0x1800 + 23*8 == 0x18b8; 0x18b8 + 22*8 == 0x1968), which
+# independently confirms both the 8-byte stride and the 22/22/23 counts. Zero relocations fall in
+# 0x1800..0x1a18 (positive control: 509 elsewhere in .rel.rodata), so the values are literal.
+#
+# THE FULL COMPARISON, 67 entries, binary-to-binary — not by eye:
+#     oracle @0x18b8 (OMU)    vs ours @0x18d0 : 22/22 IDENTICAL
+#     oracle @0x1968 (NOMODE) vs ours @0x1c70 : 21/22, entry [17] idx 0x12 0x0300 vs 0x0200
+#     oracle @0x1800 (BOSA)   vs ours @0x1b08 : 22/23, entry [18] idx 0x12 0x0300 vs 0x0200
+# Exactly one divergence, appearing twice. Everything else is byte-identical.
+#
+# ⭐ TWO THINGS THIS ALSO SETTLED, both previously unmeasured:
+#  1. OUR A2X TABLES ARE THE FAITHFUL ONES; THE A1X ARM IS 4.5.0 SCAFFOLDING. `drv_optic_common.h`
+#     defines BOTH CONFIG_WITH_FALCON_A1X and _A2X, so all 8 tables compile in and the choice is a
+#     runtime `is_falcon_chip_a2x()` test. The oracle has NO chip-version test in this function at
+#     all, and it is our three `_A21` tables that match it. (Same finding shape as gate 2dz, which
+#     established the oracle has no chip variance in `optic_mm_calibrate` either.)
+#  2. THE `TXBOSA_CTRL_FFR` OR IS A NO-OP, NOT A DEFECT. Our BOSA table's 9th entry is
+#     `..._CTRL_RESET_BOSA_A21 | TXBOSA_CTRL_FFR` = 0x0081 | 0x0001, and the oracle's repeat of
+#     index 4 is a plain 0x0081. Those are the SAME VALUE — FFR is bit 0 and 0x81 already has it
+#     set. I nearly filed it as a second defect; the table comparison refuted it independently by
+#     matching that entry.
+#
+# GATE: 6aa — `./fcsi_table_check.py`, a NEW tool, wired in as a two-binaries gate.
+# It re-derives BOTH sides' tables from the two .ko files on every run and demands equality, so it
+# guards all 67 entries forever rather than the one value this patch changes, and it cannot go
+# stale or enshrine my reading (the 2ea lesson). Table offsets and entry counts are located by
+# DISASSEMBLING `optic_ll_fcsi_init` on each side — never hardcoded, because an absolute .rodata
+# offset expires the moment anything above it changes size (the 2dy lesson).
+# ⚠ Its documented blind spots: it checks only the 3 tables the oracle references (our other 5 have
+# no counterpart to compare against), and it says nothing about the loop, the udelay or the error
+# code — those are code, and ko_audit/reg_effect cover them.
+diff -urN a/src/drv_optic_ll_fcsi.h b/src/drv_optic_ll_fcsi.h
+--- a/src/drv_optic_ll_fcsi.h	2026-08-25 14:46:13.976467725 +0100
++++ b/src/drv_optic_ll_fcsi.h	2026-08-25 14:46:13.976601132 +0100
+@@ -388,8 +388,20 @@
+                                     0x0 <<  BFD_CTRL1_LDO   |
+                                     0x0 <<  BFD_CTRL1_IRED  |
+                                     0x0 <<  BFD_CTRL1_PDLS  ); */
+-#define OPTIC_FCSI_BFD_CTRL1_RESET      0x0200
+-#define OPTIC_FCSI_BFD_CTRL1_RESET_BOSA 0x0200
++/* 999zzzzh — THE LDO REGULATOR FIELD OF THE BIAS FEEDBACK DETECTOR WAS PROGRAMMED TO 2, NOT 3.
++   BFD_CTRL1 is FCSI register index 0x12. Its bits [9:8] are the LDO field
++   (BFD_CTRL1_LDO_MASK == 0x0300 at BFD_CTRL1_LDO_OFFSET == 8), so 0x0200 selects LDO = 2 and
++   the oracle's 0x0300 selects LDO = 3. Read straight out of 7.5.1's own .rodata init tables:
++   the NOMODE table (@.rodata+0x1968) entry [17] and the BOSA table (@.rodata+0x1800) entry [18]
++   both carry idx=0x12 val=0x0300. The OMU table (@0x18b8) writes 0x0000 there, and ours already
++   did, which is why only two of the three constants change here.
++   ⚠ ONE VALUE, TWO CONSTANTS, AND THEY ARE GENUINELY THE SAME VALUE in 7.5.1 — hence the shared
++   OPTIC_FCSI_BFD_CTRL1_LDO3 below rather than two independent literals. Checked for the r123
++   'constant with two meanings' hazard first: these macros are referenced at exactly 8 sites, all
++   of them FCSI init tables in drv_optic_ll_fcsi.c, and nowhere else in the tree. */
++#define OPTIC_FCSI_BFD_CTRL1_LDO3       0x0300
++#define OPTIC_FCSI_BFD_CTRL1_RESET      OPTIC_FCSI_BFD_CTRL1_LDO3
++#define OPTIC_FCSI_BFD_CTRL1_RESET_BOSA OPTIC_FCSI_BFD_CTRL1_LDO3
+ #define OPTIC_FCSI_BFD_CTRL1_RESET_OMU  0x0000
+ 
+ /** reg #19:

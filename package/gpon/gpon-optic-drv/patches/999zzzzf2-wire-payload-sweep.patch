@@ -1,0 +1,491 @@
+# #FAITHFUL-PORT — THE W74 WIRE-PAYLOAD SWEEP: 17 ioctl slots, ONE mechanism.
+# Spec: port_scoping/a4_specs/W74_WIRE_PAYLOAD_LAYOUTS.md (all 13 handlers decoded, all 13
+# oracle-side size_out values CONFIRMED from a source independent of the memset — the
+# 28-byte *_function_table entry's own +0x0c word).
+# 
+# THE DEFECT, and why it matters for the Huawei-clone strategy specifically.  `copy_to_user`
+# uses the TABLE's size_out, and `TE1out(...)` computes size_out from `sizeof(struct ...)`.
+# So every struct that is smaller than stock's is a SHORT WRITE into the byte-identical stock
+# `optic`/`ocal` binaries' buffer: the tail keeps whatever the caller had there.  Measured with
+# `optic_wire_check.py` (gated check 6c), 17 slots drifted.
+# 
+# THE MECHANISM IS UNIFORM: 7.5.1 stores these flags as `uint32_t`, we declared them `bool`.
+# Two independent errors were stacked in some structs (missing fields AND narrow fields), which
+# is why the previous per-verb fixes to FIO_OPTIC_VERSION_GET and FIO_BOSA_ALARM_STATUS_GET each
+# needed both halves.  Every total below closes EXACTLY on the oracle's own size_out word, which
+# is the self-check: 13 independent arithmetic sums, 13 exact hits.
+# 
+#   ldo_status                4 = 4                          (1 field widened)
+#   optic_video_status        4 = 4                          (1)
+#   optic_omu_tx_status_get   4 = 4                          (1)
+#   optic_video_config        8 = 4+4                        (2: u16 AND bool)
+#   optic_reg_get_in/out      8 = 4+4  each                  (form, both directions)
+#   optic_reg_set            12 = 4+4+4                      (form)
+#   optic_omu_config         11 = 4+1+1+1+4                  (2 widened; the three u8 stay)
+#   optic_dcdc_apd_status    11 = 4+2+2+2+1                  (1; the four narrow fields already matched)
+#   optic_bert_status        12 = 4+4+4                      (1)
+#   optic_omu_rx_status_get  12 = 4+4+4                      (3)
+#   optic_status             16 = 1+1+[2 pad]+4+4+4          (3) — the ONE NON-PACKED struct
+#   optic_stable             16 = 4+4 + 4+4                  (widened AND err_cnt[2] added)
+#   optic_bosa_tx_status     24 = 4+2+2+4+2+2+4+4            (widened AND 3 fields added)
+#   optic_bert_cfg          102 = 1+4+4+78+1+1+1+4+4+4       (3)
+# 
+# ⛔ THE TRAP IN THIS PATCH, and it is the #186 defect class: `optic_cli_sscanf`'s format
+# specifier IS the store width.  `drv_optic_cli_core.c:681-702` — `%bu` = 8 bit, `%hu` = 16,
+# `%lu` and a bare `%u` = 32 — and mode 8 fetches a `char *` and stores ONE byte.  On BIG-ENDIAN
+# MIPS that byte is the MOST significant one, so a widened field left at `%bu` reads back as
+# `value << 24`.  Five format strings therefore change in this same patch; widening a field
+# without its parser is worse than leaving both narrow.
+# 
+# ⛔ AND THE SECOND HALF OF THE SAME RULE: three low-level getters write into the wire buffer
+# through a pointer (W74's callee table).  `optic_ll_bert_speed_get`, `optic_ll_fcsi_video_cfg_get`
+# and `optic_ll_int_omu_get` all take `bool *` out-params that now address 4-byte fields, so each
+# signature widens too — otherwise the callee stores 1 byte where the ABI wants 4.  Each was
+# checked for OTHER callers first: the first two have exactly one, `optic_ll_int_omu_get` has
+# THREE, and the two extra ones in drv_optic_goi.c pass LOCALS on purpose ("don't use packed
+# structure-element directly"), so those locals widen with it.
+# 
+# THREE THINGS W74 ESTABLISHED THAT A PORT WOULD OTHERWISE GET WRONG, all honoured here:
+#   * `optic_status` is the ONE NON-PACKED struct — 2 real padding bytes at +0x02, total 16 and
+#     not the 14 a packed declaration gives.  Our header already has `__PACKED__` commented out,
+#     so this is CONFIRMED rather than changed.  Do not "tidy" that comment away.
+#   * `optic_bert_cfg` IS packed: u32s land at 0x5a/0x5e/0x62 and the total is 102, not 104.
+#   * `optic_bosa_tx_status.power` (+0x08) is DECLARED AND NEVER WRITTEN by 7.5.1 — displacements
+#     0x08..0x0b are absent from the complete store list over the oracle's whole 308-byte span and
+#     no pointer into them ever reaches a callee.  The memset supplies the 0.  Computing a real
+#     power here would be a divergence, so the field is added and deliberately left alone.
+# 
+# ⬜ ONE FIELD IS DECLARED AND NOT YET FILLED, stated rather than hidden: `optic_stable.err_cnt[2]`.
+# Its 7.5.1 source is optic_control+0x5a0/+0x5a4, read-modify-written by `optic_mpd_stable_get`
+# (oracle 0xc070-0xc07c: `lw 0x5a0` / `addiu 1` / `sw 0x5a0`, on the same arm as the
+# `sw $zero,0x598` that clears stable[]) — decoded personally, and it is a SECOND independent
+# witness for the 4-byte width that W74 read off the help string.  The wire SIZE is correct either
+# way; the producer half needs `optic_control.calibrate` widened and is 999zzzzf3.
+# 
+# ⚠ NAME COLLISION, and it is 7.5.1's own — do not "fix" it.  `power_threshold_high` now names a
+# FOURTH distinct quantity in drv_optic_bosa_interface.h: a config value (optic_bosa_rx_config,
+# ctrl+0x74c), bits 26/25 (optic_bosa_rx_status), bits 24/23 (this struct), and W73 records
+# `bosa_alarm_status_get` calling the same bits 24/23 `tx_threshold_high/low`.  All four names are
+# abi_string DATA from the oracle's own help blobs, for four different wire structs.  Unifying them
+# would be wrong for three of the four.
+# 
+# PRE-REGISTERED EFFECT on `optic_wire_check.py`: 17 drift findings -> exactly 1.  The survivor is
+# `cal_function_table [47]` (ours 5/3 vs oracle 5/2) — the only row where OURS IS BIGGER, a
+# different mechanism that W74 did not cover.
+
+diff -urN a/src/drv_optic_bosa.c b/src/drv_optic_bosa.c
+--- a/src/drv_optic_bosa.c	2026-08-23 21:09:24.563879911 +0100
++++ b/src/drv_optic_bosa.c	2026-08-23 21:09:24.571415424 +0100
+@@ -835,6 +835,13 @@
+ 		param->slope_efficiency = table[temp_index].laserref.se;
+ 	}
+ 
++	/* wire +0x10 / +0x14 -- optic_control+0x8f4 bits 24 and 23 (W74 SS12).  Our
++	   storage for those two bits is state.interrupts.tx_threshold_{high,low},
++	   named from bosa_alarm_status_get's ABI (W73).  Same bits, different wire
++	   name per verb; do not unify the two names. */
++	param->power_threshold_high = p_ctrl->state.interrupts.tx_threshold_high;
++	param->power_threshold_low  = p_ctrl->state.interrupts.tx_threshold_low;
++
+ 	return ret;
+ }
+ 
+diff -urN a/src/drv_optic_cli.c b/src/drv_optic_cli.c
+--- a/src/drv_optic_cli.c	2026-08-23 21:09:24.563420296 +0100
++++ b/src/drv_optic_cli.c	2026-08-23 21:09:24.570786394 +0100
+@@ -185,7 +185,7 @@
+ 	if ((ret = optic_cli_check_help(p_cmd, usage, bufsize_max, p_out)) >= 0) {
+ 		return ret;
+ 	}
+-	ret = optic_cli_sscanf(p_cmd, "%bu %lu %u", &param.form, &param.address, &param.value);
++	ret = optic_cli_sscanf(p_cmd, "%u %lu %u", &param.form, &param.address, &param.value);
+ 	if (ret != 3) {
+ 		return optic_cli_check_help("-h", usage, bufsize_max, p_out);
+ 	}
+@@ -232,7 +232,7 @@
+ 	if ((ret = optic_cli_check_help(p_cmd, usage, bufsize_max, p_out)) >= 0) {
+ 		return ret;
+ 	}
+-	ret = optic_cli_sscanf(p_cmd, "%bu %lu", &param_in.form, &param_in.address);
++	ret = optic_cli_sscanf(p_cmd, "%u %lu", &param_in.form, &param_in.address);
+ 	if (ret != 2) {
+ 		return optic_cli_check_help("-h", usage, bufsize_max, p_out);
+ 	}
+@@ -773,7 +773,7 @@
+ 	if ((ret = optic_cli_check_help(p_cmd, usage, bufsize_max, p_out)) >= 0) {
+ 		return ret;
+ 	}
+-	ret = optic_cli_sscanf(p_cmd, "%hu %bu", &param.video_word, &param.video_range_low);
++	ret = optic_cli_sscanf(p_cmd, "%u %u", &param.video_word, &param.video_range_low);
+ 	if (ret != 2) {
+ 		return optic_cli_check_help("-h", usage, bufsize_max, p_out);
+ 	}
+@@ -2490,7 +2490,7 @@
+ 	if ((ret = optic_cli_check_help(p_cmd, usage, bufsize_max, p_out)) >= 0) {
+ 		return ret;
+ 	}
+-	ret = optic_cli_sscanf(p_cmd, "%bu %bu %bu %bu %bu", &param.signal_detect_avail, &param.signal_detect_port, &param.threshold_lol_set, &param.threshold_lol_clear, &param.laser_enable_single_ended);
++	ret = optic_cli_sscanf(p_cmd, "%u %bu %bu %bu %u", &param.signal_detect_avail, &param.signal_detect_port, &param.threshold_lol_set, &param.threshold_lol_clear, &param.laser_enable_single_ended);
+ 	if (ret != 5) {
+ 		return optic_cli_check_help("-h", usage, bufsize_max, p_out);
+ 	}
+diff -urN a/src/drv_optic_cli_misc.c b/src/drv_optic_cli_misc.c
+--- a/src/drv_optic_cli_misc.c	2026-08-23 21:09:24.563518158 +0100
++++ b/src/drv_optic_cli_misc.c	2026-08-23 21:09:24.570880439 +0100
+@@ -171,7 +171,7 @@
+ 	if ((ret = optic_cli_check_help(p_cmd, usage, bufsize_max, p_out)) >= 0) {
+ 		return ret;
+ 	}
+-	ret = optic_cli_sscanf(p_cmd, "%bu %bu[4] %bu[4] %bu[78] %bu %bu %bu %bu %bu %bu", &param.pattern_mode, &param.pattern_type[0], &param.pattern_length[0], &param.fixed_pattern[0], &param.clock_period, &param.clock_high, &param.prbs_type, &param.datarate_tx_high, &param.datarate_rx_high, &param.loop_enable);
++	ret = optic_cli_sscanf(p_cmd, "%bu %bu[4] %bu[4] %bu[78] %bu %bu %bu %u %u %u", &param.pattern_mode, &param.pattern_type[0], &param.pattern_length[0], &param.fixed_pattern[0], &param.clock_period, &param.clock_high, &param.prbs_type, &param.datarate_tx_high, &param.datarate_rx_high, &param.loop_enable);
+ 	if (ret != 93) {
+ 		return optic_cli_check_help("-h", usage, bufsize_max, p_out);
+ 	}
+diff -urN a/src/drv_optic_goi.c b/src/drv_optic_goi.c
+--- a/src/drv_optic_goi.c	2026-08-23 21:09:24.563825300 +0100
++++ b/src/drv_optic_goi.c	2026-08-23 21:09:24.571266798 +0100
+@@ -537,7 +537,7 @@
+ 	struct optic_config_omu *omu = &(p_ctrl->config.omu);
+ 	struct optic_interrupts *irq = &(p_ctrl->state.interrupts);
+ 	enum optic_errorcode ret;
+-	bool lol, los;
++	uint32_t lol, los;
+ 	enum optic_activation mode, predrv_mode;
+ 
+ 	memset(param, 0x00, sizeof(struct optic_status));
+@@ -624,7 +624,7 @@
+ 	enum optic_statetype state[OPTIC_STATE_HISTORY_DEPTH];
+ 	uint8_t i, max;
+ 	uint16_t cur;
+-	bool lol, los;
++	uint32_t lol, los;
+ 	enum optic_activation mode, predrv_mode;
+ 	struct optic_calibrate *cal = &(p_ctrl->calibrate);
+ 
+diff -urN a/src/drv_optic_ll_bert.c b/src/drv_optic_ll_bert.c
+--- a/src/drv_optic_ll_bert.c	2026-08-23 21:09:24.563594140 +0100
++++ b/src/drv_optic_ll_bert.c	2026-08-23 21:09:24.570943707 +0100
+@@ -269,8 +269,8 @@
+ 	return OPTIC_STATUS_OK;
+ }
+ 
+-enum optic_errorcode optic_ll_bert_speed_get ( bool *speedrate_high_tx,
+-                                               bool *speedrate_high_rx )
++enum optic_errorcode optic_ll_bert_speed_get ( uint32_t *speedrate_high_tx,
++                                               uint32_t *speedrate_high_rx )
+ {
+ 	uint32_t reg;
+ 
+diff -urN a/src/drv_optic_ll_bert.h b/src/drv_optic_ll_bert.h
+--- a/src/drv_optic_ll_bert.h	2026-08-23 21:09:24.563558764 +0100
++++ b/src/drv_optic_ll_bert.h	2026-08-23 21:09:24.570916957 +0100
+@@ -74,8 +74,8 @@
+ enum optic_errorcode optic_ll_bert_prbs_get ( uint8_t *prbs_type );
+ enum optic_errorcode optic_ll_bert_speed_set ( const bool speedrate_high_tx,
+                                                const bool speedrate_high_rx );
+-enum optic_errorcode optic_ll_bert_speed_get ( bool *speedrate_high_tx,
+-                                               bool *speedrate_high_rx );
++enum optic_errorcode optic_ll_bert_speed_get ( uint32_t *speedrate_high_tx,
++                                               uint32_t *speedrate_high_rx );
+ enum optic_errorcode optic_ll_bert_loop_set ( const enum optic_activation mode );
+ enum optic_errorcode optic_ll_bert_loop_get ( enum optic_activation *mode );
+ enum optic_errorcode optic_ll_bert_counter_get ( uint32_t *word_cnt,
+diff -urN a/src/drv_optic_ll_fcsi.c b/src/drv_optic_ll_fcsi.c
+--- a/src/drv_optic_ll_fcsi.c	2026-08-23 21:09:24.563702000 +0100
++++ b/src/drv_optic_ll_fcsi.c	2026-08-23 21:09:24.571070082 +0100
+@@ -980,8 +980,8 @@
+ 	return OPTIC_STATUS_OK;
+ }
+ 
+-enum optic_errorcode optic_ll_fcsi_video_cfg_get ( uint16_t *video_word,
+-					           bool *video_range_low )
++enum optic_errorcode optic_ll_fcsi_video_cfg_get ( uint32_t *video_word,
++					           uint32_t *video_range_low )
+ {
+ 	uint32_t reg;
+ 	enum optic_errorcode ret;
+diff -urN a/src/drv_optic_ll_fcsi.h b/src/drv_optic_ll_fcsi.h
+--- a/src/drv_optic_ll_fcsi.h	2026-08-23 21:09:24.563656716 +0100
++++ b/src/drv_optic_ll_fcsi.h	2026-08-23 21:09:24.570982168 +0100
+@@ -467,8 +467,8 @@
+ enum optic_errorcode optic_ll_fcsi_predriver_switch_get (enum optic_activation *mode);
+ enum optic_errorcode optic_ll_fcsi_video_cfg_set ( const uint16_t video_word,
+ 					           const bool video_range_low );
+-enum optic_errorcode optic_ll_fcsi_video_cfg_get ( uint16_t *video_word,
+-					            bool *video_range_low );
++enum optic_errorcode optic_ll_fcsi_video_cfg_get ( uint32_t *video_word,
++					            uint32_t *video_range_low );
+ enum optic_errorcode optic_ll_fcsi_video_set ( const enum optic_activation
+ 					       mode );
+ enum optic_errorcode optic_ll_fcsi_video_get ( enum optic_activation *mode );
+diff -urN a/src/drv_optic_ll_int.c b/src/drv_optic_ll_int.c
+--- a/src/drv_optic_ll_int.c	2026-08-23 21:09:24.563782520 +0100
++++ b/src/drv_optic_ll_int.c	2026-08-23 21:09:24.571147025 +0100
+@@ -282,8 +282,8 @@
+ 
+ enum optic_errorcode optic_ll_int_omu_get ( const bool signal_detect_avail,
+ 					    struct optic_interrupts *irq,
+-					    bool *loss_of_signal,
+-					    bool *loss_of_lock )
++					    uint32_t *loss_of_signal,
++					    uint32_t *loss_of_lock )
+ {
+ 	enum optic_errorcode ret;
+ 
+diff -urN a/src/drv_optic_ll_int.h b/src/drv_optic_ll_int.h
+--- a/src/drv_optic_ll_int.h	2026-08-23 21:09:24.563746152 +0100
++++ b/src/drv_optic_ll_int.h	2026-08-23 21:09:24.571110918 +0100
+@@ -69,8 +69,8 @@
+ 					       struct optic_interrupts *irq );
+ enum optic_errorcode optic_ll_int_omu_get ( const bool signal_detect_avail,
+ 					    struct optic_interrupts *irq,
+-					    bool *loss_of_signal,
+-					    bool *loss_of_lock );
++					    uint32_t *loss_of_signal,
++					    uint32_t *loss_of_lock );
+ enum optic_errorcode optic_ll_int_bosa_handle ( const enum optic_irq_type type,
+ 					        const optic_isr callback_isr,
+ 					        const uint16_t thresh_cw_los,
+diff -urN a/src/include/drv_optic_bert_interface.h b/src/include/drv_optic_bert_interface.h
+--- a/src/include/drv_optic_bert_interface.h	2026-08-23 21:09:24.563279985 +0100
++++ b/src/include/drv_optic_bert_interface.h	2026-08-23 21:09:24.567251225 +0100
+@@ -156,16 +156,16 @@
+ 		- true: 2.488 Gbit/s
+ 	    This parameter is ignored, if pattern_mode == 1. */
+ 	/* configure in BERT_CONTROL */
+-	bool datarate_tx_high;
++	uint32_t datarate_tx_high;
+ 	/** Receive high data rate.
+ 		- false: 1.244 Gbit/s
+ 		- true: 2.488 Gbit/s
+ 	    This parameter is ignored, if pattern_mode == 1. */
+ 	/* configure in BERT_CONTROL */
+-	bool datarate_rx_high;
++	uint32_t datarate_rx_high;
+ 	/** Enable an electrical, serial loop from transmit to receive
+ 	    direction. */
+-	bool loop_enable;
++	uint32_t loop_enable;
+ } __PACKED__;
+ 
+ /** BERT status parameters.
+@@ -176,7 +176,7 @@
+ 
+ struct optic_bert_status {
+ 	/** BERT enable status, true if the BERT is enabled. */
+-	bool bert_enable;
++	uint32_t bert_enable;
+ 	/** Word count, number of 32-bit doublewords that have been received. */
+ 	uint32_t word_cnt;
+ 	/** Bit error count, number of single-bit errors that have been
+diff -urN a/src/include/drv_optic_bosa_interface.h b/src/include/drv_optic_bosa_interface.h
+--- a/src/include/drv_optic_bosa_interface.h	2026-08-23 21:09:24.563324678 +0100
++++ b/src/include/drv_optic_bosa_interface.h	2026-08-23 21:09:24.568054841 +0100
+@@ -254,7 +254,7 @@
+ 	/** Transmitter enable,
+ 	    indicates if the optical transmitter has been enabled by
+ 	    \ref FIO_BOSA_TX_ENABLE. */
+-	bool tx_enable;
++	uint32_t tx_enable;
+ 	/** Actual transmit laser bias current,
+ 	    [mA] << OPTIC_FLOAT2INTSHIFT_CURRENT.
+ 	    This status information is also available in
+@@ -265,12 +265,29 @@
+ 	    This status information is also available in
+ 	    \ref FIO_GOI_STATUS_GET. */
+ 	uint16_t modulation_current;
++	/** Transmit optical power.
++	    7.5.1 DECLARES THIS AND NEVER WRITES IT: wire displacements 0x08..0x0b
++	    are absent from the complete store list over the oracle's whole 308-byte
++	    symbol span, and no pointer into them is ever handed to a callee
++	    (W74 SS12).  Stock userland always reads 0, supplied by the memset at
++	    the top of the handler.
++	    Do NOT compute a real power here -- that would be a DIVERGENCE. */
++	uint32_t power;
+ 	/** Transmit laser threshold current (Ith),
+ 	    [mA] << OPTIC_FLOAT2INTSHIFT_CURRENT. */
+ 	uint16_t laser_threshold;
+ 	/** Transmit laser Slope Efficiency,
+ 	    [uW/mA] << OPTIC_FLOAT2INTSHIFT_SLOPEEFFICIENCY. */
+ 	uint16_t slope_efficiency;
++	/** Transmit power threshold alarm, high -- optic_control+0x8f4 bit 24.
++	    SAME BIT, DIFFERENT ABI NAME than bosa_alarm_status_get's
++	    tx_threshold_high (W73/W74): both names are abi_string DATA, for two
++	    different wire structs, and 7.5.1 itself reuses the identifier a third
++	    and fourth time in optic_bosa_rx_config (ctrl+0x74c, a config VALUE)
++	    and optic_bosa_rx_status (bits 26/25).  Do not unify them. */
++	uint32_t power_threshold_high;
++	/** Transmit power threshold alarm, low -- optic_control+0x8f4 bit 23. */
++	uint32_t power_threshold_low;
+ } __PACKED__;
+ 
+ /** BOSA alarm status information. Used by \ref FIO_BOSA_ALARM_STATUS_GET.
+@@ -349,7 +366,15 @@
+ */
+ struct optic_stable {
+ 	/** Bias/Modulation stable attribute. */
+-	bool stable[2];
++	uint32_t stable[2];
++	/** Bias/Modulation instability event counter.
++	    7.5.1 source: optic_control+0x5a0 / +0x5a4, read-modify-written by
++	    optic_mpd_stable_get when the deviation exceeds ctrl+0x764
++	    (lw 0x5a0 / addiu 1 / sw 0x5a0 at oracle 0xc070-0xc07c, and the
++	    companion sw $zero,0x598 that clears stable[] on the same arm).
++	    NOT YET FILLED on our side -- the wire size is correct either way,
++	    and the producer half is 999zzzzf3. */
++	uint32_t err_cnt[2];
+ } __PACKED__;
+ 
+ /**
+diff -urN a/src/include/drv_optic_dcdc_apd_interface.h b/src/include/drv_optic_dcdc_apd_interface.h
+--- a/src/include/drv_optic_dcdc_apd_interface.h	2026-08-23 21:09:24.563238808 +0100
++++ b/src/include/drv_optic_dcdc_apd_interface.h	2026-08-23 21:09:24.566644286 +0100
+@@ -68,7 +68,7 @@
+ */
+ struct optic_dcdc_apd_status {
+ 	/** DC/DC APD enable status, true if enabled. */
+-	bool enable;
++	uint32_t enable;
+ 	/** DC/DC APD target voltage, in V << OPTIC_FLOAT2INTSHIFT_VOLTAGE*/
+ 	uint16_t target_voltage;
+ 	/** DC/DC APD output voltage, in V << OPTIC_FLOAT2INTSHIFT_VOLTAGE*/
+diff -urN a/src/include/drv_optic_goi_interface.h b/src/include/drv_optic_goi_interface.h
+--- a/src/include/drv_optic_goi_interface.h	2026-08-23 21:09:24.563140195 +0100
++++ b/src/include/drv_optic_goi_interface.h	2026-08-23 21:09:24.565924206 +0100
+@@ -356,20 +356,20 @@
+ 	    This status information is also
+ 	    available in \ref FIO_OMU_RX_STATUS_GET and
+ 	    \ref FIO_BOSA_RX_STATUS_GET. */
+-	bool rx_enable;
++	uint32_t rx_enable;
+ 	/** Transmitter enable,
+ 	    indicates if the optical transmitter has been enabled either by
+ 	    \ref FIO_OMU_TX_ENABLE or \ref FIO_BOSA_TX_ENABLE.
+ 	    This status information is also available in
+ 	    \ref FIO_OMU_TX_STATUS_GET and \ref FIO_BOSA_TX_STATUS_GET. */
+-	bool tx_enable;
++	uint32_t tx_enable;
+ 	/** Loss of signal,
+ 	    the optical signal level is insufficient, indicated by the optical
+ 	    module's "signal detect" line.
+ 	    - false: The receive signal level is ok.
+ 	    - true: The receive signal has been lost
+ 		    (insufficient power level). */
+-	bool loss_of_signal;
++	uint32_t loss_of_signal;
+ }/* __PACKED__*/;
+ 
+ /** Optical interface status history. Used by \ref FIO_GOI_EXT_STATUS_GET. */
+@@ -539,11 +539,11 @@
+ 	 Used by \ref FIO_GOI_VIDEO_CFG_SET and \ref FIO_GOI_VIDEO_CFG_GET. */
+ struct optic_video_config {
+ 	/** 9-bit word to program the R2R video DAC. */
+-	uint16_t video_word;
++	uint32_t video_word;
+ 	/** Output range
+ 	- true: Range is low = 0.2 V - 1.4 V.
+ 	- false: Range is high = 0.5 V - 2.8 V. */
+-	bool video_range_low;
++	uint32_t video_range_low;
+ } __PACKED__;
+ 
+ /** Video DAC status.
+@@ -552,7 +552,7 @@
+ 	/** Activation flag for the video DAC.
+ 	- false: Disabled.
+ 	- true: Enabled. */
+-	bool video_enable;
++	uint32_t video_enable;
+ } __PACKED__;
+ 
+ /** Set the optic measurement interval
+diff -urN a/src/include/drv_optic_interface.h b/src/include/drv_optic_interface.h
+--- a/src/include/drv_optic_interface.h	2026-08-23 21:09:24.563371956 +0100
++++ b/src/include/drv_optic_interface.h	2026-08-23 21:09:24.568807511 +0100
+@@ -490,7 +490,7 @@
+ /** Structure for direct register access. */
+ struct optic_reg_set {
+ 	/** Select 8-, 16-, or 32-bit access. */
+-	uint8_t form;
++	uint32_t form;
+ 	/** Register address. */
+ 	ulong_t address;
+ 	/** Register value. */
+@@ -500,7 +500,7 @@
+ /** Input structure for register access. */
+ struct optic_reg_get_in {
+ 	/** Select 8-, 16-, or 32-bit access. */
+-	uint8_t form;
++	uint32_t form;
+ 	/** Register address. */
+ 	ulong_t address;
+ } __PACKED__;
+@@ -512,7 +512,7 @@
+ 	- 16: 16-bit access.
+ 	- 32: 32-bit access.
+ 	- other values: Invalid. */
+-	uint8_t form;
++	uint32_t form;
+ 	/** Register value. */
+ 	uint32_t value;
+ } __PACKED__;
+diff -urN a/src/include/drv_optic_ldo_interface.h b/src/include/drv_optic_ldo_interface.h
+--- a/src/include/drv_optic_ldo_interface.h	2026-08-23 21:09:24.563050077 +0100
++++ b/src/include/drv_optic_ldo_interface.h	2026-08-23 21:09:24.564134415 +0100
+@@ -53,7 +53,7 @@
+ 	/** Linear LDO enable status.
+ 	- false: Disabled.
+ 	- true: Enabled. */
+-	bool enable;
++	uint32_t enable;
+ } __PACKED__;
+ 
+ 
+diff -urN a/src/include/drv_optic_omu_interface.h b/src/include/drv_optic_omu_interface.h
+--- a/src/include/drv_optic_omu_interface.h	2026-08-23 21:09:24.563197632 +0100
++++ b/src/include/drv_optic_omu_interface.h	2026-08-23 21:09:24.566542637 +0100
+@@ -51,7 +51,7 @@
+ */
+ struct optic_omu_config {
+ 	/** Indicate if the "signal detect" status signal is available. */
+-	bool signal_detect_avail;
++	uint32_t signal_detect_avail;
+ 	/** GPIO port used as "signal detect" input
+ 	\todo Define the GPIO numbering scheme.*/
+ 	uint8_t signal_detect_port;
+@@ -63,7 +63,7 @@
+ 	single-ended (CMOS) or differential (PECL).
+ 	- true: single-ended laser enable signal
+ 	- false: differential laser enable signal */
+-	bool laser_enable_single_ended;
++	uint32_t laser_enable_single_ended;
+ } __PACKED__;
+ 
+ /** OMU receiver status information.
+@@ -74,14 +74,14 @@
+ 	indicates if the optical receiver has been enabled by
+ 	\ref FIO_OMU_RX_ENABLE.
+ 	This status information is also available in \ref FIO_GOI_STATUS_GET. */
+-	bool rx_enable;
++	uint32_t rx_enable;
+ 	/** Loss of signal,
+ 	the optical signal is insufficient, indicated by the optical module's
+ 	"signal detect" line. */
+-	bool loss_of_signal;
++	uint32_t loss_of_signal;
+ 	/** Loss of lock,
+ 	the on-chip clock and data recovery (CDR) has lost synchronization. */
+-	bool loss_of_lock;
++	uint32_t loss_of_lock;
+ } __PACKED__ ;
+ 
+ /** OMU transmit status information.
+@@ -91,7 +91,7 @@
+    /** Transmitter enable, indicates if the optical transmitter has been
+    enabled by \ref FIO_OMU_TX_ENABLE. This status information is also available
+    in \ref FIO_GOI_STATUS_GET. */
+-	bool tx_enable;
++	uint32_t tx_enable;
+ } __PACKED__ ;
+ 
+ /** OMU alarm status information. Used by \ref FIO_OMU_ALARM_STATUS_GET.

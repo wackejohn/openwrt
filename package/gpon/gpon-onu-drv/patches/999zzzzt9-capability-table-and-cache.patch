@@ -1,0 +1,251 @@
+TASKS #405 — the 7.5.1 device-capability table and its init-time cache (spec a4_specs/W328_CAPABILITY_TABLE_AND_CACHE.md,
+Opus decode 2026-09-16, table values re-checked against mod_onu.ko @0x2a510-0x2a788 by the orchestrator).
+
+  1. gpe_device_capability_get: the oracle (@0x2a510, 632 B) writes hw_version and max_bridge_port = 88 (@0x2a548)
+     unconditionally BEFORE the fuse read, guards on fuse-idx-2 bits [31:29] (zero -> the nibble-0 row), selects on
+     fuse-idx-0 bits [29:26] and dispatches NINE value rows (0,1,2,3,4,5,6,12,default) with max_gpix = 256 on every row;
+     the only failure is -0xbc3 for an unknown chip. Ours carried 4.5.0's `analog != 0` and `format == 0` arms, four
+     rows whose values differ from the oracle's outside row 3, and a MIN() clamp on max_eth_uni. Row 3 (FALC ON-S,
+     this SoC) was already byte-identical, so `onu gpecg` must read the same as r527.
+  2. gpe_capability_get (@0x22340, 132 B) copies a 28-byte block cached at ctrl+0xF134 and returns 0 (return set {0}).
+     The block is written ONCE by onu_device_init (@0x20364/0x20378), which fails init on a non-zero rc and makes
+     onu_init abort with -ENODEV. Ours recomputed per ioctl and could return -0xbc3. The cache is a file-static
+     (divergent onu_control offset, PROCESS 17) filled by the new gpe_capability_cache_init() from onu_init, after the
+     onu_control memset and before the lock inits -- the oracle's step order. Only gpe_capability_get switches to the
+     cache; net_lan_max_port_get and onu_device_type_string_get call gpe_device_capability_get live, as in the oracle.
+
+⚠ PROCESS 10: this moves a call into init order and wants a RAM boot; the bench cage is dead, so it lands bless-only
+and rides the next boot bundle (t4 onward). Regression assertion for that boot: `onu gpecg` byte-identical to r527.
+
+Generator: port_scoping/patch_scripts/gen_999zzzzt9_capability_table_cache.py (patch_gen.py; anchors from build_dir with
+999zzzzt8 applied; dry-run --fuzz=0 clean, 4 hunks in 3 files).
+
+diff -urN a/src/drv_onu_gpe_api.h b/src/drv_onu_gpe_api.h
+--- a/src/drv_onu_gpe_api.h	2026-09-16 11:17:58.741053199 +0100
++++ b/src/drv_onu_gpe_api.h	2026-09-16 11:17:58.745139412 +0100
+@@ -478,6 +478,8 @@
+ 
+ #ifndef SWIG
+ enum onu_errorcode gpe_device_capability_get(struct gpe_capability *cap);
++/* #FAITHFUL-999zzzzt9: fills the 28-byte capability cache once (oracle onu_device_init @0x20378); onu_init fails on rc != 0. */
++enum onu_errorcode gpe_capability_cache_init(void);
+ #endif
+ 
+ enum onu_errorcode gpe_capability_get(struct onu_device *p_dev,
+diff -urN a/src/drv_onu_gpe.c b/src/drv_onu_gpe.c
+--- a/src/drv_onu_gpe.c	2026-09-16 11:17:58.740543289 +0100
++++ b/src/drv_onu_gpe.c	2026-09-16 11:17:58.744944835 +0100
+@@ -121,6 +121,13 @@
+ #define UNUSED_PARAM_DEV (void)p_dev
+ #define UNUSED_PARAM (void)param
+ 
++/* #FAITHFUL-999zzzzt9 (W328 §3, TASKS #405): ORACLE ctrl+0xF134, 28 B -- the device capability block, written
++   exactly once by onu_device_init (@0x20364 `ori $4,0xf134`, @0x20378 `jal gpe_device_capability_get`)
++   and copied out by gpe_capability_get (@0x22344). Only two 0xF134 immediates module-wide. A divergent
++   onu_control offset, so a file-static here (PROCESS 17); filled by gpe_capability_cache_init() from
++   onu_init. Word +0x10 (max_bridge_port) is also the oracle's runtime bridge-port bound (the follow-on u0 patch). */
++static struct gpe_capability gpe_cap_cache;
++
+ static struct fsq fsq_init_values;
+ 
+ /* COP interface container for tool chain loader */
+@@ -18327,113 +18334,88 @@
+ 	return ONU_STATUS_OK;
+ }
+ 
++/* #FAITHFUL-999zzzzt9 (W328 §2, TASKS #405): ORACLE gpe_device_capability_get @0x2a510 (632 B), re-checked against the
++   .ko by the orchestrator. Shape: chip check (-0xbc3 @0x2a750 is the ONLY failure, nothing written); TWO
++   unconditional pre-writes BEFORE the fuse read -- hw_version (+0x14 @0x2a540) and max_bridge_port = 88
++   (`addiu $2,$zero,0x58` @0x2a548 -> +0x10); guard = fuse idx 2 bits [31:29] (`srl $2,$2,0x1d` @0x2a564,
++   zero -> the nibble-0 row via @0x2a754); selector = fuse idx 0 bits [29:26] (`& 0x3c000000` @0x2a574-
++   0x2a57c); nine value rows (0,1,2,3,4,5,6,12 + default @0x2a61c) with max_gpix = 256 on EVERY row;
++   rows 3 and 5 share the arm @0x2a6cc and are split by `movn $3,$4,$2` @0x2a6f4 (moves when NON-zero ->
++   device_type 6); max_eth_uni is committed by one shared store @0x2a73c from each arm's `j` delay slot;
++   an unknown selector returns 0 with the default row. The device_type column indexes the 9-entry name
++   table W235 decoded (4 = PEB/PEF 98035 FALC ON-S = this SoC). Ours carried 4.5.0's `analog != 0` and
++   `format == 0` arms, four rows whose values differ from the oracle's outside row 3, and a MIN() clamp on
++   max_eth_uni; only row 3 -- this SoC -- was byte-identical, so `onu gpecg` must read the same as before. */
+ enum onu_errorcode gpe_device_capability_get(struct gpe_capability *cap)
+ {
+-	uint32_t format;
+-	uint32_t analog, fuse0, max_eth_uni;
++	uint32_t analog, fuse0, sel;
+ 
+-	if (gpe_chip_version == GPE_CHIP_UNKNOWN)
++	if (gpe_chip_version == GPE_CHIP_UNKNOWN)		/* @0x2a518-0x2a53c */
+ 		gpe_chip_version = onu_chip_get();
+ 	if (gpe_chip_version == GPE_CHIP_UNKNOWN)
+-		return GPE_STATUS_NOT_AVAILABLE;
++		return GPE_STATUS_NOT_AVAILABLE;		/* -0xbc3 @0x2a750, block untouched */
+ 
+-	cap->hw_version = gpe_chip_version;
+-	cap->device_type = 0;   /* per fuse case below (field3 => 4) */
++	cap->hw_version = gpe_chip_version;			/* @0x2a540 */
++	cap->max_bridge_port = 88;				/* @0x2a548, every row */
+ 
+ 	status_fuses_get(&analog, &fuse0);
+-	if (analog != 0) {
+-		format = ((analog & STATUS_ANALOG_FS_MASK) >>
+-			  STATUS_ANALOG_FS_OFFSET);
+-
+-		if (format == 0) {
+-			/* old fuses format, assume FALC ON-V */
+-
+-			cap->max_meter = 128;
+-			cap->max_gpix = 128;
+-			max_eth_uni = 4;
+-			cap->max_pots_uni = 2;
+-			cap->max_bridge_port = 64;
+-		} else {
+-			/* new format */
+-
+-			format = ((fuse0 & STATUS_FUSE0_F0_MASK) >>
+-				  STATUS_FUSE0_F0_OFFSET);
+-
+-			switch (format) {
+-			case 0:
+-				/* FALC ON-D */
+-				cap->max_meter = 64;
+-				cap->max_gpix = 128;
+-				max_eth_uni = 2;
+-				cap->max_pots_uni = 0;
+-				cap->max_bridge_port = 64;
+-
+-				break;
+-
+-			case 1:
+-				/* FALC ON-V */
+-				cap->max_meter = 128;
+-				cap->max_gpix = 128;
+-				max_eth_uni = 4;
+-				cap->max_pots_uni = 2;
+-				cap->max_bridge_port = 64;
+ 
+-				break;
+-
+-			case 2:
+-				/* FALC ON-M */
+-				cap->max_meter = 256;
+-				cap->max_gpix = 256;
+-				max_eth_uni = 4;
+-				cap->max_pots_uni = 0;
+-				cap->max_bridge_port = 126;
+-
+-				break;
+-
+-			case 3:
+-				/* FALC ON-S (GPON SFP, MA5671A / a2x). Oracle 7.5.1
+-				   mod_onu.ko gpe_device_capability_get fuse-field==3
+-				   branch @0x2a6cc; confirmed vs the live device.
+-				   max_eth_uni=1 => single lct0, matches stock. */
+-				cap->max_meter = 256;
+-				cap->max_gpix = 256;
+-				max_eth_uni = 1;
+-				cap->max_pots_uni = 0;
+-				cap->max_bridge_port = 88;
+-				cap->device_type = 4;
+-
+-				break;
+-
+-			default:
+-				/* unknown device, assume FALC ON-D */
+-				cap->max_meter = 64;
+-				cap->max_gpix = 128;
+-				max_eth_uni = 2;
+-				cap->max_pots_uni = 0;
+-				cap->max_bridge_port = 64;
++	if (((analog & STATUS_ANALOG_FS_MASK) >> STATUS_ANALOG_FS_OFFSET) == 0)
++		sel = 0;					/* @0x2a568 -> @0x2a754: the nibble-0 row */
++	else
++		sel = (fuse0 & STATUS_FUSE0_F0_MASK) >> STATUS_FUSE0_F0_OFFSET;
+ 
+-				break;
+-			}
+-		}
+-	} else {
+-		cap->max_meter = ONU_GPE_MAX_METER;
+-		cap->max_gpix = ONU_GPE_MAX_GPIX;
+-		max_eth_uni = ONU_GPE_MAX_ETH_UNI;
+-		cap->max_pots_uni = ONU_GPE_MAX_VOICE_UNI;
+-		cap->max_bridge_port = ONU_GPE_MAX_BRIDGE_PORT;
++	cap->max_gpix = 256;					/* 0x100 on every row */
++	switch (sel) {
++	case 0:		/* @0x2a5e8 */
++		cap->max_meter = 64;  cap->max_eth_uni = 2; cap->max_pots_uni = 0; cap->device_type = 1;
++		break;
++	case 1:		/* @0x2a62c */
++		cap->max_meter = 128; cap->max_eth_uni = 4; cap->max_pots_uni = 4; cap->device_type = 2;
++		break;
++	case 2:		/* @0x2a69c */
++		cap->max_meter = 256; cap->max_eth_uni = 4; cap->max_pots_uni = 0; cap->device_type = 3;
++		break;
++	case 3:		/* @0x2a6cc, movn not taken -- FALC ON-S, this SoC */
++		cap->max_meter = 256; cap->max_eth_uni = 1; cap->max_pots_uni = 0; cap->device_type = 4;
++		break;
++	case 4:		/* @0x2a608 */
++		cap->max_meter = 64;  cap->max_eth_uni = 1; cap->max_pots_uni = 0; cap->device_type = 5;
++		break;
++	case 5:		/* @0x2a6cc, movn taken */
++		cap->max_meter = 256; cap->max_eth_uni = 1; cap->max_pots_uni = 0; cap->device_type = 6;
++		break;
++	case 6:		/* @0x2a664 */
++		cap->max_meter = 128; cap->max_eth_uni = 2; cap->max_pots_uni = 2; cap->device_type = 7;
++		break;
++	case 12:	/* @0x2a70c */
++		cap->max_meter = 64;  cap->max_eth_uni = 2; cap->max_pots_uni = 0; cap->device_type = 8;
++		break;
++	default:	/* @0x2a61c: unknown selector, rc still 0 */
++		cap->max_meter = 64;  cap->max_eth_uni = 2; cap->max_pots_uni = 0; cap->device_type = 0;
++		break;
+ 	}
+ 
+-	cap->max_eth_uni = MIN(max_eth_uni, ONU_GPE_MAX_ETH_UNI);
++	return ONU_STATUS_OK;					/* `move $2,$zero` @0x2a748 */
++}
+ 
+-	return ONU_STATUS_OK;
++/* #FAITHFUL-999zzzzt9 (W328 §3.2): the one-time fill onu_device_init performs @0x20364-0x203a0. Called from onu_init. */
++enum onu_errorcode gpe_capability_cache_init(void)
++{
++	return gpe_device_capability_get(&gpe_cap_cache);
+ }
+ 
++/* #FAITHFUL-999zzzzt9 (W328 §3.1): ORACLE gpe_capability_get @0x22340 (132 B) is `lw ctrl` + `ori 0xf134` + seven
++   lwl/lwr -> swl/swr pairs + `jr $ra; move $2,$zero` -- a 28-byte copy of the init-time cache, return set {0}.
++   Ours recomputed per ioctl and could hand userland -0xbc3. The unaligned opcodes are the packed source
++   struct's, not behaviour; memcpy is the same observable. */
+ enum onu_errorcode gpe_capability_get(struct onu_device *p_dev,
+ 				      struct gpe_capability *param)
+ {
+ 	UNUSED_PARAM_DEV;
+ 
+-	return gpe_device_capability_get(param);
++	memcpy(param, &gpe_cap_cache, sizeof(*param));
++	return ONU_STATUS_OK;
+ }
+ 
+ /**
+diff -urN a/src/drv_onu_linux.c b/src/drv_onu_linux.c
+--- a/src/drv_onu_linux.c	2026-09-16 11:17:58.741123942 +0100
++++ b/src/drv_onu_linux.c	2026-09-16 11:17:58.745331854 +0100
+@@ -2820,6 +2820,20 @@
+ 
+ 	memset(onu_control, 0x00, sizeof(onu_control));
+ 
++	/* #FAITHFUL-999zzzzt9 (W328 §3.2/§5.3, TASKS #405): ORACLE onu_device_init @0x20364-0x203a0 -- its FIRST act is
++	   gpe_device_capability_get(ctrl + 0xF134); a non-zero rc prints $LC36 'GPE capability get failed,
++	   ret=%d' at level 2 and propagates, and onu_init (.init.text+0x3e4) then prints 'device %u init
++	   failed' and aborts with -ENODEV (`addiu $16,$zero,-0x13` @+0x404). Our onu_device_init is merged
++	   into this function, so the two frames collapse to one exit with the observable -ENODEV; the cache
++	   is the file-static in drv_onu_gpe.c. Placed after the onu_control memset and before the lock
++	   inits, the oracle's order; out_unreg_class is what the neighbouring failure exits use. */
++	res = (int)gpe_capability_cache_init();
++	if (res != 0) {
++		ONU_DEBUG_ERR("GPE capability get failed, ret=%d", res);
++		res = -ENODEV;
++		goto out_unreg_class;
++	}
++
+ 	/* #124: cnt_lock is now a SEMAPHORE, and the memset above leaves a semaphore at
+ 	   count==0 — i.e. permanently held. A zeroed spinlock reads as "unlocked", so the old
+ 	   code got away with initialising it much further down (after device_create had already

@@ -1,0 +1,158 @@
+Faithful 7.5.1: optic_calc_bias2reg + optic_calc_mod2reg — 8 checked calls, completing all four
+bias/modulation register conversions
+
+⭐ CALL SHAPES ONLY. Both functions already carried a verified constant analysis from an earlier
+patch, and re-checking it against the oracle confirmed every value:
+    bias2reg  0x5e00 `addiu $4,$4,0x40` = gain+64 as the FIRST multiply argument
+              0x5e18 0x50 = 80  ·  0x5e34 0x3 = shift 3  ·  0x5e5c 0x4e = 78 == OPTIC_CALC_BIASMAX
+              0x5de0 `addiu $5,$5,-0x28d` = -653 == LD_BIAS_DAC_OFFSET
+              0x5e7c/0x5e84 the [1, 0x7FF] = [1, 2047] 11-bit DAC clamp
+    mod2reg   gain+64  ·  /80  ·  *scalefactor_mod  ·  /256 then /95 in the oracle
+              -727 == LD_MOD_DAC_OFFSET  ·  same [1, 2047] clamp
+
+⭐⭐ THE INVERSE IDENTITY CLOSES OVER ALL FOUR NOW, and that is the real check on this whole group:
+    reg2bias  dbias*78/8*80/(gain+64) + 653      bias2reg  (ibias-653)*(gain+64)/80*8/78
+    reg2mod   dmod*95<<8/sf*80/(gain+64) + 727   mod2reg   (imod-727)*(gain+64)/80*sf/(95<<8)
+Each pair is an exact algebraic inverse and each shares its constants with its partner. That is what
+made converting nine + eight call sites in two patches safe without re-deriving every term — and it
+is the same test that caught an 8x error in the mm threshold pair (999zzzzb3) earlier today.
+
+⚠ ONE FACTOR, TWO OPERATIONS — do not "unify" these. The number 8 appears in both directions but as a
+DIVISOR in reg2bias (`div_round_u32(., 8)`, oracle 0x5f08) and as a checked LEFT SHIFT in bias2reg
+(`optic_shift_u32(., 3)`, oracle 0x5e48 routed to the body at 0x3e14). Likewise reg2mod's `<< 8`
+is a checked shift while mod2reg folds its counterpart into a divisor.
+
+⛔ mod2reg KEEPS FOUR CALLS WHERE THE ORACLE MAKES FIVE, ON PURPOSE, and this patch deliberately does
+not "fix" that. The oracle divides three times (/80, /256, /95); ours divides twice (/80 and one
+combined /(OPTIC_CALC_MODMAX << shift) = /24320). An earlier session swept **586,000 samples** over
+imod_int x scalefactor_mod and found **ZERO disagreements** between `rnd(N/24320)` and
+`rnd(rnd(N/256)/95)` — half a unit lost at /256 becomes at most 1/190 of a unit after /95 and
+essentially never crosses a rounding boundary. ⇒ Splitting it would be churn against a measurement.
+Matching a CALL COUNT is not the goal; matching the VALUE is, and it already does across the whole
+reachable domain.
+
+⚠ THE STORE-THEN-CLAMP ORDER IS THE ORACLE'S, in both functions. `sh` happens in the error `bnez`'s
+delay slot (bias2reg 0x5e74), so the destination is written on the failure path with the unclamped
+value, and the [1, 2047] clamp applies only on success. The `*out = ...` assignment, then the error
+return, then the clamps reproduces that ordering exactly.
+
+diff -urN a/src/drv_optic_calc.c b/src/drv_optic_calc.c
+--- a/src/drv_optic_calc.c	2026-08-22 13:46:37.653511645 +0100
++++ b/src/drv_optic_calc.c	2026-08-22 13:46:37.657961075 +0100
+@@ -2194,7 +2194,9 @@
+                        const uint16_t ibias,
+ 					   uint16_t *dbias )
+ {
++	enum optic_errorcode ret = OPTIC_STATUS_OK;
+ 	uint32_t ibias_int;
++	uint32_t temp;
+ 	uint32_t ibias_without_offset = ibias;
+ 	uint8_t shift = 11-OPTIC_FLOAT2INTSHIFT_CURRENT;
+ 
+@@ -2250,11 +2252,37 @@
+ 	else /* we can not produce currents below bias offset value */
+ 		ibias_without_offset = 0;
+ 
+-	ibias_int = optic_uint_div_rounded (
+-			(gain_dac_bias + 64) * ibias_without_offset, 80);
++	/* #FAITHFUL (oracle optic_calc_bias2reg @0x5db8, 4 checked calls). The constants were
++	   already confirmed by the earlier analysis above; this converts the CALL SHAPES only:
++	     0x5e00 `addiu $4,$4,0x40`    -> (gain + 64) is the FIRST argument of the multiply
++	     0x5e04 `jal 0x3f94`          -> optic_mult_u32(gain + 64, ibias - 653)
++	     0x5e18 0x50 / 0x5e1c         -> optic_div_round_u32(., 80)
++	     0x5e34 0x3  / 0x5e48 `jal 0x3e14` -> optic_shift_u32(., 3) == << (11 - CURRENT(8))
++	     0x5e5c 0x4e / 0x5e60         -> optic_div_round_u32(., 78) == OPTIC_CALC_BIASMAX
++	   ⭐ THE INVERSE IDENTITY WITH reg2bias HOLDS TERM FOR TERM, which is what makes both
++	   conversions self-checking: reg2bias is `dbias*78/8*80/(gain+64) + 653`, this is
++	   `(ibias-653)*(gain+64)/80*8/78`. Break one constant and the identity breaks.
++	   ⚠ THE SHIFT IS A CHECKED CALL HERE (`optic_shift_u32`), not a bare `<<` -- the oracle
++	   routes it through the helper body at 0x3e14. Its sibling reg2bias uses the SAME factor 8
++	   as a DIVISOR instead; same number, different operation, different helper.
++	   ⚠ oracle 0x5e74 stores the masked value in the error `bnez`'s DELAY SLOT, so *dbias is
++	   written on the failure path too and the [1, 2047] clamp applies only on success. The
++	   assignment below plus the return between it and the clamps reproduces that exactly. */
++	temp = optic_mult_u32 ( gain_dac_bias + 64, ibias_without_offset, &ret );
++	if (ret != OPTIC_STATUS_OK)
++		return ret;
++
++	ibias_int = optic_div_round_u32 ( temp, 80, &ret );
++	if (ret != OPTIC_STATUS_OK)
++		return ret;
++
++	temp = optic_shift_u32 ( ibias_int, (int8_t) shift, &ret );
++	if (ret != OPTIC_STATUS_OK)
++		return ret;
+ 
+-	*dbias = (uint16_t) optic_uint_div_rounded ( ibias_int << shift,
+-						     OPTIC_CALC_BIASMAX );
++	*dbias = (uint16_t) optic_div_round_u32 ( temp, OPTIC_CALC_BIASMAX, &ret );
++	if (ret != OPTIC_STATUS_OK)
++		return ret;
+ 
+ 	/* !! never set 0 into register, this is a meta value, set by hardware
+ 	      after DAC update !! */
+@@ -2263,7 +2291,7 @@
+ 	if (*dbias > 0x7FF)
+ 		*dbias = 0x7FF;
+ 
+-	return OPTIC_STATUS_OK;
++	return ret;
+ }
+ 
+ enum optic_errorcode optic_calc_reg2bias ( const uint8_t gain_dac_bias,
+@@ -2356,7 +2384,9 @@
+                       const uint16_t imod,
+ 					  uint16_t *dmod )
+ {
++	enum optic_errorcode ret = OPTIC_STATUS_OK;
+ 	uint32_t imod_int;
++	uint32_t temp;
+ 	uint32_t imod_without_offset = imod;
+ 	uint8_t shift = OPTIC_FLOAT2INTSHIFT_CORRFACTOR +
+ 	                OPTIC_FLOAT2INTSHIFT_CURRENT - 11;
+@@ -2406,11 +2436,32 @@
+ 	else
+ 		imod_without_offset = 0;
+ 
+-	imod_int = optic_uint_div_rounded (
+-			(gain_dac_drive + 64) * imod_without_offset, 80 );
++	/* #FAITHFUL: call shapes only. The oracle's constants (gain+64, /80, *sf, /256, /95) were
++	   already confirmed by the analysis above, and the COMBINED divide is kept deliberately --
++	   see the 586,000-sample equivalence note. So this function keeps FOUR checked calls where
++	   the oracle makes five, on purpose, and the missing one is a divide the sweep above proved
++	   indistinguishable.
++	   ⚠ DO NOT "restore" the third divide to make the sequence count match: that would be
++	   churn against a measured decision, and matching a count is not the goal -- matching the
++	   VALUE is, which it already does across the whole reachable domain.
++	   ⚠ Same store-before-clamp shape as bias2reg: the assignment happens, then the error
++	   return, then the [1, 2047] clamp. */
++	temp = optic_mult_u32 ( gain_dac_drive + 64, imod_without_offset, &ret );
++	if (ret != OPTIC_STATUS_OK)
++		return ret;
++
++	imod_int = optic_div_round_u32 ( temp, 80, &ret );
++	if (ret != OPTIC_STATUS_OK)
++		return ret;
++
++	temp = optic_mult_u32 ( imod_int, scalefactor_mod, &ret );
++	if (ret != OPTIC_STATUS_OK)
++		return ret;
+ 
+-	*dmod = (uint16_t) optic_uint_div_rounded ( imod_int * scalefactor_mod,
+-						    OPTIC_CALC_MODMAX << shift );
++	*dmod = (uint16_t) optic_div_round_u32 ( temp,
++						 OPTIC_CALC_MODMAX << shift, &ret );
++	if (ret != OPTIC_STATUS_OK)
++		return ret;
+ 
+ 	/* !! never set 0 into register, this is a meta value, set by hardware
+ 	      after DAC update !! */
+@@ -2419,7 +2470,7 @@
+ 	if (*dmod > 0x7FF)
+ 		*dmod = 0x7FF;
+ 
+-	return OPTIC_STATUS_OK;
++	return ret;
+ }
+ 
+ enum optic_errorcode optic_calc_reg2mod ( const uint8_t gain_dac_drive,

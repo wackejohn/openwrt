@@ -1,0 +1,337 @@
+Converge dualloop()'s body onto the oracle's bosa_dualloop_ctrl (D2, D5-tail, D6, D8)
+
+WHY NOW, AND WHY THIS SET. 999zzzze2 restored the DISPATCH; it also made the BODY comparable for
+the first time, because GCC inlined our file-static `dualloop()' into the oracle-named
+`bosa_dualloop_ctrl' and `ko_audit' could finally diff a pair it had never been able to see —
+`dualloop()' has no oracle counterpart NAME.  The divergence list has been on record since
+RECONCILE_BOSA_LOOPCTRL_2026-08-13 as D1..D8.  After e2, D1/D5/D7 were closed.  This patch closes
+D2, D6, D8 and the tail of D5, each measured individually against 0xfe58..0x10120 (spec §3.4/§3.6,
+re-verified here instruction by instruction rather than trusted).
+
+  D8  the restart block's `++cnt_first_entry > 1' third term — GONE.  The oracle clears
+      .bss+0x97c as soon as BOTH checks pass (@0xff2c/@0xff34/@0xff3c); there is no counter
+      anywhere in its 178-instruction span.  Ours cost one extra 60 ms tick before the servo could
+      begin regulating.  Filed TWICE as "must not ride along"; that reason has expired.
+
+  D2  `optic_mpd_biaslowsat_update' — THE PLACEMENT WAS WRONG, NOT THE CALL.  999k had already
+      replaced 4.5.0's `biaslowsat_set(p_ctrl, 0)' with the oracle's `_update'.  What remained is
+      that ours ran it INSIDE the temperature-drift arm (so only on a temperature step) and only
+      LOGGED a failure.  The oracle runs it on the NON-drift path, after the `u16_578 == 0' gate
+      and immediately before the channel loop (@0xff88), and a non-zero return ABORTS THE WHOLE
+      TICK.  Message taken from the oracle's own .rodata: "%s/optic_mpd_biaslowsat_update()=%d".
+      ⚠ The `is_falcon_chip_a2x()' guard is carried over UNCHANGED and stays a known divergence.
+        Moving a call is not licence to widen it.
+
+  D5-tail  the +4316 sentinel.  `optic_mpd_integration' now returns
+      OPTIC_STATUS_MPD_LEARN_REPORTED when biasmod_learn reports, which is the oracle's
+      `addiu $16,$zero,0x10dc' + `movz $16,$zero,$2' (delay slot) @0xdb38-0xdb40.
+      ⛔ AND IT IS LOAD-BEARING FOR AN ASYMMETRY: `bosa_dualloop_ctrl' tests for it EXACTLY
+        (`beq $2,$23' @0x100a4, $23 preloaded @0xffd4) and skips the channel, while
+        `bosa_singleloop_ctrl' does NOT special-case it and aborts the tick (@0x10354).
+        Propagating the callee's own code, as we did, makes that unexpressible.  Do not unify.
+      Also: the three shared calls in the channel loop now use the oracle's error handling.
+      `ret < OPTIC_STATUS_OK' was wrong in BOTH directions — it silently accepted 0x10d1
+      UPDATE_THRES_NOT_REACHED (which the oracle rejects, since clearing bit 1 of 0x10d1 leaves
+      0x10d1) and it turned every negative into a per-channel `continue' where the oracle STOPS.
+
+  D6  the 4.5.0 post-loop "MPD learning" path — DELETED.  ⭐ THE DECIDING MEASUREMENT, and it is
+      the reason this is a deletion rather than a question: `optic_calc_ith_se' is ORACLE-DEAD.
+      `readelf -rW' over the whole oracle names it in ZERO relocations of any type, and no `j'/`jal'
+      targets its 0x52c4..0x548c span (its six annotation hits are its own internal branches).
+      Positive controls on the same two probes: optic_calc_ibiasimod 2, optic_mpd_biasmod_learn 1,
+      optic_mpd_integration 2.  7.5.1 therefore COMPILES the Ith/SE backcalculation and never runs
+      it, and our tree's ONLY caller was this block.  The oracle's own tail confirms it from the
+      other side: the loop back-edge @0x100e8 falls straight into the epilogue.
+      ⭐ It also deletes the CONSUMER of a producer we keep, which is the point.  `learn[]' is
+        written by optic_mpd_integration and NEVER READ BACK in the oracle; keeping a reader is
+        what forced our unfaithful per-channel `&learn[i]'.  Both halves land here, so the pair is
+        never half-applied — and the out-param is now `&learn[0]' for both channels, matching
+        `addiu $6,$sp,0x10' @0x100a0 being a CONSTANT while the other three pointers advance.
+      ⚠ Nothing is orphaned downstream: optic_calc_ibiasimod keeps two other callers of ours and
+        two in the oracle; OPTIC_FIFO_TIMESTAMP is still posted from drv_optic_cal.c:3047, which
+        cites the oracle's own a2 = 5 site.  What DOES become uncalled is optic_calc_ith_se — in
+        our module, exactly as in stock.
+
+⬜ DELIBERATELY NOT IN THIS PATCH, and the reason is a hazard rather than effort:
+
+  D3  the drift arm still runs OUR decomposition (`dualloop_control' toggle +
+      optic_mpd_calibrate_level + optic_mpd_codeword_calc) where the oracle calls
+      `optic_mpd_ota_calibration(ctrl)' and returns.  The reconcile doc's HYPOTHESIS that our block
+      IS that function inlined is now REFUTED: W59/999zzzzd4 decoded ota_calibration's callee set as
+      set/reset_calibration_mode + bfd_calibration_set + cfr/mpd/p_calibration — it shares NOTHING
+      with calibrate_level/codeword_calc.  ⛔ So wiring it here is not a substitution, it is newly
+      admitting FOUR multi-minute calibrations onto the live servo path: CLAUDE.md records the
+      optic_ll_mpd_* family busy-waiting ~4.5 minutes, and W60 shows optic_mpd_p_calibration
+      reachable in softirq under a mutex.  That needs its own analysis, its own gate and its own
+      boot — not a ride-along in a body diff.  Today ota_calibration has exactly one caller,
+      bosa_singleloop_ctrl, in a mode nothing selects.
+
+  D4  the `|| p_ctrl->calibrate.dualloop_control == 0' OR-term and the switch it drives are
+      ours-only, and `dualloop_control' is the handshake `cal_mpd_level_find' uses.  Removing it
+      breaks the calibration path; it goes with D3 or not at all.
+
+  The GPONSW-593 `optic_mpd_p0_correct' arm and the "average not ready" arm remain ours-only, as
+  does the extra `reset_bias_low' term on the stable_get gate — all three are one coupled feature
+  (`reset_bias_low' is produced by our 5th regulation_get parameter, which the oracle does not
+  have) and cannot be removed piecewise.
+
+diff -urN a/src/drv_optic_common.c b/src/drv_optic_common.c
+--- a/src/drv_optic_common.c	2026-08-23 12:38:40.564908340 +0100
++++ b/src/drv_optic_common.c	2026-08-23 12:38:40.567247008 +0100
+@@ -1937,7 +1937,6 @@
+ 	bool reset[2] = { false, false };
+ 	static bool reset_bias_low = false;
+ 	uint8_t i;
+-	static uint8_t cnt_first_entry = 0;
+ 	enum optic_current_type type;
+ 	uint16_t temp_thresh = p_ctrl->config.temperature_thres_mpdcorr <<
+ 			       OPTIC_FLOAT2INTSHIFT_TEMPERATURE;
+@@ -1952,7 +1951,6 @@
+ 
+ 	if (reset_states == true) {
+ 		first_entry = true;
+-		cnt_first_entry = 0;
+ 		temp_int_old = 0;
+ 		average[0] = 0;
+ 		average[1] = 0;
+@@ -2057,8 +2055,15 @@
+ 		ret = optic_ll_mpd_bias_check ( &update[OPTIC_BIAS] );
+ 		ret = optic_ll_mpd_mod_check ( &update[OPTIC_MOD] );
+ 
++		/* #FAITHFUL-e3 (D8): the `++cnt_first_entry > 1' third term is GONE.  The
++		   oracle's restart block clears .bss+0x97c as soon as BOTH checks pass
++		   (`beqz` @0xff2c on L20, `beqz` @0xff34 on L24, then `sw $zero,0x97c'
++		   @0xff3c — no counter anywhere in the 178-instruction span).  Ours cost one
++		   extra 60 ms tick before the servo could start regulating.  It was filed
++		   twice as "must not ride along with the force_dac_transfer fix" so that boot
++		   stayed attributable to one change; that reason has expired. */
+ 		if ((update[OPTIC_BIAS] == true) &&
+-		    (update[OPTIC_MOD] == true) && (++cnt_first_entry > 1)) {
++		    (update[OPTIC_MOD] == true)) {
+ 			first_entry = false;
+ 		} else {
+ 			return;
+@@ -2071,35 +2076,6 @@
+ 	    (p_ctrl->calibrate.dualloop_control == 0)) {
+ 		temp_int_old = temp_int;
+ 
+-		/* update the bias low saturation value */
+-		if (is_falcon_chip_a2x()) {
+-			/* 999k / #192 -- WAS: a temp_index computed off the extNOM bound and
+-			   then NEVER READ, followed by optic_mpd_biaslowsat_set(p_ctrl, 0).
+-			   That programmed the bias low saturation to ZERO on every temperature
+-			   step, where the oracle programs 90% of the reset threshold for the
+-			   current temperature row.  Nothing restored it afterwards -- the block
+-			   fell straight through to the dualloop_control switch.
+-			   The whole computation belongs INSIDE the function the oracle calls
+-			   here, optic_mpd_biaslowsat_update, which owns its own row lookup, its
+-			   own .bss temperature cache, and the checked arithmetic.
+-			   ⚠ THE DELETED temp_index USED THE WRONG BOUND ANYWAY: it subtracted
+-			     tabletemp_extNOM_min while the oracle indexes with extCORR
+-			     (ctrl+0x610 -> optic_rangecheck_etemp_corr).  Those select DIFFERENT
+-			     table rows whenever the two ranges do not coincide, so carrying the
+-			     old value into the new function would have preserved the bug.
+-			   ⚠ THE `is_falcon_chip_a2x()` GUARD IS KEPT, AND IT IS A KNOWN
+-			     DIVERGENCE: the oracle's 224-byte span contains no chip-version test
+-			     at all.  Removing it would newly ENABLE laser bias-saturation
+-			     programming on any part where the guard is currently false, which is
+-			     a hardware-behaviour change this patch is not measuring.  Deferred
+-			     deliberately and recorded, not overlooked. */
+-			ret = optic_mpd_biaslowsat_update ( p_ctrl );
+-			if (ret != OPTIC_STATUS_OK) {
+-				OPTIC_DEBUG_ERR("dualloop: %d",
+-						ret);
+-			}
+-		}
+-
+ 
+ 		/* either toggling between P0/P1 control or both in parallel */
+ 		switch(p_ctrl->calibrate.dualloop_control) {
+@@ -2142,7 +2118,31 @@
+ 	if (p_ctrl->calibrate.temperature_ext == 0)
+ 		return;
+ 
+-
++	/* #FAITHFUL-e3 (D2) — THE PLACEMENT WAS WRONG, NOT THE CALL.  999k had already
++	   replaced the 4.5.0 `optic_mpd_biaslowsat_set(p_ctrl, 0)' with the oracle's
++	   `optic_mpd_biaslowsat_update(p_ctrl)'; what remained was that ours ran it INSIDE
++	   the temperature-drift arm, so it only ever fired on a temperature step, and only
++	   LOGGED a failure.  The oracle runs it on the NON-drift path, after the
++	   `u16_578 == 0' gate and immediately before the channel loop (@0xff88, a0 in the
++	   DELAY slot @0xff8c), and a non-zero return ABORTS THE WHOLE TICK — both channels,
++	   before any regulation.  The message is the oracle's own `.rodata':
++	   "%s/optic_mpd_biaslowsat_update()=%d".
++	   ⚠ Running it every tick rather than per temperature step is the oracle's
++	     behaviour and is self-limiting: the function owns a .bss temperature cache and
++	     returns early when the row has not changed.
++	   ⚠ THE `is_falcon_chip_a2x()' GUARD IS CARRIED OVER UNCHANGED and remains a KNOWN
++	     DIVERGENCE (the oracle's span contains no chip test).  Dropping it would newly
++	     ENABLE laser bias-saturation programming on parts where it is currently false —
++	     a hardware-behaviour change this patch does not measure.  Moving a call is not
++	     licence to widen it. */
++	if (is_falcon_chip_a2x()) {
++		ret = optic_mpd_biaslowsat_update ( p_ctrl );
++		if (ret != OPTIC_STATUS_OK) {
++			OPTIC_DEBUG_ERR("%s/optic_mpd_biaslowsat_update()=%d",
++					"bosa_dualloop_ctrl", ret);
++			return;
++		}
++	}
+ 
+ 	/** dual loop regulation - independent of external temperature */
+ 	for (i=OPTIC_BIAS; i<=OPTIC_MOD; i++) {
+@@ -2155,8 +2155,21 @@
+ 						 &(update[i]),
+ 						 &(average[i]),
+ 						 &reset_bias_low);
+-		if (ret < OPTIC_STATUS_OK)
+-			continue;
++		/* #FAITHFUL-e3 — the oracle's acceptance test, not a sign test.  @0xfff0-0xfff8
++		   it clears bit 1 (`and $2,$22' with $22 = ~2 preloaded @0xffc8) and compares
++		   against 0x10d0 ($21 @0xffcc), so BOTH 0x10d0 AVERAGE_NOT_COMPLETE and 0x10d2
++		   NOUPDATE_TIMEOUT are accepted as normal in-progress returns, 0 is accepted,
++		   and EVERYTHING ELSE prints ERR and ABORTS THE WHOLE TICK — it does not skip a
++		   channel.  ⚠ `ret < OPTIC_STATUS_OK' was wrong in BOTH directions: it silently
++		   accepted 0x10d1 UPDATE_THRES_NOT_REACHED (which the oracle rejects, since
++		   clearing bit 1 of 0x10d1 leaves 0x10d1) and it turned every negative into a
++		   per-channel `continue' where the oracle stops. */
++		if (((ret & ~2) != OPTIC_STATUS_MPD_AVERAGE_NOT_COMPLETE) &&
++		    (ret != OPTIC_STATUS_OK)) {
++			OPTIC_DEBUG_ERR("%s/optic_mpd_regulation_get()=%d",
++					"bosa_dualloop_ctrl", ret);
++			return;
++		}
+ 
+ 		/** bias/mod average update */
+ 		if ((update[i] == true) && ((type!=OPTIC_BIAS) ||
+@@ -2164,8 +2177,13 @@
+ 			ret = optic_mpd_stable_get ( p_ctrl, type,
+ 						     average[i],
+ 						     &(reset[i]));
+-			if (ret != OPTIC_STATUS_OK)
+-				continue;
++			/* #FAITHFUL-e3 — oracle @0x10308: a non-zero return prints ERR and
++			   RETURNS; it does not continue to the next channel. */
++			if (ret != OPTIC_STATUS_OK) {
++				OPTIC_DEBUG_ERR("%s/optic_mpd_stable_get()=%d",
++						"bosa_dualloop_ctrl", ret);
++				return;
++			}
+ 		}
+ 
+ 		/** average not ready -> update = false +
+@@ -2207,43 +2225,55 @@
+ 		if ((update[i] == true) && (reset[i] == false)) {
+ 			/* #FAITHFUL-W67 E4: this block WAS the body of the oracle's
+ 			   optic_mpd_integration, inline.  Extracted so bosa_singleloop_ctrl can
+-			   reach it too — 7.5.1 calls the one function from both servos. */
+-			ret = optic_mpd_integration ( p_ctrl, type, &learn[i] );
+-			if (ret != OPTIC_STATUS_OK)
++			   reach it too — 7.5.1 calls the one function from both servos.
++			   ⚠ #FAITHFUL-e3 — THE OUT-PARAM IS `&learn[0]' FOR BOTH CHANNELS, and
++			     that is deliberate: `addiu $6,$sp,0x10' @0x100a0 is a CONSTANT while
++			     the oracle advances its three OTHER per-channel pointers ($19 += 4,
++			     $18 += 2, $20 += 4).  So channel 1 overwrites channel 0's slot and
++			     the second element is never touched.  It is harmless on both sides
++			     because NOTHING READS IT BACK — which is exactly why the 4.5.0
++			     post-loop learning block that DID read it had to go (see the patch
++			     header).  Indexing it per channel would be the unfaithful choice. */
++			ret = optic_mpd_integration ( p_ctrl, type, &learn[OPTIC_BIAS] );
++			/* oracle @0x100a4 `beq $2,$23' with $23 = 0x10dc: the LEARN_REPORTED
++			   sentinel means "skip this channel", anything else non-zero prints ERR
++			   and aborts the tick. ⛔ bosa_singleloop_ctrl does NOT have this
++			   special case — do not "unify" the two. */
++			if (ret == OPTIC_STATUS_MPD_LEARN_REPORTED)
+ 				continue;
++			if (ret != OPTIC_STATUS_OK) {
++				OPTIC_DEBUG_ERR("%s/optic_mpd_integration()=%d",
++						"bosa_dualloop_ctrl", ret);
++				return;
++			}
+ 		}
+ 	} /* end for (i=OPTIC_BIAS; i<=OPTIC_MOD; i++) */
+-	/* both (bias & mod) are stable -> learning criteria .. */
+-	if ((p_ctrl->config.bosa.stablethreshold[OPTIC_BIAS] == false) ||
+-	    (p_ctrl->config.bosa.stablethreshold[OPTIC_MOD] == false))
+-		return;
+-
+-#if (OPTIC_MPD_LEARNING == ACTIVE)
+-	/* backcalculation of Ith/SE -> new calculation of all 3 (powerlevel)
+-	   ibias/imod - no setting! */
+-	if ((learn[OPTIC_BIAS] == true) || (learn[OPTIC_MOD] == true)) {
+-		ret = optic_calc_ith_se ( p_ctrl );
+-		if (ret != OPTIC_STATUS_OK)
+-			return;
+-
+-		ret = optic_calc_ibiasimod ( p_ctrl );
+-		if (ret != OPTIC_STATUS_OK)
+-			return;
+-
+-		/** \todo check, if necessary */
+-#if (OPTIC_DIRECT_TABLE_UPDATE == ACTIVE)
+-#ifndef OPTIC_LIBRARY
+-		/* tell the application: new ith/se values to store */
+-		optic_fifo_write ( &(p_ctrl->event_worker),
+-				   &p_ctrl->fifo_worker,
+-			   	   OPTIC_FIFO_TIMESTAMP,
+-			   	   (void*) &(p_ctrl->calibrate.timestamp),
+-			   	   sizeof(p_ctrl->calibrate.timestamp));
+-#endif
+-#endif
+-	}
+-#endif
+-
++	/* #FAITHFUL-e3 (D6) — THE 4.5.0 POST-LOOP "MPD LEARNING" PATH IS DELETED.  The
++	   oracle has NOTHING after its channel loop: the back-edge `bne $17,$2,0xffd8' at
++	   0x100e8 falls straight into the epilogue (0x100f0-0x1011c is register restore +
++	   `jr $ra'), read instruction by instruction over the whole 0xfe58..0x10120 span.
++	   What stood here was a `config.bosa.stablethreshold[]' gate, optic_calc_ith_se,
++	   optic_calc_ibiasimod and an OPTIC_FIFO_TIMESTAMP post, all under
++	   `#if (OPTIC_MPD_LEARNING == ACTIVE)' — which IS active, so it was compiled and
++	   live, not dead code.
++	   ⭐ THE DECIDING MEASUREMENT: `optic_calc_ith_se' is ORACLE-DEAD.  `readelf -rW'
++	     over the WHOLE oracle names it in ZERO relocations of any type, and no `j'/`jal'
++	     targets its 0x52c4..0x548c span (the six annotation hits are its own internal
++	     branches).  Positive controls on the same two probes: optic_calc_ibiasimod 2,
++	     optic_mpd_biasmod_learn 1, optic_mpd_integration 2.  So 7.5.1 COMPILES the
++	     Ith/SE backcalculation and never runs it — and our tree's ONLY caller was this
++	     block.  Deleting it leaves the function uncalled on our side too, exactly as in
++	     stock.
++	   ⭐ AND IT DELETES THE CONSUMER OF A PRODUCER WE KEEP, WHICH IS THE POINT: the
++	     `learn[]' array is written by optic_mpd_integration and, in the oracle, NEVER
++	     READ BACK.  Keeping a reader is what forced the unfaithful per-channel
++	     `&learn[i]' above.  Producer and consumer are settled in one patch, in the
++	     direction the oracle sets.
++	   ⚠ optic_calc_ibiasimod keeps two other callers (drv_optic_common.c:207,
++	     drv_optic_cal.c:424) and the oracle calls it from cal_laserref_table_set and
++	     optic_table_completion, so nothing is orphaned there.  OPTIC_FIFO_TIMESTAMP is
++	     still posted from drv_optic_cal.c:3047, which cites the oracle's own a2 = 5
++	     call site, so the event survives too. */
+ 	return;
+ }
+ 
+diff -urN a/src/drv_optic_mpd.c b/src/drv_optic_mpd.c
+--- a/src/drv_optic_mpd.c	2026-08-23 12:38:40.565042301 +0100
++++ b/src/drv_optic_mpd.c	2026-08-23 12:38:40.565484501 +0100
+@@ -4023,7 +4023,20 @@
+ 			   learn thresholds are exceeded */
+ 			ret = optic_mpd_biasmod_learn ( p_ctrl, type, learn );
+ 			if (ret != OPTIC_STATUS_OK)
+-				return ret;
++				/* #FAITHFUL-PORT oracle @0xdb38-0xdb40: `addiu $16,$zero,0x10dc'
++				   followed by `movz $16,$zero,$2' IN THE DELAY SLOT of the exit
++				   `j' — i.e. the oracle COLLAPSES any biasmod_learn failure to the
++				   single positive sentinel +0x10dc = 4316, and returns 0 when learn
++				   succeeded.  ⭐ THE SENTINEL IS NOT COSMETIC: bosa_dualloop_ctrl
++				   tests for it EXACTLY (`beq $2,$23' @0x100a4, $23 preloaded with
++				   0x10dc @0xffd4) and treats it as "skip this channel", while
++				   bosa_singleloop_ctrl does NOT special-case it and aborts the tick
++				   (`beqz $2,0x1037c' @0x10354).  Propagating the callee's own code
++				   instead, as we did, makes that asymmetry unexpressible.
++				   ⚠ 4316 IS POSITIVE and OPTIC_STATUS_MPD_LEARN_REPORTED was
++				   declared by 999l precisely for this site and left unreferenced
++				   until it landed.  This is its first consumer. */
++				return OPTIC_STATUS_MPD_LEARN_REPORTED;
+ 		}
+ 	} else {
+ 		/* integration coefficient decreasable ? */

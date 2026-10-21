@@ -1,0 +1,251 @@
+Faithful 7.5.1 (W46 F5): mm ioctl slot 10 — FIO_MM_DDMI_ELECTRICAL_VOLTAGE_GET, its handler, its
+table row, its prototype and its CLI verb `mmdevg`. This CLOSES the DDMI cluster.
+
+Depends on c6 (the 4-byte payload type), c7 (the settle counter) and c8 (the producer). It is LAST on
+purpose: before c8 nothing wrote cal->meas_voltage_ddmi, so with t_src != 0 this verb would have
+published (0 << 11)/vdd_scal = 0 — a confident zero from a field nothing writes, which is the shape
+METHOD 17 calls vacuous and which this project has repeatedly paid for. The verb now reports a value
+that is actually measured.
+
+THE ID IS THE ORACLE'S, NOT A CONSTRUCTION. Slot 10 word 0 of the oracle's mm_function_table
+(.rodata+0x71c + 10*28) reads 0x4004cb0a. With OPTIC_MM_MAGIC 203 == 0xcb, nr 10 and a 4-byte payload
+after c6, `_IOR(OPTIC_MM_MAGIC, 10, struct optic_voltage_fine)` reproduces it exactly.
+⛔ optic_ioctl asserts _IOC_NR(id) == index, so this must stay slot 10 and stay LAST — a hole makes
+every slot above it return -EINVAL. This is a pure append: it renumbers nothing.
+
+⭐ AND SLOT 10's size_out IS GENUINELY 4, UNLIKE ITS NEIGHBOURS. Read from the oracle's slot 10
+word 3: 4, against 2 for slots 5/8/9 (see the long comment c6 left at the table). So the DDMI verb
+really does deliver all four bytes and is NOT truncated to a big-endian zero the way stock's three
+1490/1550 voltage verbs are. That asymmetry is in the oracle, it is now in ours, and it is the reason
+this row may use sizeof(struct optic_voltage_fine) while the rows above it may not.
+
+THREE DELAY-SLOT TRAPS IN THE 188-BYTE HANDLER, all measured and all recorded at the function:
+1. `addiu $5,$zero,0xb` @0x8df8 is in the DELAY SLOT of the t_src `bnez` — textually BEFORE the branch
+   it belongs to — and is overwritten by `$5 = 0xa` on the t_src == 0 path. Read straight down, the
+   shift looks like 10 and optic_float_init's divisor like 11. The shift is 11.
+2. optic_float_init's argument order is (value, DIVISOR, SHIFT) = (33, 10, 14): (33<<14)/10 = 54067,
+   i.e. 3.3 V. Swapping 10 and 14 gives 2413 — plausible, and silently wrong.
+3. The divide's result is STORED BEFORE its error is tested (`swl` @0x8e48, `swr` in the delay slot
+   @0x8e50), so on vdd_scal == 0 the oracle publishes optic_div_round_i32's 0 *and* returns
+   DIV_BY_ZERO. Our store is unconditional to match.
+
+Return set, all DATA: -1 (param NULL) · 0 with the constant published (t_src == 0) · the shift's error
+· the divide's error including -4701 for vdd_scal == 0 · 0 once settled · -4802 while settling.
+⚠ The t_src == 0 arm returns a CONSTANT, not a measurement, and that is faithful: when t_src is 0 the
+producer never measures DDMI at all (c8's gate is the same predicate), so 3.3 V is the declared
+fallback rather than a reading.
+
+⚠ ONE DELIBERATE DEVIATION, behaviourally identical on every REACHABLE path: the oracle zeroes only
+bytes 0-1 of the 4-byte payload (two `sb` @0x8de8/0x8dec), leaving bytes 2-3 undefined on its
+shift-error path. We memset all four. That path is unreachable on BOTH sides — meas_voltage_ddmi is a
+uint16_t, so 65535<<11 = 134,215,680 cannot overflow a uint32 — so the only difference is that we do
+not leave two bytes of the caller's buffer undefined. ⛔ Do not "restore faithfulness" here.
+
+CLI verb `mmdevg` / `mm_ddmi_electrical_voltage_get`, with the usage lines and the `%u` printer
+byte-matching the oracle's own .rodata strings ("- uint32_t voltage_fine_val",
+"voltage_fine_val=%u").
+
+MECHANICAL CHECKS THIS SHOULD FLIP, pre-registered:
+  · optic_wire_check's `SHORT: mm_function_table 10 of 11 entries` row DISAPPEARS
+  · optic_table_dump --table mm goes rc 1 -> rc 0; --field mm 10 goes rc 2 -> prints `0 4`
+  · the new id word reads exactly 0x4004cb0a
+  · mm_function_table's readelf -sW size grows by one entry
+
+diff -urN a/src/drv_optic_api.h b/src/drv_optic_api.h
+--- a/src/drv_optic_api.h	2026-08-22 22:08:46.758478039 +0100
++++ b/src/drv_optic_api.h	2026-08-22 22:08:46.758883942 +0100
+@@ -189,6 +189,10 @@
+ 						      *p_dev,
+ 					              struct optic_voltage_fine
+ 					              *param );
++enum optic_errorcode mm_ddmi_electrical_voltage_get ( struct optic_device
++						      *p_dev,
++					              struct optic_voltage_fine
++					              *param );
+ 
+ /* MPD block -> drv_optic_mpd_interface.h, drv_optic_mpd.c */
+ enum optic_errorcode mpd_cfg_set ( struct optic_device *p_dev,
+diff -urN a/src/drv_optic_cli.c b/src/drv_optic_cli.c
+--- a/src/drv_optic_cli.c	2026-08-22 22:08:46.758602763 +0100
++++ b/src/drv_optic_cli.c	2026-08-22 22:08:46.793550353 +0100
+@@ -2028,6 +2028,43 @@
+    \param[in] p_cmd     Input commands
+    \param[in] p_out     Output FD
+ */
++static int cli_mm_ddmi_electrical_voltage_get(
++	struct optic_device *p_dev,
++	const char *p_cmd,
++	const uint32_t bufsize_max,
++	char *p_out)
++{
++	int ret = 0;
++	enum optic_errorcode fct_ret = (enum optic_errorcode) 0;
++	struct optic_voltage_fine param;
++
++#ifndef OPTIC_DEBUG_DISABLE
++	static const char usage[] =
++		"Long Form: mm_ddmi_electrical_voltage_get" OPTIC_CRLF
++		"Short Form: mmdevg" OPTIC_CRLF
++		OPTIC_CRLF
++		"Output Parameter" OPTIC_CRLF
++		"- enum optic_errorcode errorcode" OPTIC_CRLF
++		"- uint32_t voltage_fine_val" OPTIC_CRLF
++		OPTIC_CRLF;
++#else
++#undef usage
++#define usage ""
++#endif
++
++	if ((ret = optic_cli_check_help(p_cmd, usage, bufsize_max, p_out)) >= 0) {
++		return ret;
++	}
++	fct_ret = mm_ddmi_electrical_voltage_get(p_dev, &param);
++	return sprintf(p_out, "errorcode=%d voltage_fine_val=%u " OPTIC_CRLF, (int)fct_ret, param.voltage_fine_val);
++}
++
++/** Handle command
++
++   \param[in] p_dev     OPTIC device pointer
++   \param[in] p_cmd     Input commands
++   \param[in] p_out     Output FD
++*/
+ static int cli_mpd_cfg_set(
+ 	struct optic_device *p_dev,
+ 	const char *p_cmd,
+@@ -7003,6 +7040,7 @@
+ optic_cli_command_add("mm1490opg", "mm_1490_optical_power_get", cli_mm_1490_optical_power_get);
+ optic_cli_command_add("mm1550ovg", "mm_1550_optical_voltage_get", cli_mm_1550_optical_voltage_get);
+ optic_cli_command_add("mm1550evg", "mm_1550_electrical_voltage_get", cli_mm_1550_electrical_voltage_get);
++optic_cli_command_add("mmdevg", "mm_ddmi_electrical_voltage_get", cli_mm_ddmi_electrical_voltage_get);
+ optic_cli_command_add("mpdcs", "mpd_cfg_set", cli_mpd_cfg_set);
+ optic_cli_command_add("mpdcg", "mpd_cfg_get", cli_mpd_cfg_get);
+ optic_cli_command_add("mpdtg", "mpd_trace_get", cli_mpd_trace_get);
+diff -urN a/src/drv_optic_mm.c b/src/drv_optic_mm.c
+--- a/src/drv_optic_mm.c	2026-08-22 22:08:46.758529896 +0100
++++ b/src/drv_optic_mm.c	2026-08-22 22:08:46.778805474 +0100
+@@ -406,6 +406,79 @@
+ 	return OPTIC_STATUS_OK;
+ }
+ 
++/**
++	Read back the DDMI electrical voltage.
++
++	#FAITHFUL-PORT 7.5.1 mm_ddmi_electrical_voltage_get @0x8dcc (188 B), decoded in
++	W46 §2.2/§2.3 and re-derived in W57 §5.  THREE DELAY-SLOT TRAPS, all measured:
++
++	1. `addiu $5,$zero,0xb' sits at 0x8df8, in the DELAY SLOT of the t_src `bnez', i.e.
++	   textually BEFORE the branch it belongs to, and is then OVERWRITTEN by
++	   `$5 = 0xa' on the t_src == 0 path.  Reading straight down makes the shift look
++	   like 10 and optic_float_init's divisor look like 11.  The shift is 11.
++	2. optic_float_init's argument order is (value, DIVISOR, SHIFT) = (33, 10, 14).
++	   Swapping 10 and 14 gives (33<<10)/14 = 2413 -- plausible and silently wrong.
++	   The correct constant is (33<<14)/10 = 54067, i.e. 3.3 V in Q14-ish units.
++	3. The divide's result is stored BEFORE its error is tested (`swl' @0x8e48 with
++	   `swr' in the delay slot @0x8e50), so on vdd_scal == 0 the oracle publishes
++	   optic_div_round_i32's 0 AND returns DIV_BY_ZERO.  Storing only on success would
++	   diverge, so the store below is deliberately unconditional.
++
++	Returns, all DATA: -1 (param NULL, @0x8e70) · 0 when t_src == 0 after publishing the
++	constant (@0x8e5c) · the shift's error (@0x8e2c) · the divide's error incl.
++	-4701 DIV_BY_ZERO for vdd_scal == 0 (@0x8e4c) · 0 when settled (@0x8e6c) ·
++	-4802 while settling (@0x8e64).
++
++	⚠ ONE DELIBERATE DEVIATION, and it is behaviourally identical on every REACHABLE
++	path: the oracle zeroes only param bytes 0 and 1 (two `sb' at 0x8de8/0x8dec) of a
++	4-byte payload, so on its shift-error path bytes 2-3 are whatever the caller's
++	buffer held.  We memset all four.  That path is UNREACHABLE on both sides --
++	meas_voltage_ddmi is a uint16_t, so `optic_shift_u32(v, 11)' peaks at
++	65535<<11 = 134,215,680 and cannot overflow a uint32 -- so the only difference is
++	that we do not leave two bytes undefined.  ⛔ Do not "restore faithfulness" here.
++
++	\param p_dev Pointer to the device
++	\param param Pointer to \ref optic_voltage_fine
++	\return
++	- OPTIC_STATUS_OK if successful
++	- an error code otherwise
++*/
++enum optic_errorcode mm_ddmi_electrical_voltage_get ( struct optic_device *p_dev,
++						      struct optic_voltage_fine
++						      *param )
++{
++	struct optic_control *p_ctrl;
++	enum optic_errorcode err = OPTIC_STATUS_OK;
++	uint32_t v;
++
++	if (param == NULL)
++		return OPTIC_STATUS_ERR;
++
++	p_ctrl = p_dev->p_ctrl;
++
++	memset(param, 0x00, sizeof(*param));
++
++	if (p_ctrl->config.measurement.t_src == 0) {
++		param->voltage_fine_val = optic_float_init ( 33, 10, 14 );
++		return OPTIC_STATUS_OK;
++	}
++
++	v = optic_shift_u32 ( p_ctrl->calibrate.meas_voltage_ddmi, 11, &err );
++	if (err != OPTIC_STATUS_OK)
++		return err;
++
++	/* the store is UNCONDITIONAL on purpose -- see trap 3 above. */
++	param->voltage_fine_val = optic_div_round_i32 ( (int32_t) v,
++			(int32_t) p_ctrl->config.measurement.vdd_scal, &err );
++	if (err != OPTIC_STATUS_OK)
++		return err;
++
++	if (p_ctrl->calibrate.measurement.ddmi_settle != 0)
++		return OPTIC_STATUS_CAL_CONFIG_INCOMPLETE;
++
++	return OPTIC_STATUS_OK;
++}
++
+ /* ----------------------------- NON IOCTL ---------------------------------- */
+ 
+ static enum optic_errorcode optic_mm_prepare ( struct optic_control *p_ctrl,
+@@ -2279,6 +2352,13 @@
+ 							mm_1550_optical_voltage_get),
+ /*  9 */  TE1out (FIO_MM_1550_ELECTRICAL_VOLTAGE_GET,   sizeof(struct optic_voltage),
+ 							mm_1550_electrical_voltage_get),
++/* ⭐ 10 IS THE ONE ROW IN THIS TABLE WHOSE size_out IS GENUINELY 4 -- read from the oracle's
++   own slot 10 word 3 (.rodata+0x71c + 10*28 + 12) == 4, against 2 for slots 5/8/9. So the
++   DDMI verb really does deliver all four bytes, and unlike its neighbours it is NOT
++   truncated to a big-endian zero. Using sizeof(struct optic_voltage_fine) here is therefore
++   correct AND, after 999zzzzc6, equal to the oracle's literal 4. */
++/* 10 */  TE1out (FIO_MM_DDMI_ELECTRICAL_VOLTAGE_GET,   sizeof(struct optic_voltage_fine),
++							mm_ddmi_electrical_voltage_get),
+ 
+ };
+ 
+diff -urN a/src/include/drv_optic_mm_interface.h b/src/include/drv_optic_mm_interface.h
+--- a/src/include/drv_optic_mm_interface.h	2026-08-22 22:08:46.758385485 +0100
++++ b/src/include/drv_optic_mm_interface.h	2026-08-22 22:08:46.758770449 +0100
+@@ -273,7 +273,27 @@
+ */
+ #define FIO_MM_1550_ELECTRICAL_VOLTAGE_GET _IOR(OPTIC_MM_MAGIC, 9, struct optic_voltage_fine)
+ 
+-#define OPTIC_MM_MAX 10
++/**
++   Read back the DDMI electrical voltage (the external temperature-sensor pad).
++
++   \param optic_voltage_fine Pointer to \ref optic_voltage_fine.
++
++   \remarks The function returns an error code in case of error.
++            The error code is described in \ref optic_errorcode.
++
++   \return Return value as follows:
++   - OPTIC_STATUS_OK, if successful
++   - OPTIC_STATUS_CAL_CONFIG_INCOMPLETE while the post-init settling countdown runs
++   - An error code in case of error.
++*/
++/* #FAITHFUL-W46 F5: the oracle's id is 0x4004cb0a, read out of mm_function_table slot 10
++   word 0 (.rodata+0x71c + 10*28). With OPTIC_MM_MAGIC 203 == 0xcb, nr 10, and
++   sizeof(struct optic_voltage_fine) == 4 after 999zzzzc6, _IOR reproduces it exactly.
++   ⛔ optic_ioctl asserts _IOC_NR(id) == index, so this MUST stay slot 10 and the table row
++   below must stay last -- a hole makes every slot above it return -EINVAL. */
++#define FIO_MM_DDMI_ELECTRICAL_VOLTAGE_GET _IOR(OPTIC_MM_MAGIC, 10, struct optic_voltage_fine)
++
++#define OPTIC_MM_MAX 11
+ 
+ 
+ /*! @} */

@@ -40,13 +40,10 @@ platform_do_upgrade() {
 		CI_DATA_UBIPART=ubi
 		nand_do_upgrade "$1"
 		;;
+	marvell,armada-370-rtnasv3|\
 	buffalo,ls421de|\
 	wd,cloud-ex2-ultra|\
 	wd,cloud-mirror-gen2)
-		nand_do_upgrade "$1"
-		;;
-	zyxel,nas326)
-		nas326_initial_setup
 		nand_do_upgrade "$1"
 		;;
 	ctera,c200-v2)
@@ -117,10 +114,12 @@ platform_copy_config() {
 	linksys,wrt1200ac|\
 	linksys,wrt1900ac-v1|\
 	linksys,wrt1900ac-v2|\
-	linksys,wrt1900acs|\
 	linksys,wrt3200acm|\
 	linksys,wrt32x)
 		platform_copy_config_linksys
+		;;
+	linksys,wrt1900acs)
+		nand_do_restore_config
 		;;
 	esac
 }

@@ -1,0 +1,139 @@
+--- a/src/drv_onu_gpe.c
++++ b/src/drv_onu_gpe.c
+@@ -4541,6 +4541,103 @@
+    gpe_status_get, itself unported/stale -> write-only for now (cf. gpe_vinax_tag_shadow). */
+ static uint32_t gpe_olt_type_store;
+ 
++/** #FAITHFUL-560 (task #88/#63): faithful port of the oracle's per-VUNI egress-path
++    builder, mod_onu.ko anon sub_2b258 (.text 0x2b258..0x2b430). It has exactly THREE
++    call sites, all inside gpe_init's body (sub_2b430): epn 0x44 @0x2b8a8, epn 0x45
++    @0x2b96c and epn 0x47 @0x2b9c8 — i.e. VUNI0/68, VUNI1/69 and VUNI3/71. VUNI2/70 is
++    built by gpe_flat_egress_path_create @0x2b9a4 instead (already present below).
++    Our tree built ONLY port 70, which is why the fiber-less STOCK capture shows
++    067..071 all epe=1 (sbids 0x43..0x47) while ours had just 070 (see
++    port_scoping/stock_bench_baseline/FIBERLESS_PUNT_REFERENCE.md).
++    Steps + literals, in the oracle's order:
++      · gpe_egress_port_create {index = epn-0x40, is_uni = 1, regular_epn = epn,
++        regular_sbid = epn, 0, 0}                                        @0x2b2ac
++        (regular_sbid = epn is set in the jal's delay slot @0x2b2b0 — that is where
++         `sbid == epn` comes from; it is not a convention we invent.)
++      · gpe_egress_port_cfg_set {epn, enable = 1, all four thresholds = 0x406} @0x2b2dc
++        (`addiu $2,$zero,0x406` @0x2b2bc; thr_red written in the delay slot @0x2b2e0)
++      · gpe_scheduler_create #1 {index = epn, level = 0, port_idx = epn,
++        use_regular = 1, policy = WRR(2)}                                @0x2b314
++      · gpe_scheduler_create #2 {index = epn+4, level = 1, conn_sched = epn,
++        use_regular = 0, policy = HOL(1)}                                @0x2b350
++      · 8x gpe_egress_queue_create {index = i + ((epn-0x40)+0x10)*8,
++        egress_port_number = epn, scheduler_input = i + (epn+4)*8}       @0x2b394
++      · gpe_enqueue_enable(ctrl, epn, 1)                                 @0x2b3f8
++    ⚠ DELIBERATELY OMITTED — the oracle also calls gpe_shaper_create(epn*8, <4 rate
++    literals>, 0) @0x2b3dc on the i==0 iteration only, with 0xfa00/0xfa00/0x800/0x800
++    for epn 68 and 0xa01cc5/0xa01cc5/0x2710/0x2710 for 69 and 71. Our
++    gpe_token_bucket_shaper_create() takes only {index, tbs_scheduler_block_input} and
++    applies ONU_GPE_TBS_*_DEF rates, so those four literals have no verified mapping
++    onto our API — and the oracle-RE did NOT establish their units or field order.
++    Passing them blind would be a guess, so the shaper step is left out and recorded as
++    a gap: it is a rate LIMITER, not part of the port/scheduler/queue chain this builds.
++    Follow-up = RE gpe_shaper_create@0x29778's argument semantics, then add it. */
++static enum onu_errorcode gpe_vuni_egress_path_create(struct onu_device *p_dev,
++						      const uint32_t epn)
++{
++	struct onu_control *ctrl = p_dev->ctrl;
++	struct gpe_eport_create ep;
++	struct gpe_egress_port_cfg epc;
++	struct gpe_sched_create sch;
++	struct gpe_equeue_create eq;
++	enum onu_errorcode err;
++	uint32_t i;
++
++	memset(&ep, 0, sizeof(ep));
++	ep.index        = epn - ONU_GPE_UNI0_EGRESS_PORT_NUMBER;
++	ep.is_uni       = 1;
++	ep.regular_epn  = epn;
++	ep.regular_sbid = epn;
++	err = gpe_egress_port_create(p_dev, &ep);
++	if (err != ONU_STATUS_OK)
++		return err;
++
++	memset(&epc, 0, sizeof(epc));
++	epc.epn                          = epn;
++	epc.enable                       = 1;
++	epc.egress_port_threshold_max    = 0x406;
++	epc.egress_port_threshold_green  = 0x406;
++	epc.egress_port_threshold_yellow = 0x406;
++	epc.egress_port_threshold_red    = 0x406;
++	err = gpe_egress_port_cfg_set(p_dev, &epc);
++	if (err != ONU_STATUS_OK)
++		return err;
++
++	memset(&sch, 0, sizeof(sch));
++	sch.index            = epn;
++	sch.level            = 0;
++	sch.port_idx         = epn;
++	sch.use_regular      = 1;
++	sch.scheduler_policy = GPE_POLICY_WRR;
++	err = gpe_scheduler_create(p_dev, &sch);
++	if (err != ONU_STATUS_OK)
++		return err;
++
++	memset(&sch, 0, sizeof(sch));
++	sch.index                    = epn + 4;
++	sch.level                    = 1;
++	sch.connected_scheduler_index = epn;
++	sch.use_regular              = 0;
++	sch.scheduler_policy         = GPE_POLICY_HOL;
++	err = gpe_scheduler_create(p_dev, &sch);
++	if (err != ONU_STATUS_OK)
++		return err;
++
++	for (i = 0; i < 8; i++) {
++		memset(&eq, 0, sizeof(eq));
++		eq.index = i + ((epn - ONU_GPE_UNI0_EGRESS_PORT_NUMBER) + 0x10) * 8;
++		eq.egress_port_number = epn;
++		eq.scheduler_input    = i + (epn + 4) * 8;
++		err = gpe_egress_queue_create(p_dev, &eq);
++		if (err != ONU_STATUS_OK)
++			return err;
++	}
++
++	gpe_enqueue_enable(ctrl, epn, true);
++
++	return ONU_STATUS_OK;
++}
++
+ static enum onu_errorcode gpe_modules_init(struct onu_device *p_dev,
+ 					   const bool debug,
+ 					   const struct gpe_init_data *param)
+@@ -4713,6 +4810,18 @@
+ 			.num_ports = 1, .base_epn = ONU_GPE_EPN_VUNI2 /*70*/,
+ 			.base_sbid = 70, .base_qid = 176, .qid_per_sb = 8 };
+ 
++		/* #FAITHFUL-560: VUNI0 (68) then VUNI1 (69) — oracle sub_2b258 call sites
++		   @0x2b8a8 and @0x2b96c, i.e. BEFORE the flat path for 70 @0x2b9a4.
++		   Queues land at 160-167 and 168-175, immediately below the flat path's
++		   176-183. Order is the oracle's; keep it. */
++		err = gpe_vuni_egress_path_create(p_dev, ONU_GPE_EPN_VUNI0 /*68*/);
++		if (err != ONU_STATUS_OK)
++			return err;
++
++		err = gpe_vuni_egress_path_create(p_dev, ONU_GPE_EPN_VUNI1 /*69*/);
++		if (err != ONU_STATUS_OK)
++			return err;
++
+ 		/* VUNI2 (EPN 70): flat egress path, queues 176-183 on sbid 70.
+ 		   VERIFIED = oracle gpe_flat_egress_path_create call @0x2b9a4
+ 		   (num_ports=1, base_epn=70, base_qid=176, qid_per_sb=8). */
+@@ -4720,6 +4829,13 @@
+ 		if (err != ONU_STATUS_OK)
+ 			return err;
+ 
++		/* #FAITHFUL-560: VUNI3 (71) — oracle sub_2b258 call site @0x2b9c8, AFTER
++		   the flat path and BEFORE the GEM-254 / profile-6 step below (which the
++		   oracle runs last, @0x2b9d8). Queues 184-191. */
++		err = gpe_vuni_egress_path_create(p_dev, ONU_GPE_EPN_VUNI3 /*71*/);
++		if (err != ONU_STATUS_OK)
++			return err;
++
+ 		/* #FAITHFUL-AUDIT default-exc (oracle sub_22488 @0x22488, the UNCONDITIONAL final step of
+ 		   gpe_modules_init @0x2b9d8): enable EXCEPTION profile 6, ingress_exception_flag_mask |= 0x1.
+ 		   VERIFIED vs .ko (0x224ec): profile=6, ing_set=0x1 — NOT the 0x10488000 our #42 recipe uses

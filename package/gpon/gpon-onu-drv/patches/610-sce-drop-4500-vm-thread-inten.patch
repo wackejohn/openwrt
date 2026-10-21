@@ -1,0 +1,84 @@
+Drop the 4.5.0-only vm_thread_inten(ON) that causes the IRQ-92 SCE storm.
+
+#FAITHFUL-610 (2026-07-29). MEASURED, then oracle-proven.
+
+THE SYMPTOM
+  hwirq 92 ("config", the SCE istat/PSM line, oracle onu_irq_tbl entry8 hwirq=0x5c) fires
+  at a steady 2.0/s on our clone, forever. Stock fires it ZERO times -- not on the
+  fiber-less bench, and not on the LIVE unit after ~60 days of uptime and 42.7 MILLION
+  gtc_us interrupts. It is the only IRQ where we differ from stock by more than a count.
+
+THE MEASUREMENT THAT FOUND IT (pctrl @0x1D600000, ictrl0..3 = +0x70/74/78/7C)
+                    ours (r43)      LIVE stock
+      ictrl0        0x03FF87FF      0x00000000
+      ictrl1        0x03FF87FF      0x00000000
+      ictrl2        0x13FF87FF      0x10000000
+      ictrl3        0x03FF87FF      0x00000000
+  Stock unmasks exactly ONE SCE source: ictrl2 bit 28, the PE->CPU PSM event. We unmask
+  that PLUS 0x03FF87FF (bits 0-10 and 15-25) in ALL FOUR banks -- 84 extra sources. Stock
+  additionally shows istat0=0x00010001 / istat1=0x1001E001 PERMANENTLY LATCHED with their
+  masks at 0, i.e. there are always-asserting SCE sources on this hardware that stock
+  keeps masked and we do not. Our ISR W1C-acks them, they re-assert, we storm.
+
+THE CULPRIT
+  vm_thread_inten() (drv_onu_ll_sce.c) is carried 4.5.0 code with NO 7.5.1 counterpart:
+  it ORs 0x03FF87FF into all four ictrl banks. The oracle NEVER materialises that
+  constant -- mod_onu.ko contains no `ori 0x87ff`, no `lui 0x400`+`addiu -0x7801`, and its
+  only two `lui $x,0x3ff` sites are unrelated AND-masks inside onu_context_flag_get
+  (0x4ccd0) and tmu_sched_blk_in_link_set (0x640e8).
+
+WHY DELETING THE CALL IS THE WHOLE FIX
+  The oracle's PE-firmware-download tail arms only ictrl2 b28, and we ALREADY do exactly
+  that, faithfully and separately, at drv_onu_gpe.c:9792 `sce_ictrl_set(2, 0, 0x10000000)`
+  (transplant of sce_ictrl_set@0x5cd30, including the ICTRL0 shadow-commit strobe).
+  So vm_thread_inten(ON) is pure surplus. Removing it leaves ictrl == stock's values
+  exactly: 0 / 0 / 0x10000000 / 0.
+
+WHAT THIS IS *NOT*
+  It is NOT a PSM problem. psm_event_set@0x3fce8 was disassembled in full: it takes a
+  spinlock, ORs the event into pending(+0x34) masked by (+0x36), releases, and calls
+  IFXOS_EventWakeUp(+0x84). It writes NO hardware register, so a fully-ported PSM could
+  not affect the interrupt rate. The earlier "the stubbed PSM FSM never grants it" theory
+  is RETRACTED. (PSM remains worth porting for fidelity -- just not for this.)
+
+SAFETY
+  Masking these sources is proven safe by stock itself: stock runs the complete PON
+  datapath on live fiber with all of them masked. The function definition is left in place
+  (`MACRO` == `static inline`, so an unused one draws no -Wunused-function under -Werror)
+  so that the 4.5.0 lineage stays visible and greppable.
+
+--- a/src/drv_onu_ll_sce.c
++++ b/src/drv_onu_ll_sce.c
+@@ -727,8 +727,30 @@
+ 		}
+ #endif
+ 	}
+-	/* enable the CPU signal interrupt for all PEs */
+-	vm_thread_inten(ON);
++	/* #FAITHFUL-610: DO NOT re-add vm_thread_inten(ON) HERE.
++	 *
++	 * 4.5.0 unmasked 0x03FF87FF in ALL FOUR pctrl.ictrl banks at this point
++	 * ("enable the CPU signal interrupt for all PEs"). The 7.5.1 oracle does
++	 * nothing of the kind -- it arms ONLY ictrl2 bit 28, which we already do
++	 * faithfully in gpe_sce_download via sce_ictrl_set(2, 0, 0x10000000)
++	 * (drv_onu_gpe.c, transplant of sce_ictrl_set@0x5cd30 incl. the ICTRL0
++	 * shadow-commit strobe). mod_onu.ko never materialises 0x03FF87FF at all:
++	 * no `ori 0x87ff`, no `lui 0x400`+`addiu -0x7801`, and its only two
++	 * `lui $x,0x3ff` sites are unrelated AND-masks in onu_context_flag_get
++	 * (0x4ccd0) and tmu_sched_blk_in_link_set (0x640e8).
++	 *
++	 * Keeping the 4.5.0 call left 84 extra SCE sources unmasked, and this
++	 * hardware has always-asserting sources among them -- stock shows
++	 * istat0=0x00010001 / istat1=0x1001E001 permanently LATCHED with their
++	 * ictrl masks at 0. Our ISR W1C-acked them, they re-asserted, and hwirq 92
++	 * stormed at a steady 2.0/s forever, against ZERO on stock (fiber-less
++	 * bench AND the live unit over ~60 days / 42.7M gtc_us interrupts).
++	 *
++	 * Measured masks (ours vs stock) and the full oracle evidence: this
++	 * patch's header + AUDIT_FIX_LOG §COMPACT-SURVIVAL. This is NOT a PSM
++	 * problem -- psm_event_set@0x3fce8 writes no hardware register, so no
++	 * amount of PSM porting can change the interrupt rate. Do not "fix" the
++	 * ISR instead. */
+ 
+ 	return 0;
+ }

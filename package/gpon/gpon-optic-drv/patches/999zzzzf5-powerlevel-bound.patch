@@ -1,0 +1,78 @@
+# #FAITHFUL-PORT — `cal_mpd_ref_codeword_set`'s powerlevel bound was OFF BY ONE, and it was an
+# OUT-OF-BOUNDS KERNEL WRITE reachable from an unprivileged ioctl.
+# Spec: port_scoping/a4_specs/W78_OTA_CALIBRATION_CALL_SITES.md §16 row 6.
+# 
+# THE DEFECT. `OPTIC_POWERLEVEL_MAX` is the COUNT, not a valid level — the enum is
+# `{OPTIC_POWERLEVEL_0, _1, _2, OPTIC_POWERLEVEL_MAX}` so it equals 3 and the legal indices are 0..2.
+# The guard read `if (powerlevel_set > OPTIC_POWERLEVEL_MAX)`, which **accepts 3**, and the very next
+# statements use it as an array subscript into five arrays that are each declared
+# `[OPTIC_POWERLEVEL_MAX]` = `[3]` (`drv_optic_common.h:1056-1064` — `dcal_ref_p0`, `dcal_ref_p1`,
+# `dref_p0`, `dref_p1`, `dref_quality`). So `powerlevel == 3` wrote one element past the end of each.
+# `param->powerlevel` arrives from userland through `FIO_CAL_MPD_REF_CODEWORD_SET`.
+# 
+# THE ORACLE IS CORRECT HERE AND WE WERE NOT. 7.5.1's guard on this verb is `(unsigned)a1[0] < 3`,
+# which admits exactly 0/1/2. W78 §16 row 6 decodes it as one of FOUR conditions gating this verb's
+# tail call, and the other three are **already present** in our function:
+#     a1 != NULL                 <->  `if (param == NULL) return OPTIC_STATUS_ERR;`
+#     ctrl+0x77c == 0            <->  `p_ctrl->config.debug_mode == false`   (debug OFF)
+#     ctrl+0x558 == a1[0]        <->  `powerlevel_set == powerlevel_act`     (the ACTIVE level)
+# ⇒ so this is not a new bound being invented; it is the one condition of the four we had wrong, and
+# correcting it moves us TOWARDS 7.5.1 while removing the OOB. The return stays `OPTIC_STATUS_ERR`
+# (**-1**, `include/drv_optic_error.h:45`), which is the literal the oracle returns on this path.
+# 
+# ⚠ **THE REST OF THE TREE ALREADY GETS THIS RIGHT**, which is what makes it a slip rather than a
+# convention: `drv_optic_mpd.c` uses the correct `>= OPTIC_POWERLEVEL_MAX` at five sites (322, 3452,
+# 3569, 3656, 3892), and a whole-module grep finds this as the **only** `> OPTIC_POWERLEVEL_MAX`.
+# 
+# ⛔ **DO NOT CONFUSE THIS WITH THE SLOT-62/63 `BENCH_DEVIATION`** documented in this same file
+# (`drv_optic_cal.c`, the `cal_dbg_gain_correction_*` block). There, the ORACLE IS UNBOUNDED — it takes
+# a raw 32-bit wire word and indexes a 3-element array — and we deliberately ADD a bound it lacks,
+# returning `OPTIC_STATUS_POOR` (-4001), because a wild kernel store is a worse class than the oracle's
+# own bounded aliasing. That is a sanctioned divergence with a RE-EVAL TRIGGER. **This patch is the
+# opposite case**: the oracle bounds it, we were looser, and no deviation is introduced. Two adjacent
+# powerlevel bounds in one file with opposite provenance — read the comment before touching either.
+# 
+# ⚠ **THE `ota_calibration` TAIL CALL AT THIS SITE IS DELIBERATELY NOT IN THIS PATCH.** W78 shows the
+# oracle tail-calls `optic_mpd_ota_calibration` under those four conditions where we call the
+# `optic_mpd_calibrate_level` + `optic_mpd_codeword_calc` decomposition and then return OK
+# unconditionally. That is the 10-site fan-in, it is a behavioural expansion on the laser path (the
+# full four-stage cfr/mpd/P0/P1 calibration instead of the P-level part), and it lands as its own
+# change with W78 §16's whole guard table applied at once. This patch is only the bound.
+# 
+# PRE-REGISTERED EFFECT: none on any gate — no size, no callee set and no register write changes. The
+# only observable is that `powerlevel == 3` now returns -1 instead of corrupting five arrays. `ko_audit`
+# should show `cal_mpd_ref_codeword_set` a few bytes larger and nothing else.
+
+diff -urN a/src/drv_optic_cal.c b/src/drv_optic_cal.c
+--- a/src/drv_optic_cal.c	2026-08-23 22:34:18.145667992 +0100
++++ b/src/drv_optic_cal.c	2026-08-23 22:34:18.146197772 +0100
+@@ -1294,7 +1294,28 @@
+ 
+ 	powerlevel_set = param->powerlevel;
+ 
+-	if (powerlevel_set > OPTIC_POWERLEVEL_MAX)
++	/* #FAITHFUL-999zzzzf5 -- `>' was OFF BY ONE and it was an OUT-OF-BOUNDS KERNEL WRITE.
++	   OPTIC_POWERLEVEL_MAX is the COUNT (the enum runs _0, _1, _2, MAX == 3), so valid
++	   indices are 0..2 and `> MAX' accepted 3.  The five arrays indexed immediately below
++	   are all declared [OPTIC_POWERLEVEL_MAX] = [3] (drv_optic_common.h:1056-1064:
++	   dcal_ref_p0/p1, dref_p0/p1, dref_quality), so powerlevel 3 wrote one element past
++	   the end of each -- reachable from an unprivileged ioctl.
++	   THE ORACLE IS CORRECT HERE AND WE WERE NOT, so this is a faithfulness fix that also
++	   removes the OOB: 7.5.1's guard on this verb is `(unsigned)a1[0] < 3', decoded in
++	   port_scoping/a4_specs/W78_OTA_CALIBRATION_CALL_SITES.md SS16 row 6 as one of FOUR
++	   conditions on its tail call (the other three -- a1 != NULL, ctrl+0x77c == 0 meaning
++	   debug OFF, and ctrl+0x558 == a1[0] meaning the powerlevel is the ACTIVE one -- are
++	   all already present in this function).
++	   ⚠ THE REST OF THE TREE ALREADY GETS THIS RIGHT: drv_optic_mpd.c uses
++	   `>= OPTIC_POWERLEVEL_MAX' at five sites (322, 3452, 3569, 3656, 3892).  This was the
++	   ONLY `> OPTIC_POWERLEVEL_MAX' in the whole module, so it is a single-site slip and
++	   not a convention.
++	   ⚠ NOT the same thing as the slot-62/63 BENCH_DEVIATION documented further down this
++	   file: there the ORACLE is unbounded and we add a bound it lacks.  Here the oracle IS
++	   bounded and we were looser than it, so no deviation is being introduced -- this moves
++	   us TOWARDS the oracle, and the return stays OPTIC_STATUS_ERR (-1), which is the
++	   literal 7.5.1 returns on this path. */
++	if (powerlevel_set >= OPTIC_POWERLEVEL_MAX)
+ 		return OPTIC_STATUS_ERR;
+ 
+ 	p_ctrl->config.monitor.dcal_ref_p0[powerlevel_set] = param->dcal_ref_p0;

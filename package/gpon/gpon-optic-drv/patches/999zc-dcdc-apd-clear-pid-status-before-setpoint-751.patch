@@ -1,0 +1,62 @@
+A2-F1 — clear pdi_pid_status before moving the APD reference voltage (oracle-exact)
+
+FOUND BY: ./reg_effect.py (the register-effect diff, #241 / FINISH_PLAN Phase A2). It was the ONE
+clean confirmed row in A2's first full run: both sides resolve fully, with no unresolved addresses
+in either build, so this is not instrument blindness. Hand-verified in both binaries afterwards.
+
+ORACLE, mod_optic.ko optic_ll_dcdc_apd_voltage_set @0x19c9c-0x19cb0:
+
+    lw   $2, 0x2c($4)      ; read  dcdc_apd+0x2c = pdi_dig_ref (current, masked 0xff)
+    beq  $2, $18, skip     ; unchanged -> perform NEITHER store
+    andi $18, $18, 0xff    ; (delay slot)
+    sw   $zero, 0x54($4)   ; write dcdc_apd+0x54 = pdi_pid_status = 0     <-- WE OMITTED THIS
+    sw   $18,   0x2c($4)   ; write dcdc_apd+0x2c = pdi_dig_ref  = new reference
+
+OURS BEFORE THIS PATCH: read pdi_dig_ref, compare, and on a difference write pdi_dig_ref ALONE.
+pdi_pid_status (0x54, named in drv_optic_reg_dcdc.h:112) was referenced in exactly one place in the
+whole tree — a READ inside a dump printer — and written nowhere. dcdc_apd is 0xBE805000 on both
+sides, so the absolute address is 0xBE805054, and the oracle touches it from this one function only.
+
+WHY IT IS NOT COSMETIC: pdi_pid_status is the APD DC/DC regulator's PID controller status. Moving
+the setpoint without clearing it carries stale regulation state across the step — and this
+function's own caller reads that back as `regulation_error`, comparing it against vapd_regulation
+and returning OPTIC_STATUS_DCDC_APD_RAMP_WAIT when it is too large. So a stale value can stall the
+voltage ramp on the receive-side APD bias supply.
+
+FAITHFULNESS NOTES:
+ - The GUARD IS PRESERVED. Our `if (reg_read != reg_write)` is already the oracle's
+   `beq $2,$18,skip`, and the new store goes INSIDE it. A patch writing pdi_pid_status
+   unconditionally would poke the APD supply on every no-op call and would NOT be faithful.
+ - The ORDER is preserved: pid_status first, then dig_ref, exactly as the oracle emits them.
+ - WIDTH: `dcdc_apd_w8(val, reg)` expands to `reg_w32((val) & 0xFF, &dcdc_apd->reg)`, a 32-bit
+   store; with val 0 that is byte-identical to the oracle's `sw $zero`. The _w8 name refers to the
+   field width, not the bus access width.
+
+VERIFY (no boot required — this is a static property):
+    ./reg_effect.py --diff --union --oracle mod_optic --ours <our unstripped mod_optic.ko> \
+        | grep 0xbe805054
+  must go from an ORACLE-ONLY/ABSENT row to no row at all.
+
+diff -urN a/src/drv_optic_ll_dcdc_apd.c b/src/drv_optic_ll_dcdc_apd.c
+--- a/src/drv_optic_ll_dcdc_apd.c	2026-08-17 18:15:56.804539152 +0100
++++ b/src/drv_optic_ll_dcdc_apd.c	2026-08-17 18:15:56.804657675 +0100
+@@ -373,6 +373,19 @@
+ #if (OPTIC_APD_DEBUG == ACTIVE)
+ 		OPTIC_DEBUG_ERR("writing pdi_dig_ref = %d now...", reg_write);
+ #endif
++		/* 7.5.1: clear the PID controller status BEFORE moving the setpoint.
++		   Oracle mod_optic optic_ll_dcdc_apd_voltage_set @0x19cac:
++		       sw $zero, 0x54($4)   ; pdi_pid_status = 0
++		       sw $18,   0x2c($4)   ; pdi_dig_ref    = new reference
++		   Both stores sit INSIDE the reg_read != reg_write arm, in this order, so the
++		   regulator's accumulated status is discarded whenever the reference moves and
++		   never touched when it does not. We were writing pdi_dig_ref alone, leaving
++		   stale PID status across a setpoint step - which this function's own caller then
++		   reads back as `regulation_error` and can answer
++		   OPTIC_STATUS_DCDC_APD_RAMP_WAIT on, stalling the ramp.
++		   dcdc_apd_w8 expands to reg_w32((val) & 0xFF, ...), i.e. a 32-bit store, so
++		   writing 0 here is byte-identical to the oracle's `sw $zero`. */
++		dcdc_apd_w8 ( 0, pdi_pid_status );
+ 		/* set reference value */
+ 		dcdc_apd_w8 ( reg_write, pdi_dig_ref );
+ 	}

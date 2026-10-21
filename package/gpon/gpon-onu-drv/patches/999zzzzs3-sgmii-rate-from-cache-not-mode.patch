@@ -1,0 +1,108 @@
+#386 — THE 1G LANE: take the SGMII rate and the SerDes presets from the RATE CACHE, never from `mode`.
+
+WHAT WAS WRONG. `sgmii_port_enable`'s enable arm re-applied the DRC divider as
+    mode == LAN_MODE_SGMII_SLOW ? LAN_MODE_SPEED_1000 : LAN_MODE_SPEED_2500
+and `sgmii_serdes_init` picked its presets the same way. `mode` has NO 1G spelling for a TBI lane,
+so on modes 14/15 both were hard-wired to 2500 whatever `speed_mode` said.
+
+WHY IT HID. `lan_port_cfg_set` ends by calling the port-enable handler through
+`ctrl->lan_port_en_fct[index]`. So `lanpcs … 14 … 1000` ran `sgmii_config_set`, which correctly
+wrote DRC=0x20000 and MAC_CTRL_0=0x180, and then — in the SAME ioctl — reached this line and put
+2500 back over both. There was never a transient to catch, and it also defeated the rate-cache SEED
+ten lines above, which had already computed the right value.
+
+THE ORACLE (mod_onu.ko 7.5.1, personally disassembled with llvm-objdump-18 -d -r):
+  43170  lui  $2, 0x1
+  43174  addu $2, $18, $2
+  43178  lw   $4, 0x32c($2)      <- the ONE cached per-device resolved speed, dev+0x1032c
+  4317c  jal  sys_eth_sgmii_data_rate_set
+  43198  lw   $4, 0x32c($18)     <- the SAME word again
+  431a4  xori $4, $4, 0x5
+  431b0  movn $2, $3, $4         <- a0 = 2 when the cache reads 5 (2500), else 1
+  431bc  jal  eim_sgmii_init
+Both consumers read one value. Ours is `sgmii_rate_sel`, whose seed
+(`speed_mode ? speed_mode : LAN_MODE_SPEED_1000`) already matches the oracle's seeder.
+
+MEASURED, two-binary, identical command vector, a 1G switch forcing the copper domain:
+  stock   drc 0x40000 -> 0x20000, MAC_CTRL_0 0x183 -> 0x180, tbistat 0x8 -> 0x0
+  ours    drc 0x40000 flat, MAC_CTRL_0 0x183 flat, tbistat 0x8 (60-sample continuous trace)
+  port_scoping/boot_captures/lane1gtrace_{stock,clone}_20260912-*.txt
+
+⚠ This does NOT change 2.5G behaviour: with speed_mode=2500 the cache seeds to 5 and both
+  consumers resolve exactly as before.
+
+diff -urN a/src/drv_onu_lan.c b/src/drv_onu_lan.c
+--- a/src/drv_onu_lan.c	2026-09-12 23:33:28.091342841 +0100
++++ b/src/drv_onu_lan.c	2026-09-12 23:33:28.105148932 +0100
+@@ -1616,17 +1616,24 @@
+ 	   a0=(speed==2500)?2:1 ; a1=invtx ; arg3=invrx (oracle caller @0x431bc). The TBI-tail
+ 	   0x3c/0x48/0x14 writes are on the sxgmii(TBI) base — oracle-correct, kept (the audit's
+ 	   "misroute to TBI" finding was refuted by my reloc trace). */
+-	/* #FAITHFUL-AUDIT a0-source (RE-RE-CORRECTED 2026-07-23, oracle @0x431a4-0x431b0):
+-	   the oracle derives a0 from the ONE cached per-device resolved speed (dev+0x1032c,
+-	   `xori,5`/movn == "cached speed == 5(2.5G)") — the SAME value that feeds
+-	   sys_eth_sgmii_data_rate_set @0x4317c. One source for the whole lane. Deriving a0
+-	   from raw cfg speed_mode (previous code) broke the lane whenever speed_mode=AUTO on
+-	   a 2.5G TBI/FAST config: the DRC ran 2.5G while these presets went 1G — PLL/EQ at
+-	   the wrong rate, 8b/10b can never lock (boot_20260723_154005: carrier=0 with
+-	   mode=15 speed_mode=0). Resolve from mode exactly like the DRC/arbiter call sites
+-	   (SLOW -> 1G, everything else -> 2.5G). */
+-	const int a0    = (ctrl->lan_port_cfg[port_num].mode ==
+-			   LAN_MODE_SGMII_SLOW) ? 1 : 2;
++	/* #FAITHFUL-AUDIT a0-source (CORRECTED AGAIN 2026-09-12, #386, oracle @0x43198-0x431b0,
++	   personally disassembled):
++	     43198: lw   $4, 0x32c($18)     ; the ONE cached per-device resolved speed
++	     431a4: xori $4, $4, 0x5
++	     431b0: movn $2, $3, $4         ; a0 = 2 when the cache reads 5 (2500), else 1
++	   a0 comes from THE RATE CACHE (dev+0x1032c) — the same word the oracle hands to
++	   sys_eth_sgmii_data_rate_set at @0x4317c (`lw $4,0x32c($2)` @0x43178). Our cache is
++	   `sgmii_rate_sel`, so read THAT.
++	   ⚠ THE COMMENT ABOVE THIS ONE USED TO SAY EXACTLY THIS AND THE CODE DID SOMETHING
++	     ELSE: it named dev+0x1032c as the source and then resolved a0 from `mode`
++	     (SLOW -> 1G, everything else -> 2.5G). `mode` cannot express 1G on a TBI lane, so
++	     every TBI config (14/15) pinned the presets to 2.5G no matter what speed_mode
++	     said — the #386 defect, measured on the bench 2026-09-12.
++	   ⚠ The hazard the old text describes is REAL and this fix is what actually removes
++	     it: DRC and presets now read ONE value, so they cannot disagree. Deriving a0 from
++	     raw cfg speed_mode (an even older revision) is what broke the lane at
++	     speed_mode=AUTO; the cache is never AUTO once seeded, so that trap is gone. */
++	const int a0    = (sgmii_rate_sel == LAN_MODE_SPEED_2500) ? 2 : 1;
+ 	const int invtx = sgmii_invtx[port_num];
+ 	const int invrx = sgmii_invrx[port_num];
+ 	const uint32_t v34 = (a0 == 2) ? 0xffff : 0x0;
+@@ -2211,12 +2218,29 @@
+ 		/* #FAITHFUL-AUDIT A-dev4b: the oracle re-applies the SGMII DRC divider
+ 		   INSIDE the serdes-setup — AFTER the deactivate/activate toggle above and
+ 		   BEFORE eim_sgmii_init (0x43168 activate -> 0x4317c sys_eth_sgmii_data_rate_set
+-		   -> 0x431bc eim_sgmii_init). Our config path set it once at cfg time (line
+-		   ~1365), but the enable toggle can clear the SYS_ETH DRC, leaving the SGMII
+-		   lane clocked at the wrong rate at 8b/10b-sync time. Re-set it here to match. */
+-		sys_eth_sgmii_data_rate_set(
+-			ctrl->lan_port_cfg[port_num].mode == LAN_MODE_SGMII_SLOW ?
+-				LAN_MODE_SPEED_1000 : LAN_MODE_SPEED_2500);
++		   -> 0x431bc eim_sgmii_init). The enable toggle can clear the SYS_ETH DRC, so
++		   re-setting it here is oracle-correct and stays.
++		   🔴 #FAITHFUL-999zzzzs3 — THE VALUE, CORRECTED 2026-09-12 (#386). The oracle passes THE RATE CACHE:
++		        43170: lui  $2, 0x1
++		        43174: addu $2, $18, $2
++		        43178: lw   $4, 0x32c($2)   ; *(dev + 0x1032c)
++		        4317c: jal  sys_eth_sgmii_data_rate_set
++		      It does NOT derive the rate from `mode`. Ours did — and because `mode` has
++		      no 1G spelling for a TBI lane, `mode != SGMII_SLOW` meant a hard-wired
++		      2500 on modes 14 and 15.
++		   ⭐ WHY THIS WAS INVISIBLE FOR SO LONG, and why it is the #386 root cause:
++		      lan_port_cfg_set ENDS by calling this very function through
++		      ctrl->lan_port_en_fct[index] with uni_port_en. So a `lanpcs … speed 1000`
++		      would run sgmii_config_set — which correctly writes DRC=0x20000 and
++		      MAC_CTRL_0=0x180 — and then, inside the SAME ioctl, land here and stamp
++		      2500 straight back over both. Nothing ever showed a transient: a
++		      continuous 60-sample register trace across the whole bracket read a flat
++		      0x40000 on our port while stock moved to 0x20000 and held
++		      (port_scoping/boot_captures/lane1gtrace_{clone,stock}_20260912-*.txt).
++		      It also silently defeated the rate-cache SEED ten lines above, which had
++		      already computed the right value.
++		   ⚠ The seed stays the authority; this line must only REPLAY it. */
++		sys_eth_sgmii_data_rate_set(sgmii_rate_sel);
+ 		/* SerDes/PMA + TBI elastic buffers — MUST run AFTER activate
+ 		   (regfiles are clock-gated until SYS_ETH_ACT_SGMII) */
+ 		sgmii_serdes_init(ctrl, port_num);

@@ -1,0 +1,90 @@
+# 999zzzy7-tmu-init-lpi-cfg-751
+#
+# tmu_init never programmed Low Power Idle for the four TMU egress ports. tmu+0xa0..0xac were left
+# at 0 where 7.5.1 leaves 0x0200101F by the time gpe_modules_init returns.
+#
+# Decode: port_scoping/a4_specs/W144_SINGLE_LEAF_MISSING_CALLS.md §1.4 (verdict "(d) REAL MISSING
+# at init"). W144 split the tmu_init MISSING-CALLEE row ten ways: EIGHT callees are INLINED into our
+# tmu_basic_init and are pure artefacts, and TWO are real. The other real one --
+# tmu_egress_queue_create(0xfa, 0x3f1, 0x3f) -- already landed as 999zzzy2 (r300). This is the last.
+#
+# ORACLE tmu_low_power_idle_cfg_set @0x61c98 (88 B):
+#   if ((port & 0xff) >= 4) return;      andi $4,$4,0xff @0x61c98 · sltiu $2,$4,0x4 @0x61c9c
+#                                        beqz -> 0x61ce8, a bare `jr $ra` with NO value in $2
+#   onu_register_write(tmu + ((port + 0x28) << 2),
+#                      (cfg[0] << 24) | ((cfg[1] << 12) & 0x00FFF000) | (cfg[2] & 0xFFF))
+#     sll $6,$6,0x18 @0x61cc8 · sll $7,$7,0xc @0x61cb8 with lui 0xff/ori 0xf000 @0x61cb4/0x61cc0
+#     andi $3,$3,0xfff @0x61cd8 · addiu $4,$4,0x28 / sll $4,$4,0x2 @0x61ccc/0x61cd4
+#
+# ORACLE tmu_init calls it four times with cfg = {2, 1, 0x1f}, so the assembled word is
+#   (2 << 24) | (1 << 12) | 0x1f = 0x0200101F        fields [31:24]=2, [23:12]=1, [11:0]=0x1f
+#
+# THE REGISTER IS OURS UNDER A NAME: drv_onu_reg_tmu.h declares `unsigned int lpic[4]; /*0x000000A0*/`
+# and (port + 0x28) << 2 = 0xa0 / 0xa4 / 0xa8 / 0xac. Our tmu_basic_init LOOP-1 writes 0 to lpic[0..3]
+# -- which is FAITHFUL, the oracle's loop does the same -- but the oracle then OVERWRITES via the LPI
+# setter and we never did.
+#
+# ⛔ DO NOT ROUTE THIS THROUGH OUR OWN tmu_low_power_idle_cfg_set, AND THIS IS THE TRAP IN THE ROW.
+# W144 §1.4 measured that ours applies a x10000/65536 unit conversion the oracle does not
+# (`$3 = cfg[2] * 0x2710` @0x5a070, then `ext $5,$3,0x10,0xc` @0x5a090; likewise cfg[1] via
+# `srl $2,$2,0x4` + `and 0x00FFF000` @0x5a0a0/0x5a0a8). Feeding it the oracle's own {2, 1, 0x1f}
+# would write **0x02000004**, not 0x0200101F. So the constant is written directly -- it is exactly
+# what the oracle's own packing produces, and it cannot drift with our setter's unit choice.
+# ⚠ Ours also bounds with `sltiu $2,$4,0x4` and NO `andi 0xff`, another small divergence in that
+# function. Both are a SEPARATE open question about the LAN path (ours is called only from
+# gphy_config_set / lan_port_cfg_set / rxmii_config_set / xmii_config_set). This patch neither
+# touches nor judges that; it fixes the INIT gap only.
+#
+# ⚠ BEHAVIOUR CHANGE, stated plainly: the four TMU egress ports now start from stock's LPI/EEE
+# configuration instead of an all-zero one. Before the first LAN port configuration we were running
+# LPI on a config stock never leaves in place.
+#
+# ⚠ NOT claimed: any bench validation. EEE/LPI behaviour is not exercised on this bench and the PON
+# side is unexercised. The evidence is the disassembly above.
+#
+diff -urN a/src/drv_onu_ll_tmu.c b/src/drv_onu_ll_tmu.c
+--- a/src/drv_onu_ll_tmu.c	2026-08-29 13:38:54.224304131 +0100
++++ b/src/drv_onu_ll_tmu.c	2026-08-29 13:38:54.224539843 +0100
+@@ -99,6 +99,42 @@
+ 	thx.math1 = 8;
+ 	thx.qrth  = 4;
+ 	tmu_equeue_drop_params_set(0xfa, &thx);
++
++	/* #FAITHFUL D-wave8f: the oracle's tmu_init programs LPI for all four egress
++	   ports and we did not, so tmu+0xa0..0xac were left at 0 (written 0 by LOOP-1
++	   in tmu_basic_init, exactly as the oracle's loop does) where 7.5.1 leaves
++	   0x0200101F by the time gpe_modules_init returns. Decode: a4_specs/W144 §1.4.
++
++	   ORACLE tmu_low_power_idle_cfg_set @0x61c98 (88 B):
++	     if ((port & 0xff) >= 4) return;              andi $4,$4,0xff @0x61c98,
++	                                                  sltiu $2,$4,0x4 @0x61c9c
++	     onu_register_write(tmu + ((port + 0x28) << 2),
++	                        (cfg[0] << 24) | ((cfg[1] << 12) & 0x00FFF000)
++	                                       |  (cfg[2] & 0xFFF));
++	   and tmu_init calls it four times with cfg = {2, 1, 0x1f}, i.e. the assembled
++	   word (2 << 24) | (1 << 12) | 0x1f = 0x0200101F. The register really is our
++	   lpic[]: drv_onu_reg_tmu.h declares `unsigned int lpic[4]; / * 0x000000A0 * /`,
++	   matching (port + 0x28) << 2 = 0xa0/0xa4/0xa8/0xac.
++
++	   ⛔ DO NOT ROUTE THIS THROUGH OUR OWN tmu_low_power_idle_cfg_set. W144 §1.4
++	   measured that ours applies a x10000/65536 unit conversion the oracle does not
++	   (`$3 = cfg[2] * 0x2710` @0x5a070 then `ext $5,$3,0x10,0xc` @0x5a090), so
++	   feeding it the oracle's own {2, 1, 0x1f} writes 0x02000004 -- NOT 0x0200101F.
++	   The constant is therefore written directly, which is what the oracle's own
++	   packing produces.
++	   ⚠ That unit conversion is a SEPARATE open question about the LAN path (ours is
++	   called from gphy_config_set / lan_port_cfg_set / rxmii_config_set /
++	   xmii_config_set); this patch does not touch it and does not judge it.
++
++	   ⚠ WHAT THIS CHANGES: the four TMU egress ports now start from stock's LPI/EEE
++	   config instead of an all-zero one. Before the first LAN port configuration we
++	   were running LPI on a zero config; stock never does. */
++	{
++		uint8_t p;
++
++		for (p = 0; p < 4; p++)
++			tmu_w32(0x0200101FU, lpic[p]);
++	}
+ }
+ 
+ STATIC void tmu_basic_init(void)

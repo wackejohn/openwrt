@@ -1,0 +1,248 @@
+# #152 BUNDLE A -- fsm_o6 (Intermittent LOS). Six defects, every one .ko-verified by me against
+# the oracle's fsm_o6 @0x6a1b4..0x6a510.
+#
+# 1. 🔴 Swift_POPUP (msg_id 0x16) WAS DROPPED ENTIRELY. The constant did not exist in our headers
+#    and fsm_o6 tested only 5 / 0x0C / 6 -- so the message was silently ignored and the ONU never
+#    returned to O5. Corroborated by counting: our fsm_o6 had 5 ploam_fsm_state_set calls against
+#    the oracle's 6, and no 0x16 immediate anywhere in its 856-byte body.
+#    ORACLE @0x6a48c-0x6a4f4: msg_id==0x16, THEN `lw $2,0x10 ; andi $2,$2,0x60 ; bnez` -- i.e. it
+#    is DISCARDED if LOS/LOF is still asserted. onu_timer_stop(2) · gtc_ranged_delay_set(EqD) ·
+#    gtc_delay_adjust(0,EqD,off<<3) · gtc_tx_control(1,0) · print · state_set(O5).
+#    ⚠ The LOS/LOF gate belongs to THIS MESSAGE, not to the state; the directed POPUP has no such
+#    gate. Do not harmonise them.
+#
+# 2. 🔴 BROADCAST POPUP passed the WRONG EqD. Oracle `move $5,$zero` @0x6a360 => gtc_delay_adjust's
+#    2nd argument is **0**; ours passed ranged_delay. The oracle differentiates the two arms on
+#    purpose: broadcast goes to O4 (not yet re-ranged, no EqD to apply), directed goes to O5
+#    (ranged, EqD valid, @0x6a3d0 `lw $5,0x34($16)`). We were applying a ranging correction the OLT
+#    had not re-issued.
+#
+# 3. 🔴 BROADCAST POPUP inverted PLOAM-request-only. Oracle `gtc_tx_control(1, 1)` -- a1 = 1 from
+#    `addiu $5,$zero,0x1` @0x6a38c, the jal's DELAY SLOT. Ours passed 0, allowing FULL upstream in
+#    O4 where stock allows PLOAM requests only. Wire-visible on fiber.
+#    ⚠ Note the DIRECTED arm passes 0 (@0x6a3e8 `move $5,$zero`) -- the two arms genuinely differ,
+#    which is exactly why a single "fix them both the same way" would be wrong.
+#
+# 4. BROADCAST POPUP was missing FOUR calls: gtc_offset_set (with offset_curr/offset_corr cleared
+#    around it, @0x6a348/@0x6a350) · gtc_ploam_flush @0x6a354 · onu_serial_number_send(ctx,1)
+#    @0x6a374 · gtc_ranged_delay_enable(0) @0x6a37c.
+#
+# 5. DIRECTED POPUP was missing gtc_ranged_delay_set(EqD) @0x6a3c4, so the EqD REGISTER was never
+#    reprogrammed on the O6->O5 return while the context believed the popup had restored it. The
+#    oracle passes the SAME ctx->0x34 to the register write and to gtc_delay_adjust -- they are a
+#    pair. Call order also brought into line with the oracle's.
+#
+# 6. The TO2 path was missing the DS PLOAM RING FLUSH (`cons := prod`, oracle @0x6a200/@0x6a218):
+#    messages queued during the intermittent-LOS episode were REPLAYED into O1 instead of being
+#    discarded. Same class as the no-op event-bit clear patch 991 found in ploam_fsm_cleanup.
+#    ⭐ `ctx_access.py 0x6bb` confirms ploam_fsm_state_set does not do it either, so the flush had
+#    no equivalent anywhere in our tree.
+#
+# 7. OURS-EXTRA REMOVED: our O6 BER arm sent an upstream REI PLOAM. The oracle's does only three
+#    things -- clear the bit, print, gtc_refresh_rdi() -- its complete callee set between the REI
+#    print and the msg-5 test is onu_debug_print + gtc_refresh_rdi. Only fsm_o5 builds an upstream
+#    REI, and even there a one-shot flag suppresses it. We were emitting an unsolicited upstream
+#    message from O6 that stock never sends.
+#
+diff -ru a/src/drv_onu_ploam.c b/src/drv_onu_ploam.c
+--- a/src/drv_onu_ploam.c
++++ b/src/drv_onu_ploam.c
+@@ -1527,31 +1527,127 @@
+ 			    ("FSM O6 - creation of Upstream Header failed");
+ 			return -1;
+ 		}
+-		/* ORACLE fsm_o6 @0x6A3D8: post-ranging state, so ranged_delay
+-		   is valid and IS passed. */
+-		gtc_delay_adjust(false, ploam_ctx->ranged_delay,
++		/* #FAITHFUL-PORT (#152 BUNDLE A, patch 999): the BROADCAST arm was
++		   missing four calls and had two arguments wrong. Oracle sequence
++		   @0x6a344-0x6a38c, in order:
++		     sh $zero,0x6e6 @0x6a348 · gtc_offset_set(sum>>3,&offset_curr)
++		       @0x6a34c · sh $zero,0x6e8 @0x6a350 (the jal's DELAY SLOT)
++		     gtc_ploam_flush()                    @0x6a354
++		     gtc_delay_adjust(0, 0, off<<3)       @0x6a368
++		     onu_serial_number_send(ctx, 1)       @0x6a374
++		     gtc_ranged_delay_enable(0)           @0x6a37c
++		     gtc_tx_control(1, 1)                 @0x6a388
++		   🔴 ARGUMENT 1 — gtc_delay_adjust's EqD is **0**, not ranged_delay:
++		   `move $5,$zero` @0x6a360. The oracle DIFFERENTIATES the two POPUP
++		   arms deliberately — broadcast goes to O4 (NOT yet re-ranged, so no
++		   EqD to apply) and directed goes to O5 (ranged, EqD valid, @0x6a3d0
++		   `lw $5,0x34($16)`). Passing the stale EqD on the broadcast path
++		   applies a ranging correction the OLT has not re-issued.
++		   🔴 ARGUMENT 2 — request-only is **1** here: `addiu $5,$zero,0x1`
++		   @0x6a38c, the delay slot of `jal gtc_tx_control` @0x6a388. Ours
++		   passed 0, i.e. we allowed FULL upstream in O4 where stock allows
++		   PLOAM-requests only. Wire-visible on fiber.
++		   ⚠ `gtc_tx_control(a0,a1)` = our gtc_tx_enable(a0) followed by
++		   gtc_ploam_request_only_enable(a1) — that is the oracle's own
++		   internal order (@0x56e78-0x56e8c sets the GTC bit, THEN forwards
++		   a1), so the two-call spelling is faithful here. */
++		ploam_ctx->offset_curr = 0;
++		gtc_offset_set((ploam_ctx->guard_bits +
++				ploam_ctx->t1_bits +
++				ploam_ctx->t2_bits +
++				ploam_ctx->t3_pre_ranged_bits + 0x30) >> 3,
++			       &ploam_ctx->offset_curr);
++		ploam_ctx->offset_corr = 0;
++		gtc_ploam_flush();
++		gtc_delay_adjust(false, 0,
+ 				 (uint32_t)ploam_ctx->offset_curr << 3);
++		onu_serial_number_send(ploam_ctx, 1);
++		gtc_ranged_delay_enable(false);
+ 		gtc_tx_enable(true);
+-		gtc_ploam_request_only_enable(false);
++		gtc_ploam_request_only_enable(true);
+ 		ONU_DEBUG_MSG("FSM O6->O4 received broadcast POPUP message");
+ 		ploam_fsm_state_set(ploam_ctx, PLOAM_STATE_O4);
+ 		return 0;
+ 	} else { /* Directed POPUP message (PLOAMd = POPUP;
+ 		    with ONU-ID = ID of ONU) is received */
++		/* #FAITHFUL-PORT (#152 BUNDLE A, patch 999): the DIRECTED arm was
++		   missing gtc_ranged_delay_set() and ran its calls out of order.
++		   Oracle @0x6a3bc-0x6a3e8: onu_timer_stop(2) · gtc_ranged_delay_set(
++		   ctx->0x34) @0x6a3c4 (a0 in the delay slot @0x6a3c8) ·
++		   gtc_delay_adjust(0, ctx->0x34, off<<3) @0x6a3d8 ·
++		   gtc_tx_control(1, 0) @0x6a3e4 (a1 = `move $5,$zero` @0x6a3e8) ·
++		   two prints · ploam_fsm_state_set(O5).
++		   ⚠ Without gtc_ranged_delay_set the EqD REGISTER is never
++		   reprogrammed on the O6->O5 return, so the framer keeps whatever it
++		   had while the context believes the popup restored it. Note the
++		   oracle passes the SAME ctx->0x34 to both calls — the register write
++		   and the delay-adjust are a pair.
++		   ⚠ request-only is 0 on THIS arm (O5 = full upstream), which is the
++		   opposite of the broadcast arm above. Ours already had it right. */
+ 		onu_timer_stop(ONU_TIMER_TO2);
++		gtc_ranged_delay_set(ploam_ctx->ranged_delay);
++		gtc_delay_adjust(false, ploam_ctx->ranged_delay,
++				 (uint32_t)ploam_ctx->offset_curr << 3);
+ 		gtc_tx_enable(true);
+ 		gtc_ploam_request_only_enable(false);
+ 		ONU_DEBUG_MSG("FSM O5 enable upstream transmission");
+ 		ONU_DEBUG_MSG("FSM O6->O5 received directed POPUP message");
+-		/* ORACLE fsm_o6 @0x6A4C8. */
+-		gtc_delay_adjust(false, ploam_ctx->ranged_delay,
+-				 (uint32_t)ploam_ctx->offset_curr << 3);
+ 		ploam_fsm_state_set(ploam_ctx, PLOAM_STATE_O5);
+ 		return 0;
+ 	}
+ }
+ 
+ /**
++   Swift_POPUP handler for O6.
++
++   #FAITHFUL-PORT (#152 BUNDLE A, patch 999) 🔴 THIS MESSAGE WAS DROPPED ENTIRELY.
++   `PLOAM_DN_SWIFT_POPUP` (0x16) did not exist as a constant in our tree and fsm_o6
++   tested only 5 / 0x0C / 6, so a Swift_POPUP was silently ignored and the ONU never
++   returned to O5. Measured: our fsm_o6 body contained no 0x16 immediate at all, and
++   it had 5 `ploam_fsm_state_set` calls against the oracle's 6.
++
++   ORACLE fsm_o6 @0x6a48c-0x6a4f4:
++     lbu $2,0x1($17) ; addiu $3,$zero,0x16 ; bne $2,$3,0x6a4fc     -> msg_id == 0x16
++     lw $2,0x10($16) ; andi $2,$2,0x60 ; bnez $2,0x6a500           -> ONLY if no LOS/LOF
++     onu_timer_stop(2)                    @0x6a4ac
++     gtc_ranged_delay_set(ctx->0x34)      @0x6a4b4
++     gtc_delay_adjust(0, ctx->0x34, off<<3) @0x6a4c8
++     gtc_tx_control(1, 0)                 @0x6a4d4  (a1 = move $5,$zero @0x6a4d8)
++     onu_debug_print ; ploam_fsm_state_set(ctx, 5)
++
++   ⚠ THE LOS/LOF GATE IS PART OF THE MESSAGE, not of the state entry: a Swift_POPUP
++   arriving while the ONU still sees loss of signal is DISCARDED. The directed POPUP
++   above has no such gate. Do not "harmonise" them.
++   ⚠ Body is otherwise identical to the directed POPUP arm (one fewer debug line);
++   they are kept as separate functions because the oracle keeps them as separate
++   dispatch arms with different guards.
++
++   \param ploam_ctx The ONU context pointer
++   \param msg PLOAMd message pointer to handle
++
++   \return 0 always
++*/
++STATIC INLINE int fsm_o6_swift_popup_handle(struct ploam_context *ploam_ctx,
++					    union ploam_dn_msg *msg)
++{
++	(void)msg;
++
++	if (ploam_ctx->event & (PLOAM_LOS | PLOAM_LOF))
++		return 0;
++
++	onu_timer_stop(ONU_TIMER_TO2);
++	gtc_ranged_delay_set(ploam_ctx->ranged_delay);
++	gtc_delay_adjust(false, ploam_ctx->ranged_delay,
++			 (uint32_t)ploam_ctx->offset_curr << 3);
++	gtc_tx_enable(true);
++	gtc_ploam_request_only_enable(false);
++	ONU_DEBUG_MSG("FSM O6->O5 received Swift_POPUP message");
++	ploam_fsm_state_set(ploam_ctx, PLOAM_STATE_O5);
++
++	return 0;
++}
++
++/**
+    Enable option: Moves the ONU to the Standby state. The ONU restarts the
+    activation process, as specified in Clause 10.
+ 
+@@ -2373,6 +2469,16 @@
+ 
+ 	/* Timer TO2 expires */
+ 	if (ploam_ctx->event & PLOAM_TO2_EXPIRED) {
++		/* #FAITHFUL-PORT (#152 BUNDLE A, patch 999): FLUSH THE DS PLOAM RING.
++		   ORACLE @0x6a200 `lbu` producer / @0x6a218 `sb` consumer — it sets
++		   cons := prod before leaving for O1, i.e. every message queued
++		   during the intermittent-LOS episode is DISCARDED rather than
++		   replayed into the fresh state. Same class as the no-op event-bit
++		   clear patch 991 found in ploam_fsm_cleanup.
++		   ⭐ Verified with `ctx_access.py 0x6bb` that ploam_fsm_state_set
++		   does NOT do this either — the flush is state-specific, so it
++		   genuinely had no equivalent anywhere in our tree. */
++		ploam_ctx->ds_ring_cons = ploam_ctx->ds_ring_prod;
+ 		ONU_DEBUG_MSG("FSM O6->O1 TO2 expired");
+ 		ploam_fsm_state_set(ploam_ctx, PLOAM_STATE_O1);
+ 		ploam_ctx->event &= ~PLOAM_TO2_EXPIRED;
+@@ -2381,10 +2487,17 @@
+ 
+ 	/* BER expired */
+ 	if (ploam_ctx->event & PLOAM_BER_EXPIRED) {
++		/* #FAITHFUL-PORT (#152 BUNDLE A, patch 999): the upstream REI send
++		   is OURS-EXTRA and is removed. The oracle's O6 REI arm does only
++		   three things — clear the bit, print, and call gtc_refresh_rdi()
++		   (@0x6a238-0x6a25c; its complete callee set between the REI print
++		   and the msg-5 test is onu_debug_print + gtc_refresh_rdi, nothing
++		   else). Only fsm_o5 builds and sends an upstream REI PLOAM, and
++		   even there it is suppressed by a one-shot flag. We were emitting
++		   an unsolicited upstream message from O6 that stock never sends. */
+ 		ploam_ctx->event &= ~PLOAM_BER_EXPIRED;
+ 		ONU_DEBUG_MSG("FSM O6 REI");
+ 		gtc_refresh_rdi();
+-		onu_rei_send(ploam_ctx);
+ 	}
+ 
+ 	/* PLOAMd message received */
+@@ -2413,6 +2526,13 @@
+ 						  (union ploam_dn_msg *)
+ 							msg);
+ 		}
++
++		/* Swift_POPUP (PLOAMd = Swift_POPUP) is received — see patch 999 */
++		if (msg->message.msg_id == PLOAM_DN_SWIFT_POPUP) {
++			fsm_o6_swift_popup_handle(ploam_ctx,
++						  (union ploam_dn_msg *)
++							msg);
++		}
+ 	}
+ 
+ 	if (ploam_ctx->event)
+diff -ru a/src/include/drv_onu_ploam_interface.h b/src/include/drv_onu_ploam_interface.h
+--- a/src/include/drv_onu_ploam_interface.h
++++ b/src/include/drv_onu_ploam_interface.h
+@@ -105,6 +105,10 @@
+    state to go from POPUP state to Ranging state (O4) or commanding specific
+    ONU to go directly to Operation state (O5). */
+ #define PLOAM_DN_POPUP                    0x0c
++/** Swift_POPUP. ⚠ ADDED by patch 999 — this constant did not exist in our tree at all,
++    which is why fsm_o6 silently dropped the message. Oracle: `addiu $3,$zero,0x16`
++    @0x6a490 feeding `bne $2,$3,0x6a4fc` @0x6a494 in fsm_o6. */
++#define PLOAM_DN_SWIFT_POPUP              0x16
+ /**
+    The OLT triggers the ONU to generate a new encryption key,
+    and send it  upstream. */

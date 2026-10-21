@@ -1,0 +1,269 @@
+# #153 part 2 of 4 -- the ONU response-time chain: gtc_pma_dsdly_get,
+# gtc_onu_resp_time_ds_bit_get, gtc_onu_resp_time_ns_get. All three ABSENT from our tree.
+#
+# They sit consecutively in the oracle at 0x56B18 / 0x56B48 / 0x56C34, immediately before
+# gtc_ll_ds_sf_state_get and gtc_ll_status_get, and they are what tod_reload_update needs.
+#
+# ⭐⭐ THIS PATCH ALSO CLOSES A HOLE PATCH 680 EXPLICITLY LEFT OPEN (task #115). That patch
+# wrote, correctly for its evidence: "the exact conversion gtc_onu_resp_time_ns_get applies
+# has NOT been disassembled, so we report the RAW MRT FIELD rather than invent a scale
+# factor", and warned the value was DIAGNOSTIC ONLY and must not be compared against stock.
+# 0x56D14 has now been traced. The conversion is emphatically NOT a scaling of one register:
+#     resp_ds_bits = (32 - PSDEL)
+#                  + 2 * ( laser_bitdelay + tx_fifo + dsdly_adj - (RTIME_2 & 3)
+#                          + 8 * ((RTIME_3 << 5) + START_OFFSET) )
+#     resp_ns      = resp_ds_bits * 100000 / 248832
+# FOUR registers and three mod_optic reads. That is exactly why "derive it from RTIME_3" gave
+# the 205.7613 numerology 680 correctly retracted -- the input it was reasoning from was one
+# of seven. gtc_status.onu_response_time is now wire-faithful.
+#
+# 🔴 THE TRAP, AND THE REASON gtc_pma_dsdly_get (48 BYTES) NEEDED READING AT ALL:
+#     @0x56B3C  0x0083100a  funct=0x0A MOVZ  rd=$2 rs=$4 rt=$3   -> $2 = -4 WHEN $3 == 0
+# with $3 = b ^ 3 and $4 = -4. So the mapping is b*4 EXCEPT at b == 3, which returns -4 and
+# not +12. A naive `return b << 2;` is a 16-quarter-bit error in the delay that feeds the
+# whole equalisation-delay arithmetic, and nothing fiber-less can see it.
+# CORROBORATED INDEPENDENTLY: gtc_onu_resp_time_ds_bit_get computes the identical ternary
+# inline at @0x56BA4 using `movn` -- opposite mnemonic, identical semantics. Two unrelated
+# sites agreeing is what makes -4 safe to port rather than a suspicious reading.
+#
+# 🔴 THE SECOND TRAP -- A DELAY SLOT THAT MASKS THE *PREVIOUS* READ:
+#     56b70  jal  onu_register_read       ; gtc+0x004 (DSDELSTAT) -> $2
+#     56b74    sh   $zero, 0x10($sp)      ; delay slot: pre-zero the tx_fifo u16
+#     56b7c  jal  optic_ll_gtc_dsdly_get
+#     56b80    andi $18, $2, 0x1f         ; DELAY SLOT -> masks the *PREVIOUS* $2
+#     56b84  lbu  $3, 0x12($sp)           ; the dsdly value arrives HERE, off the stack
+# Reading `andi 0x1f` as "mask the dsdly_get return" takes PSDEL from the wrong source AND
+# drops the DSDELSTAT read entirely. Confirmed by dumping 0x56B68-0x56B90 directly.
+#
+# ⭐ #108 SHRINKS BY A THIRD EDGE. The recorded blocker was "gtc_onu_resp_time_ds_bit_get
+# needs optic_ll_tx_laserdelay_get, a mod_optic export we do not have." Checked rather than
+# believed: `readelf -sW mod_optic.ko` shows optic_ll_tx_laserdelay_get, optic_ll_tx_fifo_get
+# AND optic_ll_gtc_dsdly_get all GLOBAL with __ksymtab_ entries. All three imports were
+# already satisfied; mod_onu needed declarations and nothing else. NO mod_optic work.
+#
+# ⚠ TWO MASKS THE ORACLE DOES NOT APPLY ARE NOT APPLIED HERE EITHER: START_OFFSET (gtc+0x14C)
+# and RTIME_3 (gtc+0x108) are consumed raw. Adding `& 0x1FF` / `& 0x7FF` would be a bench
+# deviation dressed up as hardening. Whether `RTIME_3 << 5` can overflow unmasked is recorded
+# as UNDETERMINED in the source, not silently defended against.
+#
+# ⚠ ALL ARITHMETIC IS UNSIGNED ON PURPOSE. Every oracle add/subtract here is a plain 32-bit
+# addu/subu that wraps; expressing it in int32_t would be signed overflow (UB in C) on exactly
+# the inputs where the hardware just wraps. The one signed quantity, the dsdly adjustment, is
+# folded in as its two's-complement pattern -- which is what `addu` sees.
+#
+# ⚠ The 64-bit product in gtc_onu_resp_time_ns_get casts the OPERAND, not the result. Writing
+# `(uint64_t)(ds_bits * 100000)` would evaluate in 32 bits and truncate before the cast ever
+# widened it -- #159, six patches ago, one image revision.
+--- a/src/drv_onu_ll_gtc.c
++++ b/src/drv_onu_ll_gtc.c
+@@ -28,6 +28,15 @@
+ /* 7.5.1 parity: oracle mod_optic.ko optic_ll_gtc_dsdly_get @0x19760 - the
+    GTC_PMA.DRC DSDLY field, bits [18:16]. Consumed by gtc_delay_adjust(). */
+ int optic_ll_gtc_dsdly_get(uint8_t *dsdly );
++/* 7.5.1 parity (patch 999k, #153): oracle mod_optic.ko optic_ll_tx_laserdelay_get
++   @0x15ED4, 32 B - `lw $2,0x210($2)` on the pma base then `sb`, i.e. the
++   GPON_TX_SLICE_PDI.LASER_BITDELAY field at pma+0x210. Ours is 76 B (a NULL guard the
++   oracle does not have) and reads pma_r32(gpon_tx_slice_pdi_laser_bitdelay), the same
++   field; it is GLOBAL and __ksymtab-exported, so no mod_optic work was needed.
++   Consumed by gtc_onu_resp_time_ds_bit_get() below.
++   #108 note: this is the THIRD import edge that turned out to be already satisfied,
++   alongside optic_ll_gtc_dsdly_get and optic_ll_tx_fifo_get. */
++int optic_ll_tx_laserdelay_get(uint8_t *bitdelay );
+ 
+ #define MAX_PLOAM_TX_FIFO 128
+ 
+@@ -1593,26 +1602,151 @@
+ 	return 0;
+ }
+ 
++/* ===== #FAITHFUL-PORT (patch 999k, #153): the ONU response-time chain =====
++
++   Three oracle functions that sit consecutively at 0x56B18/0x56B48/0x56C34, immediately
++   before gtc_ll_ds_sf_state_get and gtc_ll_status_get. All three were ABSENT from our tree.
++   They are what #153's tod_reload_update needs, and the third one also closes the
++   "units diverge and are NOT yet resolved" hole left open in gtc_ll_status_get by patch 680
++   (task #115) -- see the note at its call site below. */
++
++/* #FAITHFUL-PORT: ORACLE gtc_pma_dsdly_get @0x56B18, 48 B.
++
++   THE WHOLE REASON THIS 48-BYTE FUNCTION NEEDED READING IS ONE CONDITIONAL MOVE:
++
++       56b20  jal   optic_ll_gtc_dsdly_get(&b)   ; b = GTC_PMA.DRC bits [18:16], so 0..7
++       56b30  addiu $4, $zero, -0x4              ; the constant -4, parked in $4
++       56b34  sll   $2, $3, 0x2                  ; b << 2
++       56b38  xori  $3, $3, 0x3                  ; zero IFF b == 3
++       56b3c  movz  $2, $4, $3                   ; $2 = -4 WHEN ($3 == 0), i.e. when b == 3
++
++   so the mapping is NOT linear at b == 3:
++       raw 0 -> 0    raw 1 -> 4    raw 2 -> 8    raw 3 -> -4  (NOT +12)
++       raw 4 -> 16   raw 5 -> 20   raw 6 -> 24   raw 7 -> 28
++
++   A naive `return b << 2;` gives +12 where stock gives -4 -- a 16-quarter-bit error in the
++   downstream delay that feeds the equalisation-delay arithmetic, and nothing fiber-less can
++   see it. The encoding was re-checked from the raw bytes rather than the mnemonic:
++       @0x56B3C  0x0083100a  funct=0x0A MOVZ  rd=$2 rs=$4 rt=$3   -> $2 = -4 WHEN $3 == 0
++   CORROBORATED INDEPENDENTLY: gtc_onu_resp_time_ds_bit_get below computes the identical
++   ternary inline but with `movn` instead of `movz` (opposite mnemonic, identical semantics,
++   @0x56BA4). Two unrelated sites agreeing is what makes the -4 safe to port. */
++int gtc_pma_dsdly_get(void)
++{
++	uint8_t dsdly = 0;
++
++	(void)optic_ll_gtc_dsdly_get(&dsdly);		/* oracle @0x56B20 */
++
++	return (dsdly == 3) ? -4 : ((int)dsdly << 2);
++}
++
++/* #FAITHFUL-PORT: ORACLE gtc_onu_resp_time_ds_bit_get @0x56B48, 236 B.
++
++   Returns the ONU response time expressed in DOWNSTREAM BITS. Four GTC register reads and
++   three mod_optic imports, no hardware WRITES anywhere (proven, not assumed: the complete
++   13-entry relocation set over 0x56B18-0x56C33 contains no writer).
++
++       gtc+0x004  downstr_gtc_dsdelstat   masked andi 0x1f == GTC_DSDELSTAT_PSDEL_MASK
++       gtc+0x104  upstr_gtc_rtime_2       masked andi 0x3  (the header has no name for this
++                                          2-bit sub-field, so the literal is the oracle's)
++       gtc+0x14C  upstr_gtc_start_offset  NO mask -- relies on the hardware returning 9 bits
++       gtc+0x108  upstr_gtc_rtime_3       NO mask, then sll 5 (MRT counts 32 upstream bytes)
++
++   Adding `& 0x7FF` / `& 0x1FF` to the last two would be a BENCH DEVIATION, not a hardening.
++
++   TRAP -- A DELAY SLOT THAT MASKS THE *PREVIOUS* READ. Getting this wrong sources PSDEL
++   from the wrong register AND silently drops the DSDELSTAT read entirely:
++       56b70  jal  onu_register_read       ; reads gtc+0x004 -> $2
++       56b74    sh   $zero, 0x10($sp)      ; delay slot: pre-zero the tx_fifo u16
++       56b7c  jal  optic_ll_gtc_dsdly_get
++       56b80    andi $18, $2, 0x1f         ; DELAY SLOT -> masks the *PREVIOUS* $2, the 0x004
++       56b84  lbu  $3, 0x12($sp)           ; the dsdly value arrives HERE, off the stack
++
++   ALL ARITHMETIC BELOW IS DELIBERATELY UNSIGNED. Every one of the oracle's adds and
++   subtracts is a plain 32-bit addu/subu that wraps; doing it in int32_t would be signed
++   overflow (undefined in C) for the same inputs on which the hardware simply wraps. The
++   only signed quantity is the dsdly adjustment, and it is folded in as its two's-complement
++   pattern, which is exactly what `addu` sees. */
++uint32_t gtc_onu_resp_time_ds_bit_get(void)
++{
++	uint16_t tx_fifo = 0;			/* oracle sp+0x10, pre-zeroed @0x56B74 */
++	uint8_t dsdly = 0, laser_bitdelay = 0;	/* oracle sp+0x12, REUSED for both */
++	uint32_t psdel, rtime_2, start_offset, rtime_3, sum;
++	uint32_t dsdly_adj;
++
++	/* oracle @0x56B70 read, masked in the @0x56B80 delay slot */
++	psdel = gtc_r32(downstr_gtc_dsdelstat) & GTC_DSDELSTAT_PSDEL_MASK;
++
++	(void)optic_ll_gtc_dsdly_get(&dsdly);			/* oracle @0x56B7C */
++	(void)optic_ll_tx_fifo_get(NULL, NULL, &tx_fifo);	/* oracle @0x56BA0, 3rd out */
++	(void)optic_ll_tx_laserdelay_get(&laser_bitdelay);	/* oracle @0x56BA8 */
++
++	rtime_2      = gtc_r32(upstr_gtc_rtime_2);		/* oracle @0x56BB4 */
++	start_offset = gtc_r32(upstr_gtc_start_offset);		/* oracle @0x56BC8 */
++	rtime_3      = gtc_r32(upstr_gtc_rtime_3);		/* oracle @0x56BD8 */
++
++	/* oracle @0x56B90-@0x56BA4: the same (b == 3) ? -4 : b*4 as gtc_pma_dsdly_get */
++	dsdly_adj = (dsdly == 3) ? (uint32_t)-4 : ((uint32_t)dsdly << 2);
++
++	/* oracle @0x56BE8-@0x56C04, in this exact order */
++	sum  = (uint32_t)laser_bitdelay + (uint32_t)tx_fifo;	/* @0x56BF0 */
++	sum += dsdly_adj;					/* @0x56BF4 */
++	sum -= (rtime_2 & 0x3);					/* @0x56BF8 */
++	sum += ((rtime_3 << 5) + start_offset) << 3;		/* @0x56BEC/@0x56BFC/@0x56C04 */
++
++	/* oracle @0x56C08-@0x56C14: (32 - psdel) + 2*sum */
++	return (32u - psdel) + 2u * sum;
++}
++
++/* #FAITHFUL-PORT: ORACLE gtc_onu_resp_time_ns_get @0x56C34, 64 B. Converts the downstream-bit
++   count above into NANOSECONDS at the 2.48832 Gbit/s downstream line rate:
++
++       56c3c  jal   gtc_onu_resp_time_ds_bit_get
++       56c44  $4 = 0x000186A0 = 100000
++       56c4c  multu $2, $4                 ; the FULL 64-bit product of two u32
++       56c50  $6 = 0x0003CC00 = 248832     ; == 100000 ns worth of downstream bits
++       56c58  $5 = mflo / 56c60 $4 = mfhi  ; passed as the int64 a0:a1 pair
++       56c5c  jal   onu_i64div
++       56c68  move  $2, $3                 ; return the LOW word of the int64 quotient
++
++   248832 and 100000 are TOD_GTC_DS_DEL_DIV / TOD_GTC_DS_DEL_SCALE, already in
++   drv_onu_ll_tod.h with exactly these values and this meaning; the literals are used here
++   rather than the TOD names because this is the GTC translation unit and pulling in the TOD
++   header for two constants would be worse than repeating them with their derivation.
++   The 64-bit product is formed by casting the OPERAND, not the result -- see #159: writing
++   `(uint64_t)(ds_bits * 100000)` would evaluate the multiply in 32 bits and truncate before
++   the cast ever widened it. That defect cost a whole image revision six patches ago. */
++uint32_t gtc_onu_resp_time_ns_get(void)
++{
++	uint32_t ds_bits = gtc_onu_resp_time_ds_bit_get();
++
++	/* 100000 ns == 248832 downstream bits at 2.48832 Gbit/s */
++	return (uint32_t)onu_i64div((int64_t)((uint64_t)ds_bits * 100000u), 248832u);
++}
++
+ void gtc_ll_status_get(struct gtc_status *param)
+ {
+ 	uint32_t stat = gtc_r32(downstr_gtc_dsstat_1);
+ 
+ 	/* #FAITHFUL D61/D65a (patch 680): 7.5.1 moved `onu_response_time` OUT of the
+ 	   settable struct gtc_cfg and into READ-ONLY struct gtc_status at offset 36, where
+-	   the oracle populates it from this very register — gtc_ll_status_get@0x56cbc does
+-	   `jal gtc_onu_resp_time_ns_get` (@0x56d14) then `swl/swr $2,0x24($16)`. Nothing in
+-	   our tree populated it at all, so before this patch the field was dead storage
+-	   AND the register was write-only garbage (see gtc_cfg_set).
+-	   ⚠⚠ UNITS DIVERGE AND ARE NOT YET RESOLVED. The oracle's accessor name says
+-	   NANOSECONDS; the register field GTC_RTIME_3.MRT (mask 0x7FF) counts 32-byte units
+-	   = ~205.7613 ns each at 1.244 Gbit/s upstream. The exact conversion
+-	   gtc_onu_resp_time_ns_get applies has NOT been disassembled, so we report the RAW
+-	   MRT FIELD here rather than invent a scale factor.
+-	   ⇒ This value is DIAGNOSTIC ONLY. Do NOT compare it numerically against a stock
+-	   unit's `onu gtcsg` output, and do not describe it as wire-faithful, until
+-	   0x56d14 is traced. Recorded in task #115. */
+-	param->onu_response_time =
+-	    gtc_r32(upstr_gtc_rtime_3) & GTC_RTIME_3_MRT_MASK;
++	   the oracle populates it — gtc_ll_status_get@0x56cbc does
++	   `jal gtc_onu_resp_time_ns_get` (@0x56d14) then `swl/swr $2,0x24($16)`.
++
++	   ✅ THE UNITS HOLE PATCH 680 LEFT OPEN IS NOW CLOSED (patch 999k, #153/#115).
++	   680 said: "the exact conversion gtc_onu_resp_time_ns_get applies has NOT been
++	   disassembled, so we report the RAW MRT FIELD rather than invent a scale factor."
++	   That was the right call at the time and it is now obsolete — 0x56d14 has been
++	   traced, and the whole chain behind it is ported above. It is emphatically NOT the
++	   simple scaling of one register that the old comment guessed at: the value is
++	   (32 - PSDEL) + 2 * (laser_bitdelay + tx_fifo + dsdly_adj - (RTIME_2 & 3)
++	                       + 8 * ((RTIME_3 << 5) + START_OFFSET))
++	   downstream bits, converted to ns by * 100000 / 248832. FOUR registers and three
++	   mod_optic reads, not one — which is exactly why "derive it from RTIME_3" produced
++	   the 205.7613 numerology that 680 correctly retracted.
++	   ⇒ This field is now wire-faithful and IS comparable against a stock unit's
++	   `onu gtcsg`. That comparison is the in-band probe for this whole patch series. */
++	param->onu_response_time = gtc_onu_resp_time_ns_get();	/* oracle @0x56D14 */
+ 
+ 	param->us_fec_enable =
+ 	    gtc_r32(upstr_gtc_usstat) & GTC_USSTAT_USFEC ? true : false;
+--- a/src/drv_onu_ll_gtc.h
++++ b/src/drv_onu_ll_gtc.h
+@@ -221,6 +221,26 @@
+ */
+ uint32_t gtc_preassigned_delay_get(void);
+ 
++/** Downstream PMA delay, in quarter downstream bits.
++
++    #FAITHFUL-PORT (patch 999k, #153): oracle gtc_pma_dsdly_get@0x56B18 (48 B).
++    \return GTC_PMA.DRC.DSDLY * 4, EXCEPT that a raw field value of 3 returns -4 rather
++            than +12. That discontinuity is the oracle's and is load-bearing; see the body. */
++int gtc_pma_dsdly_get(void);
++
++/** ONU response time in DOWNSTREAM BITS.
++
++    #FAITHFUL-PORT (patch 999k, #153): oracle gtc_onu_resp_time_ds_bit_get@0x56B48 (236 B).
++    Reads four GTC registers and three mod_optic values; writes nothing. */
++uint32_t gtc_onu_resp_time_ds_bit_get(void);
++
++/** ONU response time in NANOSECONDS.
++
++    #FAITHFUL-PORT (patch 999k, #153): oracle gtc_onu_resp_time_ns_get@0x56C34 (64 B) =
++    gtc_onu_resp_time_ds_bit_get() * 100000 / 248832, computed in 64 bits via onu_i64div.
++    This is what struct gtc_status.onu_response_time reports. */
++uint32_t gtc_onu_resp_time_ns_get(void);
++
+ /** Get device's Upstream header Length
+ 
+    \return Upstream header length (bytes)

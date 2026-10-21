@@ -1,0 +1,156 @@
+Faithful 7.5.1: the 1490 mode selector is TOTAL — remove our userland-reachable input reject,
+pass the boolean, and fix 999zzzt's type-number comments
+
+⭐ THE REAL DEFECT, and it is userland-reachable: our `optic_ll_mm_prepare`'s
+`case OPTIC_MEASURE_POWER_RSSI_1490` carried an inner `switch` with
+`default: return OPTIC_STATUS_POOR`. The oracle has NO such reject — its arm @0x161d8 is
+`movz $3,$4,$6`, which is **TOTAL on mode**: every non-zero value takes the single-ended word.
+And its caller hands the callee the BOOLEAN `(ctrl[0x660] == 1)` @0x8f00-0x8f14, so on stock any
+out-of-range value silently measures DIFFERENTIAL.
+⛔ `mm_cfg_set` range-checks **nothing but `param == NULL`** — the whole function was read. So a
+`FIO_MM_CFG_SET` carrying `rssi_1490_mode = 2` made every subsequent 1490 prepare return **-4001**
+on our side and succeed on stock. Mis-config or attacker reachable through a live ioctl.
+⚠ THE TWO HALVES MUST LAND TOGETHER: the callee stops rejecting AND the caller starts passing
+`(rssi_1490_mode == OPTIC_RSSI_1490_SINGLE_ENDED)` instead of the raw enum. Landing either alone
+trades one divergence for another.
+⇒ This is the half of W31 ITEM 1's callee edit that patch 999zzzt MISSED: the signature changed
+and the VOLTAGE_PN arm got its `if (mode)`, but this arm's switch was left behind.
+
+🔴 AND A CORRECTION OF MY OWN CORRECTION, kept because the sequence is the lesson.
+999zzzt assumed our measure-type enum equals the oracle's. I then "corrected" that with a claim
+that was itself too pessimistic. The measured position, from W43:
+    our 15 VOLTAGE_PN      = oracle 15   gain ctrl+0x16b
+    our 16 POWER_RSSI_1490 = oracle 19   gain ctrl+0x16c   (mode ? 0xc00 : 0x1400)
+    our 17 POWER_RF_1550   = oracle 17   gain ctrl+0x16d
+    our 18 POWER_RSSI_1550 = oracle 18   gain ctrl+0x16f
+    oracle 16 = A TYPE WE DO NOT HAVE    gain ctrl+0x16e   (0x4080)
+⭐ ESTABLISHED WITHOUT ANY MACRO VALUE OR BIT NAME — which is exactly why it settles the matter
+where my bit-value reasoning did not. Anchored on the three types whose identity is not in dispute
+(15/17/18), the caller's `gain_selector` BYTE OFFSETS leave exactly ONE byte between PN and
+1550rf (`0x16c`, read by type 19) and **ONE EXTRA BYTE WE DO NOT HAVE** between 1550rf and 1550rx
+(`0x16e`, read by type 16). Second, independent proof: `ctrl+0x660` is `rssi_1490_mode` by two
+exact struct deltas, and type 19 is the arm that reads it.
+⇒ **I over-stated the cost.** Landing oracle type 16 moves EXACTLY ONE of our members
+(POWER_RSSI_1490, 16 -> 19); 17 and 18 keep their values. It is not a cascade. And the ioctl
+surface IS an append — `mm_function_table` slot 10, `FIO_MM_DDMI_ELECTRICAL_VOLTAGE_GET`, 0/4 — so
+there is no ioctl-ABI ripple. **The enum and the ioctl table are two different numbering spaces,
+and conflating them is what made my estimate wrong.**
+
+🔴 AND A CLAIM OF MINE THAT WAS SIMPLY FALSE: I wrote that bit 7 of `0x4080` "has no name in
+drv_optic_reg_pma.h, which is a finding in itself." **It is named: `PMA_M_SET_TSTRP 0x00000080` at
+drv_optic_reg_pma.h:840** ("connect to p GP_ADC_TS_TR"). W43 inventoried bits 0..21 — no gaps, no
+unnamed bit. So `0x4080` = `VREF_VAL(1) | TSTRP`, and the "genuinely undecided constant" I used as
+the reason for not folding this work into 999zzzt never existed.
+⭐ THE LESSON: I checked a handful of macros, did not find a match, and reported an ABSENCE. That
+is METHOD 4 exactly — an absence claim needs a stated METHOD and SPAN. "I looked at some of them"
+is neither.
+
+⚠ AND WHAT MUST **NOT** BE DONE, since the original task asked it: do **NOT** make our 1490 arm the
+constant `0x4080`. That word belongs to a different measurement type we do not implement; it would
+replace a correct conditional with the wrong measurement's mux setting and silently break 1490 RX
+power. Our two words (0xc00 / 0x1400) are already byte-exact for both legal values.
+
+⭐ SIDE RESULT WORTH CARRYING: type 16 is the external temperature-sensor voltage, and its chain
+is fully decoded — slot 10 -> `mm_ddmi_electrical_voltage_get` @0x8dcc -> `ctrl+0x582` ->
+`optic_mm_powervoltage_get` @0x9438 -> `optic_mm_power_get`'s `t_src != 0` branch @0xa164. That is
+**the missing consumer of `t_src`/`vdd_scal`** which patch 830 stored while recording "no consumer
+in our tree yet".
+diff -urN a/src/drv_optic_ll_mm.c b/src/drv_optic_ll_mm.c
+--- a/src/drv_optic_ll_mm.c	2026-08-21 10:43:16.439752562 +0100
++++ b/src/drv_optic_ll_mm.c	2026-08-21 10:43:16.442753058 +0100
+@@ -141,19 +141,21 @@
+ 			       PMA_M_SET_VREF;
+ 		break;
+ 	case OPTIC_MEASURE_POWER_RSSI_1490:
+-		switch (mode) {
+-		case OPTIC_RSSI_1490_DIFFERENTIAL:
+-			reg |= PMA_M_SET_DCDCAPD|
+-			       PMA_M_SET_ROP1490P;
+-			break;
+-
+-		case OPTIC_RSSI_1490_SINGLE_ENDED:
++		/* #FAITHFUL (W43 §7.2 / W31 §1.8a(ii)): oracle arm @0x161d8 is `movz $3,$4,$6' --
++		   TOTAL on mode, with NO reject: mode ? 0xc00 : 0x1400. The inner switch and its
++		   `default: return OPTIC_STATUS_POOR' were an input reject 7.5.1 does not have, and
++		   they were USERLAND-OBSERVABLE: mm_cfg_set stores rssi_1490_mode with no range
++		   check at all, so a FIO_MM_CFG_SET carrying 2 made every subsequent 1490 prepare
++		   return -4001 on our side while stock silently measured DIFFERENTIAL.
++		   ⚠ This is the half of W31 ITEM 1's callee edit that patch 999zzzt missed: the
++		   signature changed and the VOLTAGE_PN arm got its `if (mode)', but this arm's
++		   switch was left behind. The caller now passes the boolean to match. */
++		if (mode)			/* OPTIC_RSSI_1490_SINGLE_ENDED */
+ 			reg |= PMA_M_SET_ROP1490N |
+ 			       PMA_M_SET_ROP1490P;
+-			break;
+-		default:
+-			return OPTIC_STATUS_POOR;
+-		}
++		else				/* OPTIC_RSSI_1490_DIFFERENTIAL */
++			reg |= PMA_M_SET_DCDCAPD |
++			       PMA_M_SET_ROP1490P;
+ 		break;
+ 	case OPTIC_MEASURE_POWER_RF_1550:
+ 		reg |= ((vref << PMA_M_SET_VREF_VAL_OFFSET) &
+diff -urN a/src/drv_optic_mm.c b/src/drv_optic_mm.c
+--- a/src/drv_optic_mm.c	2026-08-21 10:43:16.439594824 +0100
++++ b/src/drv_optic_mm.c	2026-08-21 10:43:16.442445397 +0100
+@@ -314,12 +314,26 @@
+ 	struct optic_config_measurement *cf_m = &(p_ctrl->config.measurement);
+ 	struct optic_measurement *meas = &(p_ctrl->calibrate.measurement);
+ 	uint8_t gain_selector, i, start, end;
+-	/* 7.5.1 moves the per-type selection of these two OUT of optic_ll_mm_prepare and
+-	 * into its caller: the callee takes ONE `mode' and ONE `vref' and each arm reads
+-	 * whichever it needs. Oracle jump table .rodata+0x680 (20 entries) gives mode only
+-	 * for types 15 and 19, and vref only for 17 and 18; every other type is passed 0/0.
+-	 * ⚠ Type 19 is a measurement type we do not have yet (our enum ends at 18 and uses
+-	 *   19 as OPTIC_MEASURE_MAX) -- it is the DDMI electrical-voltage slot. */
++	/* 7.5.1 moves the per-type selection of these two OUT of optic_ll_mm_prepare and into its
++	 * caller: the callee takes ONE `mode' and ONE `vref' and each arm reads whichever it needs.
++	 * Oracle jump table .rodata+0x680 (20 entries) gives mode only for ORACLE types 15 and 19,
++	 * and vref only for ORACLE 17 and 18; every other type is passed 0/0.
++	 * ⛔ #FAITHFUL-TYPEMAP -- OUR ENUM AND THE ORACLE'S ARE NOT THE SAME NUMBERING, and the
++	 * comment that used to sit here had it backwards. Oracle layout vs ours:
++	 *     our 15 VOLTAGE_PN      = oracle 15   gain ctrl+0x16b
++	 *     our 16 POWER_RSSI_1490 = oracle 19   gain ctrl+0x16c   (mode ? 0xc00 : 0x1400)
++	 *     our 17 POWER_RF_1550   = oracle 17   gain ctrl+0x16d
++	 *     our 18 POWER_RSSI_1550 = oracle 18   gain ctrl+0x16f
++	 *     oracle 16 = A TYPE WE DO NOT HAVE    gain ctrl+0x16e   (0x4080)
++	 * ⭐ Established WITHOUT any macro value or bit name, which is why it is trustworthy: the
++	 * caller's gain_selector BYTE OFFSETS. Anchored on the three types whose identity is not in
++	 * dispute (15/17/18), there is exactly ONE byte between PN and 1550rf (0x16c, read by type
++	 * 19) and ONE EXTRA BYTE WE DO NOT HAVE between 1550rf and 1550rx (0x16e, read by type 16).
++	 * ⇒ Landing oracle type 16 (the DDMI external temperature-sensor voltage) moves EXACTLY ONE
++	 * of our members -- POWER_RSSI_1490 from 16 to 19 -- while 17 and 18 KEEP their values. It
++	 * is not a cascade. And its ioctl surface IS an append (mm_function_table slot 10,
++	 * FIO_MM_DDMI_ELECTRICAL_VOLTAGE_GET, 0/4), so there is no ioctl-ABI ripple: the enum and
++	 * the ioctl table are two different numbering spaces and only the enum moves. */
+ 	uint32_t mm_prepare_mode = 0;
+ 	enum optic_vref mm_prepare_vref = OPTIC_VREF_0MV;
+ 
+@@ -352,15 +366,17 @@
+ 		break;
+ 	case OPTIC_MEASURE_POWER_RSSI_1490:
+ 		gain_selector = meas->gain_selector_1490rx;
+-		/* ⚠ #BENCH_DEVIATION(mm_prepare 1490 mode): the ORACLE passes mode=0 here (caller
+-		 * arm @0x8f38, type 16) because ITS callee arm is the constant 0x4080 and reads
+-		 * neither mode nor vref. OUR type-16 arm still switches on the 1490 mode and can
+-		 * return OPTIC_STATUS_POOR, so passing 0 would change 1490 RX behaviour -- and
+-		 * 0x4080 contains bit 7, which is NOT PMA_M_SET_ROP1490P (0x400), so what that
+-		 * constant means is genuinely undecided. Passing the mode through PRESERVES today's
+-		 * behaviour; it is not the oracle's value. ⇒ Filed separately; remove this line in
+-		 * the same patch that makes the type-16 arm oracle-exact, not before. */
+-		mm_prepare_mode = cf_m->rssi_1490_mode;
++		/* #FAITHFUL (W43 §7.2): the oracle's caller hands the callee the BOOLEAN
++		 * `(ctrl[0x660] == 1)' at 0x8f00-0x8f14, not the raw config value -- so on stock
++		 * every out-of-range rssi_1490_mode collapses to DIFFERENTIAL. Passing the raw enum
++		 * (which is what we did) only matches while the value is 0 or 1, and mm_cfg_set
++		 * range-checks NOTHING but `param == NULL'.
++		 * ⚠ This pairs with removing the callee's `default: return OPTIC_STATUS_POOR' -- do
++		 * not land one without the other or you trade one divergence for another.
++		 * ⛔ The `#BENCH_DEVIATION(mm_prepare 1490 mode)' comment that used to sit here is
++		 * DELETED, not reworded: all of its claims were refuted. Our 1490 arm is oracle TYPE
++		 * 19 and it DOES read mode, so passing the mode is what stock does. */
++		mm_prepare_mode = (cf_m->rssi_1490_mode == OPTIC_RSSI_1490_SINGLE_ENDED);
+ 		break;
+ 	case OPTIC_MEASURE_POWER_RF_1550:
+ 		gain_selector = meas->gain_selector_1550rf;

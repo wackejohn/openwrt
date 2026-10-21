@@ -1,0 +1,83 @@
+diff -urN a/src/drv_optic_cal.c b/src/drv_optic_cal.c
+--- a/src/drv_optic_cal.c	2026-08-25 22:00:29.939201667 +0100
++++ b/src/drv_optic_cal.c	2026-08-25 22:00:29.943305351 +0100
+@@ -911,8 +911,46 @@
+ 	if (param == NULL)
+ 		return OPTIC_STATUS_ERR;
+ 
++	/* 999zzzzp gainbank_oob_bound — THREE IOCTL-REACHABLE OUT-OF-BOUNDS KERNEL WRITES. An
++	   unprivileged `ioctl()` supplied `param->gainbank` and we indexed internal arrays with it
++	   WITHOUT ANY BOUND. `enum optic_gainbank` is an int on the wire, so a caller can pass any
++	   value; every array indexed here is `[OPTIC_GAINBANK_MAX]` = 4, so anything >= 4 writes past
++	   the end of `optic_control`. Same class as the `optic_bosa_powerlevel_set` bound (r229).
++	   THE THREE SITES, and the oracle does NOT treat them alike:
++	     cal_mpd_gain_set        -> tia_gain_selector[], tia_gain_selector_quality[]   (2 arrays)
++	     cal_mpd_cal_current_set -> cal_current[], cal_current_quality[]               (2 arrays)
++	     cal_mpd_offset_set      -> dac_offset_tia_{c,f}, dac_offset_delta_p{0,1}_{c,f} (6 arrays)
++	   ⭐ TWO OF THE THREE ARE PURE FAITHFULNESS RESTORATIONS — the oracle HAS the check and we
++	   dropped it:
++	     cal_mpd_gain_set        @0x119b8: `sltiu $2,$16,0x3' @0x119e4, `beqz' -> `addiu $17,$zero,
++	                                       -0xfa1' @0x11a50  => gainbank >= 3 returns -4001
++	     cal_mpd_cal_current_set @0x1083c: `sltiu $3,$2,0x3'  @0x1084c, same shape @0x10890
++	   The bound is the ORACLE's own literal 3, expressed as OPTIC_MPD_WIRE_GAINBANKS (== 3), which
++	   is TIGHTER than our 4-element arrays — so these two are faithful AND safe, with no deviation.
++	   ⚠ They also close a second, quieter divergence: we ACCEPTED gainbank == 3
++	   (OPTIC_GAINBANK_GLOBAL) where stock returns -4001. That is in bounds, so it never corrupted
++	   anything — it silently let a value through that stock rejects.
++	   🔴🔴 THE THIRD IS A SANCTIONED DEVIATION, because STOCK HAS THE BUG TOO.
++	   `cal_mpd_offset_set` @0x11bf0 has NO bound at all: after the NULL test @0x11bf4 it loads the
++	   gainbank (`lwl/lwr $3, 0x0/0x3($5)' @0x11bfc/0x11c08) and goes straight to
++	   `sll $2,$3,0x1' / `addu $2,$4,$2' / `sh $6,0x4f0($2)' @0x11c14-0x11c1c — six u16 stores at
++	   ctrl+0x4f0, 0x4f6, ... indexed by an UNCHECKED userland value. Verified across the whole
++	   196-byte span: no `sltiu' anywhere between the load and the stores.
++	   ⇒ Per the `#FAITHFUL-DEVIATION(sfp_i2c bound)' precedent — the only deviation class in this
++	   port that exists to PREVENT memory corruption — we bound this handler to ITS OWN array
++	   (`OPTIC_GAINBANK_MAX') and return the oracle's own -4001, the code its two siblings use.
++	   ⛔ DO NOT "restore faithfulness" here: that reintroduces an attacker-reachable out-of-bounds
++	   kernel write from an unprivileged ioctl. The residual is stated, not hidden: stock accepts a
++	   gainbank of 4..N and corrupts memory; we reject it. In-range behaviour is identical.
++	   ⚠ The deviation bound is 4, NOT 3, deliberately — the minimal change that stops the
++	   corruption. Stock accepts gainbank == 3 in THIS function (it has no check), so rejecting 3
++	   here would be a second, gratuitous divergence. */
+ 	gainbank =  param->gainbank;
+ 
++	/* FAITHFUL: oracle `sltiu $2,$16,0x3' @0x119e4 -> -0xfa1 @0x11a50 */
++	if (gainbank >= OPTIC_MPD_WIRE_GAINBANKS)
++		return OPTIC_STATUS_POOR;
++
+ 	ret = optic_powerlevel2gainbank ( powerlevel, &gainbank_active );
+ 	if (ret != OPTIC_STATUS_OK)
+ 		return ret;
+@@ -1129,6 +1167,13 @@
+ 
+ 	gainbank =  param->gainbank;
+ 
++	/* 999zzzzp FAITHFUL: oracle cal_mpd_cal_current_set @0x1083c bounds the gainbank with
++	   `sltiu $3,$2,0x3' @0x1084c and returns -0xfa1 @0x10890. We indexed cal_current[] and
++	   cal_current_quality[] (both [OPTIC_GAINBANK_MAX] = 4) with an unchecked ioctl value.
++	   See the header on cal_mpd_gain_set above for the full three-site analysis. */
++	if (gainbank >= OPTIC_MPD_WIRE_GAINBANKS)
++		return OPTIC_STATUS_POOR;
++
+ 	if ((param->cal_current != OPTIC_CAL_OFF) &&
+ 	    (param->cal_current != OPTIC_CAL_OPEN) &&
+ 	    (param->cal_current != OPTIC_CAL_100UA) &&
+@@ -1494,6 +1539,18 @@
+ 
+ 	gainbank =  param->gainbank;
+ 
++	/* 🔴 999zzzzp #FAITHFUL-DEVIATION(gainbank bound) — THE ORACLE HAS NO CHECK HERE AND THAT IS
++	   THE BUG. cal_mpd_offset_set @0x11bf0 loads the gainbank (`lwl/lwr' @0x11bfc/0x11c08) and
++	   indexes six u16 arrays straight off it (`sll $2,$3,0x1' / `addu $2,$4,$2' /
++	   `sh $6,0x4f0($2)' @0x11c14-0x11c1c); no `sltiu' exists anywhere in its 196-byte span. So an
++	   unprivileged ioctl can walk past ctrl+0x4f0 in stock. We bound to OUR OWN array and return
++	   the oracle's own -4001 — the code its two siblings use for exactly this rejection.
++	   ⛔ Do NOT remove this to "match stock": that restores an attacker-reachable out-of-bounds
++	   kernel write. ⚠ Bound is OPTIC_GAINBANK_MAX (4), not 3: stock accepts 3 here, so rejecting
++	   it would be a second divergence rather than the minimal one. */
++	if (gainbank >= OPTIC_GAINBANK_MAX)
++		return OPTIC_STATUS_POOR;
++
+ 	ret = optic_powerlevel2gainbank ( powerlevel, &gainbank_active );
+ 	if (ret != OPTIC_STATUS_OK)
+ 		return ret;

@@ -1,0 +1,182 @@
+Fix two of the three oversized stack frames — and withdraw the "faithful, so suppress" argument
+⭐ FOLLOW-UP 2026-09-04: THIS PATCH RETIRED 999zzzzf4 ENTIRELY, AND 999zzzzf4 IS NOW DELETED.
+999zzzzf4 appended `-Wno-error=frame-larger-than=` to EXTRA_CFLAGS because THREE functions exceeded
+the kernel's 1024 B frame warning. This patch and 999zzzzf7 fixed all three at the source (the
+`queues[256]` 1024 B array removed; `cli_gpe_omci_send` and `cli_gpe_tr181_counter_get` moved onto
+`p_dev->io_buf`). Re-censused every `addiu $sp,$sp,-N` prologue at r399:
+    OURS frames > 1024 B: 0     largest: cli_lan_counter_get.part.0 = 808 B
+    mod_optic            : 0     largest: cli_bert_cfg_get.part.0   = 512 B
+⇒ The suppression was provably INERT — it could not fire — so it was removed rather than left
+standing. `-Wframe-larger-than=1024` is now a HARD ERROR again for both driver packages, which is
+the kernel's own default and one class stricter than we were this morning.
+⚠ The ORACLE still has 3 frames over 1024 (2192/2024/1088). Ours are smaller because those two CLI
+handlers use the device io_buf instead of the stack — a deliberate, documented divergence that
+REMOVES a kernel-stack hazard, not a fidelity regression. If a future faithful port genuinely needs
+a >1024 B frame, the lever is a per-object `CFLAGS_<obj>.o` in the Kbuild generator with a written
+justification — NOT a package-wide suppression.
+
+
+⛔ THIS PATCH EXISTS BECAUSE MY EARLIER JUSTIFICATION WAS UNSOUND. 999zzzzf4 suppressed
+-Wframe-larger-than on the grounds that "the oracle has the same three frames at the same sizes
+(2192, 2024, 1088)". I had compared the MULTISET OF FRAME SIZES across the two modules and never
+checked the oracle's three belong to the same functions. Re-measured: all three oracle frames sit
+in UNNAMED .text with no FUNC symbol, so the claim was unsupported by the evidence I had. Locality
+corroborates it afterwards --
+
+    2024 B @0xc138   just before onu_cli_autogen_register / onu_cli_init
+    2192 B @0x1dcd0  between the dump_onu_rar_* block and onu_cli_misc_register
+    1088 B @0x23398  begins EXACTLY where gpe_egress_queue_create ends
+
+-- which is real evidence, but it arrived AFTER the conclusion. And "stock does it too" was never a
+reason to keep 2 KB on an 8 KB kernel stack. A warning has a cause; here it is an ABI-sized object
+placed on the stack.
+
+── FIX 1: gpe_scheduler_queues_weight_refresh, frame 1040 B -> locals ~16 B (-1024 B) ──
+`uint32_t queues[ONU_GPE_MAX_EGRESS_QUEUES]` (256 * 4) WAS the whole frame, and it is removable at
+zero cost. Pass 1 collected the matching queue ids and the minimum weight; pass 2 used the ids only
+to revisit the survivors of the same two predicates, and it ALREADY re-read the link with
+`tmu_equeue_link_get(qid, ...)` on every iteration. Pass 2 now re-scans 0..255 with those
+predicates. The equivalence is exact rather than argued: same ascending `i` so the weight writes
+occur in the same order, same surviving set because the predicates are unchanged and nothing
+between the loops mutates equeue_link.sbin or ctrl->gpe_equeue_weight[], and the empty case still
+writes nothing (previously queues_num == 0; now every i is rejected).
+
+── FIX 2: cli_gpe_omci_send, frame 1992 B -> locals ~24 B (-1984 B) ──
+`struct gpe_omci_msg param` is 1984 B (uint8_t message[1980]). It now points at p_dev->io_buf --
+WHICH IS WHAT THE IOCTL PATH ALREADY PASSES THIS SAME HANDLER: all three dispatchers call
+`table->p_entry1(p_dev, p_dev->io_buf)` (drv_onu_linux.c:725, devio.c:269, base.c:255). The payload
+lives where the ABI already puts it instead of being duplicated on the stack.
+
+EVERY PRECONDITION MEASURED, NOT ASSUMED:
+  * io_buf is PER-FILE-DESCRIPTOR: onu_open() does IFXOS_MemAlloc(sizeof(struct onu_device)) per
+    open and stores it in filp->private_data; io_buf[ONU_IO_BUF_SIZE] is a member. No cross-opener
+    collision.
+  * ONU_IO_BUF_SIZE is 4096*2 = 8192 against 1984 needed, pinned by a compile-time typedef assert.
+  * The CLI sources reference io_buf ZERO times elsewhere, so nothing is clobbered.
+  * This handler's first `return` fires BEFORE the payload is touched, so there is no ownership
+    question to get wrong.
+
+⚠ NO ALLOCATION, DELIBERATELY. This driver contains exactly ONE kmalloc in its entire source, and
+adding an OOM return the oracle does not have would itself be a behaviour change -- the opposite of
+what a stack fix should cost. (This tree's allocator is IFXOS_MemAlloc, not kmalloc.)
+
+⚠ THE ASSERT GOES AT FILE SCOPE, and the first build of this patch proved why: a function-local
+`typedef char x[cond ? 1 : -1]` trips -Wunused-local-typedefs and became an ERROR under -Werror.
+Every existing assert of this shape in drv_onu_cli.c (:1524, :1535, :11747) is at file scope.
+
+⬜ STILL OPEN: cli_gpe_tr181_counter_get (2104 B, `gpe_tr181_counters_cfg in` +
+`gpe_tr181_counters out`). The same io_buf treatment applies, but it has EIGHT return statements
+against this one's three, so it is a separate patch. -Wno-error=frame-larger-than= stays in the
+Makefile only until that lands.
+
+diff -urN a/src/drv_onu_cli.c b/src/drv_onu_cli.c
+--- a/src/drv_onu_cli.c	2026-09-04 20:15:48.243179158 +0100
++++ b/src/drv_onu_cli.c	2026-09-04 20:15:48.248564521 +0100
+@@ -4815,6 +4815,10 @@
+    \param[in] p_cmd     Input commands
+    \param[in] p_out     Output FD
+ */
++/* #STACK-FIX(999zzzzf6): the payload below is taken from p_dev->io_buf, so pin the bound at
++   compile time, in the idiom this file already uses for its cli_* in/out structs. */
++typedef char omci_msg_fits_io_buf[(sizeof(struct gpe_omci_msg) <= ONU_IO_BUF_SIZE) ? 1 : -1];
++
+ static int cli_gpe_omci_send(
+ 	struct onu_device *p_dev,
+ 	const char *p_cmd,
+@@ -4823,7 +4827,19 @@
+ {
+ 	int ret = 0;
+ 	enum onu_errorcode fct_ret = (enum onu_errorcode) 0;
+-	struct gpe_omci_msg param;
++	/* #STACK-FIX(999zzzzf6): `struct gpe_omci_msg param` is 1984 B (uint8_t message[1980]) and
++	   was the whole 1992-byte frame -- ~24% of an 8 KB MIPS kernel stack in a userland-reachable
++	   CLI handler. It is now taken from p_dev->io_buf, WHICH IS WHAT THE IOCTL PATH ALREADY
++	   PASSES THIS SAME HANDLER (drv_onu_linux.c:725 / devio.c:269 / base.c:255 all call
++	   table->p_entry1(p_dev, p_dev->io_buf)). So the payload lives where the ABI already puts it.
++	   ⚠ SAFE BECAUSE io_buf IS PER-FILE-DESCRIPTOR, not shared: onu_open() does
++	   IFXOS_MemAlloc(sizeof(struct onu_device)) per open and stores it in filp->private_data,
++	   and io_buf[ONU_IO_BUF_SIZE] is a member of that struct. The CLI sources reference io_buf
++	   ZERO times elsewhere, so nothing here is clobbered.
++	   ⚠ NO ALLOCATION AND NO NEW FAILURE PATH -- deliberately. This driver has exactly one
++	   kmalloc in its whole source, and adding an OOM return the oracle does not have would be a
++	   behaviour change, which is the opposite of what a stack fix should cost. */
++	struct gpe_omci_msg *param = (struct gpe_omci_msg *)p_dev->io_buf;
+ 
+ #ifndef ONU_DEBUG_DISABLE
+ 	static const char usage[] =
+@@ -4845,11 +4861,11 @@
+ 	if ((ret = onu_cli_check_help(p_cmd, usage, bufsize_max, p_out)) >= 0) {
+ 		return ret;
+ 	}
+-	ret = onu_cli_sscanf(p_cmd, "%u %bu[1980]", &param.length, &param.message[0]);
++	ret = onu_cli_sscanf(p_cmd, "%u %bu[1980]", &param->length, &param->message[0]);
+ 	if (ret != 1981) {
+ 		return onu_cli_check_help("-h", usage, bufsize_max, p_out);
+ 	}
+-	fct_ret = gpe_omci_send(p_dev, &param);
++	fct_ret = gpe_omci_send(p_dev, param);
+ 	return sprintf(p_out, "errorcode=%d " ONU_CRLF, (int)fct_ret);
+ }
+ 
+diff -urN a/src/drv_onu_gpe.c b/src/drv_onu_gpe.c
+--- a/src/drv_onu_gpe.c	2026-09-04 20:15:48.242698875 +0100
++++ b/src/drv_onu_gpe.c	2026-09-04 20:15:48.244325099 +0100
+@@ -8989,11 +8989,23 @@
+ static void gpe_scheduler_queues_weight_refresh(struct onu_control *ctrl,
+ 						uint32_t scheduler_index)
+ {
++	/* #STACK-FIX(999zzzzf6): `uint32_t queues[ONU_GPE_MAX_EGRESS_QUEUES]` (256 * 4 = 1024 B)
++	   used to sit here and WAS THE ENTIRE 1040-BYTE FRAME. It is removable at zero cost, and
++	   the equivalence is exact rather than argued:
++	     · pass 1 collected the matching queue ids AND the minimum weight `c`;
++	     · pass 2 only ever used the ids to re-apply the same two filters' survivors, and it
++	       ALREADY re-read the link with `tmu_equeue_link_get(qid, ...)` on every iteration.
++	   So pass 2 can simply re-scan 0..255 with the same two predicates. Both loops walk `i`
++	   ascending, so the ORDER of the weight writes is identical, and the surviving SET is
++	   identical because the predicates are unchanged and nothing between the loops mutates
++	   equeue_link.sbin or ctrl->gpe_equeue_weight[].
++	   ⚠ The empty case is preserved too: with no match, `queues_num` was 0 and pass 2 did
++	   nothing while `c` stayed 255; now pass 2's filters simply reject every i. Same result.
++	   ⇒ Cost is the two predicate tests per queue, which pass 2 was already paying for the
++	   link read. `qid` and `queues_num` are gone with the array. */
+ 	uint32_t i;
+ 	uint32_t queue_scheduler_index;
+ 	struct tmu_equeue_link equeue_link;
+-	uint32_t queues[ONU_GPE_MAX_EGRESS_QUEUES];
+-	uint32_t qid, queues_num = 0;
+ 	uint32_t c = 255;
+ 	uint32_t weight;
+ 
+@@ -9007,21 +9019,25 @@
+ 		if (ctrl->gpe_equeue_weight[i] == 0)
+ 			continue;
+ 
+-		queues[queues_num++] = i;
+-
+ 		if (ctrl->gpe_equeue_weight[i] < c)
+ 			c = ctrl->gpe_equeue_weight[i];
+ 	}
+ 
+ 	c *= 1023;
+ 
+-	for (i = 0; i < queues_num; i++) {
+-		qid = queues[i];
++	for (i = 0; i < ONU_GPE_MAX_EGRESS_QUEUES; i++) {
++		tmu_equeue_link_get(i, &equeue_link);
++		queue_scheduler_index = (equeue_link.sbin & ~0x7) >> 3;
++
++		if (queue_scheduler_index != scheduler_index)
++			continue;
++
++		if (ctrl->gpe_equeue_weight[i] == 0)
++			continue;
+ 
+-		weight = (c + ctrl->gpe_equeue_weight[qid] / 2) /
+-			ctrl->gpe_equeue_weight[qid];
++		weight = (c + ctrl->gpe_equeue_weight[i] / 2) /
++			ctrl->gpe_equeue_weight[i];
+ 
+-		tmu_equeue_link_get(qid, &equeue_link);
+ 		tmu_sched_blk_in_weight_set(equeue_link.sbin, weight);
+ 	}
+ }

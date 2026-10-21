@@ -1,0 +1,163 @@
+Faithful 7.5.1: the DCDC-APD voltage inverse pair — 10 checked calls across
+optic_ll_dcdc_apd_voltage_get (6) and _set (4), with every constant pre-verified (W54)
+
+⭐⭐ THE INVERSE IDENTITY IS WHY THIS ROW WAS SAFE TO CONVERT IN ONE PASS. W54's rule: when two
+functions are an algebraic get/set pair, write the identity down and assert it. Here the SET's
+`-384` / `/163840` must mirror the GET's `+1536` / `*655360`, and they do:
+        1536 == 4 * 384        655360 == 4 * 163840        262144 == 4 * 65536
+Break any one and a single constant is wrong. Every constant on our side already matched the oracle:
+    SET   EXTATT(9)+7 == 16   ·  3 << (VOLTAGE-2) == 384   ·  288+gain  ·  320 << 9 == 163840
+    GET   1280 << 9 == 655360 ·  288+gain  ·  3 << 9 == 1536  ·  512 (twice)  ·  60 << 9 == 30720
+⇒ So this patch changes CALL SHAPES ONLY. That is the outcome to want from a CONVERT row, and it is
+only knowable by checking first — 999zzzzb3 landed the same day after the mm threshold pair turned
+out to be 8x wrong on both sides, invisible precisely because nobody had written ITS identity down.
+
+⛔ TWO ADDITIVE TERMS THAT MUST NOT MOVE, both already correct and both left exactly where they are:
+· GET: `+1536` sits BETWEEN `/(288+gain)` and `/512`. Fusing that pair mis-scales it by 512.
+· SET: `-384` sits BETWEEN the divide and the multiply. Fusing mis-scales it by (gain+288).
+Same class as the `<<20`/`+64`/`<<5` incident, where two chains with equal total shift were not
+interchangeable.
+
+⚠ ONE ORACLE BEHAVIOUR PRESERVED THAT LOOKS LIKE A BUG: in the GET, `*vapd_read` is written EVEN ON
+FAILURE. W54 measured the store in the `bnez`'s DELAY SLOT, so it executes on the error path and the
+helper's 0 lands in the field. Do not "fix" it by checking before storing.
+
+⚠ THE GET's LAST CALL IS SIGNED (`optic_div_round_i32`). `pdi_error` is an int8 register value scaled
+by 30720, so it is genuinely negative much of the time; the unsigned helper is a different function
+there. Its return also becomes `ret` rather than OPTIC_STATUS_OK — the oracle loads its err slot in a
+`j`'s delay slot and returns it without branching.
+
+⚠ SCOPE, STATED BECAUSE THE TWO SETs ARE NOT THE SAME SHAPE AND THIS PATCH DOES NOT PRETEND
+OTHERWISE. The oracle's `_ll_` SET is 208 B with FOUR args, no out pointer and no NULL check, and
+contains none of the SW-ramp state machine ours carries (RAMP_WAIT / RAMP / CHANGE, the read-back
+call, the ±1V stepping). 7.5.1 keeps that in the higher-level `optic_dcdc_apd_voltage_set`, which is
+what calls this one (0x128e4, 0x12950; `optic_bosa_init` calls it too, at 0xf770). That function
+split is a real, PRE-EXISTING divergence — filed, not bundled, and not silently claimed as fixed.
+
+diff -urN a/src/drv_optic_ll_dcdc_apd.c b/src/drv_optic_ll_dcdc_apd.c
+--- a/src/drv_optic_ll_dcdc_apd.c	2026-08-22 12:46:26.832187550 +0100
++++ b/src/drv_optic_ll_dcdc_apd.c	2026-08-22 12:46:26.834106253 +0100
+@@ -355,15 +355,37 @@
+ 
+ 	*/
+ 
+-	temp = vapd_target << (OPTIC_FLOAT2INTSHIFT_EXTATT + 7);
+-	temp = optic_uint_div_rounded ( temp, ext_att );
++	/* #FAITHFUL (W54, oracle optic_ll_dcdc_apd_voltage_set @0x19c00, 4 jal). All four
++	   constants verified against the oracle first and all four already matched:
++	     EXTATT(9) + 7 == 16 (the shift)      3 << (VOLTAGE-2) == 384 == 0x180
++	     288 + gain                            320 << VOLTAGE(9) == 163840 == 0x28000
++	   ⛔ THE `-384` MUST STAY BETWEEN THE DIVIDE AND THE MULTIPLY (W54: fusing that pair
++	   mis-scales the term by (gain+288)). Ours already places it correctly; unchanged here.
++	   ⚠ SCOPE, STATED BECAUSE THE FUNCTIONS ARE NOT THE SAME SHAPE: the oracle's `_ll_` SET is
++	   208 B with 4 args, NO out pointer and NO NULL check, and contains none of the SW-ramp
++	   state machine below -- 7.5.1 keeps that in the higher-level `optic_dcdc_apd_voltage_set`
++	   (which is what calls this one, at 0x128e4/0x12950). THIS PATCH CONVERTS THE ARITHMETIC
++	   ONLY and makes no claim about the ramp logic or the signature; that split is a separate,
++	   pre-existing divergence and is not silently fixed here. */
++	temp = optic_shift_u32 ( vapd_target,
++				 OPTIC_FLOAT2INTSHIFT_EXTATT + 7, &ret );
++	if (ret != OPTIC_STATUS_OK)
++		return ret;
++
++	temp = optic_div_round_u32 ( temp, ext_att, &ret );
++	if (ret != OPTIC_STATUS_OK)
++		return ret;
+ 
+ 	temp -= (3 << (OPTIC_FLOAT2INTSHIFT_VOLTAGE-2));
+-	temp *= (288 + gain_dcdc_apd);
+ 
+-	temp = optic_uint_div_rounded ( temp,
+-					320 <<
+-					 OPTIC_FLOAT2INTSHIFT_VOLTAGE );
++	temp = optic_mult_u32 ( temp, 288 + gain_dcdc_apd, &ret );
++	if (ret != OPTIC_STATUS_OK)
++		return ret;
++
++	temp = optic_div_round_u32 ( temp,
++				     320 << OPTIC_FLOAT2INTSHIFT_VOLTAGE, &ret );
++	if (ret != OPTIC_STATUS_OK)
++		return ret;
+ 
+ 	reg_write = temp + offset_dcdc_apd;
+ 
+@@ -416,6 +438,7 @@
+ 						     uint16_t *vapd_read,
+ 						     int16_t *regulation_error )
+ {
++	enum optic_errorcode ret = OPTIC_STATUS_OK;
+ 	uint32_t reg;
+ 	uint32_t temp;
+ 	int32_t tempi;
+@@ -473,17 +496,46 @@
+ 	if (tempi < 0)
+ 		tempi = 0;
+ 
+-	temp = tempi * (1280 << OPTIC_FLOAT2INTSHIFT_VOLTAGE);
++	/* #FAITHFUL (W54 inverse-pair spec, oracle optic_ll_dcdc_apd_voltage_get @0x19cd0, 6 jal):
++	   every arithmetic step goes through a checked helper. ⭐ ALL SIX CONSTANTS WERE VERIFIED
++	   AGAINST THE ORACLE BEFORE CONVERTING and every one already matched:
++	     1280 << VOLTAGE(9) == 655360 == 0xa0000     288          512 (twice)
++	     3 << VOLTAGE(9)    == 1536   == 0x600       60 << 9 == 30720      1000
++	   ⭐⭐ AND THE INVERSE IDENTITY HOLDS, which is W54's free self-test on the constants:
++	   the SET's -384 / 163840 against the GET's +1536 / 655360, i.e. 1536 == 4*384 and
++	   655360 == 4*163840. Break either and one constant is wrong. That test is not decoration:
++	   999zzzzb3 found an 8x error in the mm threshold pair precisely because nobody had written
++	   its identity down.
++	   ⛔ THE `+1536` MUST STAY BETWEEN THE TWO DIVISIONS. W54: fusing the pair mis-scales the
++	   term by 512. Ours already places it correctly (after /(288+gain), before /512) and this
++	   patch does not move it -- the same class as the `<<20`/`+64`/`<<5` incident. */
++	temp = optic_mult_u32 ( tempi, 1280 << OPTIC_FLOAT2INTSHIFT_VOLTAGE, &ret );
++	if (ret != OPTIC_STATUS_OK)
++		return ret;
++
++	temp = optic_div_round_u32 ( temp, 288 + gain_dcdc_apd, &ret );
++	if (ret != OPTIC_STATUS_OK)
++		return ret;
+ 
+-	temp = optic_uint_div_rounded ( temp , 288 + gain_dcdc_apd );
++	/* the additive term, BETWEEN the two divides (oracle g3 = div(g2 + 1536, 512)) */
+ 	temp += (3 << OPTIC_FLOAT2INTSHIFT_VOLTAGE);
+ 
+-	temp = optic_uint_div_rounded ( temp , 1 << 9 );
+-
+-	temp *= ext_att;
+-
+-	*vapd_read = (uint16_t) optic_uint_div_rounded ( temp,
+-					1 << OPTIC_FLOAT2INTSHIFT_EXTATT );
++	temp = optic_div_round_u32 ( temp, 1 << 9, &ret );
++	if (ret != OPTIC_STATUS_OK)
++		return ret;
++
++	temp = optic_mult_u32 ( temp, ext_att, &ret );
++	if (ret != OPTIC_STATUS_OK)
++		return ret;
++
++	/* ⚠ *vapd_read IS WRITTEN EVEN ON FAILURE, and that is the oracle's behaviour, not an
++	   oversight: W54 measured the store sitting in the `bnez`'s DELAY SLOT, so it executes on
++	   the error path too (the helper returns 0, so the field lands at 0). Do not "fix" this by
++	   checking before storing. */
++	*vapd_read = (uint16_t) optic_div_round_u32 ( temp,
++					1 << OPTIC_FLOAT2INTSHIFT_EXTATT, &ret );
++	if (ret != OPTIC_STATUS_OK)
++		return ret;
+ 
+ 	/* register value 1 digit = 120mV */
+ 	reg = dcdc_apd_r8 ( pdi_error_read );
+@@ -497,9 +549,14 @@
+ #endif
+ 
+ 	pdi_error = pdi_error * (60 << OPTIC_FLOAT2INTSHIFT_VOLTAGE); /* 60 [V] */
+-	*regulation_error = (int16_t) optic_int_div_rounded ( pdi_error, 1000 ); /* [V] scaling */
++	/* ⚠ SIGNED here (optic_div_round_i32): pdi_error is an int8 register value scaled by
++	   30720, so it is genuinely negative half the time -- the unsigned helper would be a
++	   different function. The oracle's last GET call is div_round_i32 too.
++	   ⚠ AND THE RETURN IS `ret`, NOT OPTIC_STATUS_OK: W54 measured the oracle loading its err
++	   slot in a `j`'s delay slot and returning it without branching. */
++	*regulation_error = (int16_t) optic_div_round_i32 ( pdi_error, 1000, &ret );
+ 
+-	return OPTIC_STATUS_OK;
++	return ret;
+ }
+ 
+ enum optic_errorcode optic_ll_dcdc_apd_saturation_set ( const uint8_t sat )

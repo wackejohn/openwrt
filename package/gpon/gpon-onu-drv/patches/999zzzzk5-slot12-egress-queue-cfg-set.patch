@@ -1,0 +1,130 @@
+Lock CALL-GRAPH parity 6/8: gpe_egress_queue_cfg_set takes slot 12 -- DEVIATIONS B2 row 1 CLOSED (task #348)
+
+THE HAZARD THIS PATCH IS ABOUT, STATED FIRST.  B2 omitted this lock because our onu_spin_lock_get
+was spin_lock_irqsave: transcribing it would have held HARD IRQs off across >=257 unbounded MMIO
+polls, which is the #69 hang.  B2's OWN re-eval trigger was "if our onu_spin_lock_get ever honours
+its mode argument", and 999zzzzi0 did exactly that.  At ONU_LOCK_MODE_NONE nothing is disabled, so
+the hang mechanism cannot occur.  ⛔ If a future change ever makes this site ONU_LOCK_MODE_BH, the
+#69 analysis comes back -- it does not, and must not, become mode 4.
+
+ORACLE gpe_egress_queue_cfg_set @0x2a848: get @0x2aa4c, releases @0x2ab54 / @0x2ad40 / @0x2ad68,
+a3 "gpe_egress_queue_cfg_set" (.rodata+0x190e8) at all three.  ⭐ THE VALIDATION IS OUTSIDE THE
+REGION AND THAT WAS CHECKED, NOT ASSUMED: the bound block runs @0x2a880-@0x2a998 and its -5 exit
+@0x2a9cc is `j 0x2ad74' -- straight to the epilogue, bypassing every release.  Our four in-region
+exits each release first.
+
+ORACLE, and it is the same fact behind every patch in this series (W238 §2.1, re-read here against
+port_scoping/oracle_751/ko/mod_onu.ko): onu_spin_lock_get @0x4cc7c takes (lock, MODE, flags) and at
+MODE 1 the `beq $5,$2,0x4cca8' @0x4cc8c jumps STRAIGHT PAST `jal local_bh_disable' to `mfc0 $3,$9'
++ `sw $3,0x8($16)' + return 0.  It acquires nothing, disables nothing and calls nothing.  199 of
+the oracle's 201 spin sites are mode 1; the two that are not are cop_message (mode 4), which we
+already have.  Since 999zzzzi0 our primitive dispatches on the same mode and 999zzzzi9 made the
+object the oracle's 24-byte profiler slot, so an oracle lock call is now transcribable VERBATIM.
+
+HAZARD REVIEW (every added site): mode = ONU_LOCK_MODE_NONE at every one, zero at ONU_LOCK_MODE_BH.
+No exclusion is created, so no lock-order and no sleep-under-lock question arises; `lock_audit'
+cannot change verdict because there is no critical section to walk.  The one region with a real
+history (gpe_egress_queue_cfg_set, #69) is handled in 999zzzzk5 with its own note.
+
+GATE (proposed): gpe_egress_queue_cfg_set must appear in the caller set of BOTH primitives on our
+side and the oracle's; and its mode immediate must be 1 at every site on both sides (the property
+that makes it safe).  BROKEN if either module cannot be read.
+BLAST RADIUS: caller_diff loses one MISSING row; DEVIATIONS B2 row 1 becomes CLOSED (a doc edit the
+orchestrator must make -- this agent may not edit DEVIATIONS.md).  No MMIO change.
+
+diff -urN a/src/drv_onu_gpe.c b/src/drv_onu_gpe.c
+--- a/src/drv_onu_gpe.c	2026-09-08 21:08:57.697721694 +0100
++++ b/src/drv_onu_gpe.c	2026-09-08 21:08:57.704153476 +0100
+@@ -9495,6 +9495,10 @@
+ 	uint32_t eq_working[8], eq_shadow[8];
+ 	int eq_i;
+ 	enum onu_errorcode ret;
++	/* #FAITHFUL-999zzzzk5 (task #348, DEVIATIONS B2 row 1 -> closed): the oracle's slot-12 lock
++	   flags word.  Named eq_lock_flags rather than `flags' because this function already has a
++	   long body and a bare `flags' reads as a hardware flags field here. */
++	unsigned long eq_lock_flags = 0;
+ 
+ 	/* 7.5.1 oracle (D43): thresholds are in 512-byte segment units
+ 	   (0..2304), and drop_probability is a raw 12-bit value (0..0xFFF),
+@@ -9543,21 +9547,25 @@
+ 	   this way on live traffic, and CLAUDE.md's binding rule is that a faithful driver must work
+ 	   like stock. ORACLE_FAITHFUL; the "fix" (pass i) is filed separately, not applied here.
+ 
+-	   ⚠⚠ BENCH_DEVIATION — WE DO NOT TAKE THE ORACLE'S LOCK, AND OMITTING IT IS THE FAITHFUL
+-	   CHOICE. The oracle wraps all of this in onu_spin_lock_get(global_onu_locks+0x120, MODE 1).
+-	   Mode 1 in the 7.5.1 primitive @0x4cc7c DISABLES NOTHING — it falls straight through to a
+-	   CP0-Count timestamp; only mode 4 calls local_bh_disable. The object is a hold-time/caller
+-	   instrumentation record, not mutual exclusion. OUR onu_spin_lock_get is a hard di/ehb IRQ
+-	   disable that IGNORES the mode argument, so transcribing the call literally would hold hard
+-	   IRQs off across >=257 unbounded MMIO polls (tmu_qemt_read per loop-2 iteration), 256 more
+-	   inside the weight refresh, and an unbounded FIFO drain — on a box whose GPON RX is
+-	   IRQ-driven. That is strictly WORSE than stock, which disables nothing at all.
+-	   ⇒ Omitting the lock reproduces stock's EFFECTIVE behaviour. parity_risk =
+-	   context_sensitive. Re-eval trigger: any evidence of a concurrent writer to the enqueue
+-	   table, or if our onu_spin_lock_get ever honours its mode argument.
++	   #FAITHFUL-999zzzzk5 (task #348) — THE LOCK IS NOW TAKEN, AND THE BENCH_DEVIATION THAT USED TO
++	   SIT HERE IS RETIRED.  It read: "WE DO NOT TAKE THE ORACLE'S LOCK … OUR onu_spin_lock_get is
++	   a hard di/ehb IRQ disable that IGNORES the mode argument, so transcribing the call literally
++	   would hold hard IRQs off across >=257 unbounded MMIO polls".  Its own stated re-eval trigger
++	   was "if our onu_spin_lock_get ever honours its mode argument", and 999zzzzi0 did exactly
++	   that: our primitive now dispatches on the oracle's mode, and at ONU_LOCK_MODE_NONE (the
++	   oracle's mode 1, which is what this site passes) it disables nothing, calls nothing and
++	   acquires nothing — it writes a CP0-Count stamp into the profiler slot and returns 0.
++	   So the #69 hang mechanism cannot occur and the call is transcribable verbatim.
++	   ORACLE gpe_egress_queue_cfg_set: get @0x2aa4c — AFTER the whole validation block
++	   (@0x2a880-@0x2a998, whose -5 exit @0x2a9cc jumps straight to the epilogue @0x2ad74, so no
++	   validation path passes through a release) and BEFORE the first tmu_qemt_read @0x2aa68 —
++	   and releases at @0x2ab54, @0x2ad40 and @0x2ad68, a3 "gpe_egress_queue_cfg_set"
++	   (.rodata+0x190e8) at all three.
+ 	   ⚠ Nothing in the region sleeps (the one candidate, IFXOS_MSecSleep via
+ 	   ssb_egress_data_read, is unreachable with its 2nd arg 0 — the a1==0 branch @0x5f7e0 skips
+-	   it), so lock_audit/irq_context_audit stay green either way. The exposure was LATENCY. */
++	   it), so lock_audit stays green; and at mode 1 there is no critical section for it to
++	   police here in any case. */
++	onu_spin_lock_get(&enqueue_lock, ONU_LOCK_MODE_NONE, &eq_lock_flags);
+ 	{
+ 		uint32_t qemt0;
+ 
+@@ -9566,8 +9574,11 @@
+ 		for (eq_i = 0; eq_i < 8; eq_i++) {		/* loop 1 */
+ 			ret = gpe_enqueue_row_read(p_dev, (uint32_t)eq_i * 32,
+ 						   &eq_working[eq_i], NULL);
+-			if (ret != ONU_STATUS_OK)
++			if (ret != ONU_STATUS_OK) {
++				(onu_spin_lock_release)(&enqueue_lock, ONU_LOCK_MODE_NONE, eq_lock_flags,
++							"gpe_egress_queue_cfg_set");
+ 				return ret;			/* oracle @0x2aa8c */
++			}
+ 			eq_shadow[eq_i] = eq_working[eq_i];
+ 		}
+ 
+@@ -9585,8 +9596,11 @@
+ 			if (eq_shadow[eq_i] != eq_working[eq_i]) {
+ 				ret = gpe_enqueue_row_write(p_dev, (uint32_t)eq_i * 32,
+ 							    eq_shadow[eq_i]);
+-				if (ret != ONU_STATUS_OK)
++				if (ret != ONU_STATUS_OK) {
++					(onu_spin_lock_release)(&enqueue_lock, ONU_LOCK_MODE_NONE, eq_lock_flags,
++								"gpe_egress_queue_cfg_set");
+ 					return ret;		/* oracle @0x2ab3c */
++				}
+ 			}
+ 
+ 		/* oracle @0x2ab70: flush id = the LOW 16 BITS of the QEMT word (lhu 0x96($sp)) */
+@@ -9642,10 +9656,15 @@
+ 		if (eq_shadow[eq_i] != eq_working[eq_i]) {
+ 			ret = gpe_enqueue_row_write(p_dev, (uint32_t)eq_i * 32,
+ 						    eq_working[eq_i]);
+-			if (ret != ONU_STATUS_OK)
++			if (ret != ONU_STATUS_OK) {
++				(onu_spin_lock_release)(&enqueue_lock, ONU_LOCK_MODE_NONE, eq_lock_flags,
++							"gpe_egress_queue_cfg_set");
+ 				return ret;
++			}
+ 		}
+ 
++	(onu_spin_lock_release)(&enqueue_lock, ONU_LOCK_MODE_NONE, eq_lock_flags,
++				"gpe_egress_queue_cfg_set");
+ 	return ONU_STATUS_OK;
+ }
+ 

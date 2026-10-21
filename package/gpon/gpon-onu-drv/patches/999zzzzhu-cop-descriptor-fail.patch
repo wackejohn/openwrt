@@ -1,0 +1,147 @@
+COP descriptor verification, STEP 2 of 2: refuse init on a mismatch (task #308 Part A)
+
+999zzzzhr landed the COMPARE and the per-field reporting and deliberately stopped there.
+This adds what stock does with the result: it REFUSES to come up.
+
+    4fc48  lw    $2,0xdc($sp)      the accumulated error word
+    4fc4c  beqz  $2,0x4fc7c        clean -> carry on
+    4fc5c  jal   onu_debug_print   $LC47 'Failed to initialize COP tables!' @+0x14c70, LEVEL 2
+    4fc64  j     0x4fc8c           -> the epilogue
+    4fc68    addiu $2,$zero,0x10   DELAY SLOT: THE RETURN VALUE IS 0x10
+
+⚠ 0x10 IS A POSITIVE LITERAL, not a negative errorcode -- it is the accumulated `err |= 0x10'
+word returned as-is. Same shape as the 0x200 of the response-length check (Part B); do NOT
+"normalise" either. Corroboration that this is read off the right epilogue: the SUCCESS return
+two instructions later is `addiu $2,$zero,0x8' @0x4fc88, and our enum already has
+COP_STATUS_SUCCESS = 8. Added as COP_STATUS_TABLE_CFG_MISMATCH = 0x10.
+
+The five accumulate sites mirror the oracle's per-arm `addiu $2,$zero,0x10' fallthroughs
+(@0x4fad4 and its four siblings at the base/type/entry/key arms).
+
+⛔ WHY THIS COULD ONLY LAND AFTER A BOOT, and the measurement is the whole justification:
+r481 booted with 999zzzzhr's per-field prints in the image and reported **0** `sw-mc-mismatch`
+lines, with the trigger confirmed non-vacuous (PE firmware loaded = 1, omcid running -- which
+per this tree's own history cannot happen if GPE init fails). So on this hardware the static
+table and the microcode AGREE, and turning the report into a refusal changes nothing today
+while restoring stock's behaviour if a future microcode disagrees.
+#308's own text prescribed exactly this staging: "implement the comparison REPORT-ONLY behind
+the oracle's own literals and boot it -> only then let it fail init the way stock does", and
+noted that the last step is not optional if the port is to be faithful, because a report-only
+version is an ours-only deviation that must not become permanent by default.
+
+⚠ PLACEMENT: the oracle checks the accumulator between its descriptor loop and one further
+loop; ours sits immediately before the final `return COP_STATUS_SUCCESS`, after all loops.
+The observable property is the same -- a mismatch cannot complete init successfully -- and our
+A2X LIST-management block runs earlier in the function than the oracle's, so an
+instruction-order match was not available.
+
+diff -urN a/src/drv_onu_ll_cop.c b/src/drv_onu_ll_cop.c
+--- a/src/drv_onu_ll_cop.c	2026-09-07 16:18:30.317672970 +0100
++++ b/src/drv_onu_ll_cop.c	2026-09-07 16:18:30.337095185 +0100
+@@ -436,6 +436,7 @@
+ 	uint32_t next, req_entry_size;
+ 	uint16_t cop_id;
+ 	uint32_t index;
++	uint32_t cfg_mismatch = 0;	/* #FAITHFUL-999zzzzhu the oracle's `err |= 0x10' word */
+ #ifdef ONU_COP_DEBUG_LL
+ 	uint16_t cnt;
+ #endif /* ONU_COP_DEBUG_LL */
+@@ -492,14 +493,18 @@
+ 								COP_TABLE11_BASE_OFFSET;
+ 				const uint32_t tse = table_id / 8, tno = table_id % 8;
+ 
+-				if (cop_tbl_cfg[table_id].size != mc_size)
++				if (cop_tbl_cfg[table_id].size != mc_size) {
+ 					ONU_DEBUG_ERR("[TSE%1d] Table:%d %6s sw-mc-mismatch:0x%x vs 0x%x !",
+ 						      tse, tno, "size",
+ 						      cop_tbl_cfg[table_id].size, mc_size);
+-				if (cop_tbl_cfg[table_id].base != mc_base)
++					cfg_mismatch |= 0x10;
++				}
++				if (cop_tbl_cfg[table_id].base != mc_base) {
+ 					ONU_DEBUG_ERR("[TSE%1d] Table:%d %6s sw-mc-mismatch:0x%x vs 0x%x !",
+ 						      tse, tno, "base",
+ 						      cop_tbl_cfg[table_id].base, mc_base);
++					cfg_mismatch |= 0x10;
++				}
+ 			}
+ 
+ 			entry.index	= index;
+@@ -520,22 +525,28 @@
+ 					 COP_TABLE10_KEY_SIZE_OFFSET];
+ 				const uint32_t tse = table_id / 8, tno = table_id % 8;
+ 
+-				if (cop_tbl_cfg[table_id].type != mc_type)
++				if (cop_tbl_cfg[table_id].type != mc_type) {
+ 					ONU_DEBUG_ERR("[TSE%1d] Table:%d %6s sw-mc-mismatch:0x%x vs 0x%x !",
+ 						      tse, tno, "type",
+ 						      cop_tbl_cfg[table_id].type, mc_type);
++					cfg_mismatch |= 0x10;
++				}
+ 				/* The oracle checks these two under the same GPONC-122 predicate the
+ 				   assignment below uses, so an A1X HASH table is not compared. */
+ 				if (cop_tbl_cfg[table_id].type != ONU_GPE_COP_HASH ||
+ 				    is_falcon_chip_a2x()) {
+-					if (cop_tbl_cfg[table_id].entry_width != mc_entry)
++					if (cop_tbl_cfg[table_id].entry_width != mc_entry) {
+ 						ONU_DEBUG_ERR("[TSE%1d] Table:%d %6s sw-mc-mismatch:0x%x vs 0x%x !",
+ 							      tse, tno, "entry",
+ 							      cop_tbl_cfg[table_id].entry_width, mc_entry);
+-					if (cop_tbl_cfg[table_id].key_len != mc_key)
++						cfg_mismatch |= 0x10;
++					}
++					if (cop_tbl_cfg[table_id].key_len != mc_key) {
+ 						ONU_DEBUG_ERR("[TSE%1d] Table:%d %6s sw-mc-mismatch:0x%x vs 0x%x !",
+ 							      tse, tno, "key",
+ 							      cop_tbl_cfg[table_id].key_len, mc_key);
++						cfg_mismatch |= 0x10;
++					}
+ 				}
+ 			}
+ 
+@@ -674,6 +685,28 @@
+ 			return errorcode;
+ 	}
+ 
++	/* #FAITHFUL-999zzzzhu THE FAILURE ARM -- 7.5.1 REFUSES TO COME UP WITH A MISMATCHED
++	   TABLE CONFIG, and 999zzzzhr deliberately landed only the reporting half first.
++	     4fc48  lw    $2,0xdc($sp)      the accumulated error word
++	     4fc4c  beqz  $2,0x4fc7c        clean -> carry on
++	     4fc5c  jal   onu_debug_print   $LC47 'Failed to initialize COP tables!', LEVEL 2
++	     4fc64  j     0x4fc8c           -> the epilogue
++	     4fc68    addiu $2,$zero,0x10   DELAY SLOT: THE RETURN VALUE IS 0x10
++	   (its success return is `addiu $2,$zero,0x8' @0x4fc88 = COP_STATUS_SUCCESS, which our
++	   enum already matches -- corroborating that 0x10 is read off the same epilogue.)
++	   ⛔ WHY IT WAS SAFE TO LAND THIS SEPARATELY, and the measurement is the whole point:
++	   r481 booted with 999zzzzhr's per-field prints in the image and reported **0**
++	   `sw-mc-mismatch' lines, with the trigger confirmed (PE firmware loaded, omcid up --
++	   which cannot happen if GPE init fails). So on this hardware the static table and the
++	   microcode AGREE, and turning the report into a refusal changes nothing today while
++	   restoring stock's behaviour if a future microcode disagrees. Landing a new
++	   init-failure path WITHOUT that boot is the combination this tree's history warns
++	   against. */
++	if (cfg_mismatch != 0) {
++		ONU_DEBUG_ERR("Failed to initialize COP tables!");
++		return COP_STATUS_TABLE_CFG_MISMATCH;
++	}
++
+ 	return COP_STATUS_SUCCESS;
+ }
+ 
+diff -urN a/src/drv_onu_ll_cop.h b/src/drv_onu_ll_cop.h
+--- a/src/drv_onu_ll_cop.h	2026-09-07 16:18:30.317580085 +0100
++++ b/src/drv_onu_ll_cop.h	2026-09-07 16:18:30.317832830 +0100
+@@ -272,6 +272,13 @@
+ 	COP_STATUS_SOFT_ERR_2 = 7,
+ 	/** A COP result was found */
+ 	COP_STATUS_SUCCESS = 8,
++	/** #FAITHFUL-999zzzzhu Descriptor verification failed: the microcode's COP table
++	    config disagrees with software. ⚠ A POSITIVE literal, not a negative errorcode --
++	    the oracle accumulates `err |= 0x10' per mismatching field and RETURNS THAT WORD:
++	    `beqz $2,0x4fc7c' @0x4fc4c on the accumulator, then $LC47 @0x4fc5c and
++	    `addiu $2,$zero,0x10' @0x4fc68 in the j's DELAY SLOT. Same shape as the 0x200 of
++	    the response-length check -- do NOT "normalise" either to a negative code. */
++	COP_STATUS_TABLE_CFG_MISMATCH = 0x10,
+ 	/* Any kind of generic error */
+ 	COP_STATUS_ERR = 16,
+ 	/* No response during a COP read command */

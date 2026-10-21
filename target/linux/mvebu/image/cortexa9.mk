@@ -381,6 +381,24 @@ define Device/marvell_a388-rd
 endef
 TARGET_DEVICES += marvell_a388-rd
 
+define Device/marvell_a370-rtnasv3
+  $(Device/dsa-migration)
+  $(Device/NAND-1024K)
+  DEVICE_VENDOR := Marvell
+  DEVICE_MODEL := Armada 370 RTNAS V3 (RD-88F6710-A1)
+  DEVICE_DTS := armada-370-rtnasv3
+  KERNEL_SIZE := 8192k
+  IMAGES += factory.img
+  UBI_OPTS = -m 4096 -p 1024KiB -s 4096
+  UBIFS_OPTS = -m 4096 -e 1016KiB
+  IMAGE/factory.img := append-kernel | pad-to $$$$(KERNEL_SIZE) | \
+	append-ubi | pad-to $$$$(PAGESIZE)
+  SUPPORTED_DEVICES += marvell,armada-370-rtnasv3
+  DEVICE_PACKAGES := kmod-ath9k kmod-ath10k-ct ath10k-firmware-qca988x-ct \
+    wpad-basic-mbedtls kmod-dsa-mv88e6xxx
+endef
+TARGET_DEVICES += marvell_a370-rtnasv3
+
 define Device/marvell_axp-db
   $(Device/NAND-512K)
   DEVICE_VENDOR := Marvell

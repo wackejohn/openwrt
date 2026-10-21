@@ -1,0 +1,126 @@
+Phase 1a (mod_onu): four more string rows, and one of them was losing diagnostic information
+
+THE ONE THAT MATTERS: 'LAN status update failed!' vs the oracle's 'LAN[%u] status update
+failed!'. Ours dropped the PORT NUMBER, so every UNI poll failure looked identical and no
+reader could tell which port had failed. The oracle announces it per port from
+onu_timer_exec_LAN_PORT_POLL @0x20f64 (180 B, two strings: $LC54 '&ctrl->lan_port[i].lock'
+and $LC55 the message), at LEVEL 1 -- `addiu $4,$zero,0x1' @0x20fcc in front of `jal
+onu_debug_print' @0x20fd0 -- which is the level our call already used, so only the text and
+the argument were wrong.
+
+Ours announced from the TIMER CALLER, one frame after onu_lan_status_update() had returned,
+by which point the port index no longer existed. Moving the announce into the loop, where
+the failing `i' is still in hand, is what makes the oracle's format expressible at all.
+⚠ STATED, NOT CLOSED: the oracle loops in the timer handler and we loop inside
+onu_lan_status_update. That is a caller-edge difference and this patch does not touch it.
+
+'  %02X:      %04X %s' -- ONE literal for us, TWO for 7.5.1. The oracle's .rodata carries
+'  %02X:      %04X ' (trailing space, no newline) immediately followed by a bare '%s' at
++0x9bafc, i.e. it prints the address/instruction and the disassembled opcode in separate
+calls. We fused them into a single format string, which is the whole reason the row read as
+one-sided.
+
+'GPHY LEDs init failed, port=%u!' -- THIS PATCH IS THE ONE ITS OWN COMMENT ASKED FOR. The
+block comment at the site already did the analysis and named the cost in as many words:
+"Cost is two ONU_DEBUG_WRN lines stock does not print. Removing it is a boot-log-parity
+change of the #130 family and belongs in its own patch." The CALL stays -- the same comment
+established it is inert by construction (lan_gphy_led_init returns LAN_STATUS_NO_SUPPORT
+because every mdio_dev_addr[] slot is -1 on the 7.5.1 wire), so removing it too would be a
+second, unrelated change riding on a log-parity fix.
+
+'masked write is COP-only (table id %u)' -- silenced, bound kept. The literal occurs zero
+times in the oracle and gpe_table_entry_intcmd_masked has no FUNC symbol there at all, so
+nothing in 7.5.1 emits it. Per 999zzzzg0: a bound that must never fire in correct operation
+does not need a voice, and a print that is the only cold code in an arm is also how GCC gets
+invited to outline the hot body into a `.part' clone.
+
+diff -urN a/src/drv_onu_common.c b/src/drv_onu_common.c
+--- a/src/drv_onu_common.c	2026-09-06 21:05:56.099055766 +0100
++++ b/src/drv_onu_common.c	2026-09-06 21:05:56.119557321 +0100
+@@ -1805,6 +1805,22 @@
+ 			memset(&ctrl->lan_link_status[i], 0,
+ 			       sizeof(ctrl->lan_link_status[i]));
+ 		} else if (ctrl->lan_port_sts_fct[i](ctrl, i) != ONU_STATUS_OK) {
++			/* #FAITHFUL-999zzzzhd: THE MESSAGE MOVED HERE AND GAINED ITS PORT NUMBER.
++			   7.5.1 announces this failure PER PORT: onu_timer_exec_LAN_PORT_POLL
++			   @0x20f64 (180 B) references exactly two strings, $LC54
++			   '&ctrl->lan_port[i].lock' and $LC55 'LAN[%u] status update failed!',
++			   and prints the latter at LEVEL 1 (`addiu $4,$zero,0x1' @0x20fcc before
++			   `jal onu_debug_print' @0x20fd0) -- which is the level our call already
++			   used, so only the TEXT and the ARGUMENT were wrong.
++			   Ours announced from the TIMER CALLER, after this function had already
++			   returned, so the port index was gone by then and every failure read
++			   'LAN status update failed!' with no way to tell which UNI. The loop
++			   returns on the first failing port, so `i' here is exactly the port the
++			   oracle names.
++			   ⚠ The remaining difference is STRUCTURAL and is NOT closed by this
++			   patch: the oracle loops in the timer handler and we loop here. That
++			   shows up on the caller-edge axis, not the string axis. */
++			ONU_DEBUG_WRN("LAN[%u] status update failed!", i);
+ 			/* #FAITHFUL-999zzzv1 (A4 / FINISH_PLAN §0 row 3): the ORACLE
+ 			   returns -5 HERE, not -1.  onu_lan_status_update @0x485f4 has
+ 			   exactly two return values and both were read off the binary:
+@@ -1921,8 +1937,9 @@
+ 
+ 		onu_timer_start(ONU_TIMER_COUNTER, ONU_TIMER_COUNTER_VALUE);
+ 	} else if (timer_no == ONU_TIMER_LAN_PORT_POLL) {
+-		if (onu_lan_status_update(ctrl) < ONU_STATUS_OK)
+-			ONU_DEBUG_WRN("LAN status update failed!");
++		/* #FAITHFUL-999zzzzhd: the announce moved INTO onu_lan_status_update, where the
++		   port index still exists — see the block comment there. */
++		(void)onu_lan_status_update(ctrl);
+ 
+ 		onu_timer_start(ONU_TIMER_LAN_PORT_POLL,
+ 			       ONU_TIMER_LAN_PORT_POLL_VALUE);
+diff -urN a/src/drv_onu_gpe_tables.c b/src/drv_onu_gpe_tables.c
+--- a/src/drv_onu_gpe_tables.c	2026-09-06 21:05:56.099276070 +0100
++++ b/src/drv_onu_gpe_tables.c	2026-09-06 21:05:56.134485872 +0100
+@@ -1617,7 +1617,11 @@
+ 	enum cop_errorcode cop_ret;
+ 
+ 	if (GPE_IS_PE_TABLE(param->id)) {
+-		ONU_DEBUG_ERR("masked write is COP-only (table id %u)", param->id);
++		/* #FAITHFUL-999zzzzhd: silent. The literal occurs zero times in the oracle and
++		   gpe_table_entry_intcmd_masked has no FUNC symbol there at all, so nothing in
++		   7.5.1 can emit it. A bound that must never fire in correct operation does not
++		   need a voice (999zzzzg0), and a print that is the only cold code in an arm is
++		   also what invites GCC to outline the hot body into a `.part' clone. */
+ 		return ONU751_VALUE_RANGE_ERR;
+ 	}
+ 
+@@ -6861,7 +6865,13 @@
+ 
+ #ifdef INCLUDE_COP_DEBUG
+ 			cop_debug_disassembly(instr, opcode, sizeof(opcode));
+-			seq_printf(s, "  %02X:      %04X %s\n", i, instr, opcode);
++			/* #FAITHFUL-999zzzzhd: 7.5.1 splits this into TWO calls and the .rodata
++			   shows it — '  %02X:      %04X ' (trailing SPACE, no newline) sits
++			   immediately before a bare '%s' at .rodata+0x9bafc. We fused them into
++			   one format, which is why our row read as a separate literal. */
++			seq_printf(s, "  %02X:      %04X ", i, instr);
++			seq_printf(s, "%s", opcode);
++			seq_printf(s, "\n");
+ #else
+ 			seq_printf(s, "  %02X:      %04X\n", i, instr);
+ #endif
+diff -urN a/src/drv_onu_lan.c b/src/drv_onu_lan.c
+--- a/src/drv_onu_lan.c	2026-09-06 21:05:56.099171414 +0100
++++ b/src/drv_onu_lan.c	2026-09-06 21:05:56.121814657 +0100
+@@ -577,9 +577,15 @@
+ 	   mdio_dev_addr[] slot is -1 by construction of the 7.5.1 wire, so it returns before
+ 	   touching MDIO. Cost is two ONU_DEBUG_WRN lines stock does not print. Removing it is
+ 	   a boot-log-parity change of the #130 family and belongs in its own patch. */
++	/* #FAITHFUL-999zzzzhd: the two WRN lines are gone. The block comment above already
++	   established the cost precisely — "Cost is two ONU_DEBUG_WRN lines stock does not
++	   print. Removing it is a boot-log-parity change of the #130 family and belongs in its
++	   own patch." This is that patch. The CALL is kept: the comment also established it is
++	   inert by construction (lan_gphy_led_init returns LAN_STATUS_NO_SUPPORT because every
++	   mdio_dev_addr[] slot is -1 on the 7.5.1 wire), so removing the call as well would be
++	   a second, unrelated change riding on a log-parity fix. */
+ 	for (i = 2; i < ONU_GPE_MAX_ETH_UNI; i++)
+-		if (lan_gphy_led_init(ctrl, i) != ONU_STATUS_OK)
+-			ONU_DEBUG_WRN("GPHY LEDs init failed, port=%u!", i);
++		(void)lan_gphy_led_init(ctrl, i);
+ #endif
+ 
+ 	/* #FAITHFUL-PORT (task #134, patch 890): the tail of the oracle's lan_cfg_set — seed the

@@ -1,0 +1,146 @@
+# #152 BUNDLE A / S4-D4 -- handler 18 (BER_Interval), and the DSIMASK COMMIT DISCIPLINE that had
+# to be established before one line of it could safely be deleted.
+#
+# ⭐⭐ THE HEADLINE IS NOT THE HANDLER, IT IS WHAT DELETING FROM IT WOULD HAVE COST.
+# The recorded divergence read: "handler 18 adds a gtc_downstream_imask_set the oracle does not
+# have, and omits ctx+0x6d1 = 1." Both halves are true. Acting on the first half ALONE would have
+# been a REGRESSION, because our tree does not have the commit the oracle does INSTEAD:
+#
+#   oracle              per-message handler  -> sets the ctx+0x6d4 SHADOW only
+#                       DS timer leg  @0x21958 lw ctx+0x6d4 / @0x2196c TAIL-CALL imask_set
+#                       DS ISR   leg  @0x4ab40 jal imask_set / @0x4ab44 lw ctx+0x6d4 (delay slot)
+#   ours (before)       per-message handler  -> shadow AND an immediate push
+#                       DS timer leg  onu_timer_exec: has the commit
+#                       DS ISR   leg  onu_isr_gtc_ds: *** NO COMMIT AT ALL ***
+#
+# So the push in the handler was the only thing making BERINTV arm on the ISR leg. Remove it in
+# isolation and a BER_Interval message that arrives by interrupt -- the normal case on fiber --
+# updates a shadow that is never written to the register, and BER measurement silently never
+# starts. That is the transitive-comparison rule from CLAUDE.md doing real work: an ORACLE-ONLY
+# call is only safe to delete once you have found where the oracle does the same thing instead.
+#
+# 1. ploam_ctx->rei_suppress_once = 1  -- ORACLE @0x69444 `sb $3,0x6d1($16)`, $3 = 1 @0x69440.
+#    ⭐ THE MECHANISM HAD A READER AND NO WRITER. Patch 999b ported the CONSUMER (test @0x6a5d8,
+#    delay-slot clear @0x6a5e8) and nothing in our tree ever set the flag, so the suppression 999b
+#    added could not fire even once. `./ctx_access.py 0x6d1` returns EXACTLY THREE oracle accesses
+#    -- 0x69444, 0x6a5d8, 0x6a5e8 -- so this store is the entire producer side and the mechanism
+#    is complete the moment it lands. Effect: stock swallows exactly one REI after a BER_Interval
+#    re-arm, because the first interval expiry after a re-arm reports a window the OLT never asked
+#    for. Ours reported it.
+#
+# 2. DROP the push from fsm_o5_ber_interval_handle. ORACLE @0x6943C lw / @0x69448 ori 0x8000 /
+#    @0x6944C sw, then straight into the epilogue @0x69450. `gtc_downstream_imask_set` is a NAMED
+#    oracle symbol (0x56F48) and does not appear in this handler's relocation set.
+#
+# 3. ADD the commit to onu_isr_gtc_ds -- the half that makes (2) safe. ORACLE @0x4ab10, the thread
+#    leg of the split DS interrupt: `jal onu_gtc_ds_handle` (a1 = 8 == ONU_MAX_TIMER, @0x4ab34),
+#    then `jal gtc_downstream_imask_set` with `lw $4,-0xf8c($16)` in the delay slot.
+#    ⚠ Our GTC_DS is deliberately ONE combined handler where the oracle splits it into primary
+#    (onu_gtc_ds_ploam_handle) + thread (onu_gtc_ds_handle) -- see the onu_irq_tbl comment in
+#    drv_onu_linux.c. A combined handler needs the RESTORE half only: IRQF_ONESHOT already keeps
+#    the line masked for the whole duration, which is what the oracle's primary leg achieves with
+#    its own `& RXDAT` quiesce @0x4abdc.
+#
+# 4. onu_timer_exec quiesces to RXDAT, not to ZERO. ORACLE @0x21944 `jal gtc_downstream_imask_set`
+#    with @0x21948 `andi $4,$4,0x1` in the DELAY SLOT. Bit 0 of DSIMASK_1 is GTC_DSIMASK_1_RXDAT,
+#    "downstream PLOAM data received": stock keeps PLOAM RECEPTION ARMED across the timer-driven
+#    FSM run and masks only the alarm sources, where we masked everything. The identical `andi 1`
+#    idiom at @0x4abdc in the primary DS ISR is the corroboration that it is a deliberate quiesce
+#    mask and not a stray instruction.
+#
+# ⚠ STILL OWED, FOUND WHILE DOING THIS AND DELIBERATELY NOT FIXED HERE: `onu_irq_poll`
+# (drv_onu_base.c) also calls onu_gtc_ds_handle with no commit. It is the no-interrupt polling
+# path and I have not established the oracle's counterpart, so it is recorded rather than guessed.
+#
+# VERIFY (build_verify gates 2ao/2ap/2aq/2ar).
+--- a/src/drv_onu_ploam.c	2026-08-06 02:06:41.410519104 +0100
++++ b/src/drv_onu_ploam.c	2026-08-06 02:07:26.542233687 +0100
+@@ -1538,8 +1538,40 @@
+ 	ONU_DEBUG_MSG("FSM O5 received BER interval message (0x%08x)", val);
+ 
+ 	gtc_bip_interval_set(val);
++
++	/* #FAITHFUL-PORT (patch 999g): THE MISSING PRODUCER OF THE REI ONE-SHOT SUPPRESSOR.
++	   ORACLE @0x69444 `sb $3, 0x6d1($16)` with $3 = 1 loaded @0x69440 — the store sits
++	   between the dsimask load @0x6943C and the `ori 0x8000` @0x69448, i.e. inside the same
++	   three-instruction tail, unconditional on this leg.
++	   ⭐ WHY IT MATTERS OUT OF PROPORTION TO ITS SIZE: patch 999b ported the CONSUMER of
++	   ctx+0x6d1 (the test @0x6a5d8 and the delay-slot clear @0x6a5e8, in the O5 state entry)
++	   but NOTHING in our tree ever set the flag, so the suppression 999b added could never
++	   fire — a mechanism with a reader and no writer. `./ctx_access.py 0x6d1` lists EXACTLY
++	   THREE oracle accesses — 0x69444 (this store), 0x6a5d8, 0x6a5e8 — so this is the whole
++	   producer side and the mechanism is complete once it lands.
++	   Semantics: BER_Interval re-arms the BERINTV interrupt, and the first expiry after a
++	   re-arm reports a window the OLT never asked for; stock swallows exactly one REI. */
++	ploam_ctx->rei_suppress_once = 1;
++
++	/* #FAITHFUL-PORT (patch 999g): SHADOW ONLY — the oracle does NOT push the mask here.
++	   ORACLE @0x6943C `lw $2,0x6d4($16)` / @0x69448 `ori $2,$2,0x8000` / @0x6944C
++	   `sw $2,0x6d4($16)`, then straight into the epilogue @0x69450.
++	   `gtc_downstream_imask_set` IS a named oracle symbol (0x56F48) and it does not appear
++	   in this handler's relocation set at all. The hardware commit lives in the two DS entry
++	   points, which is why the accompanying half of this patch had to be written first:
++	     · thread/timer leg  @0x21958-@0x2196c  lw ctx+0x6d4 ; TAIL-CALL imask_set  (onu_timer_exec)
++	     · DS ISR leg        @0x4ab3c-@0x4ab44  jal imask_set ; lw ctx+0x6d4 in the delay slot
++	   ⚠⚠ REMOVING THIS LINE ALONE WOULD HAVE BEEN A REGRESSION, NOT A FIX. Our DS ISR had no
++	   commit at all, so the shadow would have been set and never written to hardware and
++	   BERINTV would simply never arm. The commit is added to onu_isr_gtc_ds in the same
++	   patch. That is the transitive-comparison rule doing real work: an ORACLE-ONLY call in
++	   one function is only safe to delete once you have found where the oracle does it
++	   INSTEAD.
++	   ⚠ Contrast `ploam_fsm_cleanup`, where 999e deliberately KEPT our extra push and
++	   ledgered it: there the shadow is being CLEARED, and dropping the push would leave
++	   BERINTV armed in hardware while the shadow says it is off. Dropping a write that
++	   re-enables is recoverable; dropping a write that disables is not. */
+ 	ploam_ctx->dsimask |= GTC_DSIMASK_1_BERINTV;
+-	gtc_downstream_imask_set(ploam_ctx->dsimask);
+ 
+ 	return 0;
+ }
+--- a/src/drv_onu_common.c	2026-08-06 02:06:41.412192766 +0100
++++ b/src/drv_onu_common.c	2026-08-06 02:07:26.542433901 +0100
+@@ -1330,7 +1330,15 @@
+ {
+ 	if (timer_no <= ONU_TIMER_TO2) {
+ 		struct ploam_context *ploam_ctx = &ctrl->ploam_ctx;
+-		gtc_downstream_imask_set(0);
++		/* #FAITHFUL-PORT (patch 999g): QUIESCE TO RXDAT ONLY, NOT TO ZERO.
++		   ORACLE onu_timer_exec @0x21944 `jal gtc_downstream_imask_set` with @0x21948
++		   `andi $4, $4, 0x1` in the DELAY SLOT, the argument being ctx+0x6d4 loaded
++		   @0x2193c. Bit 0 of DSIMASK_1 is GTC_DSIMASK_1_RXDAT — 'downstream PLOAM data
++		   received'. So stock keeps PLOAM reception armed across the timer-driven FSM run
++		   and masks only the alarm/status sources; we masked EVERYTHING, RXDAT included.
++		   The same `& 1` idiom appears in the oracle's primary DS ISR @0x4abdc, which is
++		   the corroboration that it is a deliberate quiesce mask and not a stray andi. */
++		gtc_downstream_imask_set(ploam_ctx->dsimask & GTC_DSIMASK_1_RXDAT);
+ 		onu_gtc_ds_handle(ctrl, timer_no);
+ 		gtc_downstream_imask_set(ploam_ctx->dsimask);
+ 	} else if (timer_no == ONU_TIMER_COUNTER) {
+--- a/src/drv_onu_linux.c	2026-08-06 02:06:41.414097866 +0100
++++ b/src/drv_onu_linux.c	2026-08-06 02:07:26.542575586 +0100
+@@ -1210,6 +1210,25 @@
+ 	/* #onules-fix: runs in thread ctx (IRQF_ONESHOT) — no local_irq_save */
+ 	onu_gtc_ds_handle((struct onu_control *)ctrl, ONU_MAX_TIMER);
+ 
++	/* #FAITHFUL-PORT (patch 999g): COMMIT THE DSIMASK SHADOW AFTER THE FSM HAS RUN.
++	   ORACLE, the thread half of the split DS interrupt @0x4ab10:
++	       4ab38  jal onu_gtc_ds_handle          ; a1 = 8 == ONU_MAX_TIMER (@0x4ab34)
++	       4ab40  jal gtc_downstream_imask_set
++	       4ab44  lw  $4, -0xf8c($16)            ; DELAY SLOT: a0 = ploam_ctx->dsimask
++	   ⚠⚠ WITHOUT THIS, PATCH 999g's REMOVAL OF THE PUSH FROM fsm_o5_ber_interval_handle
++	   WOULD BE A SILENT REGRESSION. Every per-message handler that touches ctx+0x6d4 sets
++	   the SHADOW only and relies on its caller to commit it; the oracle has that commit on
++	   BOTH DS entry legs (here, and the tail call at @0x2196c in onu_timer_exec) and our
++	   tree had it on only ONE. A BER_Interval message arriving on the ISR leg would have
++	   updated the shadow and never reached the hardware register.
++	   ⚠ Our GTC_DS is deliberately a SINGLE combined handler where the oracle splits it
++	   (primary onu_gtc_ds_ploam_handle + thread onu_gtc_ds_handle — see the onu_irq_tbl
++	   comment above). The oracle's PRIMARY leg @0x4abd4 ends with the `& RXDAT` quiesce and
++	   its THREAD leg ends with this full restore; a combined handler needs the RESTORE half
++	   only, because IRQF_ONESHOT already keeps the line masked for the whole duration. */
++	gtc_downstream_imask_set(
++		((struct onu_control *)ctrl)->ploam_ctx.dsimask);
++
+ 	isr_statistics_update(0, t);
+ 
+ 	return IRQ_HANDLED;

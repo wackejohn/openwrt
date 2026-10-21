@@ -1,0 +1,135 @@
+Two real gaps found by the W234/W235 oracle wave, both functional.
+
+1. onu_version_get reported ONE PE firmware version; stock reports all six.
+
+   7.5.1 walks the six PE slots at onu_control+0x1338 (stride 0x34, count 6 from
+   `addiu $18,$zero,0x6' @0x20118) and appends every DISTINCT non-zero version
+   into the 80-byte fw_version field, separated by ", ".  Ours formatted slot 0
+   and stopped, so on a unit running more than one PE image the version reply
+   was silently short.
+
+       20130  lwl/lwr $17,0($16)     the slot's packed version word
+       20138  beqz  $17,0x2019c      w == 0        -> next slot
+       20140  beq   $3,$17,0x2019c   w == previous -> next slot
+       20144    sltiu $2,$19,0x30    DELAY SLOT: running offset still < 0x30?
+       20158  movn  $7,$5,$19        a3 = ($19 != 0) ? ", " : ""
+       20160  subu  $5,$fp,$19       a1 = 0x50 - off
+       20164  beqz  $2,0x2019c       offset >= 0x30 -> next slot
+       20188  jal   snprintf         '%s%u.%u.%u.%u', the word's four BYTES
+       20190  blez  $2,0x2019c       snprintf failed -> next slot
+       20194    move $3,$17          DELAY SLOT: dedup key advances EITHER WAY
+       20198  addu  $19,$19,$2       off += ret
+
+   Three details are called out at the site because a natural port gets each
+   wrong: the separator is chosen on the running OFFSET rather than a "have
+   emitted" flag; the 0x30 test is a CONTINUE and not a break, so all six slots
+   are always visited; and the dedup key is updated from a DELAY SLOT, i.e. even
+   when snprintf fails.  The dedup is also ADJACENT-ONLY, so A B A prints three
+   entries in stock — reproduced, not tidied.
+
+   ⭐ `ONU_FW_VERSION(p, idx)` in drv_onu_api.h already packs the word in exactly
+   the byte order the oracle's `lwl/lwr' pair reads, so the dedup compare needed
+   no new arithmetic.
+
+2. onu_hot_plug_state omitted DEVPATH from the uevent.
+
+   The oracle emits NINE `skb_put'+`sprintf' pairs; ours emitted eight.  The
+   missing one is `DEVPATH=onu0' ($LC84 @0x4cf30), between DEVICENAME and STATE.
+   That is the variable hotplug and udev rules key on, so its absence is
+   functional rather than cosmetic — every other string, the order, the
+   `broadcast_uevent' delivery and the 3-byte "<state>@" subject line already
+   matched.
+
+Neither change touches a return value, a lock, or a register.
+
+#FAITHFUL-999zzzzgq
+
+diff -urN a/src/drv_onu_common.c b/src/drv_onu_common.c
+--- a/src/drv_onu_common.c	2026-09-06 03:30:27.201318869 +0100
++++ b/src/drv_onu_common.c	2026-09-06 03:30:27.201714453 +0100
+@@ -1116,14 +1116,63 @@
+ 		sizeof(param->onu_version));
+ 	param->onu_version[sizeof(param->onu_version) - 1] = '\0';
+ 
+-	/* PE firmware */
+-	onu_snprintf(&param->fw_version[0],
+-		 sizeof(param->fw_version),
+-		 "%u.%u.%u.%u",
+-		 ctrl->pe_fw[0].ver.major,
+-		 ctrl->pe_fw[0].ver.minor,
+-		 ctrl->pe_fw[0].ver.patch,
+-		 ctrl->pe_fw[0].ver.internal);
++	/* PE firmware — #FAITHFUL-999zzzzgq 7.5.1 @0x20130-0x201a4.  We reported SLOT 0 ONLY;
++	   the oracle walks all SIX PE slots (`addiu $18,$zero,0x6' @0x20118, stride 0x34 in the
++	   loop's delay slot @0x201a4) and appends every DISTINCT non-zero version, separated by
++	   ", ".  On a unit with more than one PE image loaded, stock reports them all and we
++	   reported the first.
++	     20130  lwl/lwr $17,0($16)     w = the slot's packed version word
++	     20138  beqz  $17,0x2019c      w == 0        -> next slot
++	     20140  beq   $3,$17,0x2019c   w == previous -> next slot
++	     20144    sltiu $2,$19,0x30    DELAY SLOT: is the running offset still < 0x30?
++	     20158  movn  $7,$5,$19        a3 = ($19 != 0) ? ", " : ""
++	     20160  subu  $5,$fp,$19       a1 = 0x50 - off, the remaining field
++	     20164  beqz  $2,0x2019c       offset >= 0x30 -> next slot
++	     20188  jal   snprintf         '%s%u.%u.%u.%u' with the word's four BYTES
++	     20190  blez  $2,0x2019c       snprintf failed -> next slot
++	     20194    move $3,$17          DELAY SLOT: the dedup key advances EITHER WAY
++	     20198  addu  $19,$19,$2       off += ret
++	   ⚠ THREE DETAILS A NATURAL PORT GETS WRONG, all re-derived from the binary:
++	     · the separator is selected on the running OFFSET ($19), not on a "have emitted"
++	       flag — identical in effect only because off stays 0 until something is written;
++	     · the 0x30 test is a CONTINUE, not a break: `beqz $2,0x2019c' re-enters the loop,
++	       so all six slots are always visited;
++	     · `move $3,$17' is in the `blez' DELAY SLOT, so the dedup key is updated even when
++	       snprintf returns <= 0.  A MIPS delay-slot move is not part of the branch.
++	   ⚠ The dedup is ADJACENT-ONLY (compare against the last key, not a set), so A B A
++	     prints three entries in stock.  Reproduced. */
++	{
++		unsigned int pe_idx;
++		unsigned int off = 0;
++		uint32_t prev = 0;
++
++		param->fw_version[0] = '\0';
++
++		for (pe_idx = 0; pe_idx < ONU_GPE_NUMBER_OF_PE_MAX; pe_idx++) {
++			uint32_t word = ONU_FW_VERSION(ctrl, pe_idx);
++			int written;
++
++			if (word == 0)
++				continue;
++			if (word == prev)
++				continue;
++			if (off >= 0x30)
++				continue;
++
++			written = onu_snprintf(&param->fw_version[off],
++					 sizeof(param->fw_version) - off,
++					 "%s%u.%u.%u.%u",
++					 off != 0 ? ", " : "",
++					 ctrl->pe_fw[pe_idx].ver.major,
++					 ctrl->pe_fw[pe_idx].ver.minor,
++					 ctrl->pe_fw[pe_idx].ver.patch,
++					 ctrl->pe_fw[pe_idx].ver.internal);
++			prev = word;
++			if (written <= 0)
++				continue;
++			off += (unsigned int) written;
++		}
++	}
+ 
+ 	/* max. COP */
+ 	for (cop_id = 0; cop_id < 6; cop_id++) {
+diff -urN a/src/drv_onu_linux.c b/src/drv_onu_linux.c
+--- a/src/drv_onu_linux.c	2026-09-06 03:30:27.201435999 +0100
++++ b/src/drv_onu_linux.c	2026-09-06 03:30:27.202017512 +0100
+@@ -1858,6 +1858,10 @@
+ 	onu_message_add(skb, "PATH=/sbin:/bin:/usr/sbin:/usr/bin");
+ 	onu_message_add(skb, "SUBSYSTEM=gpon");
+ 	onu_message_add(skb, "DEVICENAME=onu0");
++	/* #FAITHFUL-999zzzzgq oracle @0x4cf30 ($LC84), between DEVICENAME and STATE.
++	   This uevent variable was MISSING on our side — it is the one hotplug and
++	   udev rules key on, so its absence is functional and not cosmetic. */
++	onu_message_add(skb, "DEVPATH=onu0");
+ 	snprintf(buf, 128, "STATE=%d", state);
+ 	onu_message_add(skb, buf);
+ 	snprintf(buf, 128, "OLD_STATE=%d", old_state);

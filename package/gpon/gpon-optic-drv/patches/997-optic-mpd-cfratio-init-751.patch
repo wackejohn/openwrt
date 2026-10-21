@@ -1,0 +1,547 @@
+# 997-optic-mpd-cfratio-init-751
+#
+# DATA-FIRST: the MPD coarse/fine-ratio field set, the 48xx error family, and the two functions
+# that consume them — `optic_tiagain_to_cfratio` (204 B) and `optic_init_mpdcf` (272 B).
+#
+# ⭐⭐ WHY THESE TWO TRAVEL TOGETHER, AND WHY THE FIELDS COME FIRST. `optic_tiagain_to_cfratio` is
+# PORTABLE ALONE — it touches no optic_control state at all — but it has no caller in our tree, so
+# landing it by itself leaves an unreferenced symbol GCC may drop. Its caller `optic_init_mpdcf`
+# was BLOCKED on exactly two struct fields (`coarse_fine_ratio_mpd[3]` and its debug shadow) plus
+# one error literal. So the sequence is: fields → enum → leaf → caller, in one patch. That is
+# §SEQUENCE A PORT DATA-FIRST applied deliberately rather than discovered at implementation time.
+#
+# ⛔ WHAT THIS PATCH DOES **NOT** DO, stated up front: it does not add the four call sites.
+# `optic_init_mpdcf` has five oracle callers and FOUR of them already exist here
+# (`cal_mpd_dbg_gain_set`, `cal_mpd_gain_set`, `fcsi_cfg_set`, `mpd_cfg_set`; the fifth,
+# `fcsi_tia_gain_set`, is absent). Each needs its call placed against its own oracle body, and
+# guessing four placements at once is how a bundle acquires four silent divergences. The wiring is
+# the next patch; this one makes it possible. ⚠ Until then both functions are UNREACHED — which is
+# why the evidence for them is the gate, not the bench.
+#
+# ══════════════════════════════════════════════════════════════════════════════════════════════
+# 🔴🔴 THE SPEC IN THIS TREE IS WRONG ABOUT WHERE THE LOOKUP TABLE LIVES, AND IT IS THE ONE THING
+# THAT WOULD HAVE PRODUCED GARBAGE.
+# `OPTIC_MPD_INIT_FIELD_MAP_2026-08-11.md` (lines 535, 542, 1387) lists
+# `optic_tiagain_to_cfratio`@0x85d8 as a cross-site for the fuse gain bytes `ctrl+0x608/0x609`,
+# reading its `lwl/lwr` block as `ctrl + 0x600` and concluding "it consumes both gains". The
+# relocations refute it outright:
+#     85d4: lui   $3, 0x0        ; R_MIPS_HI16 .rodata
+#     85d8: addiu $2, $3, 0x600  ; R_MIPS_LO16 .rodata   ⇒ $2 = .rodata + 0x600
+#     85dc: lwl   $13, 0x600($3) ; R_MIPS_LO16 .rodata
+# There is no optic_control pointer anywhere in the 204-byte span — a0 is a scalar, a1 the
+# out-pointer. ⭐ NEITHER `ctx_access` NOR A ctrl-DISPLACEMENT STORE SCAN COULD HAVE CAUGHT THIS,
+# because the base is a different SECTION; only the relocation says so. That is the same class as
+# the documented argument-aliasing blind spot: two instruments that share an assumption agree, and
+# both are wrong. The field map's OTHER conclusions about 0x608/0x609 rest on `goi_ranges_get`,
+# `cal_fusing_get` and `cal_init_{bias,mod}_current_get` and are untouched.
+#
+# ══════════════════════════════════════════════════════════════════════════════════════════════
+# THE TABLE, and a free correctness invariant that is worth more than re-reading the digits.
+# 32 bytes at `.rodata + 0x600` (file offset 0x25690 + 0x600), big-endian uint16_t ×16:
+#     00 0b 00 1b 00 26 00 39  00 1b 00 44 00 5e 00 8c
+#     00 26 00 5e 00 82 00 c2  00 39 00 8c 00 c2 01 22
+#   = { 11, 27, 38, 57,  27, 68, 94, 140,  38, 94, 130, 194,  57, 140, 194, 290 }
+# ⭐⭐ IT IS SYMMETRIC UNDER NIBBLE SWAP: tia_cf[(hi<<2)|lo] == tia_cf[(lo<<2)|hi] for all hi,lo in
+# 0..3 — so the 4-bit index is two independent 2-bit gain stages. [1]==[4]==27, [2]==[8]==38,
+# [3]==[12]==57, [6]==[9]==94, [7]==[13]==140, [11]==[14]==194. A transcription typo almost
+# certainly BREAKS the symmetry, so gate 2dq asserts the property rather than the digits.
+# (Observed and verified on the binary; no physics is claimed.)
+#
+# ⭐⭐ AND THE SHIFT CORROBORATES THE WHOLE DECODE FROM OUR OWN SIDE OF THE TREE. The oracle calls
+# `optic_float_init(tia_cf[gain] << 2, 10, 9)` — total shift 2 + 9 = 11, which is exactly
+# `OPTIC_FLOAT2INTSHIFT_COARSEFINERATIO` (include/drv_optic_interface.h:115), and our own struct
+# comments already describe the stored quantity as "coarse/fine ratio << that constant". So the
+# real-world value is `tia_cf[gain] / 10` held in Q11. ⚠ THIS IS NOT the 8.8 current domain —
+# do not reuse `OPTIC_FLOAT2INTSHIFT_CURRENT` (8) here.
+# ⚠ DO NOT FOLD `<<2` AND `<<9` INTO `<<11`: it breaks the link to that constant AND changes which
+# argument `optic_float_init` sees, whose overflow check is computed on `a` — folding MOVES the
+# check. Arg order is (value, DIVISOR, SHIFT) = (x, 10, 9); swapping 10 and 9 gives
+# round((x<<10)/9), plausible-looking and silently wrong.
+#
+# OVERFLOW, closed: max entry 290 ⇒ a = 1160 ⇒ a<<9 = 593,920 ⇒ /10 = 59,392. All 16 results fit
+# uint16_t, so the `sh` truncation is LOSSLESS for every legal input and `optic_float_init`'s
+# −4701/−4706/−4707 arms are unreachable from this call site. ⚠ 59,392 > INT16_MAX, so the
+# destination must be uint16_t and never int16_t. ⚠ `optic_float_init` conflates result and error
+# in its return value and this caller does NOT test for a negative — FAITHFUL, and safe only
+# because of the analysis above. Do not add a check the oracle lacks.
+#
+# ══════════════════════════════════════════════════════════════════════════════════════════════
+# 🔴 FOUR CONTROL-FLOW FACTS IN `optic_init_mpdcf`, EACH A TRANSCRIBER TRAP, ALL FOUR MEASURED:
+#   1. `mode == 3` does BOTH — the 3-element loop AND THEN the debug shadow if the flag is set.
+#      The join is the fall-through at @0x22c8 (`j 0x2338`, delay slot `lw $2,0x77c`).
+#   2. `mode < 3` WITH DEBUG ON IGNORES `mode` ENTIRELY: it writes the single scalar shadow using
+#      `config.debug.tia_gain_selector`, not mode's array slot. Easy to "fix" into an indexed
+#      write; that would be wrong.
+#   3. `mode > 3` IS NOT AN ERROR — it skips to the debug-shadow test and returns 0. Adding a
+#      range check would diverge.
+#   4. The callee's rc is DISCARDED at all three call sites (no `beqz $2`/`bnez $2` follows any of
+#      them; at @0x2334 `$2` is immediately overwritten by `lw 0x77c`). FAITHFUL — no propagation.
+#      The only error this function returns is −4802, from its own `config_read` gate.
+# All four arms were walked against the dump and each maps 1:1 onto the C.
+#
+# ⚠ THE OUT-POINTER ARITHMETIC IS FACTORED AND NOT OBVIOUSLY EQUAL. GCC emits
+# `addiu $5,$5,0x288` / `sll $5,$5,1` / `addu $5,$16,$5` / `addiu $5,$5,0x4`, i.e.
+# `ctrl + 2*(mode + 0x288) + 4` == `ctrl + 0x514 + 2*mode` — verified by hand. The trailing `+4`
+# is the DELAY SLOT of the `jal` @0x2330, so it is part of the destination ADDRESS, not of the
+# next statement. ⭐ This closes `CAL_TRIMMING_CFRATIO_ORACLE_SPEC` residual-uncertainty item 7,
+# which said that block's live-in could not be established.
+#
+# ⚠ `srav` TAKES ONLY THE LOW 5 BITS of its shift amount. `4 * tia_gain_selector` with a uint8_t
+# selector can reach 1020; MIPS silently applies `& 31`, while C's `>>` by ≥32 is UNDEFINED. Real
+# selectors are 2-bit so it never bites in practice — the explicit `& 31` below is the faithful
+# transcription, and "cleaning it up" changes behaviour on corrupt config. `srav` == `srlv` here
+# because `gvs` arrives via `lhu`, so bit 31 is always 0.
+#
+# ⚠ `config_read[]` IS `bool[]` FOR US AND `uint32_t[]` FOR THE ORACLE (`0x7d0 + 4*type`). The
+# mapping is SEMANTIC, by enum member, never by byte offset — `ctrl+0x7d8` is index 2 == FCSI and
+# `ctrl+0x7e0` is index 4 == MPD. This tree already uses exactly that mapping at
+# `drv_optic_common.c`'s OPTIC_STATE_TABLE_CALC gate.
+#
+# ══════════════════════════════════════════════════════════════════════════════════════════════
+# THE FIELDS, and what proves each one's SHAPE rather than merely its offset.
+#   · `coarse_fine_ratio_mpd[OPTIC_POWERLEVEL_MAX]` (oracle ctrl+0x514) — the ARRAY-NESS is proven
+#     by the reset loop, not assumed: `optic_ctrl_reset` @0x1fe0-0x2000 is a 3-iteration loop
+#     ($4 = 3, `addiu $4,$4,-0x1`, `bnez`) with $3 advancing by 2 and FIVE stores in the body —
+#     0x514, 0x51a, 0x520 (same computed seed) plus 0x526, 0x52c (both 0x800). Five uint16_t[3]
+#     arrays laid out consecutively.
+#   · `dbg_coarse_fine_ratio_mpd` (ctrl+0x53e) — a SCALAR, and NOT seeded by reset: ctx_access
+#     lists ten accessors for 0x53e and `optic_ctrl_reset` is not among them, so .bss zero IS the
+#     faithful initial value. ⭐ ctx_access does not see `optic_init_mpdcf`'s write either, and
+#     that is the ARGUMENT-ALIASING blind spot, not a contradiction — the store happens inside the
+#     callee, which receives `ctrl+0x53e` as an argument (`addiu $5,$16,0x53e`), so no ctrl-based
+#     displacement exists at the write.
+#   · `cal_debug_mode` (ctrl+0x77c) — uint32_t, and the width is MEASURED: all 40+ accessors use
+#     `lw`/`sw`. Cleared UNCONDITIONALLY, and the placement is the point: @0x1ea0 sits BELOW the
+#     first_start test at @0x1f30 (`beqz $18,0x2064`, $18 = the a1 argument saved @0x1dfc), so
+#     unlike `temp_ref` @0x1f38 and the three pin bytes @0x1f28 it is NOT first-start-only.
+#     Putting it in that block would latch debug mode across a re-init.
+#
+# 🔴🔴 AND IT CORRECTS A WRONG OFFSET THAT SAT IN TWO FILES. Both
+# `config.monitor.ratio_coarse_fine`'s doc block and `drv_optic_mpd.c`'s seeding note said the
+# MEASURED coarse/fine ratio lives at "ctrl+0x77c". It does not — 0x77c is the calibration
+# DEBUG-MODE flag (a uint32_t boolean tested with `beqz` at every use in `optic_init_mpdcf`),
+# proven by `sw $zero` @0x1ea0, `optic_debug_switch`'s set @0xfad4 and clear @0xfbb4, and 40+ `lw`
+# readers. The ratios are at 0x514/0x51a/0x520. It was ALSO a width error — uint16_t against a
+# field read with `lw` everywhere, the #186 shape. ⇒ RULE 3: both copies are REWRITTEN, not
+# annotated, because a wrong claim that survives in one copy is the one the next reader finds.
+#
+# ══════════════════════════════════════════════════════════════════════════════════════════════
+# THE ERROR CODES. `−4802` was absent from our 51-member enum (machine-checked; the only members
+# in −4700..−4900 are the seven −47xx helpers) and it occurs 5× in the oracle as
+# `addiu $N, $zero, -0x12c2`. Its positive twin `+4801` is also absent.
+# ⚠ THE NUMERIC VALUE IS THE REQUIREMENT AND THE IDENTIFIER IS OURS TO CHOOSE — mod_optic ships no
+# error-name table, so no vendor spelling is recoverable for either code. Stock userland reads the
+# NUMBERS. Do NOT substitute a −47xx or −4014 because it "looks close"; those are the
+# checked-arithmetic helpers and mean something else.
+# ⭐ `+4801` IS POSITIVE AND THAT IS NOT A TYPO — a STATUS, not a failure, returned by
+# `cal_dbg_cfratio_set`/`cal_dbg_scalefactor_set` when the debug flag is 0. Neither is ported, but
+# the sign is exactly what a later transcriber would get wrong, so it lands with its sibling. Our
+# enum already carries positive members (4004/4005/4011/4012/4017/4501-4503).
+#
+# ══════════════════════════════════════════════════════════════════════════════════════════════
+# ⚠ DELIBERATELY OUT OF SCOPE, RECORDED RATHER THAN DONE QUIETLY. The oracle's reset loop seeds
+# 0x51a/0x520 — our `calibrate.ratio_p0`/`ratio_p1` — with the same 10240, and ours are left to
+# their existing writers (`drv_optic_bosa.c:856-857` from the wire, `drv_optic_mpd.c:894/896` from
+# the calibration). Adding a reset seed for them would change the arithmetic at
+# `drv_optic_mpd.c:706` (`found_codeword / ratio_p1`), which is a BEHAVIOUR change and not this
+# patch's job. Filed as a follow-up under #192; the divide's reachability needs settling first
+# (it sits inside an `#if`), and #193 already records one revert in that neighbourhood.
+#
+# ══════════════════════════════════════════════════════════════════════════════════════════════
+# GATE 2dq asserts the PROPERTIES, not the emission (§gates encode accidents):
+#   C1  the table's nibble-swap SYMMETRY holds in the source — six equalities, checked as data.
+#   C2  `optic_float_init` is called with the literal divisor 10 and shift 9, unfolded.
+#   C3  the NULL check precedes the range check (reversed, a NULL + out-of-range gain returns
+#       −4001 instead of −4014).
+#   C4  `optic_init_mpdcf`'s two `config_read` gates both return the −4802 member.
+#   C5  the `& 31` on the shift amount survives at all three extract sites.
+#   C6  `coarse_fine_ratio_mpd` is declared `[OPTIC_POWERLEVEL_MAX]`, never a bare 3.
+#   C7  `cal_debug_mode` is cleared OUTSIDE the `first_start` block in optic_ctrl_reset.
+#   C8  neither corrected file still claims the ratio lives at ctrl+0x77c.
+# ⚠ NO CLAUSE COUNTS OCCURRENCES OF A SHAPE ANOTHER STATEMENT COULD MATCH, and none asserts an
+# instruction sequence — both are the documented ways a gate comes to fail on correct code.
+#
+diff -urN a/src/drv_optic_calc.c b/src/drv_optic_calc.c
+--- a/src/drv_optic_calc.c	2026-08-12 11:07:18.900156579 +0100
++++ b/src/drv_optic_calc.c	2026-08-12 11:07:18.922031118 +0100
+@@ -3567,6 +3567,173 @@
+ 	return v;
+ }
+ 
++/* #FAITHFUL-PORT 7.5.1 optic_tiagain_to_cfratio @0x85d4 (204 B) -- #192, patch 997.
++   A pure function: TIA gain code (4 bits) -> coarse/fine ratio in Q11. Touches NO
++   optic_control state at all -- a0 is a scalar and a1 is the out-pointer.
++
++   🔴🔴 THE TABLE IS IN .rodata, **NOT** IN optic_control, AND A SPEC IN THIS TREE SAYS
++   OTHERWISE. OPTIC_MPD_INIT_FIELD_MAP_2026-08-11.md (lines 535/542/1387) lists this
++   function as a cross-site for the fuse gain bytes ctrl+0x608/0x609, reading the
++   `lwl/lwr` block as `ctrl + 0x600`. The RELOCATIONS refute it outright:
++       85d4: lui   $3, 0x0        ; R_MIPS_HI16 .rodata
++       85d8: addiu $2, $3, 0x600  ; R_MIPS_LO16 .rodata   => $2 = .rodata + 0x600
++       85dc: lwl   $13, 0x600($3) ; R_MIPS_LO16 .rodata
++   There is no optic_control pointer anywhere in the span. Anyone starting from that
++   spec would try to source these 32 bytes from ctrl+0x600 and produce garbage.
++   ⭐ NEITHER ctx_access NOR A ctrl-DISPLACEMENT SCAN COULD HAVE CAUGHT THAT, because the
++     base is a different SECTION entirely -- only the relocation says so.
++
++   THE TABLE, read verbatim out of the oracle at .rodata+0x600 (file offset 0x25690 +
++   0x600), 32 bytes, big-endian uint16_t x16.
++   ⭐ A FREE TRANSCRIPTION CHECK, AND IT IS ASSERTED IN GATE 2dq: the table is SYMMETRIC
++     under nibble swap, i.e. tia_cf[(hi<<2)|lo] == tia_cf[(lo<<2)|hi] for all hi,lo in
++     0..3 -- so the 4-bit index is two independent 2-bit gain stages. [1]==[4]==27,
++     [2]==[8]==38, [3]==[12]==57, [6]==[9]==94, [7]==[13]==140, [11]==[14]==194. A typo
++     almost certainly breaks the symmetry, which is why the property is worth more than
++     re-reading the digits. (Observed, verified on the binary; no physics is claimed.)
++   ⚠ `lhu`, NOT `lh`: the table is UNSIGNED. Signing it would be silent for all 16
++     current values (max 290) and wrong the moment the table changes.
++   ⚠ `static const` where the oracle's is function-local non-`static` -- so GCC copies
++     it to the stack there (lwl/lwr x8 -> sw to sp+0x10..0x2f) and we do not. That is a
++     CODEGEN difference only, and it is the reason a ko_audit SIZE row here means
++     nothing.
++
++   THE ARITHMETIC, with every width, and TWO DELAY SLOTS THAT CARRY REAL WORK:
++     sll $4,$4,0x1 @0x865c is the delay slot of `beqz $2,0x868c` => the index doubling
++       runs even on the REJECT path. Harmless, but it does not belong inside the `if`.
++     sll $4,$4,0x2 @0x8674 is the delay slot of `jal optic_float_init` => a0 is
++       computed BEFORE the call. Reading straight down would place it after.
++   ⭐⭐ THE SHIFT IS 2 + 9 = 11 = OPTIC_FLOAT2INTSHIFT_COARSEFINERATIO, and our own
++     struct comments already describe the stored quantity that way. So the real-world
++     value is tia_cf[gain] / 10 held in Q11 -- an independent confirmation of the whole
++     decode from OUR side of the tree.
++   ⚠ DO NOT FOLD <<2 and <<9 INTO <<11. It breaks the link to the fixed-point constant
++     and, worse, changes which argument optic_float_init sees -- its overflow check is
++     computed on `a`, so folding MOVES the check.
++   ⚠ ARGUMENT ORDER IS (value, DIVISOR, SHIFT) = (x, 10, 9). Swapping 10 and 9 yields
++     round((x<<10)/9), which is plausible-looking and silently wrong.
++   ⚠ THE NULL CHECK PRECEDES THE RANGE CHECK. Reversed, a NULL pointer with an
++     out-of-range gain would return -4001 instead of -4014.
++
++   OVERFLOW: max entry 290 => a = 1160 => a<<9 = 593,920 => /10 = 59,392. Every one of
++   the 16 results (2253 5530 7782 11674 5530 13926 19251 28672 7782 19251 26624 39731
++   11674 28672 39731 59392) fits uint16_t, so the store is lossless for every legal
++   input and optic_float_init's -4701/-4706/-4707 arms are UNREACHABLE from here.
++   ⚠ 59392 > INT16_MAX, so the destination must be uint16_t and never int16_t.
++   ⚠ optic_float_init CONFLATES result and error in its return value and this caller
++     does NOT test for a negative -- it stores whatever came back. That is FAITHFUL and
++     it is safe only because of the analysis above. Do not "improve" it by adding a
++     check the oracle lacks. */
++enum optic_errorcode optic_tiagain_to_cfratio ( const uint8_t gain,
++						uint16_t *cfratio )
++{
++	static const uint16_t tia_cf[16] = {  11,  27,  38,  57,
++					     27,  68,  94, 140,
++					     38,  94, 130, 194,
++					     57, 140, 194, 290 };
++
++	if (cfratio == NULL)
++		return OPTIC_STATUS_INVAL;		/* -4014, @0x8688 */
++
++	if (gain >= 16)
++		return OPTIC_STATUS_POOR;		/* -4001, @0x868c */
++
++	*cfratio = (uint16_t) optic_float_init ( (int32_t) tia_cf[gain] << 2,
++						 10, 9 );
++
++	return OPTIC_STATUS_OK;
++}
++
++/* #FAITHFUL-PORT 7.5.1 optic_init_mpdcf @0x2258 (272 B) -- #192, patch 997.
++   Recomputes the MPD coarse/fine ratio(s) from the FCSI gain-value selector. Zero
++   locks, zero anon callees, zero jalr, one bounded 3-iteration loop.
++
++   🔴 FOUR CONTROL-FLOW FACTS, EACH ONE A TRANSCRIBER TRAP, ALL FOUR MEASURED:
++   1. `mode == 3` does BOTH -- the 3-element loop AND THEN the debug shadow if the flag
++      is set. The join is the fall-through at @0x22c8 (`j 0x2338`, delay slot
++      `lw $2,0x77c`).
++   2. `mode < 3` WITH DEBUG ON IGNORES `mode` ENTIRELY: it writes the single scalar
++      shadow using config.debug.tia_gain_selector, not mode's array slot. Easy to
++      "fix" into an indexed write; that would be wrong.
++   3. `mode > 3` IS NOT AN ERROR. It skips straight to the debug-shadow test and
++      returns 0. Adding a range check would diverge.
++   4. The callee's return code is DISCARDED at all three call sites -- no `beqz $2` /
++      `bnez $2` follows any of them, and at @0x2334 $2 is immediately overwritten by
++      `lw 0x77c`. FAITHFUL; do not add propagation. The only error this function
++      returns is -4802, from its own config_read gate.
++
++   ⚠ THE OUT-POINTER ARITHMETIC IS FACTORED AND NOT OBVIOUSLY EQUAL. GCC emits
++     `addiu $5,$5,0x288` / `sll $5,$5,1` / `addu $5,$16,$5` / `addiu $5,$5,0x4`, i.e.
++     ctrl + 2*(mode + 0x288) + 4 == ctrl + 0x514 + 2*mode. The trailing +4 is the DELAY
++     SLOT of the `jal` @0x2330 -- it is part of the destination address, not of the next
++     statement. Verify the identity by hand when reading the dump; it closes
++     CAL_TRIMMING_CFRATIO_ORACLE_SPEC's residual-uncertainty item 7, which could not
++     establish that block's live-in.
++   ⚠ `srav` USES ONLY THE LOW 5 BITS OF THE SHIFT AMOUNT. 4 * tia_gain_selector with a
++     uint8_t selector can reach 1020; MIPS silently takes & 31, while C's `>>` by >= 32
++     is UNDEFINED. Real selectors are 2-bit so it never bites in practice -- but the
++     mask below is the faithful transcription and "cleaning it up" changes behaviour on
++     corrupt config. `srav` == `srlv` here because gvs arrives via `lhu`, so bit 31 is
++     always 0.
++   ⚠ config_read[] IS A bool[] FOR US AND A uint32_t[] FOR THE ORACLE (0x7d0 + 4*type).
++     The mapping is SEMANTIC, by enum member, never by byte offset -- ctrl+0x7d8 is
++     index 2 == FCSI and ctrl+0x7e0 is index 4 == MPD. This tree already uses exactly
++     that mapping at drv_optic_common.c's OPTIC_STATE_TABLE_CALC gate.
++   ⚠ THE `mode &= 0xFF` AT @0x227c IS A DELAY SLOT and therefore unconditional; our
++     uint8_t parameter encodes it, so no explicit mask is needed.
++   ⭐ FOUR OF THE FIVE ORACLE CALLERS ALREADY EXIST HERE (cal_mpd_dbg_gain_set,
++     cal_mpd_gain_set, fcsi_cfg_set, mpd_cfg_set; the fifth, fcsi_tia_gain_set, is
++     absent). Their call sites are NOT added by this patch -- each needs its own
++     placement decided against its own oracle body, and guessing four at once is how a
++     bundle acquires four silent divergences. Landing the function first is the
++     DATA-FIRST half; the wiring is the next patch. */
++enum optic_errorcode optic_init_mpdcf ( struct optic_control *p_ctrl,
++					const uint8_t mode )
++{
++	enum optic_powerlevel pl;
++	uint8_t sel;
++
++	if (p_ctrl->state.config_read[OPTIC_CONFIGTYPE_FCSI] == false)
++		return OPTIC_STATUS_CAL_CONFIG_INCOMPLETE;	/* -4802, @0x2348 */
++	if (p_ctrl->state.config_read[OPTIC_CONFIGTYPE_MPD] == false)
++		return OPTIC_STATUS_CAL_CONFIG_INCOMPLETE;	/* -4802, @0x2348 */
++
++	if (mode == (uint8_t) OPTIC_POWERLEVEL_MAX) {
++		/* @0x2294-0x22c4: refresh ALL power levels, then fall into the
++		   debug-shadow test below (trap 1). */
++		for (pl = OPTIC_POWERLEVEL_0; pl < OPTIC_POWERLEVEL_MAX; pl++) {
++			sel = p_ctrl->config.monitor.tia_gain_selector[pl];
++			(void) optic_tiagain_to_cfratio (
++				(uint8_t) ((p_ctrl->config.fcsi.gvs >>
++					    ((4 * sel) & 31)) & 0xF),
++				&(p_ctrl->coarse_fine_ratio_mpd[pl]) );
++		}
++	} else if (mode < (uint8_t) OPTIC_POWERLEVEL_MAX) {
++		if (p_ctrl->cal_debug_mode == 0) {
++			/* @0x2308-0x2330: the single indexed write. Reached ONLY
++			   with debug OFF, so the test below cannot fire (trap 2). */
++			sel = p_ctrl->config.monitor.tia_gain_selector[mode];
++			(void) optic_tiagain_to_cfratio (
++				(uint8_t) ((p_ctrl->config.fcsi.gvs >>
++					    ((4 * sel) & 31)) & 0xF),
++				&(p_ctrl->coarse_fine_ratio_mpd[mode]) );
++		}
++	}
++	/* mode > 3 arrives here directly, and that is not an error (trap 3). */
++
++	if (p_ctrl->cal_debug_mode == 0)			/* @0x2334/0x2338 */
++		return OPTIC_STATUS_OK;
++
++	/* @0x22e4-0x22fc: the debug shadow. Indexed by config.debug's SCALAR
++	   selector, never by mode. */
++	sel = p_ctrl->config.debug.tia_gain_selector;
++	(void) optic_tiagain_to_cfratio (
++		(uint8_t) ((p_ctrl->config.fcsi.gvs >> ((4 * sel) & 31)) & 0xF),
++		&(p_ctrl->dbg_coarse_fine_ratio_mpd) );
++
++	return OPTIC_STATUS_OK;
++}
++
+ /* #FAITHFUL-PORT 7.5.1 optic_calc_mpd_tx_power (328 B) — #192, patch 930.
+    TX optical power from the two MPD loops. Net scale = 2^13 / 125 = 65.536.
+ 
+diff -urN a/src/drv_optic_common.c b/src/drv_optic_common.c
+--- a/src/drv_optic_common.c	2026-08-12 11:07:18.900240589 +0100
++++ b/src/drv_optic_common.c	2026-08-12 11:07:18.934306871 +0100
+@@ -2599,6 +2599,7 @@
+ {
+ 	uint8_t i;
+ 	enum optic_errorcode ret;
++	uint32_t ratio_seed;
+ 	static bool first_start = true;
+ 	static enum optic_manage_mode mode_old = OPTIC_NOMODE;
+ 
+@@ -2694,6 +2695,15 @@
+ 
+ 	p_ctrl->calibrate.dualloop_control =       2; /* P0 + P1 in parallel */
+ 
++	/* 7.5.1 optic_ctrl_reset @0x1ea0 `sw $zero, 0x77c($16)` -- the calibration
++	   DEBUG-MODE flag, cleared on EVERY reset. #192, patch 997.
++	   ⚠ THE PLACEMENT IS THE POINT: @0x1ea0 sits BELOW the first_start test at
++	     @0x1f30 (`beqz $18,0x2064`, $18 = the a1 first_start argument saved at
++	     @0x1dfc), so this store is UNCONDITIONAL -- unlike temp_ref @0x1f38 and the
++	     three pin bytes @0x1f28, which really are first-start-only. Putting it in the
++	     first_start block would leave debug mode latched across a re-init. */
++	p_ctrl->cal_debug_mode = 0;
++
+ 	if (first_start == true) {
+ 		for (i=0; i<OPTIC_CONFIGTYPE_MAX; i++)
+ 			p_ctrl->state.config_read[i] = false;
+@@ -2755,6 +2765,34 @@
+ 			p_ctrl->config.fcsi.bd_cm_load[i] = 0;
+ 		}
+ 
++		/* 7.5.1 optic_ctrl_reset @0x1fb4-0x2000 -- seed the coarse/fine ratio
++		   arrays. #192, patch 997.
++		       addiu $4,$zero,0x14 ; addiu $5,$zero,0x9
++		       jal   optic_shift_u32          ; @0x1fbc
++		       addiu $6,$sp,0x10              ; delay slot: the err out-param
++		       move  $3,$2 ; lw $2,0x10($sp) ; bnez $2,0x211c   <- early return
++		       andi  $2,$3,0xffff             ; the seed, 16-bit
++		   then a 3-iteration loop storing that seed to 0x514/0x51a/0x520 and 0x800
++		   to 0x526/0x52c.
++		   ⭐ 0x211c IS THE FUNCTION EPILOGUE and $2 still holds the out-param at
++		     that point, so the oracle RETURNS the helper's error verbatim. Ours does
++		     the same rather than swallowing it -- 20 << 9 = 10240 cannot overflow, so
++		     the arm is unreachable, but the propagation is free and the next reader
++		     should not have to re-derive that it was deliberate.
++		   ⚠ WE SEED ONLY THE _mpd ARRAY. 0x51a/0x520 are calibrate.ratio_p0 /
++		     ratio_p1 on our side and they have their own live writers
++		     (drv_optic_bosa.c:856-857 from the wire, drv_optic_mpd.c:894/896 from the
++		     calibration); adding a reset seed for them would change the arithmetic at
++		     drv_optic_mpd.c:706, which is a BEHAVIOUR change and not this patch's job.
++		     Recorded as a follow-up rather than done quietly. 0x526/0x52c are a
++		     different pair again and are out of scope here. */
++		ratio_seed = optic_shift_u32 ( 0x14, 9, &ret );
++		if (ret != OPTIC_STATUS_OK)
++			return ret;
++		for (i=OPTIC_POWERLEVEL_0; i<OPTIC_POWERLEVEL_MAX; i++)
++			p_ctrl->coarse_fine_ratio_mpd[i] =
++						(uint16_t) ratio_seed;
++
+ 		/** pre init */
+ 
+ 		/* deactivate clocks, debug why this does stall!! */
+diff -urN a/src/drv_optic_common.h b/src/drv_optic_common.h
+--- a/src/drv_optic_common.h	2026-08-12 11:07:18.900089311 +0100
++++ b/src/drv_optic_common.h	2026-08-12 11:07:18.921683616 +0100
+@@ -802,8 +802,18 @@
+ 	enum optic_activation old_cal_fcsi_bfd_reg;
+ 
+ 	/** coarse/fine ratio for P0/P1 << OPTIC_FLOAT2INTSHIFT_COARSEFINERATIO.
+-	    ⚠ 7.5.1 dropped this from the wire and MEASURES it instead (oracle
+-	    ctrl+0x77c). Stays 0 until the calibration path fills it in. */
++	    ⚠ 7.5.1 dropped this from the wire and MEASURES it instead. Stays 0 until the
++	    calibration path fills it in.
++	    🔴 THE OLD TEXT HERE CITED "oracle ctrl+0x77c" AND THAT WAS WRONG -- corrected
++	      by patch 997. ctrl+0x77c is the calibration DEBUG-MODE ENABLE FLAG (a uint32_t
++	      boolean; see optic_control::cal_debug_mode), not a ratio: optic_ctrl_reset
++	      stores $zero there @0x1ea0, optic_debug_switch writes it @0xfad4 and clears it
++	      @0xfbb4, and 40+ sites read it with `lw` -- every use in optic_init_mpdcf is a
++	      plain `beqz` boolean test. Enumerate them with `./ctx_access.py 0x77c --optic`.
++	      The MEASURED coarse/fine ratios live at ctrl+0x514/0x51a/0x520 as three
++	      uint16_t[3] arrays, and the _mpd one is optic_control::coarse_fine_ratio_mpd.
++	    ⚠ It was also a WIDTH error (uint16_t against a field the oracle reads with `lw`
++	      at every site) -- the #186 shape, which is why both halves are named here. */
+ 	uint16_t ratio_coarse_fine;
+ 	/** power-save mode */
+ 	enum optic_activation powersave;
+@@ -1269,6 +1279,53 @@
+ 	    ⚠ `name_source = none`. The MECHANISM is verified at seven sites; the name is a
+ 	      description of what it does, not a recovered vendor identifier. */
+ 	uint32_t dcdc_apd_shadow;
++	/** 7.5.1 ctrl+0x514[3] -- THE MEASURED MPD COARSE/FINE RATIO, one per transmit power
++	    level, in Q11 (OPTIC_FLOAT2INTSHIFT_COARSEFINERATIO == 11).
++	    ⭐ THE ARRAY-NESS IS PROVEN BY THE RESET LOOP, not assumed: optic_ctrl_reset
++	      @0x1fe0-0x2000 is a 3-iteration loop ($4 = 3, `addiu $4,$4,-0x1`, `bnez`) with
++	      $3 advancing by 2 each pass and FIVE stores in the body -- 0x514, 0x51a, 0x520
++	      (all the same computed seed) plus 0x526, 0x52c (both 0x800). That is five
++	      uint16_t[3] arrays laid out consecutively, which is also why 0x51a and 0x520 are
++	      the _p0/_p1 siblings.
++	    🔴 OURS IS THE ONLY ONE OF THE THREE THAT IS A REAL ARRAY, AND THAT ASYMMETRY IS
++	      DELIBERATE. calibrate.ratio_p0 / ratio_p1 are our de-arrayed SCALAR counterparts
++	      of 0x51a/0x520; they are live (written by drv_optic_mpd.c:894/896 and
++	      drv_optic_bosa.c:856, read at drv_optic_mpd.c:1308) and must NOT be repurposed
++	      or folded into this array. optic_init_mpdcf writes ONLY the _mpd family, which
++	      is precisely the one we did not have.
++	    ⚠ cal_cfratio_set / cal_cfratio_get index 0x514/0x51a/0x520 by power level with
++	      NO bounds check in the oracle. When the cal 34-67 table rebuild lands, that is
++	      where the bound belongs -- not here, or the two will disagree. */
++	uint16_t coarse_fine_ratio_mpd[OPTIC_POWERLEVEL_MAX];
++	/** 7.5.1 ctrl+0x53e -- the DEBUG shadow of coarse_fine_ratio_mpd. A SCALAR, not an
++	    array: the debug path uses config.debug.tia_gain_selector and ignores the power
++	    level entirely (optic_init_mpdcf @0x22e4-0x22ec).
++	    ⚠ NOT seeded by optic_ctrl_reset -- ctx_access 0x53e lists ten accessors and
++	      ctrl_reset is not among them, so .bss zero IS the faithful initial value. Do not
++	      "complete" the reset by adding it.
++	    ⭐ ctx_access does not see optic_init_mpdcf's write either, and that is the
++	      documented ARGUMENT-ALIASING blind spot rather than a contradiction: the store
++	      happens inside optic_tiagain_to_cfratio, which receives `ctrl+0x53e` as an
++	      argument (`addiu $5,$16,0x53e`), so no ctrl-based displacement exists at the
++	      write. A field reached only that way reads as "never written" to a displacement
++	      scan. */
++	uint16_t dbg_coarse_fine_ratio_mpd;
++	/** 7.5.1 ctrl+0x77c -- THE CALIBRATION DEBUG-MODE ENABLE FLAG. uint32_t, and the
++	    width is measured, not inferred: every one of the 40+ accessors uses `lw`/`sw`
++	    (`./ctx_access.py 0x77c --optic`), which is the #186 shape checked for explicitly.
++	    Reset 0 = debug OFF, stored UNCONDITIONALLY by optic_ctrl_reset @0x1ea0 -- note
++	    that address is BELOW the first_start test at @0x1f30, so it is not inside the
++	    first-start block the way temp_ref and the pin bytes are.
++	    🔴 IT IS NOT A RATIO. Two comments in this tree said ctrl+0x77c held the
++	      measured coarse/fine ratio (config.monitor.ratio_coarse_fine's doc block and
++	      drv_optic_mpd.c's seeding note); both are corrected by patch 997. Acting on the
++	      old reading would have put a 16-bit ratio where a 32-bit boolean lives.
++	    ⚠ NO WRITER YET ON OUR SIDE: the oracle's writer is optic_debug_switch
++	      (@0xfad4 set, @0xfbb4 clear), which is not ported. So this reads 0 always, and
++	      every debug-shadow arm gated on it is currently dead -- correctly, because stock
++	      with debug off behaves the same way. That is a REACHABILITY fact, not a stub:
++	      the arms are transcribed in full so they work the day the switch lands. */
++	uint32_t cal_debug_mode;
+ };
+ /* driver context */
+ 
+@@ -1481,6 +1538,12 @@
+     ⚠ `a == 0` SKIPS THE SHIFT ENTIRELY and divides 0 by b (not a no-op: the divide can
+       still report division-by-zero, which the oracle propagates). */
+ int32_t optic_float_init ( const int32_t a, const int32_t b, const int8_t s );
++/** TIA gain code -> coarse/fine ratio, via a 16-entry .rodata lookup (patch 997). */
++enum optic_errorcode optic_tiagain_to_cfratio ( const uint8_t gain,
++						uint16_t *cfratio );
++/** (re)compute the MPD coarse/fine ratios from the FCSI gain-value selector (patch 997). */
++enum optic_errorcode optic_init_mpdcf ( struct optic_control *p_ctrl,
++					const uint8_t mode );
+ 
+ /** claim a GPIO (7.5.1 optic_gpio_init @0x14c00, 260 B). */
+ enum optic_errorcode optic_gpio_init ( const uint8_t pin, const uint8_t as_output,
+diff -urN a/src/drv_optic_mpd.c b/src/drv_optic_mpd.c
+--- a/src/drv_optic_mpd.c	2026-08-12 11:07:18.900312096 +0100
++++ b/src/drv_optic_mpd.c	2026-08-12 11:07:18.934604889 +0100
+@@ -117,10 +117,17 @@
+ 	monitor->cid_match_all_p0  = false;
+ 	monitor->cid_match_all_p1  = false;
+ 	/* ratio_coarse_fine is no longer configured: 7.5.1 MEASURES the coarse/fine
+-	   ratio (ctrl+0x77c, zeroed by optic_ctrl_reset, produced by
+-	   optic_ll_mpd_cfratio_{mpd,p}_find and reported as coarse_fine_ratio_mpd by
+-	   cal_mpd_offset_find). Leaving it 0 = "not calibrated yet", the faithful
+-	   initial state. */
++	   ratio (produced by optic_ll_mpd_cfratio_{mpd,p}_find and by optic_init_mpdcf,
++	   reported as coarse_fine_ratio_mpd by cal_mpd_offset_find). Leaving this WIRE
++	   field 0 = "not calibrated yet", the faithful initial state.
++	   🔴 CORRECTED BY PATCH 997: this comment used to say the measured ratio lives
++	     at "ctrl+0x77c, zeroed by optic_ctrl_reset". The zeroing is real but the
++	     field is not a ratio -- ctrl+0x77c is the calibration DEBUG-MODE enable flag
++	     (uint32_t; ours is config.debug_mode). The measured ratios live at
++	     ctrl+0x514/0x51a/0x520 as three uint16_t[3] arrays, and ours is
++	     optic_control::coarse_fine_ratio_mpd. Two files carried this same wrong
++	     offset; both are fixed together, because a claim that survives in one copy is
++	     the one the next reader finds. */
+ 
+ 	/* ready to read tables & read configs */
+ 	p_ctrl->state.config_read[OPTIC_CONFIGTYPE_MPD] = true;
+diff -urN a/src/include/drv_optic_error.h b/src/include/drv_optic_error.h
+--- a/src/include/drv_optic_error.h	2026-08-12 11:07:18.899998388 +0100
++++ b/src/include/drv_optic_error.h	2026-08-12 11:07:18.900398159 +0100
+@@ -186,6 +186,25 @@
+ 	/** DCDC APD target voltage wait for ramp step */
+ 	OPTIC_STATUS_DCDC_APD_RAMP_WAIT = 4503,
+ 
++	/* 7.5.1 CALIBRATION/DEBUG FAMILY (48xx) -- #192, patch 997. Two literals our enum
++	   never received. THE NUMERIC VALUE IS THE REQUIREMENT AND THE IDENTIFIER IS OURS:
++	   mod_optic ships no error-name table, so no vendor spelling is recoverable from the
++	   binary for either code. Stock userland reads the NUMBERS.
++	   ⚠ Do NOT substitute a -47xx or -4014 because it "looks close" -- those are the
++	     checked-arithmetic helpers and they mean something else entirely.
++	   ❗ -4802 occurs 5x in the oracle (`addiu $N, $zero, -0x12c2`); the first consumer
++	     ported is optic_init_mpdcf's config_read gate (@0x2348).
++	   ⭐ +4801 IS POSITIVE, and that is not a typo -- it is a STATUS, not a failure,
++	     returned by cal_dbg_cfratio_set / cal_dbg_scalefactor_set when the calibration
++	     debug flag (ctrl+0x77c) is 0. Neither is ported yet; the member lands with its
++	     sibling because the header is open and because the sign is the thing a later
++	     transcriber would get wrong. Our enum already carries positive members
++	     (4004/4005/4011/4012/4017/4501-4503), so this is the established shape. */
++	/** a config the calibration step depends on has not been read yet */
++	OPTIC_STATUS_CAL_CONFIG_INCOMPLETE = -4802,
++	/** calibration debug mode is disabled, so the debug setter did nothing */
++	OPTIC_STATUS_CAL_DEBUG_DISABLED = 4801,
++
+ 
+ #if 0
+    /* GOI specific errors */

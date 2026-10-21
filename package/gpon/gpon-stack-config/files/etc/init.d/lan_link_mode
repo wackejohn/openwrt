@@ -1,0 +1,90 @@
+#!/bin/sh /etc/rc.common
+# #CLONE-DELTA(user: lan-link-mode) #369 — OURS, NOT VENDOR. W284 §3.3.
+#
+# LAN LINK MODE — the single owner of "does the LAN link follow the fibre?".
+# USER DECISION 2026-09-09: default = LAN always enabled; selectable from LuCI; no reboot.
+#
+# It applies BOTH halves of the vendor's own switch, keyed on the vendor's own UCI value
+# `gpon.onu.disable_rx_los_status` (1 = LAN always enabled; absent = follow the fibre):
+#   GPIO 3, mod_optic's hard-coded "RX_LOS" output  -> the driver's sysfs parameter
+#            /sys/module/mod_optic/parameters/rx_los_host_disable   (patch 999zzzzzzzzzzf6)
+#            ⚠ STOCK DID THIS BY dd'ing A BYTE INTO /lib/modules/3.10.49/mod_optic.ko at
+#              file offset 79607 (config_onu.sh disable_rx_los_status()). That path does not
+#              exist on our 6.12 image and a writable .ko is not a mechanism; the parameter
+#              replaces it. config_onu.sh's function is neutralised in the same change.
+#   GPIO 5, mod_onu's configurable LOS output (`sfp_pins` says pin 5) -> unchanged, applied
+#            EXACTLY as the vendor does it, by re-running the vendor's own /etc/init.d/
+#            pin_cfg.sh, whose apply_pins() arms are already guarded by a current-state test
+#            and are therefore idempotent. We do not reimplement them: one owner, one recipe.
+#
+# NO-REBOOT PATH: procd_add_reload_trigger "gpon" fires this script's reload_service on any
+# config.change for /etc/config/gpon, and the LuCI page also calls `reload` directly from its
+# CBI on_after_commit hook (luci-compat cbi.lua:403), so Save & Apply is enough.
+#
+# START=67: after pin_cfg.sh (63), lan.sh (64), lct.sh (65) and led.sh/dbc.sh (65/66), so the
+# boot-time application is the LAST word on both pins.
+
+START=67
+USE_PROCD=1
+
+RX_LOS_PARAM=/sys/module/mod_optic/parameters/rx_los_host_disable
+
+lan_link_mode_want() {
+	# The ONLY place the UCI value is interpreted. Polarity is the vendor's and is NOT
+	# inverted anywhere in this stack: 1 = disable RX_LOS = LAN always enabled.
+	case "$(uci -q get gpon.onu.disable_rx_los_status)" in
+		1) echo 1 ;;
+		*) echo 0 ;;
+	esac
+}
+
+apply_rx_los_host_pin() {
+	local want="$1" have
+
+	if [ ! -e "$RX_LOS_PARAM" ]; then
+		logger -t "[lan_link_mode]" \
+			"$RX_LOS_PARAM absent: mod_optic is not loaded, or was built without the rx_los_host_disable parameter (patch 999zzzzzzzzzzf6). GPIO 3 left alone."
+		return 1
+	fi
+
+	have=$(cat "$RX_LOS_PARAM" 2>/dev/null)
+	[ "$have" = "$want" ] && return 0
+
+	logger -t "[lan_link_mode]" "host RX_LOS pin: $have -> $want (1 = LAN always enabled)"
+	if ! echo "$want" > "$RX_LOS_PARAM" 2>/dev/null; then
+		logger -t "[lan_link_mode]" "write to $RX_LOS_PARAM FAILED"
+		return 1
+	fi
+
+	# READ BACK. The parameter's set callback applies the policy and only then stores it,
+	# so a value that reads back is a value that took effect.
+	have=$(cat "$RX_LOS_PARAM" 2>/dev/null)
+	[ "$have" = "$want" ] || {
+		logger -t "[lan_link_mode]" "read-back mismatch: wanted $want, $RX_LOS_PARAM reads $have"
+		return 1
+	}
+
+	return 0
+}
+
+apply_lan_link_mode() {
+	local want
+	want=$(lan_link_mode_want)
+
+	apply_rx_los_host_pin "$want"
+
+	# the GPIO-5 / mod_onu half, by the vendor's own script and nobody else's
+	[ -x /etc/init.d/pin_cfg.sh ] && /etc/init.d/pin_cfg.sh start
+}
+
+start_service() {
+	apply_lan_link_mode
+}
+
+reload_service() {
+	apply_lan_link_mode
+}
+
+service_triggers() {
+	procd_add_reload_trigger "gpon"
+}

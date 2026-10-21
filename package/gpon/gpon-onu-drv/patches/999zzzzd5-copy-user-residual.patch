@@ -1,0 +1,158 @@
+Consume the user-copy residual at all 10 ioctl sites, and zero a short read's tail.
+
+Found by the NINTH axis — the compiler — which none of the eight measured axes reads, and which
+two lines of `-Wno-error` were suppressing. `-Wunused-result` on `copy_from_user`/`copy_to_user`
+fires at every site in the unprivileged ioctl boundary.
+
+ORACLE (W181_COPY_USER_CHECK.md, DATA): 7.5.1 DISCARDS the residual at 28 of 28 sites across both
+modules, and its access_ok-FAILURE arm SKIPS the copy, still fills the reply header, and returns 0
+(mod_onu `0x4c6d0 bnez $23,0x4c6f0` lands on IFXOS_MutexRelease then the ordinary `move $2,$16`).
+So ignoring the result IS faithful. Inventing an error return here would be a code stock never
+emits — FINISH_PLAN §0 row 3, whose failure mode is an omcid CRASH-LOOP.
+
+Therefore this patch keeps stock's control flow EXACTLY and changes only:
+  (a) the result is consumed  -- what -Werror actually requires, and
+  (b) on a PARTIAL copy_from_user the un-copied TAIL of the kernel buffer is zeroed, so a short
+      copy cannot leave the caller's own previous payload in bytes a handler then reads.
+
+(b) is a deliberate deviation, same family as the six sanctioned bound checks: it removes
+attacker-reachable stale-data reuse without removing functionality. Every fully-successful call --
+i.e. every real call -- is byte-identical to stock.
+
+Severity note, so nobody re-inflates it: io_buf is PER-OPEN (struct onu_device, IFXOS_MemAlloc in
+onu_open), so the stale bytes are the caller's own previous payload on the same fd, never another
+process's.
+
+The memset bound is `n`, NEVER ONU_IO_BUF_SIZE -- that is the documented kernel-stack smash already
+sitting in patches-disabled (580 STACK-SMASH). `n` is evaluated once, into _ucn.
+
+diff -urN a/src/drv_onu_linux.c b/src/drv_onu_linux.c
+--- a/src/drv_onu_linux.c	2026-09-03 23:26:15.451682153 +0100
++++ b/src/drv_onu_linux.c	2026-09-03 23:26:15.488770831 +0100
+@@ -653,6 +653,39 @@
+ extern const struct onu_entry psm_func_tbl[];
+ extern const unsigned int psm_func_tbl_size;
+ 
++/* #FAITHFUL-FIX(user-copy residual) — CONSUME the user-copy result at every site.
++   ⛔ THIS DOES NOT CHANGE CONTROL FLOW, AND THAT IS THE WHOLE POINT.
++   W181 settled the oracle: 7.5.1 DISCARDS the residual at 28 of 28 sites across both modules, and
++   its access_ok-FAILURE arm SKIPS the copy, still fills in the reply header, and returns 0 — e.g.
++   mod_onu `0x4c6d0 bnez $23,0x4c6f0` lands on IFXOS_MutexRelease and the ordinary `move $2,$16`.
++   So ignoring the result IS faithful, and inventing an error return here would be a code stock
++   never emits — FINISH_PLAN §0 row 3, whose failure mode is an omcid CRASH-LOOP.
++   ⇒ These macros therefore keep stock's control flow EXACTLY and change only two things:
++     (a) the result is consumed, which is what -Werror=unused-result actually requires, and
++     (b) on a PARTIAL copy_from_user the un-copied TAIL of the kernel buffer is zeroed, so a short
++         copy cannot leave the caller's own previous payload in the bytes a handler then reads.
++   ⚠ (b) IS A DELIBERATE DEVIATION, in the same family as the six sanctioned bound checks: it
++   removes attacker-reachable stale-data reuse without removing any functionality. In-range,
++   fully-successful behaviour — every real call — is byte-identical to stock.
++   🔴 THE BOUND IS `n`, NEVER `ONU_IO_BUF_SIZE`. A memset of the whole buffer here is the
++   documented kernel-stack smash this tree already carries in patches-disabled (580 STACK-SMASH),
++   and a CLI wrapper passing `&param` turns it into a stack wipe. `n` is the length this very call
++   asked for, so the memset can never exceed what the copy targeted.
++   ⚠ `n` is evaluated ONCE (into _ucn) so a caller passing an expression cannot double-evaluate. */
++#define ONU_COPY_FROM_USER(dst, src, n)					\
++	do {								\
++		unsigned long _ucn = (unsigned long)(n);			\
++		unsigned long _ucr = copy_from_user((dst), (src), _ucn);	\
++		if (unlikely(_ucr) && _ucr <= _ucn)			\
++			memset((uint8_t *)(dst) + (_ucn - _ucr), 0, _ucr);\
++	} while (0)
++
++#define ONU_COPY_TO_USER(dst, src, n)					\
++	do {								\
++		unsigned long _ucr = copy_to_user((dst), (src), (n));	\
++		(void)_ucr;						\
++	} while (0)
++
+ STATIC void onu_io_copy(struct onu_device *p_dev, const struct onu_entry *table,
+ 			struct fio_exchange *exchange, uint8_t *buf)
+ {
+@@ -665,9 +698,9 @@
+ 
+ 	if (_IOC_DIR(table->id) & _IOC_WRITE) {
+ 		if(exchange->length < table->size_in)
+-			copy_from_user(buf, exchange->p_data, exchange->length);
++			ONU_COPY_FROM_USER(buf, exchange->p_data, exchange->length);
+ 		else
+-			copy_from_user(buf, exchange->p_data, table->size_in);
++			ONU_COPY_FROM_USER(buf, exchange->p_data, table->size_in);
+ 	}
+ 
+ #ifdef INCLUDE_CLI_DUMP_SUPPORT
+@@ -741,7 +774,7 @@
+ 	}
+ 
+ 	if (_IOC_DIR(table->id) & _IOC_READ) {
+-		copy_to_user(exchange->p_data, buf, table->size_out);
++		ONU_COPY_TO_USER(exchange->p_data, buf, table->size_out);
+ 		exchange->length = table->size_out;
+ 	} else {
+ 		exchange->length = 0;
+@@ -789,7 +822,7 @@
+ 	}
+ 
+ 	ONU_DEBUG_MSG("ioctl (cmd 0x%x, type 0x%x, nr 0x%x)", cmd, type, nr);
+-	copy_from_user(exchange, (void *)arg, sizeof(struct fio_exchange));
++	ONU_COPY_FROM_USER(exchange, (void *)arg, sizeof(struct fio_exchange));
+ 	if ((type == ONU_MAGIC) && (nr < common_function_table_size)
+ 	    && (nr == _IOC_NR(common_function_table[nr].id))) {
+ 		onu_io_copy(p_dev, &common_function_table[nr], exchange, buf);
+@@ -817,13 +850,13 @@
+ 	} else if ((type == _IOC_TYPE(FIO_ONU_CLI))
+ 		   && (nr == _IOC_NR(FIO_ONU_CLI))) {
+ 		if (exchange->length < (ONU_IO_BUF_SIZE - 1)) {
+-			copy_from_user(buf, exchange->p_data,
+-				       exchange->length + 1);
++			ONU_COPY_FROM_USER(buf, exchange->p_data,
++					   exchange->length + 1);
+ 			ONU_DEBUG_MSG("ioctl (%s)", buf);
+ 			size = onu_cli(p_dev, buf);
+ 			ONU_DEBUG_MSG("ioctl (%s)", buf);
+ 			if (size >= 0 && size < (ONU_IO_BUF_SIZE - 1)) {
+-				copy_to_user(exchange->p_data, buf, size + 1);
++				ONU_COPY_TO_USER(exchange->p_data, buf, size + 1);
+ 				exchange->length = size + 1;
+ 				exchange->error = 0;
+ 			} else {
+@@ -839,7 +872,7 @@
+ 		    (struct onu_fifo_header *) IFX_Var_Fifo_peekElement(
+ 						&p_dev->nfc_fifo.data, &len);
+ 		if (p_data) {
+-			copy_to_user(exchange->p_data, p_data, len);
++			ONU_COPY_TO_USER(exchange->p_data, p_data, len);
+ 			exchange->length = len;
+ 			if (p_dev->nfc_fifo.overflow)
+ 				exchange->error = 1;
+@@ -854,8 +887,8 @@
+ 	} else if ((type == _IOC_TYPE(FIO_ONU_EVENT_ENABLE_SET))
+ 		   && (nr == _IOC_NR(FIO_ONU_EVENT_ENABLE_SET))) {
+ 		if (exchange->length == sizeof(struct onu_event_mask)) {
+-			copy_from_user(buf, exchange->p_data,
+-				       sizeof(struct onu_event_mask));
++			ONU_COPY_FROM_USER(buf, exchange->p_data,
++					   sizeof(struct onu_event_mask));
+ 			onu_event_enable_set(p_dev,
+ 					(struct onu_event_mask *) & buf[0]);
+ 		} else {
+@@ -866,8 +899,8 @@
+ 		struct onu_event_mask *p_data =
+ 					(struct onu_event_mask *) & buf[0];
+ 		onu_event_enable_get(p_dev, p_data);
+-		copy_to_user(exchange->p_data, p_data,
+-			     sizeof(struct onu_event_mask));
++		ONU_COPY_TO_USER(exchange->p_data, p_data,
++				 sizeof(struct onu_event_mask));
+ 		exchange->length = sizeof(struct onu_event_mask);
+ 		exchange->error = 0;
+ 	} else {
+@@ -877,7 +910,7 @@
+ 		exchange->error = (int)ONU_STATUS_IOCTL_NOT_FOUND_ERR;
+ 		ret = (-EIO);
+ 	}
+-	copy_to_user((void *)arg, exchange, sizeof(struct fio_exchange));
++	ONU_COPY_TO_USER((void *)arg, exchange, sizeof(struct fio_exchange));
+ 
+ 	diff = (long)jiffies - (long)t;
+ 	if (diff > onu_control[0].ioctrl_duration) {

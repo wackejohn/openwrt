@@ -1,0 +1,312 @@
+Fix the COP counter base map to 7.5.1 and renumber enum gpe_sce_cnt_type
+
+The COP counter memory map is defined by the GPE FIRMWARE. We run stock's 9.90.6.1, so the
+7.5.1 addresses are the correct ones for our image — 4.5.0's are not. 4.5.0 pitches the five
+bridge-port counter blocks at 0x80 (128) entries; 7.5.1 pitches them at 0x58 (88), which is
+exactly ONU_GPE_BRIDGE_PORT_TABLE_SIZE, and everything downstream shifts. 11 of our 13 in-use
+bases were wrong. A wrong base does not error: it reads whichever counter now occupies that
+address, so every affected counter returned a plausible number and nothing flagged it.
+
+Recovered from TWO independent oracle .rodata tables that CROSS-VALIDATE:
+  * sce_lan_cnt_get @0x3b674 — fully table-driven, loop bound 0x1c = SEVEN entries, with a
+    COP-base table at .rodata+0x1AAE8 and a destination-offset table at +0x1AACC. Its
+    mechanism is byte-identical to our sce_cnt_get (table id 35 = ONU_GPE_COUNTER_TABLE_ID,
+    instance 1); only the base addresses differed.
+  * gpe_sce_counter_get @0x2558c — cnt_type map at .rodata+0x18C94, entries
+    {u32 cnt_type; u16 base; u16 max} = 8 B (our C struct uses u32 for base and max).
+The two agree exactly: tx_egruni_mc <- 0x01E4 = MULTICAST_EGRESS(12),
+tx_egruni_bc <- 0x01EC = BROADCAST_EGRESS(11), tx_egruni_uc <- 0x0204 = UNICAST_EGRESS(15).
+sce_lan_cnt_get's destination offsets 0x00/08/10/18/20/28/30 are also a fourth independent
+confirmation of the 7-u64 struct sce_lan_counter that onu patch 640 established.
+
+BASES CHANGED (11) — ours -> oracle:
+  UC 0x0280->0x01B8 · MC 0x0289->0x01C1 · BC 0x0292->0x01CA · IPN_DISCARD 0x029B->0x01D3
+  LIM 0x0100->0x00B0 · IBP_DISCARD 0x0080->0x0058 · EBP_GOOD 0x0180->0x0108
+  EBP_DISCARD 0x0200->0x0160 · PPPOE 0x02A4->0x01DC · MC_EGRESS 0x02AC->0x01E4
+  BC_EGRESS 0x02B0->0x01EC
+BASES ALREADY CORRECT, left alone (2): IBP_GOOD 0x0000, EXCEPTIONS_LOST 0x02BF.
+BASES ADDED (4, 7.5.1-only): DISCARDED_MC_INGRESS 0x01F4, DISCARDED_BC_INGRESS 0x01FC,
+  UC_EGRESS 0x0204, TRAFFIC_CLASS 0x020C.
+⚠ NOT TOUCHED, deliberately: LAN_POLICER, ANI_EXCEPTION_POLICER, EXCEPTION_POLICER,
+  IGMP_EXCEPTION_POLICER, UNUSED1..3. They appear in NEITHER oracle table, so there is no
+  evidence for them; leaving a known-unknown alone beats guessing it into the firmware map.
+
+enum gpe_sce_cnt_type: values 0..9 were ALREADY oracle-identical. 7.5.1 has no
+GPE_SCE_EXCEPTION_POLICER, and that 4.5.0-only entry at value 10 shifted every later value by
+one — so stock userland asking for EXCEPTION_LOST(10) reached our EXCEPTION_POLICER,
+BROADCAST_EGRESS(11) reached our EXCEPTION_LOST, MULTICAST_EGRESS(12) reached our
+BROADCAST_EGRESS, and 13..16 did not exist for us at all. Renumbered to the oracle's own list
+(taken verbatim from its gpe_sce_counter_get CLI help), the EXCEPTION_POLICER map row deleted
+rather than remapped, and the four new cnt_types added.
+
+✅ VERIFIED NOT A DEFECT (checked, not assumed): the `max` column was already correct, because
+our map[] uses the right named constants — ONU_GPE_MAX_INGRESS_QUEUES = 9 (oracle 9),
+ONU_GPE_MAX_BRIDGES = 8 (oracle 8 for LEARNING_FAIL and DISCARDED_PPPOE),
+ONU_GPE_BRIDGE_PORT_TABLE_SIZE = 88 (oracle 88), egress rows literal 4 (oracle 4).
+
+sce_lan_cnt_get is rewritten table-driven like the oracle and now reads all SEVEN counters
+instead of four, so tx_egruni_mc/bc/uc are finally SOURCED rather than left at 0 (the residual
+that onu patch 640 documented). The memset patch 640 added is kept: the oracle does not memset
+because it writes all 7 slots unconditionally, but an early error return would otherwise leave
+caller stack (lan_counters_get) or stale p_dev->io_buf (the ioctl path writes straight into
+ob+0x74) in the output.
+
+AFFECTS TWO LIVE IOCTLS: FIO_GPE_SCE_COUNTER_GET, and the LAN counter path feeding
+lan_counter_get / lan_total_counter_get / lan_counter_threshold_set/get / lan_tca_get.
+
+The two CLI help blocks that print the cnt_type enum are updated too — they are the
+ABI's own documentation (we rely on the ORACLE's equivalent strings as authoritative),
+so leaving them listing EXCEPTION_POLICER = 10 would actively mislead the next reader.
+
+--- a/src/drv_onu_gpe_tables_api.h	2026-07-30 10:53:28.425756153 +0100
++++ b/src/drv_onu_gpe_tables_api.h	2026-07-30 10:54:19.469155506 +0100
+@@ -27,22 +27,45 @@
+ */
+ #ifndef SWIG
+ 
+-/* Counters based on bridge port number */
+-#define COP_COUNT_BASE_IBP_GOOD					0x0000
+-#define COP_COUNT_BASE_IBP_DISCARD				0x0080
+-#define COP_COUNT_BASE_LIM						0x0100
+-#define COP_COUNT_BASE_EBP_GOOD					0x0180
+-#define COP_COUNT_BASE_EBP_DISCARD				0x0200
+-/* Counters based on IQN port number */
+-#define COP_COUNT_BASE_UC						0x0280
+-#define COP_COUNT_BASE_MC						0x0289
+-#define COP_COUNT_BASE_BC						0x0292
+-#define COP_COUNT_BASE_IPN_DISCARD				0x029B
++/* ⚠⚠ 7.5.1 COP COUNTER MAP. These addresses are defined by the GPE FIRMWARE, and we run
++   stock's 9.90.6.1 — so the 7.5.1 values are the correct ones for our image, NOT 4.5.0's.
++   4.5.0 pitches the five bridge-port blocks at 0x80 (128) entries; 7.5.1 pitches them at
++   0x58 (88) == ONU_GPE_BRIDGE_PORT_TABLE_SIZE, and everything downstream shifts. 11 of our
++   13 in-use bases were wrong. A wrong base does NOT error — it reads whichever counter now
++   occupies that address, so this failed silently.
++   Recovered from TWO independent oracle .rodata tables that cross-validate:
++     sce_lan_cnt_get @0x3b674   base_table @.rodata+0x1AAE8 / offsets @+0x1AACC (7 entries)
++     gpe_sce_counter_get @0x2558c  cnt_type map @.rodata+0x18C94
++   Full derivation, both tables, and the values NOT changed:
++   port_scoping/COP_COUNTER_MAP_ORACLE_SPEC.md
++   Counters based on bridge port number (88 entries each, was 128) */
++#define COP_COUNT_BASE_IBP_GOOD					0x0000	/* unchanged (oracle 0x0000) */
++#define COP_COUNT_BASE_IBP_DISCARD				0x0058	/* was 0x0080 */
++#define COP_COUNT_BASE_LIM						0x00B0	/* was 0x0100 */
++#define COP_COUNT_BASE_EBP_GOOD					0x0108	/* was 0x0180 */
++#define COP_COUNT_BASE_EBP_DISCARD				0x0160	/* was 0x0200 */
++/* Counters based on IQN port number (9 each = ONU_GPE_MAX_INGRESS_QUEUES) */
++#define COP_COUNT_BASE_UC						0x01B8	/* was 0x0280 */
++#define COP_COUNT_BASE_MC						0x01C1	/* was 0x0289 */
++#define COP_COUNT_BASE_BC						0x01CA	/* was 0x0292 */
++#define COP_COUNT_BASE_IPN_DISCARD				0x01D3	/* was 0x029B */
+ /* Counters based on UNI port number 0-7 */
+-#define COP_COUNT_BASE_PPPOE					0x02A4
+-/* Counters based on UNI port number 0-3 */
+-#define COP_COUNT_BASE_MC_EGRESS				0x02AC
+-#define COP_COUNT_BASE_BC_EGRESS				0x02B0
++#define COP_COUNT_BASE_PPPOE					0x01DC	/* was 0x02A4 */
++/* Counters based on UNI port number 0-3. MC stays BELOW BC as in 4.5.0 (relative order
++   unchanged); both addresses moved. Confirmed twice: sce_lan_cnt_get maps 0x01E4 ->
++   tx_egruni_mc and 0x01EC -> tx_egruni_bc, and the cnt_type map has MULTICAST_EGRESS(12)
++   = 0x01E4, BROADCAST_EGRESS(11) = 0x01EC. */
++#define COP_COUNT_BASE_MC_EGRESS				0x01E4	/* was 0x02AC */
++#define COP_COUNT_BASE_BC_EGRESS				0x01EC	/* was 0x02B0 */
++/* 7.5.1-ONLY counters, absent from 4.5.0 entirely. cnt_type map values 13/14/15/16 =
++   DISCARDED_BROADCAST_INGRESS 0x01FC, DISCARDED_MULTICAST_INGRESS 0x01F4,
++   UNICAST_EGRESS 0x0204, TRAFFIC_CLASS 0x020C. Note 14 sits BELOW 13 — do not assume the
++   map is address-ordered. UC_EGRESS is independently confirmed by sce_lan_cnt_get, which
++   maps 0x0204 -> tx_egruni_uc. */
++#define COP_COUNT_BASE_DISCARDED_MC_INGRESS		0x01F4
++#define COP_COUNT_BASE_DISCARDED_BC_INGRESS		0x01FC
++#define COP_COUNT_BASE_UC_EGRESS				0x0204
++#define COP_COUNT_BASE_TRAFFIC_CLASS			0x020C
+ /* Policer thresholds based on UNI port number 0-4 */
+ #define COP_COUNT_BASE_LAN_POLICER				0x02B4
+ /* simple Policer thresholds used for exceptions */
+--- a/src/include/drv_onu_gpe_interface.h	2026-07-30 10:53:28.427103834 +0100
++++ b/src/include/drv_onu_gpe_interface.h	2026-07-30 10:55:14.346734777 +0100
+@@ -268,14 +268,27 @@
+ 	GPE_SCE_DISCARDED_EGRESS = 8,
+ 	/** PDUs discarded by UNI ingress PPPoE filter.*/
+ 	GPE_SCE_DISCARDED_PPPOE = 9,
+-	/** PDUs discarded by exception policer.*/
+-	GPE_SCE_EXCEPTION_POLICER = 10,
++	/* ⚠ 7.5.1 RENUMBERING STARTS HERE. Values 0..9 above are already oracle-identical.
++	   7.5.1 has NO GPE_SCE_EXCEPTION_POLICER; 4.5.0's extra entry at 10 shifted every later
++	   value by one, so stock userland asking for EXCEPTION_LOST(10) reached our
++	   EXCEPTION_POLICER, BROADCAST_EGRESS(11) reached our EXCEPTION_LOST, MULTICAST_EGRESS(12)
++	   reached our BROADCAST_EGRESS, and 13..16 did not exist for us at all. Values taken
++	   verbatim from the oracle's own gpe_sce_counter_get CLI help text.
++	   See port_scoping/COP_COUNTER_MAP_ORACLE_SPEC.md. */
+ 	/** PDUs lost due policing */
+-	GPE_SCE_EXCEPTION_LOST = 11,
++	GPE_SCE_EXCEPTION_LOST = 10,
+ 	/** Counters based on UNI port number 0-3 */
+-	GPE_SCE_BROADCAST_EGRESS = 12,
++	GPE_SCE_BROADCAST_EGRESS = 11,
+ 	/** Counters based on UNI port number 0-3 */
+-	GPE_SCE_MULTICAST_EGRESS = 13
++	GPE_SCE_MULTICAST_EGRESS = 12,
++	/** Broadcast PDUs discarded on ingress. 7.5.1-only. */
++	GPE_SCE_DISCARDED_BROADCAST_INGRESS = 13,
++	/** Multicast PDUs discarded on ingress. 7.5.1-only. */
++	GPE_SCE_DISCARDED_MULTICAST_INGRESS = 14,
++	/** Unicast PDUs on UNI egress. 7.5.1-only. */
++	GPE_SCE_UNICAST_EGRESS = 15,
++	/** Per-traffic-class counter block. 7.5.1-only. */
++	GPE_SCE_TRAFFIC_CLASS = 16
+ };
+ 
+ /* Structure Type Definitions - GPE
+--- a/src/drv_onu_gpe.c	2026-07-30 10:53:28.429094727 +0100
++++ b/src/drv_onu_gpe.c	2026-07-30 10:55:14.346995890 +0100
+@@ -9927,14 +9927,26 @@
+ 			COP_COUNT_BASE_EBP_DISCARD, ONU_GPE_BRIDGE_PORT_TABLE_SIZE},
+ 		{GPE_SCE_DISCARDED_PPPOE,
+ 			COP_COUNT_BASE_PPPOE, ONU_GPE_MAX_BRIDGES},
+-		{GPE_SCE_EXCEPTION_POLICER,
+-			COP_COUNT_BASE_ANI_EXCEPTION_POLICER, 3},
++		/* ⚠ The GPE_SCE_EXCEPTION_POLICER row (COP_COUNT_BASE_ANI_EXCEPTION_POLICER,
++		   max 3) is DELETED, not remapped: that cnt_type does not exist in 7.5.1 and
++		   its presence at value 10 is what shifted every later type by one. */
+ 		{GPE_SCE_EXCEPTION_LOST,
+ 			COP_COUNT_BASE_EXCEPTIONS_LOST, 1},
+ 		{GPE_SCE_BROADCAST_EGRESS,
+ 			COP_COUNT_BASE_BC_EGRESS, 4},
+ 		{GPE_SCE_MULTICAST_EGRESS,
+-			COP_COUNT_BASE_MC_EGRESS, 4}
++			COP_COUNT_BASE_MC_EGRESS, 4},
++		/* 7.5.1-only cnt_types 13..16; max values are the oracle's own. */
++		{GPE_SCE_DISCARDED_BROADCAST_INGRESS,
++			COP_COUNT_BASE_DISCARDED_BC_INGRESS, 4},
++		{GPE_SCE_DISCARDED_MULTICAST_INGRESS,
++			COP_COUNT_BASE_DISCARDED_MC_INGRESS, 4},
++		{GPE_SCE_UNICAST_EGRESS,
++			COP_COUNT_BASE_UC_EGRESS, 4},
++		/* TRAFFIC_CLASS carries oracle max = 0: present for cnt_type parity, and the
++		   range check rejects every index exactly as the oracle's does. */
++		{GPE_SCE_TRAFFIC_CLASS,
++			COP_COUNT_BASE_TRAFFIC_CLASS, 0}
+ 	};
+ 	uint32_t idx;
+ 	uint8_t i;
+--- a/src/drv_onu_gpe_tables.c	2026-07-30 10:53:28.430708281 +0100
++++ b/src/drv_onu_gpe_tables.c	2026-07-30 10:55:42.312019335 +0100
+@@ -1600,46 +1600,49 @@
+ 				   const uint8_t uni_idx,
+ 				   struct sce_lan_counter *cnt)
+ {
++	/* ⚠ Table-driven exactly like the 7.5.1 oracle (sce_lan_cnt_get @0x3b674), whose loop
++	   bound 0x1c = 28 bytes = SEVEN u32 entries. The oracle keeps two parallel .rodata
++	   tables — COP counter base @+0x1AAE8 and destination byte offset @+0x1AACC — and its
++	   destination offsets 0x00/08/10/18/20/28/30 are an independent confirmation that
++	   struct sce_lan_counter is 7 u64 (see onu patch 640).
++	   4.5.0 read only the FOUR ingress counters, open-coded, and its COP bases were the
++	   4.5.0 map — 11 of 13 of which are wrong for the 7.5.1 GPE firmware we run.
++	   Full derivation: port_scoping/COP_COUNTER_MAP_ORACLE_SPEC.md */
++	static const struct {
++		uint32_t base;		/* COP counter base, 7.5.1 values */
++		uint8_t  off;		/* byte offset into struct sce_lan_counter */
++	} cop[] = {
++		{ COP_COUNT_BASE_UC,        0x10 },	/* rx_uc_frames        */
++		{ COP_COUNT_BASE_MC,        0x08 },	/* rx_mc_frames        */
++		{ COP_COUNT_BASE_BC,        0x00 },	/* rx_bc_frames        */
++		{ COP_COUNT_BASE_PPPOE,     0x18 },	/* rx_non_pppoe_frames */
++		{ COP_COUNT_BASE_MC_EGRESS, 0x20 },	/* tx_egruni_mc        */
++		{ COP_COUNT_BASE_BC_EGRESS, 0x28 },	/* tx_egruni_bc        */
++		{ COP_COUNT_BASE_UC_EGRESS, 0x30 },	/* tx_egruni_uc        */
++	};
+ 	enum onu_errorcode ret;
+ 	struct gpe_table_entry entry;
++	uint8_t i;
+ 
+ 	if (uni_idx >= ONU_GPE_MAX_ETH_UNI)
+ 		return ONU_STATUS_ERR;
+ 
+-	/* Zero the whole struct first. 7.5.1's sce block is SEVEN u64 (the three
+-	   tx_egruni_* egress counters follow the four ingress ones), but this
+-	   function only sources the four ingress counters from the COP. Without the
+-	   memset the tail is uninitialised STACK in lan_counters_get()'s
+-	   `struct sce_lan_counter sce_cnt` (drv_onu_lan.c:2502, whose copy loop is
+-	   sizeof()-driven and so now iterates 7), and stale p_dev->io_buf bytes on
+-	   the ioctl path (drv_onu_gpe.c:7255 writes straight into ob+0x74).
+-	   eim_mac_cnt_get() already does exactly this for its own struct. */
++	/* The oracle does not memset; it writes all 7 slots unconditionally. Keep the memset
++	   anyway so an early error return leaves zeros rather than caller stack / stale io_buf
++	   (the ioctl path hands us a raw p_dev->io_buf pointer at ob+0x74). */
+ 	memset(cnt, 0, sizeof(struct sce_lan_counter));
+ 
+-	/* read cnt_uc */
+-	ret = sce_cnt_get(ctrl, &entry, COP_COUNT_BASE_UC + uni_idx);
+-	if (ret)
+-		return ret;
+-	cnt->rx_uc_frames = entry.data.counter.counter_value;
+-
+-	/* read cnt_mc */
+-	ret = sce_cnt_get(ctrl, &entry, COP_COUNT_BASE_MC + uni_idx);
+-	if (ret)
+-		return ret;
+-	cnt->rx_mc_frames = entry.data.counter.counter_value;
+-
+-	/* read cnt_bc */
+-	ret = sce_cnt_get(ctrl, &entry, COP_COUNT_BASE_BC + uni_idx);
+-	if (ret)
+-		return ret;
+-	cnt->rx_bc_frames = entry.data.counter.counter_value;
+-
+-	/* read cnt_pppoe */
+-	ret = sce_cnt_get(ctrl, &entry,
+-			  COP_COUNT_BASE_PPPOE + uni_idx);
+-	if (ret)
+-		return ret;
+-	cnt->rx_non_pppoe_frames = entry.data.counter.counter_value;
++	for (i = 0; i < ARRAY_SIZE(cop); i++) {
++		ret = sce_cnt_get(ctrl, &entry, cop[i].base + uni_idx);
++		if (ret)
++			return ret;
++		/* u64 slot, MIPS big-endian: high word 0, low word = the COP value. The oracle
++		   does exactly this (sw $zero at dest+0, sw value at dest+4) — the COP counter
++		   is 32-bit, so the upper half is always zero. */
++		*(uint32_t *)((uint8_t *)cnt + cop[i].off)     = 0;
++		*(uint32_t *)((uint8_t *)cnt + cop[i].off + 4) =
++			entry.data.counter.counter_value;
++	}
+ 
+ 	return ONU_STATUS_OK;
+ }
+--- a/src/drv_onu_cli.c	2026-07-30 10:57:56.150842821 +0100
++++ b/src/drv_onu_cli.c	2026-07-30 10:57:56.159842184 +0100
+@@ -5328,10 +5328,13 @@
+ 		"   GPE_SCE_DISCARDED_INGRESS = 7" "\n"
+ 		"   GPE_SCE_DISCARDED_EGRESS = 8" "\n"
+ 		"   GPE_SCE_DISCARDED_PPPOE = 9" "\n"
+-		"   GPE_SCE_EXCEPTION_POLICER = 10" "\n"
+-		"   GPE_SCE_EXCEPTION_LOST = 11" "\n"
+-		"   GPE_SCE_BROADCAST_EGRESS = 12" "\n"
+-		"   GPE_SCE_MULTICAST_EGRESS = 13" "\n"
++		"   GPE_SCE_EXCEPTION_LOST = 10" "\n"
++		"   GPE_SCE_BROADCAST_EGRESS = 11" "\n"
++		"   GPE_SCE_MULTICAST_EGRESS = 12" "\n"
++		"   GPE_SCE_DISCARDED_BROADCAST_INGRESS = 13" "\n"
++		"   GPE_SCE_DISCARDED_MULTICAST_INGRESS = 14" "\n"
++		"   GPE_SCE_UNICAST_EGRESS = 15" "\n"
++		"   GPE_SCE_TRAFFIC_CLASS = 16" "\n"
+ 		"- uint32_t index" ONU_CRLF
+ 		ONU_CRLF
+ 		"Output Parameter" ONU_CRLF
+@@ -5347,10 +5350,13 @@
+ 		"   GPE_SCE_DISCARDED_INGRESS = 7" "\n"
+ 		"   GPE_SCE_DISCARDED_EGRESS = 8" "\n"
+ 		"   GPE_SCE_DISCARDED_PPPOE = 9" "\n"
+-		"   GPE_SCE_EXCEPTION_POLICER = 10" "\n"
+-		"   GPE_SCE_EXCEPTION_LOST = 11" "\n"
+-		"   GPE_SCE_BROADCAST_EGRESS = 12" "\n"
+-		"   GPE_SCE_MULTICAST_EGRESS = 13" "\n"
++		"   GPE_SCE_EXCEPTION_LOST = 10" "\n"
++		"   GPE_SCE_BROADCAST_EGRESS = 11" "\n"
++		"   GPE_SCE_MULTICAST_EGRESS = 12" "\n"
++		"   GPE_SCE_DISCARDED_BROADCAST_INGRESS = 13" "\n"
++		"   GPE_SCE_DISCARDED_MULTICAST_INGRESS = 14" "\n"
++		"   GPE_SCE_UNICAST_EGRESS = 15" "\n"
++		"   GPE_SCE_TRAFFIC_CLASS = 16" "\n"
+ 		"- uint32_t index" ONU_CRLF
+ 		"- uint32_t counter" ONU_CRLF
+ 		ONU_CRLF;

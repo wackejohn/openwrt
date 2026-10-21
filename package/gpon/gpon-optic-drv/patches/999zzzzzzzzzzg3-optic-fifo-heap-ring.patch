@@ -1,0 +1,149 @@
+Subject: [999zzzzzzzzzzg3] DEVIATIONS B11 CLOSED — the optic FIFO ring is HEAP-allocated, with the size as an argument (#345, W301)
+
+WHAT B11 SAID AND WHAT IS MEASURED. The row read *"the oracle heap-allocates the 512-byte fifo ring
+(pointer at +0x24); ours embeds `uint8_t buf[512]` → every later offset is +508"*. The heap half is
+CONFIRMED from the binary; the "+508 for every later offset" half is REFUTED (see W301 §1) — the
+shift applies inside `struct optic_fifo` and to whatever follows an EMBEDDED fifo, and `optic_control`
+diverges elsewhere too. This patch removes the fifo half outright rather than re-justifying it.
+
+THE ORACLE, `mod_optic.ko` (llvm-objdump-18 -d -r):
+  optic_fifo_init @.text+0x12f4c (184 B), in emission order
+    12f74..12f84  strcpy(p_fifo + 0x2c, name)              -- name[] lives at +0x2c
+    12f88         sw    $zero,0x0($4)                      -- enable = false
+    12f8c         jal   IFXOS_MemAlloc  ; delay: addiu $4,$6,0x4      => MemAlloc(size + 4)
+    12f94         beqz  $2,0x12fe8      => addiu $2,$zero,-0xfa3 = -4003, NO print on that arm
+    12f98         sw    $2,0x24($16)                       -- p_fifo->buf = the allocation
+    12fa0..12fac  jal   IFX_Var_Fifo_Init($16+4, buf, buf + size, size)
+    12fb0         beqz  0x12fd4 (ok); else optic_debug_print(2,$LC2,name), then -1 @0x12fd0
+    12fd4         jal   optic_spinlock_init($16, name); sltu $2,$zero,$2 / negu $2,$2 => 0 or -1
+  optic_fifo_delete @0x13004 (56 B)
+    13014         jal   IFXOS_MemFree   ; delay: lw $4,0x24($4)       => free(p_fifo->buf) FIRST
+    1301c         jal   optic_spinlock_delete($16)                    => then the lock
+    13028/13030   sltu/negu                                           => 0 or -1
+  BOTH callers pass size = 0x200 in the jal's delay slot: optic_device_open @0x1628 and
+  optic_context_init @0x251c (`addiu $6,$zero,0x200'), i.e. our OPTIC_FIFO_SIZE.
+
+LAYOUT CONSEQUENCE, and it is mechanically checkable. The oracle's `struct optic_fifo` is 0x4c
+bytes: lock/enable +0x00, IFX_VFIFO +0x04, `buf` POINTER +0x24, `lost` +0x28, `name[32]` +0x2c.
+Ours was 0x248 (584). After this patch `struct_offset.py --ko … --dump optic_fifo` must read
+byte_size 76 with `lost` at 0x28 and `name` at 0x2c, and — together with 999zzzzzzzzzzg2 —
+`optic_device` byte_size becomes exactly the oracle's **0x1470** with `fifo_nfc` at **0x1408**,
+two constants read straight out of `optic_device_open`/`optic_open`. That is the first time our
+`optic_device` can be checked against an oracle NUMBER rather than against our own DWARF.
+
+BEHAVIOUR. In-range behaviour is unchanged: same 512-byte capacity, same VFIFO extents, same two
+error codes (`OPTIC_STATUS_ERR` = -1 for a Var_Fifo_Init or spinlock failure, matching the oracle's
+-1 arms). ONE arm is NEW and it is the oracle's own: an allocation failure returns
+`OPTIC_STATUS_ALLOC_ERR` = -4003 = the oracle's `-0xfa3` @0x12fe8, silently, with no print — our
+inline array could never fail, so stock had a return code we could not produce.
+⚠ The extra 4 bytes in `MemAlloc(size + 4)` are never handed to the VFIFO and are never used. They
+are reproduced because they are the oracle's own allocation length, not because they are needed.
+
+Sorts after 999zzzzzzzzzzg2 under LC_ALL=C. `patch_gen --validate` GUARD 6: every sibling patch name
+referenced applies EARLIER.
+
+diff -urN a/src/drv_optic_common.c b/src/drv_optic_common.c
+--- a/src/drv_optic_common.c	2026-09-09 22:52:48.649830025 +0100
++++ b/src/drv_optic_common.c	2026-09-09 22:52:48.652022013 +0100
+@@ -1080,16 +1080,36 @@
+ 	return ret;
+ }
+ 
++/* #FAITHFUL-PORT(999zzzzzzzzzzg3) DEVIATIONS B11: the ring is HEAP-ALLOCATED, and the SIZE is
++   an argument.  Oracle `optic_fifo_init' @.text+0x12f4c, in emission order:
++     12f74..12f84  strcpy(p_fifo + 0x2c, name)          the name copy comes FIRST
++     12f88         sw    $zero,0x0($4)                  p_fifo->enable = false
++     12f8c         jal   IFXOS_MemAlloc                 delay slot: addiu $4,$6,0x4  => size + 4
++     12f94         beqz  $2,0x12fe8                     NULL -> addiu $2,$zero,-0xfa3 = -4003,
++                                                        and NO print on that arm
++     12f98         sw    $2,0x24($16)                   p_fifo->buf = <the allocation>
++     12fa8         jal   IFX_Var_Fifo_Init($16+4, buf, buf + size, size)
++     12fb0         beqz  -> 0x12fd4 (ok) ; else optic_debug_print(2,$LC2,name) then -1 @0x12fd0
++     12fd4         jal   optic_spinlock_init($16, name) ; sltu/negu => 0 or -1
++   Both callers pass size = 0x200 in the jal's delay slot (`addiu $6,$zero,0x200' @0x1628 in
++   optic_device_open and @0x251c in optic_context_init), which is OPTIC_FIFO_SIZE.
++   ⚠ The allocation is size + 4 and only `size' bytes are handed to the VFIFO — the four extra
++   bytes are never used.  Reproduced because it is the oracle's own allocation length. */
+ enum optic_errorcode optic_fifo_init ( struct optic_fifo *p_fifo,
+-				       const char *name )
++				       const char *name,
++				       const uint32_t size )
+ {
+ #ifndef OPTIC_LIBRARY
+ 	strcpy ( p_fifo->name, name );
+ 	p_fifo->enable = false;
+ 
++	p_fifo->buf = IFXOS_MemAlloc ( size + 4 );
++	if (p_fifo->buf == NULL)
++		return OPTIC_STATUS_ALLOC_ERR;
++
+ 	if (IFX_Var_Fifo_Init ( &p_fifo->data, (ulong_t *) & p_fifo->buf[0],
+-				(ulong_t *) & (p_fifo->buf[OPTIC_FIFO_SIZE]),
+-			        OPTIC_FIFO_SIZE) != IFX_SUCCESS) {
++				(ulong_t *) & (p_fifo->buf[size]),
++			        size) != IFX_SUCCESS) {
+ 		OPTIC_DEBUG_ERR("Can't initialize fifo %s.", name);
+ 		return OPTIC_STATUS_ERR;
+ 	}
+@@ -1104,6 +1124,12 @@
+ enum optic_errorcode optic_fifo_delete ( struct optic_fifo *p_fifo )
+ {
+ #ifndef OPTIC_LIBRARY
++	/* #FAITHFUL-PORT(999zzzzzzzzzzg3) oracle @0x13004: IFXOS_MemFree(p_fifo->buf) runs
++	   FIRST (`lw $4,0x24($4)' in the jal's delay slot @0x13018), THEN
++	   optic_spinlock_delete(p_fifo) @0x1301c, and the return is -(rc != 0).  There is no
++	   NULL test on the pointer in stock and none is added here. */
++	IFXOS_MemFree ( p_fifo->buf );
++
+ 	if (optic_spinlock_delete ( &p_fifo->lock ) != 0) {
+ 		return OPTIC_STATUS_ERR;
+ 	}
+@@ -2787,7 +2813,7 @@
+ 
+ 	memset(p_dev, 0x00, sizeof(struct optic_device));
+ #ifndef OPTIC_LIBRARY
+-	if (optic_fifo_init ( &p_dev->fifo_nfc, "device" ) != OPTIC_STATUS_OK)
++	if (optic_fifo_init ( &p_dev->fifo_nfc, "device", OPTIC_FIFO_SIZE ) != OPTIC_STATUS_OK)
+ 		return OPTIC_STATUS_ERR;
+ 
+ 	IFXOS_DrvSelectQueueInit ( &p_dev->select_queue );
+@@ -4062,7 +4088,7 @@
+ 
+ 	/* init worker thread message fifo */
+ 	sprintf(buffer, "of/%d", nr);
+-	if (optic_fifo_init ( &p_ctrl->fifo_worker, buffer ) != 0) {
++	if (optic_fifo_init ( &p_ctrl->fifo_worker, buffer, OPTIC_FIFO_SIZE ) != 0) {
+ 		OPTIC_DEBUG_ERR("can't init fifo %s", buffer);
+ 		return -1;
+ 	}
+diff -urN a/src/drv_optic_common.h b/src/drv_optic_common.h
+--- a/src/drv_optic_common.h	2026-09-09 22:52:48.649702285 +0100
++++ b/src/drv_optic_common.h	2026-09-09 22:52:48.651009812 +0100
+@@ -1482,8 +1482,15 @@
+ #ifndef OPTIC_LIBRARY
+ 	/** FIFO overhead */
+ 	IFX_VFIFO data;
+-	/** FIFO buffer by itself */
+-	uint8_t buf[OPTIC_FIFO_SIZE];
++	/** FIFO buffer by itself.
++	    #FAITHFUL-PORT(999zzzzzzzzzzg3) 7.5.1 keeps a HEAP POINTER here, not an inline
++	    array: `optic_fifo_init' @.text+0x12f8c calls IFXOS_MemAlloc(size + 4) and stores
++	    the result with `sw $2,0x24($16)' @0x12f98, and `optic_fifo_delete' @0x13004 frees
++	    it with `IFXOS_MemFree(p_fifo->buf)' (`lw $4,0x24($4)' in the jal's delay slot
++	    @0x13018).  The oracle's struct is therefore 0x4c bytes with `lost' at +0x28 and
++	    `name' at +0x2c; ours was 0x248 with everything after +0x24 displaced by +508.
++	    DEVIATIONS B11. */
++	uint8_t *buf;
+ 	/** Number of lost elements */
+ 	uint32_t lost;
+ 	/** FIFO name */
+@@ -1864,7 +1871,8 @@
+ 				 char *param );
+ /** initialization of overhead resources (lock) */
+ enum optic_errorcode optic_fifo_init ( struct optic_fifo *p_fifo,
+-				       const char *pName );
++				       const char *pName,
++				       const uint32_t size );
+ /** delete / free of overhead resources (lock) */
+ enum optic_errorcode optic_fifo_delete ( struct optic_fifo *p_fifo);
+ /** add data to FIFO */

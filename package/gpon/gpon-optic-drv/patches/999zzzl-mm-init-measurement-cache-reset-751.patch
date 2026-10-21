@@ -1,0 +1,171 @@
+Faithful 7.5.1: optic_mm_init resets the measurement cache, and drops an ours-only FSM kick
+
+A3 row R5 was filed as "optic_mm_init drops optic_timer_stop, therefore it races
+optic_thread_measure". The race is REFUTED and the timer is the smallest part of the
+row. What optic_mm_init actually fails to do is RESET THE MEASUREMENT CACHE.
+
+1. optic_timer_stop — landed for fidelity only. The filed consequence cannot happen:
+   optic_mm_init's only caller on either side is goi_init_ctrl, which already calls
+   optic_timer_stop(OPTIC_TIMER_ID_MEASURE) ahead of it (drv_optic_goi.c:1111) with
+   nothing in between that re-arms it, and del_timer/timer_delete are the NON-sync
+   variants, so no call count can stop an in-flight tick on either side.
+
+2. 🔴 measure_history[][] IS NEVER CLEARED. The oracle clears the per-type sample ring
+   and the index array in one fused loop (0x952c-0x9548); we cleared only the index
+   array, and nothing else in the tree clears the ring. goi_init_ctrl re-runs on
+   TABLE_CALC / MODECHANGE / CALIBRATE / RUN, so with indices zeroed and rows retained,
+   the averaging path re-read the PREVIOUS mode's samples until the ring refilled:
+   temperature / power / RSSI averages right after any mode change were contaminated
+   with pre-change data. Stock cannot exhibit that.
+
+3. 🔴 THE DAC SHADOWS ARE RE-ZEROED HERE TOO (0x9554/0x9558). goi_init_ctrl calls
+   optic_ctrl_reset only on the CALIBRATE / RUN arms, so on TABLE_CALC / MODECHANGE /
+   RESET optic_mm_init is stock's only clear. After a mode change stock's
+   cal_init_bias_current_get returns 653 and cal_init_mod_current_get 727 — the bare
+   converter offsets at dbias = dmod = 0 — while we reported the pre-change value.
+   ⬜ The oracle clears a wider 0x570..0x596 + 0x5ac + 0x8fc cache block here as well.
+   That needs a field-by-field ours-side name map and is filed separately; only the two
+   fields whose userland verbs were actually measured are fixed here.
+
+4. ⛔ THE optic_mm_control CALL AT THE TAIL WAS OURS-ONLY. The oracle's counterpart
+   optic_mm_ctrl @0x9848 has exactly two callers, both optic_thread_measure. It was not
+   inert: our optic_mm_control acts when state == OPTIC_STATE_CALIBRATE, one of the
+   states goi_init_ctrl runs in, so it could call optic_mm_measure and advance the MM
+   FSM as far as optic_state_set(OPTIC_STATE_RUN) from inside init.
+   ⚠ RISK: this changes when the CALIBRATE->RUN transition first fires. Landed anyway,
+   because an ours-only FSM advance inside init masks every other init-order finding.
+
+5. A doc correction in drv_optic_mpd.c's #FAITHFUL-780 block: its "EVERY runtime call
+   site passes init=false (13 sites; only cal_actual_bias_current_get passes true)" was
+   INVERTED. Measured over the whole tree: init=true has two callers, both cal_init_*;
+   init=false has fourteen, including the cal_actual_* pair the old text named as the
+   lone `true`.
+
+TWO THINGS DELIBERATELY NOT IN THIS PATCH, both bigger than R5:
+  · oracle OPTIC_MEASURE_MAX is 20 and ours is 19 (three independent measurements:
+    index bytes cleared 20 vs 19, OPTIC_MEASURE_NONE 0x15 vs 0x14, gain_selector_*
+    bytes set to 5 four vs three). 7.5.1 has one measurement type we do not, and
+    OPTIC_MM_CHANNELS is 10 on both sides, so it is an extra LOGICAL measurement on the
+    existing channels — an ABI-shaped row across measure_type[]/channel[]/average[]/
+    measure_index[] and the whole MM walk. Its own task.
+  · the oracle's first store, ctrl[0x174] = 5, is an optic_measuremode value our 5-member
+    enum has no room for. ⛔ Do NOT "fix" it by writing meas->mode = 5 — the oracle's
+    enum has at least six members and its numbering is not ours. NEEDS-MORE.
+
+ALSO REFUTED, so nobody re-chases them: the oracle's "differing tail" anon@0x8e88 IS
+optic_mm_prepare (identical callee set, `jr $ra` @0x9010, no tail call — A3 had
+mis-attributed it to mm_ddmi_electrical_voltage_get, which ends exactly at 0x8e88); and
+our "invented" optic_ll_mm_thresh_reg_set is pure factoring — both sides write
+pma+0x15c = 0xffff0000, the oracle inside optic_ll_mm_init and we via the helper.
+
+Evidence: port_scoping/a4_specs/W24_OPTIC_MM_INIT_AND_CAL_INIT_CURRENT.md (462 lines).
+That file also records A3 R10 as fully REFUTED: ours passes init=true and reads
+calibrate.dbias, the same quantity the oracle reads from optic_control+0x5a8, the field
+is not dead, and the arithmetic matches on the A2x arm (the hardware anchors 19968 and
+24320 are exactly 78<<8 and 95<<8).
+
+diff -urN a/src/drv_optic_mm.c b/src/drv_optic_mm.c
+--- a/src/drv_optic_mm.c	2026-08-20 09:57:12.843086423 +0100
++++ b/src/drv_optic_mm.c	2026-08-20 09:57:12.843568412 +0100
+@@ -684,6 +684,16 @@
+ 	uint8_t *chan = cal->measurement.channel;
+ 	uint8_t i;
+ 
++	/* #FAITHFUL 999zzzl: the oracle stops the measurement timer here, before it
++	   touches any measurement state (optic_mm_init step 1).
++	   ⚠ THE RACE A3 R5 FILED IS REFUTED, and this is a fidelity fix, not a fix for
++	   that: optic_mm_init's only caller on either side is goi_init_ctrl, which
++	   already calls optic_timer_stop(OPTIC_TIMER_ID_MEASURE) ahead of it
++	   (drv_optic_goi.c:1111) with nothing in between that re-arms it — and
++	   del_timer/timer_delete are the NON-sync variants, so no number of calls can
++	   stop an in-flight tick anyway. */
++	optic_timer_stop ( OPTIC_TIMER_ID_MEASURE );
++
+ 	ret = optic_ll_mm_init ();
+ 	if (ret != OPTIC_STATUS_OK)
+ 		return ret;
+@@ -697,6 +707,20 @@
+ 	if (ret != OPTIC_STATUS_OK)
+ 		return ret;
+ 
++	/* 🔴 #FAITHFUL 999zzzl — THE LOAD-BEARING HALF OF A3 R5, and it is not the timer.
++	   The oracle clears the per-type sample RING and the index array in ONE fused loop
++	   (0x952c-0x9548): memset(ctrl+0x178 + 0x28*i, 0, 0x28) for i = 0..N, plus
++	   ctrl[0x498+i] = 0. 0x28 = 40 = int16_t[OPTIC_MM_INIT_AVERAGE_DEPTH]. We cleared
++	   ONLY the index array and never touched measure_history[][] anywhere.
++	   Consequence, and it is a wrong value handed to userland: goi_init_ctrl re-runs on
++	   TABLE_CALC / MODECHANGE / CALIBRATE / RUN, so with the indices zeroed but the rows
++	   retained, the averaging path re-reads slots still holding the PREVIOUS mode's
++	   samples until the ring refills. Temperature / power / RSSI averages immediately
++	   after any mode change were contaminated with pre-change data. Stock cannot do that.
++	   ⚠ Do not gate a check on a `memset` relocation appearing in our .ko — GCC may emit
++	   an inline word-store loop instead, which is equally correct. */
++	memset (cal->measurement.measure_history, 0,
++		sizeof (cal->measurement.measure_history));
+ 	for (i=0; i<OPTIC_MEASURE_MAX; i++)
+ 		cal->measurement.measure_index[i] = 0;
+ 
+@@ -743,15 +767,37 @@
+ 	cal->measurement.rssi1490 = 0;
+ 	cal->measurement.intermediate_rssi1490 = 0;
+ 
++	/* #FAITHFUL 999zzzl: the oracle re-zeroes the DAC shadows here too
++	   (0x9554/0x9558 `sh $zero,0x5a8/0x5aa($18)`), not only in optic_ctrl_reset.
++	   ⭐ WHY IT IS OBSERVABLE: goi_init_ctrl calls optic_ctrl_reset only on the
++	   CALIBRATE / RUN switch arms (drv_optic_goi.c:1088). On TABLE_CALC / MODECHANGE /
++	   RESET, optic_mm_init is stock's ONLY clear — so after a mode change stock's
++	   cal_init_bias_current_get returns 653 and cal_init_mod_current_get 727 (dbias =
++	   dmod = 0 ⇒ the bare converter offsets) until the next optic_mpd_bias_set, while we
++	   reported the PRE-CHANGE value. A stock reading of exactly 653 / 727 is diagnostic
++	   of the zeroed shadow and is arithmetically unreachable in our old build.
++	   ⬜ The oracle also clears a 0x570..0x596 + 0x5ac + 0x8fc cache block here, all of
++	   which optic_ctrl_reset clears as well. That group needs a field-by-field ours-side
++	   name map and is NOT in this patch — filed separately. Only the two fields whose
++	   userland verbs were measured are fixed here. */
++	cal->dbias = 0;
++	cal->dmod  = 0;
++
++	/* #FAITHFUL 999zzzl: optic_mm_init's tail is optic_mm_prepare and nothing after it.
++	   ⛔ THE optic_mm_control CALL THAT USED TO BE HERE WAS OURS-ONLY 4.5.0 SCAFFOLDING.
++	   The oracle's counterpart optic_mm_ctrl @0x9848 has exactly TWO callers, both
++	   optic_thread_measure; optic_mm_init is not among them. And it was not inert: our
++	   optic_mm_control acts when state == OPTIC_STATE_CALIBRATE — one of the states
++	   goi_init_ctrl runs in — so it could call optic_mm_measure and advance the MM FSM as
++	   far as optic_state_set(OPTIC_STATE_RUN) from INSIDE init. Stock never does.
++	   ⚠ RISK ACKNOWLEDGED: removing an init-time FSM kick changes WHEN the
++	   CALIBRATE->RUN transition first fires, which is exactly the class of change worth
++	   watching on the next boot. It is landed anyway because leaving an ours-only FSM
++	   advance inside init would mask any other init-order finding. */
+ 	ret = optic_mm_prepare ( p_ctrl, OPTIC_MEASURE_GAIN_GS0 );
+ 	if (ret != OPTIC_STATUS_OK)
+ 		return ret;
+ 
+-	/* reset control in case of state change */
+-	ret = optic_mm_control ( p_ctrl );
+-	if (ret != OPTIC_STATUS_OK)
+-		return ret;
+-
+ 	return OPTIC_STATUS_OK;
+ }
+ 
+diff -urN a/src/drv_optic_mpd.c b/src/drv_optic_mpd.c
+--- a/src/drv_optic_mpd.c	2026-08-20 09:57:12.843188044 +0100
++++ b/src/drv_optic_mpd.c	2026-08-20 09:57:12.843887013 +0100
+@@ -2797,8 +2797,15 @@
+ 		   errorcode 0, which rules out all four oracle causes of a zero at once. The
+ 		   only remaining explanation was a branch the oracle does not have, and this
+ 		   was it. We DO emit the +0x28d floor, so the divergence had to be upstream.
+-		   ⚠ EVERY runtime call site passes init=false (13 sites; only cal_actual_bias_
+-		   current_get passes true), so this arm is the one the whole driver uses.
++		   🔴 CORRECTED 999zzzl — THIS SENTENCE WAS INVERTED, AND SO WAS ITS CONCLUSION.
++		   It used to read "EVERY runtime call site passes init=false (13 sites; only
++		   cal_actual_bias_current_get passes true), so this arm is the one the whole
++		   driver uses." Measured over every call site in the tree: init=true has exactly
++		   TWO callers, cal_init_bias_current_get (drv_optic_cal.c:744) and
++		   cal_init_mod_current_get (:781); init=false has fourteen, INCLUDING the
++		   cal_actual_* pair (:801, :822) the old text named as the lone `true`. So this
++		   arm is NOT what the driver uses — it is reached only by the two cal_init_*
++		   ioctl verbs, and every internal servo path takes the else arm below.
+ 		   Spec: port_scoping/OPTIC_STATE9_AND_BIAS_ORACLE_SPEC_2026-08-09.md §B.
+ 		   ⬜ NOT changed here: the `init` parameter itself, and reg2bias/reg2mod's extra
+ 		   max/scale arguments, are ours-extra vs the oracle's arity-2/arity-3 shapes.

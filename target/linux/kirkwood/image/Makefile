@@ -302,6 +302,28 @@ define Device/linksys_e4200-v2
 endef
 TARGET_DEVICES += linksys_e4200-v2
 
+define Device/qizhitong_501m-v2
+ifdef CONFIG_LINUX_6_6
+  DEVICE_DTS_DIR := $(DTS_DIR)/marvell
+endif
+  DEVICE_VENDOR := QiZhiTong
+  DEVICE_MODEL := 501M
+  DEVICE_VARIANT := v2
+  DEVICE_DTS := kirkwood-qizhitong-501m-v2
+  PAGESIZE := 512
+  SUBPAGESIZE := 256
+  BLOCKSIZE := 16KiB
+  KERNEL_SIZE := 4096k
+  UBI_OPTS := -m 512 -p 16384 -s 256
+  UBIFS_OPTS := -m 512 -e 15872
+  IMAGE/sysupgrade.bin := sysupgrade-tar | append-metadata
+  IMAGE/factory.bin := append-kernel | pad-to $$$$(KERNEL_SIZE) | append-ubi
+  DEVICE_PACKAGES := kmod-ata-marvell-sata kmod-fs-ext4 wpad-basic-mbedtls kmod-rtc-mv \
+	kmod-dsa-mv88e6xxx
+  SUPPORTED_DEVICES += qizhitong,501m_v2 qizhitong-501m_v2
+endef
+TARGET_DEVICES += qizhitong_501m-v2
+
 define Device/linksys_ea3500
   $(Device/linksys)
   DEVICE_MODEL := EA3500

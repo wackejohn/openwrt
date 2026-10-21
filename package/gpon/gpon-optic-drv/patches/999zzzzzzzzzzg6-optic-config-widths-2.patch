@@ -1,0 +1,182 @@
+Subject: [999zzzzzzzzzzg6] optic_config: the two REMAINING width divergences vs 7.5.1 (#380, W309)
+
+The third and fourth instances of the class 999zzzzzzzzzzg5 closed for the three members at the head
+of struct optic_config, and they run in OPPOSITE directions:
+
+  tx_level_check_interval        uint32_t -> uint16_t   the oracle TRUNCATES on the way in
+  rx/bias/mod_polarity_regular   bool     -> uint32_t   the oracle stores the RAW WIRE WORD
+
+MEASURED on port_scoping/oracle_751/ko/mod_optic.ko with llvm-objdump-18 -d -r:
+
+  goi_cfg_set @0x71a4/0x71a8  lwl/lwr $3,0x26/0x29($5)     full 32-bit wire read
+              @0x71ac         sh      $3,0x5f8($4)         16-BIT STORE      <- tx_level
+  goi_cfg_get @0x72cc         lhu     $3,0x5f8($17)        16-bit load, widened onto the wire
+  optic_thread_measure @0x404 lhu     $4,0x5f8($16)        the module's only other reader
+  goi_cfg_set @0x7134/0x7140/0x714c  sw $3,0x5e4/0x5e8/0x5ec($4)   32-BIT STORES  <- polarity
+  goi_cfg_get @0x7268/0x7274/0x7280  lw $3,0x5e4/0x5e8/0x5ec($17)
+
+Census (W309 §1.3): every memory access in all three executable sections whose displacement literal
+is 0x5f8 / 0x5e4 / 0x5e8 / 0x5ec, enclosing FUNC resolved per hit — 3 / 4 / 6 / 6 hits, and the
+instrument was checked on known-populated (0x554: 10) and known-empty (0x5d6: 0) displacements first.
+Nothing on 7.5.1 sees more than 16 bits of tx_level_check_interval, and nothing normalises a polarity
+word before it is read back out.
+
+OBSERVABLE, both through the same unprivileged goics/goicg round-trip stock userland already makes:
+  optic goics 70000 …    -> goicg reports 4464 on 7.5.1 (70000 & 0xffff), reported 70000 here
+  optic goics … 2 2 2 …  -> goicg reports 2 2 2 on 7.5.1, reported 1 1 1 here (_Bool normalises)
+
+THE WIRE IS UNTOUCHED. struct optic_goi_config keeps tx_level_check_interval and polarity_rx/bias/mod
+as uint32_t at payload 0x26/0x12/0x16/0x1a, and its 50-byte compile-time assert is not in this diff.
+
+EVERY INTERNAL USE OF THE FOUR MEMBERS WAS RE-READ (W309 §2.2) and none changes behaviour:
+  · tx_level_check_interval has no consumer on our side beyond goi_cfg_set/goi_cfg_get and the CLI,
+    which reads the WIRE struct, not this one;
+  · the polarity members reach optic_tx_init / optic_rx_init through `bool` parameters (so the
+    conversion happens at the call, exactly where the oracle's callees do `sltiu $x,$x,0x1`), are
+    used as `!x` in drv_optic_bert.c, or are assigned into a `bool invert` there;
+  · drv_optic_rx.c:56/:71 spell the test `== true`, which stays correct ONLY because it is on the
+    `bool` PARAMETER and not on this member — flagged in the header comment so a future widening of
+    that parameter cannot silently break it;
+  · the one site where the oracle passes a raw polarity word onward un-negated is bert_start's
+    non-OMU arm (@0xe270, the delay slot of `bne` @0xe26c); both callees test it for non-zero only
+    (optic_ll_tx_path_activate @0x15f90/@0x15fbc `beqz $5`, optic_ll_tx_path_init @0x15f10 `movn`),
+    so a normalised bit is indistinguishable there.
+
+LAYOUT: sizeof(struct optic_config) 524 -> 528 and sizeof(struct optic_control) 2440 -> 2444, because
+the +9 bytes of the three widened polarity words outweigh the -2 of the narrowed interval. Gate 2gj's
+C4 pre-registers seven neighbour offsets that this patch MOVES, by design; the replacement numbers,
+computed from C alignment rules and positive-controlled by reproducing all 34 current DWARF offsets
+from the same generator, are:
+
+    member                     C4 before   C4 after
+    tx_level_check_interval      0x5e4       0x5e2
+    rogue_onu_threshold_p0       0x5e8       0x5e4
+    rogue_onu_threshold_p1       0x5e9       0x5e5
+    delay_tx_enable              0x5ea       0x5e6
+    temp_ref                     0x5f0       0x5ec
+    temp_alarm_yellow_set        0x5f6       0x5fc
+    mode                         0x600       0x604
+
+Gate 2dy needs no re-aim: it resolves config.temp_ref and calibrate.temperature_ext from our own
+DWARF at run time and follows temp_ref from 0x5f0 to 0x5ec by itself; calibrate sits BEFORE config
+and does not move. No other gate pins one of our config offsets as a literal.
+
+⚠ The optic_control residual vs the oracle's 2356-byte optic_ctrl goes +84 -> +88, i.e. UP. Task
+#380's "~+73 expected" was arithmetic on the wrong sign — widening three members ADDS nine bytes.
+The residual is a structural byte count, not a fidelity metric: W308 §3 measured that our config base
+differs by +12 (optic_calibrate, #377 NO-OBSERVABLE) and that the oracle's config head is ORDERED
+differently, so equal offsets are neither reachable by a width change nor observable anywhere.
+
+diff -urN a/src/drv_optic_common.h b/src/drv_optic_common.h
+diff -urN a/src/drv_optic_common.h b/src/drv_optic_common.h
+--- a/src/drv_optic_common.h	2026-09-10 08:18:49.637978775 +0100
++++ b/src/drv_optic_common.h	2026-09-10 08:18:49.659094790 +0100
+@@ -1344,8 +1344,28 @@
+ 	   more than 16 bits, on either machine. */
+ 	uint16_t update_laser_age;
+ 
+-	/** time interval to check the transmit power level in ms (7.5.1 wire, patch 820) */
+-	uint32_t tx_level_check_interval;
++	/** time interval to check the transmit power level in ms.
++	   🔴 THE WIRE IS 32 BITS, THE STORAGE IS 16 (999zzzzzzzzzzg6, task #380, W309 §1).
++	   Same class as the three members at the top of this struct: the 7.5.1 WIRE field
++	   (`optic_goi_config.tx_level_check_interval`, payload 0x26) IS `uint32_t` and STAYS
++	   `uint32_t`; only the STORAGE narrows, and the oracle truncates on the way in:
++	     goi_cfg_set @.text+0x71a4/0x71a8 `lwl/lwr $3,0x26/0x29($5)` reads the full 32-bit wire
++	                 @0x71ac            `sh   $3,0x5f8($4)`      ← 16-BIT STORE
++	     goi_cfg_get @0x72cc            `lhu  $3,0x5f8($17)`     ← 16-bit load, widened back
++	   and the module's ONLY other reader is narrow too: optic_thread_measure @0x404
++	   `lhu $4,0x5f8($16)` → optic_div_round_i32(field, ctrl+0x8f8, &err) → `andi $2,$2,0xffff`
++	   @0x418 → `sh` to .bss+0x93a. Census method in W309 §1.3: THREE hits on displacement
++	   0x5f8 module-wide, and no `lw`/`sw`/`addiu` at it anywhere ⇒ nothing on 7.5.1 ever
++	   sees more than 16 bits of this field.
++	   ⚠ The narrowing is a C SCALAR ASSIGNMENT, which keeps the LOW bits on every endianness
++	   — exactly what `sh` does. It is NOT patch 820's overlay hazard; that argument is spelled
++	   out in full at temperature_check_time above and applies here unchanged.
++	   ⭐ OBSERVABLE: `optic goics … 70000 …` then `optic goicg` reports 4464 on 7.5.1
++	   (70000 & 0xffff) and reported 70000 here. Reporting-only on OUR side TODAY (our only readers are
++	   consumer beyond goi_cfg_set/goi_cfg_get and the CLI) and behavioural the moment the
++	   tx-level check is ported — the same argument as rogue_onu_threshold_p0/p1 above, and the
++	   reason to fix it now rather than let that port inherit a wrong divisor. */
++	uint16_t tx_level_check_interval;
+ 	/** rogue-ONU detection thresholds, power levels 0/1 [dBm, signed].
+ 	   🔴 #187, patch 890 -- ONE SIGNED BYTE EACH, NOT int32_t. The oracle keeps these at
+ 	   optic_control+0x5fa / +0x5fb and moves them with BYTE instructions in BOTH directions:
+@@ -1383,18 +1403,43 @@
+ 	/** start Temp = Tref [K] */
+ 	uint16_t temp_ref;
+ 
+-	/** Receive path pin polarity (BO_RXDP, BO_RXDN).
+-	- true: Use the polarity as described in the hardware pin description.
+-	- false: Exchange the functionality of BO_RXDP and BO_RXDN. */
+-	bool rx_polarity_regular;
+-	/** Transmit bias path pin polarity (BO_BIAS, BO_CBIAS).
+-	- true: Use the polarity as described in the hardware pin description.
+-	- false: Exchange the functionality of BO_BIAS and BO_CBIAS. */
+-	bool bias_polarity_regular;
+-	/** Transmit modulation path pin polarity (BO_MOD, BO_CMOD).
+-	- true: Use the polarity as described in the hardware pin description.
+-	- false: Exchange the functionality of BO_MOD and BO_CMOD. */
+-	bool mod_polarity_regular;
++	/** Pin polarity for the receive path (BO_RXDP/BO_RXDN), the transmit bias path
++	    (BO_BIAS/BO_CBIAS) and the transmit modulation path (BO_MOD/BO_CMOD).
++	- non-zero: use the polarity as described in the hardware pin description.
++	- zero:     exchange the functionality of the two pins.
++
++	   🔴 uint32_t, NOT bool (999zzzzzzzzzzg6, task #380, W309 §2) — the OPPOSITE direction
++	   from the three narrowings at the top of this struct, and the third instance of the
++	   820/830 `RSSI_autolevel` shape that struct_offset.py's own docstring names. 7.5.1 stores
++	   the RAW 32-BIT WIRE WORD and normalises NOTHING:
++	     goi_cfg_set @0x7134/0x7140/0x714c `sw $3,0x5e4/0x5e8/0x5ec($4)`, each fed by a full
++	                 `lwl/lwr` pair off wire 0x12/0x16/0x1a
++	     goi_cfg_get @0x7268/0x7274/0x7280 `lw $3,0x5e4/0x5e8/0x5ec($17)` straight back out
++	   ⭐ OBSERVABLE: `optic goics … 2 2 2 …` then `optic goicg` reports 2 2 2 on 7.5.1 and
++	   reported 1 1 1 here, because `_Bool` normalises every non-zero to 1 AT THE STORE, so the
++	   value the caller wrote is unrecoverable. Same unprivileged round-trip as #378.
++	   ⚠ EVERY INTERNAL USE STAYS CORRECT ON THE WIDER TYPE — re-read one by one (W309 §2.2),
++	   not assumed:
++	     · drv_optic_goi.c goi_cfg_set/goi_cfg_get — plain assignment both ways now, which is
++	       the oracle's `sw`/`lw`;
++	     · drv_optic_omu.c:266/267/277 and drv_optic_bosa.c:1409/1410/1421 hand the member to
++	       optic_tx_init/optic_rx_init, whose parameters are `bool`, so the normalisation happens
++	       at the call — which is precisely what the oracle's callees do internally with
++	       `sltiu $x,$x,0x1` (optic_tx_init @0xe48c/@0xe490, optic_rx_init @0xe634);
++	     · drv_optic_bert.c:391/400/402/504 use `!x` or assign into a `bool invert`;
++	     · drv_optic_rx.c:56/:71 test `rx_polarity_regular == true` — SAFE ONLY BECAUSE THAT IS
++	       THE `bool` PARAMETER AND NOT THIS MEMBER. ⛔ If that parameter is ever widened, the
++	       `== true` becomes `== 1` and takes the wrong arm for any other non-zero value; spell
++	       it `!= 0` there, as #FAITHFUL-999zzzzzzzzzze8 already does for omu.signal_detect_avail.
++	   ⚠ The ONE place the oracle passes the raw word onward un-negated is bert_start's non-OMU
++	   arm: `lw $5,0x5ec($16)` @0xe270 sits in the DELAY SLOT of `bne $3,$2` @0xe26c, so on the
++	   taken branch $5 keeps the whole word. Its callees test it for non-zero only —
++	   optic_ll_tx_path_activate @0x15f6c `beqz $5` @0x15f90/@0x15fbc, optic_ll_tx_path_init
++	   @0x15ef4 `movn $2,$8,$5` @0x15f10 and `beqz $6` @0x15f20 — so our `bool invert` delivers
++	   the identical bit and no widening is needed there. Checked in the binary, not assumed. */
++	uint32_t rx_polarity_regular;
++	uint32_t bias_polarity_regular;
++	uint32_t mod_polarity_regular;
+ 
+ 	/** alarm temperature ranges */
+ 	uint16_t temp_alarm_yellow_set;
+diff -urN a/src/drv_optic_goi.c b/src/drv_optic_goi.c
+--- a/src/drv_optic_goi.c	2026-09-10 08:18:49.638117456 +0100
++++ b/src/drv_optic_goi.c	2026-09-10 08:18:49.659295737 +0100
+@@ -87,9 +87,15 @@
+ 	   its zero-initialised value -- see the wire struct's comment for why that is the
+ 	   ANSWER to the r131 "temp_ref has no writer" note rather than a symptom. */
+ 
+-	config->rx_polarity_regular =       param->polarity_rx   ? true : false;
+-	config->bias_polarity_regular =     param->polarity_bias ? true : false;
+-	config->mod_polarity_regular =      param->polarity_mod  ? true : false;
++	/* #FAITHFUL-999zzzzzzzzzzg6 (#380, W309 §2): PLAIN ASSIGNMENT, not `? true : false'.
++	   The oracle stores the raw 32-bit wire word — `sw $3,0x5e4/0x5e8/0x5ec($4)`
++	   @0x7134/0x7140/0x714c, fed by `lwl/lwr` at wire 0x12/0x16/0x1a — and hands it straight
++	   back out of goi_cfg_get (`lw` @0x7268/0x7274/0x7280). Normalising here is what made
++	   `optic goicg` report polarity_rx=1 where stock reports the 2 the caller wrote. The
++	   members are `uint32_t` as of this patch, so the ternary is now also redundant. */
++	config->rx_polarity_regular =       param->polarity_rx;
++	config->bias_polarity_regular =     param->polarity_bias;
++	config->mod_polarity_regular =      param->polarity_mod;
+ 
+ 	config->temp_alarm_red_set =        param->temp_alarm_red_set;
+ 	config->temp_alarm_red_clear =      param->temp_alarm_red_clear;

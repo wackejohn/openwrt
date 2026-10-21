@@ -1,0 +1,194 @@
+Port optic_ll_mpd_cfratio_mpd_find (7.5.1 @0x18454, 656 B) — unblocked by 999n AND 999p
+
+Measures the coarse/fine ratio on the MPD path with four fully-unrolled measurements:
+  L(+8,0) · L(-8,0) · L(0,+255) · L(0,-255)
+then  cfratio = ((dL_coarse * 255) << 7) / (dL_fine * 8) << 2, truncated to 16 bits.
+
+⭐ 999p ADDED EXACTLY THE TWO ctrl FIELDS THIS READS, which is why it is portable now and was not
+three patches ago: calibrate.dbg_ratio_p0 (ctrl+0x540, the debug cfratio override) and
+calibrate.mpd_settle (ctrl+0x90d, forwarded verbatim as level_find's `settle`).  The remaining two —
+config.debug_mode (0x77c) and calibrate.powerlevel (0x558) — were already there.
+
+⭐⭐ THE FORMULA CARRIES ITS OWN ARITHMETIC SELF-TEST, and that is the strongest check available on a
+function whose output we cannot yet observe.  It should be exactly 512 * dFine/dCoarse (Q9):
+with dL_coarse measured over 16 coarse LSBs and dL_fine over 510 fine LSBs,
+    512 * (dL_c/16) / (dL_f/510) = 512 * dL_c * 31.875 / dL_f = dL_c * 16320 / dL_f
+and the emitted arithmetic gives
+    dL_c * 255 * 128 * 4 / (dL_f * 8)  = dL_c * 16320 / dL_f.
+Identical.  A transcription slip in ANY of the four constants (255, 7, 8, 2) breaks that identity, so
+the four are cross-checked against each other rather than merely copied.
+
+THREE THINGS A TRANSCRIPTION GETS WRONG, all reproduced deliberately:
+ · THREE ARGUMENTS, NOT FOUR.  `a3` is never read before being written (first touch is
+   `addiu $7,$zero,0x15` @0x184e4, an outgoing argument) and nothing above the frame is loaded.
+   Easy to assume a 4th out-param by symmetry with cfratio_p_find, which really does take seven.
+ · `*p_cfratio` IS WRITTEN BEFORE THE CLAMP IS TESTED, AND UNCONDITIONALLY.  The oracle's
+   `sh $2,0x0($20)` @0x1868c sits in a DELAY SLOT, so the raw value lands even when the clamp then
+   overwrites it — and even on paths that return a helper's error.  Stored first here, then tested.
+ · THE CLAMP CONSTANT IS WRITTEN `-0x200` AND STORED AS 0xfe00.  `addiu $2,$zero,-0x200` gives
+   0xfffffe00 and the `sh` keeps the low half = 65024 = 127.0 in Q9.  It is a MAXIMUM, not a negative
+   number — the documented signed-immediate trap.  The gate is an UNSIGNED `sltu` against
+   `ori 0xfe01`, so 0xfe00 itself passes.
+
+⚠ TWO DIFFERENT CHANNEL NUMBERINGS, ONE PER CALLEE, and the oracle's literals cannot be copied
+straight across:
+ · optic_ll_mpd_dac_set takes `enum optic_dac_type`; the oracle passes 0 -> `ch<2` -> pma+0x1a8, the
+   TIA-offset DAC = OPTIC_DAC_TIA_OFFSET.
+ · optic_ll_mpd_level_find takes the ORACLE's raw id; the oracle passes the CONSTANT 2 = P0 level =
+   OPTIC_LL_LEVEL_FIND_CH_P0 (four sites: 0x184d8/0x1852c/0x18580/0x185d4).
+The macros 999p introduced exist for exactly this.
+
+⚠ NO ERROR LITERAL OF ITS OWN.  Every early exit propagates a callee's code verbatim (dac_set,
+level_find, or the -4701..-4707 helper family); success is 0 INCLUDING after the max clamp, which
+logs at ERR but does not fail.
+
+⛔ NEVER FROM ATOMIC CONTEXT — four optic_ll_mpd_level_find calls, i.e. four runs of the multi-second
+busy-wait engine 999n landed.  This function takes no lock; serialisation belongs to its sole caller
+optic_mpd_cfr_calibration, which is still absent and which holds the IFXOS mutex in stock.
+⇒ So this lands UNREACHED, and its ERR string "coarse/fine ratio limited to maximum" is the
+negative control for the boot.
+
+Spec: port_scoping/OPTIC_LL_MPD_CFRATIO_ORACLE_SPEC_2026-08-11.md §3
+Task #192.
+diff -urN a/src/drv_optic_ll_mpd.c b/src/drv_optic_ll_mpd.c
+--- a/src/drv_optic_ll_mpd.c	2026-08-13 13:32:04.588903524 +0100
++++ b/src/drv_optic_ll_mpd.c	2026-08-13 13:32:04.589620426 +0100
+@@ -1953,6 +1953,121 @@
+ 	return OPTIC_STATUS_OK;
+ }
+ 
++/**
++   Measure the coarse/fine ratio on the MPD path.
++   #FAITHFUL-PORT 7.5.1 optic_ll_mpd_cfratio_mpd_find @0x18454 (656 B, frame 0x48).
++   Spec: port_scoping/OPTIC_LL_MPD_CFRATIO_ORACLE_SPEC_2026-08-11.md §3
++
++   Four measurements, fully unrolled — no loop anywhere in the oracle's span:
++     L(+8, 0) · L(-8, 0) · L(0, +255) · L(0, -255)
++   then  cfratio = ((dL_coarse * 255) << 7) / (dL_fine * 8) << 2, truncated to 16 bits.
++
++   ⭐ THE FORMULA IS EXACTLY 512 * dFine/dCoarse, i.e. Q9 — and that is worth stating because it is
++     the independent check on the whole thing.  With dL_coarse measured over 16 coarse LSBs and
++     dL_fine over 510 fine LSBs:
++        512 * (dL_c/16) / (dL_f/510) = 512 * dL_c * 31.875 / dL_f = dL_c * 16320 / dL_f
++     and the emitted arithmetic gives  dL_c * 255 * 128 * 4 / (dL_f * 8) = dL_c * 16320 / dL_f.
++     Identical.  A transcription error in any of the four constants (255, 7, 8, 2) breaks that
++     identity, so it is a free arithmetic self-test rather than a comment.
++
++   ⚠ THREE ARGUMENTS, NOT FOUR.  `a3` is never read before being written (its first touch is
++     `addiu $7,$zero,0x15` @0x184e4, an outgoing argument), and no stack slot at 0x48..0x54 is ever
++     loaded.  It is easy to assume a 4th out-param by symmetry with cfratio_p_find, which has seven.
++
++   ⚠ TWO DIFFERENT CHANNEL NUMBERINGS ARE IN PLAY HERE, ONE PER CALLEE — see the note on
++     OPTIC_LL_LEVEL_FIND_CH_P0 in the header:
++       · optic_ll_mpd_dac_set takes `enum optic_dac_type`, and the oracle passes 0 -> `ch<2` ->
++         pma+0x1a8, the TIA-offset DAC = OPTIC_DAC_TIA_OFFSET.
++       · optic_ll_mpd_level_find takes the ORACLE's raw id, and the oracle passes the CONSTANT 2 =
++         P0 level = OPTIC_LL_LEVEL_FIND_CH_P0 (4 sites, @0x184d8/0x1852c/0x18580/0x185d4).
++     Reading the spec's literals straight into our calls would send both to the wrong register.
++
++   ⚠ `*p_cfratio` IS WRITTEN BEFORE THE CLAMP IS TESTED, and unconditionally: the oracle's
++     `sh $2,0x0($20)` @0x1868c sits in a DELAY SLOT, so the raw value lands even when the clamp then
++     overwrites it — and even on the paths that return a helper's error.  Reproduced by storing
++     first and only then testing.
++   ⚠ THE CLAMP CONSTANT IS WRITTEN `-0x200` IN THE DISASSEMBLY AND STORED AS 0xfe00.
++     `addiu $2,$zero,-0x200` gives 0xfffffe00 and the `sh` keeps the low half = 65024 = 127.0 in Q9.
++     That is the documented signed-immediate trap: the value is a MAXIMUM, not a negative number.
++     The gate is `>= 0xfe01` (an UNSIGNED `sltu` against `ori 0xfe01`), so 0xfe00 itself passes.
++   ⚠ IT HAS NO ERROR LITERAL OF ITS OWN.  Every early exit propagates a callee's code verbatim
++     (dac_set, level_find, or the -4701..-4707 helper family), and success is 0 — INCLUDING after
++     the max clamp, which logs at ERR but does not fail.
++
++   ⛔ NEVER FROM ATOMIC CONTEXT: each of the four optic_ll_mpd_level_find calls is the multi-second
++     busy-wait engine landed by 999n.  This function takes no lock; serialisation is the caller's
++     (optic_mpd_cfr_calibration, still absent, holds the IFXOS mutex in stock).
++*/
++enum optic_errorcode optic_ll_mpd_cfratio_mpd_find ( struct optic_control *p_ctrl,
++                                                     const uint32_t sel,
++                                                     uint16_t *p_cfratio )
++{
++	int16_t level_cp = 0, level_cn = 0, level_fp = 0, level_fn = 0;
++	uint16_t cfr;
++	int32_t num, den, quot, res;
++	enum optic_errorcode ret;
++
++	/* ctrl+0x77c selects the DEBUG cfratio override over the per-powerlevel table.
++	   ⬜ #206: the oracle's table is ratio_p0[powerlevel] at ctrl+0x51a; ours is a scalar. */
++	if (p_ctrl->config.debug_mode == true)
++		cfr = p_ctrl->calibrate.dbg_ratio_p0;
++	else
++		cfr = p_ctrl->calibrate.ratio_p0;
++
++#define OPTIC_CFR_MPD_MEASURE(coarse, fine, out)                                     \
++	do {                                                                         \
++		ret = optic_ll_mpd_dac_set ( OPTIC_DAC_TIA_OFFSET, (coarse), (fine) );\
++		if (ret != OPTIC_STATUS_OK)                                          \
++			return ret;                                                  \
++		ret = optic_ll_mpd_level_find ( sel,                                 \
++		                                OPTIC_LL_LEVEL_FIND_CH_P0,           \
++		                                cfr, 21,                             \
++		                                p_ctrl->calibrate.mpd_settle,        \
++		                                p_ctrl->config.debug_mode,           \
++		                                &(out) );                            \
++		if (ret != OPTIC_STATUS_OK)                                          \
++			return ret;                                                  \
++	} while (0)
++
++	OPTIC_CFR_MPD_MEASURE (    8,      0, level_cp );
++	OPTIC_CFR_MPD_MEASURE (   -8,      0, level_cn );
++	OPTIC_CFR_MPD_MEASURE (    0,  0x0ff, level_fp );
++	OPTIC_CFR_MPD_MEASURE (    0, -0x0ff, level_fn );
++
++#undef OPTIC_CFR_MPD_MEASURE
++
++	/* num = ((L(+8) - L(-8)) * 255) << 7 */
++	num = optic_mult_i32 ( (int32_t) level_cp - (int32_t) level_cn, 0xff, &ret );
++	if (ret != OPTIC_STATUS_OK)
++		return ret;
++	num = optic_shift_i32 ( num, 7, &ret );
++	if (ret != OPTIC_STATUS_OK)
++		return ret;
++
++	/* den = (L(+255) - L(-255)) * 8 */
++	den = optic_mult_i32 ( (int32_t) level_fp - (int32_t) level_fn, 8, &ret );
++	if (ret != OPTIC_STATUS_OK)
++		return ret;
++
++	quot = optic_div_round_i32 ( num, den, &ret );
++	if (ret != OPTIC_STATUS_OK)
++		return ret;
++	res = optic_shift_i32 ( quot, 2, &ret );
++	if (ret != OPTIC_STATUS_OK)
++		return ret;
++
++	/* ⚠ stored BEFORE the clamp test and unconditionally — the oracle's `sh` is in a
++	   delay slot (@0x1868c).  Do not fold this into the else-branch. */
++	*p_cfratio = (uint16_t) (res & 0xffff);
++
++	if ((uint16_t) res >= 0xfe01) {
++		OPTIC_DEBUG_ERR("%s: coarse/fine ratio limited to maximum", __func__);
++		*p_cfratio = 0xfe00;
++	}
++
++	return OPTIC_STATUS_OK;
++}
++
+ enum optic_errorcode optic_ll_mpd_dac_set ( enum optic_dac_type dac,
+                                             const int16_t coarse,
+ 					    const int16_t fine )
+diff -urN a/src/drv_optic_ll_mpd.h b/src/drv_optic_ll_mpd.h
+--- a/src/drv_optic_ll_mpd.h	2026-08-13 13:32:04.589085394 +0100
++++ b/src/drv_optic_ll_mpd.h	2026-08-13 13:32:04.589858090 +0100
+@@ -170,6 +170,13 @@
+                                                 const int16_t fine,
+                                                 const uint16_t cfratio,
+                                                 int16_t *level );
++/** 999r — measure the coarse/fine ratio on the MPD path (oracle @0x18454, 656 B).
++    THREE arguments; `p_cfratio` is OUT only and is written even on the clamp path.
++    ⛔ NEVER from atomic context — it runs optic_ll_mpd_level_find four times. */
++enum optic_errorcode optic_ll_mpd_cfratio_mpd_find ( struct optic_control *p_ctrl,
++                                                     const uint32_t sel,
++                                                     uint16_t *p_cfratio );
++
+ /** 999p — THE CHANNEL NUMBERS optic_ll_mpd_level_find TAKES.
+     🔴🔴 THESE ARE **NOT** `enum optic_dac_type`, AND CONFUSING THE TWO SILENTLY SWAPS P0 AND P1.
+       Two different numberings coexist in this driver:

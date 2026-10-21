@@ -1,0 +1,170 @@
+Faithful 7.5.1: optic_calc_temperature_int — 4 checked helpers, TWO RESTORED RANGE GUARDS (-4001,
+not -1), and the abs() moved to where the oracle puts it (oracle @0x6f68, full-body decode)
+
+⭐ THE ARITHMETIC CONVERSION IS THE SMALLEST PART OF THIS PATCH. `checked_arith_sweep` flagged the
+row as SEQ-DIFFERS (oracle `shift_u32, div_round_u32, shift_u32, div_round_u32` vs our
+`div_round_u32, div_round_u32` — the two shifts were written as `* (1 << K)`), and dumping the
+oracle to settle the shift AMOUNTS turned up three divergences the sweep cannot see. That is
+METHOD 8 paying off: open the task by measuring, not by writing the obvious code.
+
+🔴 1. TWO RANGE GUARDS WE HAD COMMENTED OUT, AND THE COMMENT NAMED THE WRONG ERROR CODE.
+    6f9c  sltu $2, $18, $16     ; $2 = (vbe1 < vbe2)
+    6fa0  beqz $2, 0x707c       ; NOT(vbe1 < vbe2)  -> -4001
+    6fa4  sltu $2, $17, $16     ; $2 = (vdd < vbe2)      [delay slot of the beqz above]
+    6fa8  bnez $2, 0x707c       ; (vdd < vbe2)      -> -4001
+    707c  addiu $2, $zero, -0xfa1                        ; -4001 = OPTIC_STATUS_POOR
+Our source carried them as a dead `OPTIC_ASSERT_RETURN (…, OPTIC_STATUS_ERR)` comment block, so
+uncommenting it verbatim — the obvious move — would have shipped **-1 where 7.5.1 sends -4001**.
+Register map from the prologue: $17 = vdd, $18 = vbe1, $16 = vbe2, $19 = t_nom. The NULL arm at
+0x6f94 really does return -0x1, so our existing `OPTIC_STATUS_ERR` there was already exact — which
+is precisely why the wrong code in the comment was so easy to believe.
+
+🔴 2. THE abs() WAS IN THE WRONG PLACE — the only change here that moves a NUMBER.
+Oracle: `ln_lookuptable(quotient)` with NO abs (0x6ffc), `+4487` (0x7004), THEN abs (0x7008-0x7010,
+the `sra 0x1f` / `xor` / `subu` idiom). Ours: abs on the ln INPUT, none on the sum. Since the guards
+now enforce vbe2 > vbe1, the quotient is below 1<<LOG, so `ln_lookuptable` returns a NEGATIVE value
+and `ln + 4487` is `ln(80 * ratio) << LOG` — positive only while ratio > 1/80. Below that stock
+reflects and we fed a negative value into an unsigned divisor. Ours also wrapped the FINAL quotient
+in abs() where the oracle stores it straight (0x7068 `sh`), and returned OK regardless where the
+oracle returns err (0x7070, in the delay slot of `j 0x7080`).
+⚠ `ln_lookuptable`'s -1 error sentinel is deliberately NOT tested: 0x7000 is a bare `nop` with no
+compare, so -1 + 4487 = 4486 is absorbed on both sides. Adding a test would be ours-only.
+
+🔴 3. BLAST RADIUS OF THE GUARDS, CHECKED BEFORE WRITING THEM — because POOR is the exact code that
+bricked the whole optic half in r194-r198 (POOR -> optic_bosa_init -4002 -> goi_init aborts -> the
+FSM never reaches RUN). The only caller is `optic_mm_temp_int_get`, which aborts on any non-OK, so a
+firing guard stops the internal-temperature channel updating. Two things make it safe:
+· the inputs are the MEASURED VDD/2, VBE1, VBE2 from `optic_calc_voltage` — NOT the MM slots 5/8/9
+  that always deliver 0x0000 — and the bench computes 343 K from them, so both orderings hold today;
+· the failure mode is LOUD (the temperature stops moving) rather than a silently wrong value.
+⭐ ATTRIBUTION RULE FOR THE BOOT, since this patch bundles a value change with an error path: if the
+internal temperature MOVES, that is item 2. If it goes STALE or a -4001 appears, that is item 1.
+The two are distinguishable by observable, which is why they ship together instead of costing two
+boots. Watch `mmdtg` (was 343 against stock's 347) and `state_history` still reaching 9.
+
+⚠ WHAT IS DELIBERATELY *NOT* PORTED, all three because they would ADD code 7.5.1 does not have:
+· **No hand-written zero-operand tests.** The oracle's `beqz $4, 0x6fdc` (0x6fb0) and
+  `bnez $4, 0x7038` (0x7028) are `optic_shift_u32`'s OWN early-out, inlined by GCC into the caller.
+  Calling the named helper reproduces it — W54's "the checked-helper stub is not a no-op" rule.
+· **The `* 100` stays inline.** Oracle 0x7014-0x7024 is `sll 2` / `sll 4` / `addu` (x20) then
+  `sll 2` / `addu` (x100) — shifts, no helper.
+· **The `* 1147819` stays a raw `mul`** (0x705c; the constant built by `lui 0x11` + `ori 0x83ab` =
+  0x1183ab). It wraps for a large vbe2-vbe1 on both sides; that is an oracle property, not a bug.
+
+⚠ SHIFT #2 IS ZERO AND THE CALL IS THEREFORE A NO-OP TODAY. Amounts confirmed from the binary:
+$5 = 0xa = 10 at 0x6fb8 for the first, and `move $5, $zero` at 0x702c for the second — which matches
+VOLTAGE_FINE(14) - LOG(10) - TEMPERATURE(4) = 0 in our headers. It is written as the helper call the
+oracle makes so a future constant change gets validated instead of silently truncating.
+
+diff -urN a/src/drv_optic_calc.c b/src/drv_optic_calc.c
+--- a/src/drv_optic_calc.c	2026-08-22 09:40:08.078547482 +0100
++++ b/src/drv_optic_calc.c	2026-08-22 09:40:08.099156192 +0100
+@@ -2620,10 +2620,12 @@
+ 					          const uint16_t voltage_vbe2,
+ 	                                          uint16_t *t_nom )
+ {
++	enum optic_errorcode ret = OPTIC_STATUS_OK;
+ 	int8_t shift = OPTIC_FLOAT2INTSHIFT_VOLTAGE_FINE -
+ 		       OPTIC_FLOAT2INTSHIFT_LOG -
+ 		       OPTIC_FLOAT2INTSHIFT_TEMPERATURE;
+ 	uint32_t z, n, diff;
++	int32_t ln;
+ 
+ 	if (t_nom == NULL)
+ 		return OPTIC_STATUS_ERR;
+@@ -2661,24 +2663,84 @@
+ 	    ( 4487 + ln ( -------------------------------------- ) )* 100 << shift
+ 					VDD-VBE1
+ 	*/
+-	/* per design: vdd > vbe2, vbe2 > vbe1
+-	OPTIC_ASSERT_RETURN (voltage_vbe2 > voltage_vbe1, OPTIC_STATUS_ERR);
+-	OPTIC_ASSERT_RETURN (voltage_vdd >= voltage_vbe2, OPTIC_STATUS_ERR);
+-	*/
++	/* #FAITHFUL: THESE TWO GUARDS ARE IN THE ORACLE AND WE HAD THEM COMMENTED OUT.
++	   oracle 0x6f9c-0x6fa8, and the code is -4001 = OPTIC_STATUS_POOR, not ERR:
++	     6f9c  sltu $2, $18, $16     ; $2 = (vbe1 < vbe2)
++	     6fa0  beqz $2, 0x707c       ; NOT(vbe1 < vbe2)  -> 0x707c
++	     6fa4  sltu $2, $17, $16     ; $2 = (vdd  < vbe2)   [delay slot of the beqz]
++	     6fa8  bnez $2, 0x707c       ; (vdd < vbe2)      -> 0x707c
++	     707c  addiu $2, $zero, -0xfa1                   ; = -4001
++	   Register map from the prologue: $17 = vdd (arg1), $18 = vbe1 (arg2),
++	   $16 = vbe2 (arg3), $19 = t_nom (arg4). The NULL check at 0x6f94 returns -0x1,
++	   which is OPTIC_STATUS_ERR, so our existing NULL arm was already exact.
++	   ⚠ THE COMMENTED-OUT VERSION NAMED THE WRONG CODE (OPTIC_STATUS_ERR). Restoring it
++	   verbatim would have handed userland -1 where 7.5.1 sends -4001.
++	   🔴 BLAST RADIUS, CHECKED BEFORE WRITING THIS BECAUSE POOR IS THE CODE THAT BRICKED
++	   THE OPTIC HALF ONCE (r194-r198): the only caller is optic_mm_temp_int_get, which
++	   aborts on any non-OK, so a firing guard stops the internal-temperature channel
++	   updating. It is inert for sane inputs, and the inputs here are the MEASURED VDD/2,
++	   VBE1, VBE2 from optic_calc_voltage -- not the always-zero MM slots 5/8/9 -- with the
++	   bench computing 343 K, so they satisfy both orderings today. The failure mode is also
++	   LOUD (temperature stops moving) rather than a silently wrong value, which is the
++	   direction to fail in. */
++	if (voltage_vbe2 <= voltage_vbe1)
++		return OPTIC_STATUS_POOR;
++
++	if (voltage_vdd < voltage_vbe2)
++		return OPTIC_STATUS_POOR;
++
++	/* #FAITHFUL: the <<10 is optic_shift_u32(x, OPTIC_FLOAT2INTSHIFT_LOG) -- oracle
++	   0x6fbc `jal 0x3e14` (the shift_u32 body) with $5 = 0xa = 10 set at 0x6fb8, then the
++	   `lw`/`bnez` error test at 0x6fc8/0x6fcc. ⚠ Do NOT hand-write a zero-operand test to
++	   match the oracle's `beqz $4, 0x6fdc` at 0x6fb0: that IS shift_u32's own early-out,
++	   inlined by GCC into the caller. Calling the named helper reproduces it (W54). */
+ 	diff = voltage_vdd - voltage_vbe2;
+-	n = diff * (1 << OPTIC_FLOAT2INTSHIFT_LOG);
++	n = optic_shift_u32 ( diff, OPTIC_FLOAT2INTSHIFT_LOG, &ret );
++	if (ret != OPTIC_STATUS_OK)
++		return ret;
+ 
+ 	diff = voltage_vdd - voltage_vbe1;
+-	n = optic_uint_div_rounded ( n, diff );
+-	n = optic_ln_lookuptable( abs(n) ) + 4487;
+-	n = (n * 100) * (1 << shift);
+-
++	n = optic_div_round_u32 ( n, diff, &ret );
++	if (ret != OPTIC_STATUS_OK)
++		return ret;
++
++	/* 🔴 THE abs() WAS IN THE WRONG PLACE, and this is the value-changing half of the patch.
++	   Oracle: ln_lookuptable takes the RAW quotient (0x6ffc, no abs -- the quotient is
++	   unsigned, so ours was a no-op there anyway), then +4487 at 0x7004, and THEN the abs
++	   idiom at 0x7008-0x7010 (`sra $4,$2,0x1f` / `xor` / `subu` = abs of (ln + 4487)).
++	   Ours took abs of the ln INPUT and none of the sum. Since vbe2 > vbe1 the quotient is
++	   below 1<<LOG, so ln_lookuptable returns a NEGATIVE value and `ln + 4487` is
++	   ln(80 * ratio) << LOG -- positive only while ratio > 1/80. Below that the oracle
++	   reflects and we would have fed a negative into an unsigned divisor.
++	   ⚠ ln_lookuptable's -1 error sentinel is DELIBERATELY not tested: the oracle does not
++	   test it either (0x7000 is a bare `nop`, no compare on $2), so -1 + 4487 = 4486 is
++	   absorbed on both sides. */
++	ln = optic_ln_lookuptable ( n ) + 4487;
++	if (ln < 0)
++		ln = -ln;
++
++	/* #FAITHFUL: the *100 is INLINE (oracle 0x7014-0x7024: sll 2 / sll 4 / addu = x20, then
++	   sll 2 / addu = x100 -- shifts, no helper), and only the << shift is checked (0x7038
++	   `jal 0x3e14` with $5 = 0 from 0x702c). shift == VOLTAGE_FINE(14) - LOG(10) -
++	   TEMPERATURE(4) == 0, so this call is a no-op TODAY; it is written as the helper call
++	   the oracle makes so that a future constant change is validated rather than silently
++	   truncating. */
++	n = optic_shift_u32 ( (uint32_t) (ln * 100), shift, &ret );
++	if (ret != OPTIC_STATUS_OK)
++		return ret;
++
++	/* #FAITHFUL: the x1147819 is a RAW `mul` in the oracle too (0x705c, constant built by
++	   `lui 0x11` + `ori 0x83ab` at 0x7050/0x7054 = 0x1183ab = 1147819), so it wraps
++	   identically on both sides for a large vbe2-vbe1. */
+ 	diff = voltage_vbe2 - voltage_vbe1;
+ 	z = diff * 1147819;
+ 
+-	*t_nom = (uint16_t) abs( optic_uint_div_rounded ( z, n ) );
++	/* #FAITHFUL: NO abs() on the quotient -- the oracle stores it straight (0x7068
++	   `sh $2,0x0($19)`), and the arithmetic err is the return value, loaded at 0x7070 in
++	   the delay slot of `j 0x7080`. Ours wrapped this in abs() and returned OK regardless. */
++	*t_nom = (uint16_t) optic_div_round_u32 ( z, n, &ret );
+ 
+-	return OPTIC_STATUS_OK;
++	return ret;
+ }
+ 
+ enum optic_errorcode optic_calc_temperature_ext ( const uint16_t

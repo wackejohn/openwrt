@@ -1,0 +1,439 @@
+# 999zzzy9-mc-handler-fwd-lock-751
+#
+# The thirteen GPE multicast forwarding ioctl handlers now acquire ctrl->gpe_fwd_lock, completing
+# what 999zzzy8 started. Together they take our gpe_fwd_lock acquire count from ZERO to SEVENTEEN;
+# the oracle has EIGHTEEN.
+#
+# Decode: port_scoping/a4_specs/W148_FWD_LOCK_SPLIT.md §7. The lock is `onu_control + 0xe93c`,
+# named "&ctrl->gpe_fwd_lock" by 7.5.1's own .rodata.
+#
+# WHICH CRITERION EACH FUNCTION FALLS UNDER, measured on OUR OWN BUILT MODULE with
+# `re_callees --callers`, not taken from the spec:
+#   * All THIRTEEN mc handlers have NO non-CLI caller ⇒ they are ioctl handlers, and the acquire
+#     belongs at exactly this level (W148's governing property).
+#   * The two SHARED WORKERS stay LOCK-FREE — W148 criterion C2:
+#         gpe_short_fwd_mc_port_add_modify <- 4 handlers (ipv4/mac x add/modify)
+#         gpe_short_fwd_mc_port_delete     <- 2 handlers (ipv4/mac delete)
+#     Folding either into one handler and calling that from the others would re-create Tier A.
+#
+# ⛔ THE SAFETY CHECK THAT GATES THIS PATCH, run BEFORE it was written: for all SEVENTEEN acquiring
+# functions (these 13 plus the four from 999zzzy8), walk each one's callee set and assert that NONE
+# calls another acquiring function.
+#     result: ✅ no acquiring function calls another
+# That is W148 §7.4's invariant made concrete for our tree -- "compute the set S transitively
+# reachable from every call site inside an acquire->release region; S must contain no acquire of
+# gpe_fwd_lock and no indirect call". In the ORACLE |S| = 65 with 0 acquires and 0 `jalr`
+# (control: 55 `jalr` module-wide).
+#
+# WHY EVERY HANDLER IS SPLIT RATHER THAN WRAPPED IN PLACE: these bodies have several return points,
+# and a lock taken around a multi-return body is exactly how a release gets missed on an error path.
+# Renaming the body to a STATIC `*_nolock` and adding a thin acquiring wrapper makes the release
+# unconditional by construction, and it is the oracle's own handler/worker shape.
+#
+# ⚠ Each wrapper is emitted BEFORE its inner, so a forward declaration of the STATIC inner precedes
+# it -- the first build failed on exactly that (`implicit declaration ... follows non-static
+# declaration`) and the compiler caught it.
+# ⚠ `p_dev->ctrl` is a `void *` in these files, so each acquire casts it the way the files' own
+# `struct onu_control *ctrl = (struct onu_control *)p_dev->ctrl;` lines do.
+#
+# ⚠ BEHAVIOUR CHANGE: the multicast forwarding ioctls now serialise against each other AND against
+# the four unicast handlers from 999zzzy8, as stock does. They previously did not serialise at all.
+# The lock SLEEPS (down_interruptible), legal here -- ioctl handlers run in process context.
+#
+# ⚠ STILL NOT COVERED, so the count is honest: the oracle takes this lock at 18 sites and we now
+# take it at 17. The remaining one is inside `gpe_fwd_tables_cleanup`, still a STUB in our tree --
+# wrapping a stub serialises nothing. It arrives with that function's port (TASKS 0b/0f); W148 §7.3
+# records that it has no worker at all, so a port wraps its body directly.
+#
+# ⚠ NOT claimed: bench validation. No concurrent OMCI client drives these paths on this bench.
+#
+diff -urN a/src/drv_onu_gpe.c b/src/drv_onu_gpe.c
+--- a/src/drv_onu_gpe.c	2026-08-29 17:38:56.277011098 +0100
++++ b/src/drv_onu_gpe.c	2026-08-29 17:38:56.287295048 +0100
+@@ -3663,9 +3663,28 @@
+  */
+ extern enum onu_errorcode gpe_short_fwd_ipv4_mc_port_activity_get(struct onu_device *p_dev, const void *in, void *out);
+ 
++STATIC enum onu_errorcode gpe_short_fwd_ipv4_mc_port_activity_get_nolock(struct onu_device *p_dev,
++							    const void *in, void *out);
++
++/* #FAITHFUL D-wave8h: ioctl HANDLER — acquires ctrl->gpe_fwd_lock around the
++   lock-free inner. W148 criterion C2: this handler shares a worker with other
++   handlers, so the acquire lives HERE and the shared worker stays lock-free.
++   Verified before landing: no acquiring function calls another (all 17 checked). */
+ enum onu_errorcode gpe_short_fwd_ipv4_mc_port_activity_get(struct onu_device *p_dev,
+ 							    const void *in, void *out)
+ {
++	enum onu_errorcode ret;
++
++	_onu_lock_get(&((struct onu_control *)p_dev->ctrl)->gpe_fwd_lock,
++		      "&ctrl->gpe_fwd_lock");
++	ret = gpe_short_fwd_ipv4_mc_port_activity_get_nolock(p_dev, in, out);
++	onu_lock_release(&((struct onu_control *)p_dev->ctrl)->gpe_fwd_lock);
++	return ret;
++}
++
++STATIC enum onu_errorcode gpe_short_fwd_ipv4_mc_port_activity_get_nolock(struct onu_device *p_dev,
++							    const void *in, void *out)
++{
+ 	const uint8_t *i = (const uint8_t *)in;
+ 	uint8_t port = (uint8_t)(mc_be32_at(&i[0x8]) & 0xffu);	/* RESOLVED: word+mask, not i[0x8] */
+ 	uint32_t gate[2];
+@@ -3707,9 +3726,28 @@
+  */
+ extern enum onu_errorcode gpe_long_fwd_ipv6_mc_port_activity_get(struct onu_device *p_dev, const void *in, void *out);
+ 
++STATIC enum onu_errorcode gpe_long_fwd_ipv6_mc_port_activity_get_nolock(struct onu_device *p_dev,
++							  const void *in, void *out);
++
++/* #FAITHFUL D-wave8h: ioctl HANDLER — acquires ctrl->gpe_fwd_lock around the
++   lock-free inner. W148 criterion C2: this handler shares a worker with other
++   handlers, so the acquire lives HERE and the shared worker stays lock-free.
++   Verified before landing: no acquiring function calls another (all 17 checked). */
+ enum onu_errorcode gpe_long_fwd_ipv6_mc_port_activity_get(struct onu_device *p_dev,
+ 							  const void *in, void *out)
+ {
++	enum onu_errorcode ret;
++
++	_onu_lock_get(&((struct onu_control *)p_dev->ctrl)->gpe_fwd_lock,
++		      "&ctrl->gpe_fwd_lock");
++	ret = gpe_long_fwd_ipv6_mc_port_activity_get_nolock(p_dev, in, out);
++	onu_lock_release(&((struct onu_control *)p_dev->ctrl)->gpe_fwd_lock);
++	return ret;
++}
++
++STATIC enum onu_errorcode gpe_long_fwd_ipv6_mc_port_activity_get_nolock(struct onu_device *p_dev,
++							  const void *in, void *out)
++{
+ 	const uint8_t *i = (const uint8_t *)in;
+ 	uint32_t port;
+ 	const uint8_t *key16;
+@@ -3751,8 +3789,25 @@
+  * draft's general offset caveats, note (C)). ---- */
+ extern enum onu_errorcode gpe_long_fwd_ipv6_mc_port_delete(struct onu_device *p_dev, void *buf);
+ 
++STATIC enum onu_errorcode gpe_long_fwd_ipv6_mc_port_delete_nolock(struct onu_device *p_dev, void *buf);
++
++/* #FAITHFUL D-wave8h: ioctl HANDLER — acquires ctrl->gpe_fwd_lock around the
++   lock-free inner. W148 criterion C2: this handler shares a worker with other
++   handlers, so the acquire lives HERE and the shared worker stays lock-free.
++   Verified before landing: no acquiring function calls another (all 17 checked). */
+ enum onu_errorcode gpe_long_fwd_ipv6_mc_port_delete(struct onu_device *p_dev, void *buf)
+ {
++	enum onu_errorcode ret;
++
++	_onu_lock_get(&((struct onu_control *)p_dev->ctrl)->gpe_fwd_lock,
++		      "&ctrl->gpe_fwd_lock");
++	ret = gpe_long_fwd_ipv6_mc_port_delete_nolock(p_dev, buf);
++	onu_lock_release(&((struct onu_control *)p_dev->ctrl)->gpe_fwd_lock);
++	return ret;
++}
++
++STATIC enum onu_errorcode gpe_long_fwd_ipv6_mc_port_delete_nolock(struct onu_device *p_dev, void *buf)
++{
+ 	const uint32_t *b = (const uint32_t *)buf;
+ 	enum onu_errorcode ret;
+ 	unsigned long flags = 0;
+@@ -3794,8 +3849,25 @@
+  * modeled" — confirmed, not a gap. ---- */
+ extern enum onu_errorcode gpe_long_fwd_ipv6_mc_port_modify(struct onu_device *p_dev, void *buf);
+ 
++STATIC enum onu_errorcode gpe_long_fwd_ipv6_mc_port_modify_nolock(struct onu_device *p_dev, void *buf);
++
++/* #FAITHFUL D-wave8h: ioctl HANDLER — acquires ctrl->gpe_fwd_lock around the
++   lock-free inner. W148 criterion C2: this handler shares a worker with other
++   handlers, so the acquire lives HERE and the shared worker stays lock-free.
++   Verified before landing: no acquiring function calls another (all 17 checked). */
+ enum onu_errorcode gpe_long_fwd_ipv6_mc_port_modify(struct onu_device *p_dev, void *buf)
+ {
++	enum onu_errorcode ret;
++
++	_onu_lock_get(&((struct onu_control *)p_dev->ctrl)->gpe_fwd_lock,
++		      "&ctrl->gpe_fwd_lock");
++	ret = gpe_long_fwd_ipv6_mc_port_modify_nolock(p_dev, buf);
++	onu_lock_release(&((struct onu_control *)p_dev->ctrl)->gpe_fwd_lock);
++	return ret;
++}
++
++STATIC enum onu_errorcode gpe_long_fwd_ipv6_mc_port_modify_nolock(struct onu_device *p_dev, void *buf)
++{
+ 	const uint32_t *b = (const uint32_t *)buf;
+ 	uint8_t key16[16];
+ 	uint32_t bridge_index, port_map_bits, fid;
+@@ -3851,8 +3923,25 @@
+  * ---- */
+ extern enum onu_errorcode gpe_long_fwd_ipv6_mc_port_add(struct onu_device *p_dev, void *buf);
+ 
++STATIC enum onu_errorcode gpe_long_fwd_ipv6_mc_port_add_nolock(struct onu_device *p_dev, void *buf);
++
++/* #FAITHFUL D-wave8h: ioctl HANDLER — acquires ctrl->gpe_fwd_lock around the
++   lock-free inner. W148 criterion C2: this handler shares a worker with other
++   handlers, so the acquire lives HERE and the shared worker stays lock-free.
++   Verified before landing: no acquiring function calls another (all 17 checked). */
+ enum onu_errorcode gpe_long_fwd_ipv6_mc_port_add(struct onu_device *p_dev, void *buf)
+ {
++	enum onu_errorcode ret;
++
++	_onu_lock_get(&((struct onu_control *)p_dev->ctrl)->gpe_fwd_lock,
++		      "&ctrl->gpe_fwd_lock");
++	ret = gpe_long_fwd_ipv6_mc_port_add_nolock(p_dev, buf);
++	onu_lock_release(&((struct onu_control *)p_dev->ctrl)->gpe_fwd_lock);
++	return ret;
++}
++
++STATIC enum onu_errorcode gpe_long_fwd_ipv6_mc_port_add_nolock(struct onu_device *p_dev, void *buf)
++{
+ 	const uint8_t *b = (const uint8_t *)buf;
+ 	uint8_t port;
+ 	uint32_t gate[2], cap[2];
+@@ -3917,8 +4006,25 @@
+  * newly introduced by this pass's engine rewrite). ---- */
+ extern enum onu_errorcode gpe_short_fwd_ipv4_mc_filter_add(struct onu_device *p_dev, void *buf);
+ 
++STATIC enum onu_errorcode gpe_short_fwd_ipv4_mc_filter_add_nolock(struct onu_device *p_dev, void *buf);
++
++/* #FAITHFUL D-wave8h: ioctl HANDLER — acquires ctrl->gpe_fwd_lock around the
++   lock-free inner. W148 criterion C2: this handler shares a worker with other
++   handlers, so the acquire lives HERE and the shared worker stays lock-free.
++   Verified before landing: no acquiring function calls another (all 17 checked). */
+ enum onu_errorcode gpe_short_fwd_ipv4_mc_filter_add(struct onu_device *p_dev, void *buf)
+ {
++	enum onu_errorcode ret;
++
++	_onu_lock_get(&((struct onu_control *)p_dev->ctrl)->gpe_fwd_lock,
++		      "&ctrl->gpe_fwd_lock");
++	ret = gpe_short_fwd_ipv4_mc_filter_add_nolock(p_dev, buf);
++	onu_lock_release(&((struct onu_control *)p_dev->ctrl)->gpe_fwd_lock);
++	return ret;
++}
++
++STATIC enum onu_errorcode gpe_short_fwd_ipv4_mc_filter_add_nolock(struct onu_device *p_dev, void *buf)
++{
+ 	const uint8_t *b = (const uint8_t *)buf;
+ 	uint8_t mac_key[6];
+ 	uint32_t base_idx, count, port_word;
+@@ -4053,8 +4159,25 @@
+  * further, separate gap from the source_filter_pointer value itself). ---- */
+ extern enum onu_errorcode gpe_long_fwd_ipv6_mc_filter_add(struct onu_device *p_dev, void *buf);
+ 
++STATIC enum onu_errorcode gpe_long_fwd_ipv6_mc_filter_add_nolock(struct onu_device *p_dev, void *buf);
++
++/* #FAITHFUL D-wave8h: ioctl HANDLER — acquires ctrl->gpe_fwd_lock around the
++   lock-free inner. W148 criterion C2: this handler shares a worker with other
++   handlers, so the acquire lives HERE and the shared worker stays lock-free.
++   Verified before landing: no acquiring function calls another (all 17 checked). */
+ enum onu_errorcode gpe_long_fwd_ipv6_mc_filter_add(struct onu_device *p_dev, void *buf)
+ {
++	enum onu_errorcode ret;
++
++	_onu_lock_get(&((struct onu_control *)p_dev->ctrl)->gpe_fwd_lock,
++		      "&ctrl->gpe_fwd_lock");
++	ret = gpe_long_fwd_ipv6_mc_filter_add_nolock(p_dev, buf);
++	onu_lock_release(&((struct onu_control *)p_dev->ctrl)->gpe_fwd_lock);
++	return ret;
++}
++
++STATIC enum onu_errorcode gpe_long_fwd_ipv6_mc_filter_add_nolock(struct onu_device *p_dev, void *buf)
++{
+ 	const uint8_t *b = (const uint8_t *)buf;
+ 	uint8_t key16[16];
+ 	uint32_t cap[2], base_idx, count, port_word;
+diff -urN a/src/drv_onu_gpe_tables.c b/src/drv_onu_gpe_tables.c
+--- a/src/drv_onu_gpe_tables.c	2026-08-29 17:38:56.277393155 +0100
++++ b/src/drv_onu_gpe_tables.c	2026-08-29 17:38:56.290444839 +0100
+@@ -3019,11 +3019,32 @@
+ /** Hardware Programming Details:
+ 	The short forwarding tables are microcode supported.
+ */
++STATIC enum onu_errorcode
++gpe_short_fwd_mac_mc_port_add_nolock(struct onu_device *p_dev,
++			      const struct gpe_mac_mc_port *in);
++
++/* #FAITHFUL D-wave8h: ioctl HANDLER — acquires ctrl->gpe_fwd_lock around the
++   lock-free inner. W148 criterion C2: this handler shares a worker with other
++   handlers, so the acquire lives HERE and the shared worker stays lock-free.
++   Verified before landing: no acquiring function calls another (all 17 checked). */
+ enum onu_errorcode
+ gpe_short_fwd_mac_mc_port_add(struct onu_device *p_dev,
+ 			      const struct gpe_mac_mc_port *in)
+ {
+ 	enum onu_errorcode ret;
++
++	_onu_lock_get(&((struct onu_control *)p_dev->ctrl)->gpe_fwd_lock,
++		      "&ctrl->gpe_fwd_lock");
++	ret = gpe_short_fwd_mac_mc_port_add_nolock(p_dev, in);
++	onu_lock_release(&((struct onu_control *)p_dev->ctrl)->gpe_fwd_lock);
++	return ret;
++}
++
++STATIC enum onu_errorcode
++gpe_short_fwd_mac_mc_port_add_nolock(struct onu_device *p_dev,
++			      const struct gpe_mac_mc_port *in)
++{
++	enum onu_errorcode ret;
+ 	struct gpe_mc_match mc_match;
+ 	union gpe_mc_addr mc_addr;
+ 	uint32_t cap[2];
+@@ -3075,10 +3096,31 @@
+ /** Hardware Programming Details:
+ 	The short forwarding tables are microcode supported.
+ */
++STATIC enum onu_errorcode
++gpe_short_fwd_mac_mc_port_delete_nolock(struct onu_device *p_dev,
++				 const struct gpe_mac_mc_port *in);
++
++/* #FAITHFUL D-wave8h: ioctl HANDLER — acquires ctrl->gpe_fwd_lock around the
++   lock-free inner. W148 criterion C2: this handler shares a worker with other
++   handlers, so the acquire lives HERE and the shared worker stays lock-free.
++   Verified before landing: no acquiring function calls another (all 17 checked). */
+ enum onu_errorcode
+ gpe_short_fwd_mac_mc_port_delete(struct onu_device *p_dev,
+ 				 const struct gpe_mac_mc_port *in)
+ {
++	enum onu_errorcode ret;
++
++	_onu_lock_get(&((struct onu_control *)p_dev->ctrl)->gpe_fwd_lock,
++		      "&ctrl->gpe_fwd_lock");
++	ret = gpe_short_fwd_mac_mc_port_delete_nolock(p_dev, in);
++	onu_lock_release(&((struct onu_control *)p_dev->ctrl)->gpe_fwd_lock);
++	return ret;
++}
++
++STATIC enum onu_errorcode
++gpe_short_fwd_mac_mc_port_delete_nolock(struct onu_device *p_dev,
++				 const struct gpe_mac_mc_port *in)
++{
+ 	union gpe_mc_addr mc_addr;
+ 
+ 	memcpy(mc_addr.mc_mac, in->mc_mac, sizeof(in->mc_mac));
+@@ -3090,11 +3132,32 @@
+ 					    &mc_addr);
+ }
+ 
++STATIC enum onu_errorcode
++gpe_short_fwd_mac_mc_port_modify_nolock(struct onu_device *p_dev,
++				 const struct gpe_mac_mc_port_modify *in);
++
++/* #FAITHFUL D-wave8h: ioctl HANDLER — acquires ctrl->gpe_fwd_lock around the
++   lock-free inner. W148 criterion C2: this handler shares a worker with other
++   handlers, so the acquire lives HERE and the shared worker stays lock-free.
++   Verified before landing: no acquiring function calls another (all 17 checked). */
+ enum onu_errorcode
+ gpe_short_fwd_mac_mc_port_modify(struct onu_device *p_dev,
+ 				 const struct gpe_mac_mc_port_modify *in)
+ {
+ 	enum onu_errorcode ret;
++
++	_onu_lock_get(&((struct onu_control *)p_dev->ctrl)->gpe_fwd_lock,
++		      "&ctrl->gpe_fwd_lock");
++	ret = gpe_short_fwd_mac_mc_port_modify_nolock(p_dev, in);
++	onu_lock_release(&((struct onu_control *)p_dev->ctrl)->gpe_fwd_lock);
++	return ret;
++}
++
++STATIC enum onu_errorcode
++gpe_short_fwd_mac_mc_port_modify_nolock(struct onu_device *p_dev,
++				 const struct gpe_mac_mc_port_modify *in)
++{
++	enum onu_errorcode ret;
+ 	union gpe_mc_addr mc_addr;
+ 
+ 	memcpy(mc_addr.mc_mac, in->mc_mac, sizeof(in->mc_mac));
+@@ -3129,11 +3192,32 @@
+ /** Hardware Programming Details:
+ 	The short forwarding tables are microcode supported.
+ */
++STATIC enum onu_errorcode
++gpe_short_fwd_ipv4_mc_port_add_nolock(struct onu_device *p_dev,
++			       const struct gpe_ipv4_mc_port *in);
++
++/* #FAITHFUL D-wave8h: ioctl HANDLER — acquires ctrl->gpe_fwd_lock around the
++   lock-free inner. W148 criterion C2: this handler shares a worker with other
++   handlers, so the acquire lives HERE and the shared worker stays lock-free.
++   Verified before landing: no acquiring function calls another (all 17 checked). */
+ enum onu_errorcode
+ gpe_short_fwd_ipv4_mc_port_add(struct onu_device *p_dev,
+ 			       const struct gpe_ipv4_mc_port *in)
+ {
+ 	enum onu_errorcode ret;
++
++	_onu_lock_get(&((struct onu_control *)p_dev->ctrl)->gpe_fwd_lock,
++		      "&ctrl->gpe_fwd_lock");
++	ret = gpe_short_fwd_ipv4_mc_port_add_nolock(p_dev, in);
++	onu_lock_release(&((struct onu_control *)p_dev->ctrl)->gpe_fwd_lock);
++	return ret;
++}
++
++STATIC enum onu_errorcode
++gpe_short_fwd_ipv4_mc_port_add_nolock(struct onu_device *p_dev,
++			       const struct gpe_ipv4_mc_port *in)
++{
++	enum onu_errorcode ret;
+ 	struct gpe_mc_match mc_match;
+ 	union gpe_mc_addr mc_addr;
+ 	uint32_t cap[2];
+@@ -3166,10 +3250,31 @@
+ 	return ret;
+ }
+ 
++STATIC enum onu_errorcode
++gpe_short_fwd_ipv4_mc_port_delete_nolock(struct onu_device *p_dev,
++				  const struct gpe_ipv4_mc_port *in);
++
++/* #FAITHFUL D-wave8h: ioctl HANDLER — acquires ctrl->gpe_fwd_lock around the
++   lock-free inner. W148 criterion C2: this handler shares a worker with other
++   handlers, so the acquire lives HERE and the shared worker stays lock-free.
++   Verified before landing: no acquiring function calls another (all 17 checked). */
+ enum onu_errorcode
+ gpe_short_fwd_ipv4_mc_port_delete(struct onu_device *p_dev,
+ 				  const struct gpe_ipv4_mc_port *in)
+ {
++	enum onu_errorcode ret;
++
++	_onu_lock_get(&((struct onu_control *)p_dev->ctrl)->gpe_fwd_lock,
++		      "&ctrl->gpe_fwd_lock");
++	ret = gpe_short_fwd_ipv4_mc_port_delete_nolock(p_dev, in);
++	onu_lock_release(&((struct onu_control *)p_dev->ctrl)->gpe_fwd_lock);
++	return ret;
++}
++
++STATIC enum onu_errorcode
++gpe_short_fwd_ipv4_mc_port_delete_nolock(struct onu_device *p_dev,
++				  const struct gpe_ipv4_mc_port *in)
++{
+ 	union gpe_mc_addr mc_addr;
+ 
+ 	memcpy(mc_addr.mc_ip, in->ip, sizeof(in->ip));
+@@ -3181,11 +3286,32 @@
+ 					    &mc_addr);
+ }
+ 
++STATIC enum onu_errorcode
++gpe_short_fwd_ipv4_mc_port_modify_nolock(struct onu_device *p_dev,
++				  const struct gpe_ipv4_mc_port_modify *in);
++
++/* #FAITHFUL D-wave8h: ioctl HANDLER — acquires ctrl->gpe_fwd_lock around the
++   lock-free inner. W148 criterion C2: this handler shares a worker with other
++   handlers, so the acquire lives HERE and the shared worker stays lock-free.
++   Verified before landing: no acquiring function calls another (all 17 checked). */
+ enum onu_errorcode
+ gpe_short_fwd_ipv4_mc_port_modify(struct onu_device *p_dev,
+ 				  const struct gpe_ipv4_mc_port_modify *in)
+ {
+ 	enum onu_errorcode ret;
++
++	_onu_lock_get(&((struct onu_control *)p_dev->ctrl)->gpe_fwd_lock,
++		      "&ctrl->gpe_fwd_lock");
++	ret = gpe_short_fwd_ipv4_mc_port_modify_nolock(p_dev, in);
++	onu_lock_release(&((struct onu_control *)p_dev->ctrl)->gpe_fwd_lock);
++	return ret;
++}
++
++STATIC enum onu_errorcode
++gpe_short_fwd_ipv4_mc_port_modify_nolock(struct onu_device *p_dev,
++				  const struct gpe_ipv4_mc_port_modify *in)
++{
++	enum onu_errorcode ret;
+ 	union gpe_mc_addr mc_addr;
+ 
+ 	memcpy(mc_addr.mc_ip, in->ip, sizeof(in->ip));

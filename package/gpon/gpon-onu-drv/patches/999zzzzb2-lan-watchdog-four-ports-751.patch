@@ -1,0 +1,105 @@
+mod_onu: lan_traffic_watchdog polls all FOUR LAN ports, as the oracle does
+
+ORACLE lan_traffic_watchdog @0x4a0bc loops i = 0..3 (`move $17,$zero` @0x4a114,
+`addiu $2,$zero,0x4` @0x4a298, `bne $17,$2` @0x4a2ac) stepping the per-port struct
++0x124 and the three .bss state arrays +4 each turn. Ours iterated ONCE, which GCC
+then unrolled away completely: our built copy has no loop and both leaf calls carry
+a constant-folded lane index 3. So we polled one lane where stock polls four, and
+the `i < 2` gate on the GPHY half was dead code.
+
+Also rewrites the stale #INTERIM-480 comment on the GPHY gate: it told the reader
+the gate was a bench workaround to be replaced with "the faithful one" later. It IS
+the faithful one -- all four of the oracle's tests (@0x4a1b8-0x4a1e4) are emitted by
+our build, verified against the module and not the source.
+
+The oracle's third per-port gate (unaligned u32 @lan_port[i]+0xBD) is deliberately
+not ported: it has one reader and no writer anywhere in the oracle, so it is always
+0 and the gate always passes. Method and its stated limit are in the code comment.
+
+diff -urN a/src/drv_onu_lan.c b/src/drv_onu_lan.c
+--- a/src/drv_onu_lan.c	2026-09-01 14:25:59.585645426 +0100
++++ b/src/drv_onu_lan.c	2026-09-01 14:25:59.586901969 +0100
+@@ -4020,7 +4020,48 @@
+ 	static uint32_t last_mac_err[ONU_GPE_MAX_ETH_UNI] = { 0 };
+ 	static uint32_t gphy_err_cnt [ONU_GPE_MAX_ETH_UNI] = { 0 };
+ 
+-	for (i = 0; i < 1; i++) {
++	/* #FAITHFUL-PORT (999zzzzb2). ORACLE lan_traffic_watchdog @0x4a0bc polls **ALL FOUR**
++	   LAN ports, not one: `$17` is zeroed @0x4a114 and the loop tail @0x4a298 compares it
++	   against a literal 4 (`addiu $2,$zero,0x4` / `0x4a2ac bne $17,$2`), stepping the three
++	   `.bss` state arrays +4 and the per-port struct pointer +0x124 each turn (@0x4a2a0-
++	   0x4a2b0). Ours iterated ONCE, which GCC then unrolled away entirely -- our built
++	   `lan_traffic_watchdog` has NO loop at all and both leaf calls carry a constant-folded
++	   `addiu $4,$zero,0x3` (0x4199c / 0x419b4), i.e. we polled lane 3 and nothing else.
++	   The three per-port gates below are what stock relies on to skip an unconfigured port,
++	   so widening the bound restores the oracle's shape without adding hardware traffic on
++	   this unit: ports 1..3 register no `lan_port_sts_fct` here and exit at the first gate.
++	   ARRAY WIDTH CHECKED, not assumed: `ONU_GPE_MAX_ETH_UNI` is 4 on this build, read off
++	   the emitted offsets rather than the `#if`-guarded headers -- `lan_port_sts_fct[0]` is
++	   at ctrl+0x17264 (0x4195c) and `lan_port_cfg[0].phy_addr` at ctrl+0x17274 (0x419e0),
++	   a 16-byte gap = 4 function pointers. All three statics below are sized by the same
++	   macro, so no index added here can run past one.
++	   â  This widens the surface of the deliberate `while(1)` hang below. That is the
++	   oracle's own recovery action (@0x4a170 `j 0x4a170`, provably inescapable -- 0x4a174 is
++	   not a branch target anywhere in the function) and arming it still needs BOTH EIM MAC
++	   error latches plus a frozen packet counter across two 1000 ms ticks on a port that is
++	   registered and link-up. Faithfulness here is not a new risk on this hardware; it is a
++	   removed ours-only difference.
++	   â THE ORACLE'S THIRD PER-PORT GATE IS DELIBERATELY NOT PORTED, and the reason is a
++	   bounded absence claim rather than an omission. @0x4a134 `lwl $2,0xbd($16)` +
++	   @0x4a138 `lwr $2,0xc0($16)` reads an UNALIGNED u32 at `lan_port[i]+0xBD` and skips the
++	   port when it is nonzero (@0x4a13c `bnez` -> 0x4a290, the loop tail). METHOD: (a) the
++	   complete 140,277-line disassembly of mod_onu.ko carries exactly THREE accesses at
++	   displacement 0xbd or 0xc0 -- these two, plus an unrelated `lwl $10,0xc0($5)` @0x1aed8;
++	   (b) the array base is built at exactly SIX sites in FIVE functions (`ori .,.,0xfdf0`
++	   or `0xfdf4`: onu_device_init, onu_timer_exec_LAN_PORT_POLL, lan_port_enable,
++	   onu_lan_status_update x2, lan_traffic_watchdog -- positive control: this function's
++	   own site @0x4a0e0 is among them); (c) every store in those five was enumerated and
++	   they are all stack spills bar `onu_lan_status_update`'s `sw $zero,0x78($18)` (gate 2's
++	   own field) and this function's `sw ..,0x0($18)` (the `.bss` snapshot array).
++	   â The field has a READER and NO WRITER, so it holds whatever the array's zero-init
++	   leaves -- 0 -- and the gate always passes. Porting it would need a name for a field
++	   nothing in the oracle ever sets, and our per-port state is three separate arrays
++	   rather than the oracle's `lan_port[]` struct, so there is no offset to map it onto.
++	   â  STATED LIMIT of (c): a writer reached through a pointer handed to another
++	   function would be invisible to it. (a) bounds that from the other side for any writer
++	   using the element base; a writer through a SUB-struct pointer would not be caught by
++	   either, and that residual is why this is a verdict and not a proof. */
++	for (i = 0; i < ONU_GPE_MAX_ETH_UNI; i++) {
+ 		if (!ctrl->lan_port_sts_fct[i])
+ 			continue;
+ 		if (ctrl->lan_link_status[i].up == false) {
+@@ -4097,15 +4138,24 @@
+ 		   upon 5 consecutive readouts, we need to see consistently at least 
+ 		   one additional Macerror or at least more than 127 SSD errors each time.
+ 		   Only in this case we restart the link */
+-		/* #INTERIM-480 (user-flagged 3.1s console spam, boot_161258/172719): skip the
+-		   GPHY-stuck monitor when the port has NO PHY (phy_addr==-1, e.g. the SFP SGMII
+-		   lane) — the MDIO read then hits a nonexistent device, returns all-1s
+-		   ("SSDERR=255") every poll, and the whole check is meaningless. STOCK's console
+-		   is QUIET on the same bench+config, so the oracle demonstrably gates this out
+-		   too; the oracle's EXACT gate (+ the suspicious inverted mux/en_fct NULL-check
+-		   below, a latent NULL-deref AND a possible full-port re-kick path) is queued
+-		   for the oracle-RE #2 trace — replace this interim gate with the faithful one
+-		   then (AUDIT_FIX_LOG §r26 checklist). */
++		/* #FAITHFUL-PORT (999zzzzb2 -- this comment REPLACES the #INTERIM-480 note, which had
++		   gone stale in the direction that matters: it said the gate below was a bench
++		   workaround "queued for the oracle-RE #2 trace" and told the next reader to replace
++		   it with the faithful one. It IS the faithful one, and has been since before the note
++		   was written.) ORACLE @0x4a1b8-0x4a1e4 gates the GPHY SSDERR monitor on FOUR tests and
++		   ours emits all four, verified against our own built module rather than the source:
++		     `lb $5,0x2f($16)` / `beq $5,-1` -> 0x4a290       == phy_addr_get(ctrl,i) != -1
++		                                                          (ours 0x419e0 `lb $5,0x7274($3)`)
++		     `andi $2,$17,0xff` / `sltiu $2,$2,0x2` / `beqz`  == i < 2
++		     `lw 0x40($16)` / `bnez`                          == speed_mode  == 0 (SPEED_AUTO)
++		                                                          (ours 0x419ec `lw $2,0x7290($3)`)
++		     `lw 0x38($16)` / `bnez`                          == duplex_mode == 0 (DUPLEX_AUTO)
++		                                                          (ours 0x419f8 `lw $2,0x7288($3)`)
++		   The two `bnez` arms are what makes the AUTO comparison faithful: the oracle tests the
++		   fields against ZERO, and `LAN_MODE_SPEED_AUTO`/`LAN_PHY_MODE_DUPLEX_AUTO` are 0 in our
++		   enums -- which is why ours emits the same `bnez` and not a compare against a literal.
++		   â  The `i < 2` test was invisible in our build until now because the loop above ran
++		   once and GCC folded `i` to 0. It becomes live with the four-port bound. */
+ 		if (i < 2 && phy_addr_get(ctrl, i) != -1 &&
+ 			ctrl->lan_port_cfg[i].speed_mode ==
+ 			LAN_MODE_SPEED_AUTO &&

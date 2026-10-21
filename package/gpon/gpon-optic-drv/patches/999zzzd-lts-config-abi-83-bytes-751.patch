@@ -1,0 +1,136 @@
+Fix the optic_lts_config ABI: 80 bytes -> 83, and the CLI conversion that fills it
+
+⭐ WHY THIS IS AN ABI BUG AND NOT A COSMETIC WIDTH CHANGE. sizeof(struct optic_lts_config)
+is what the TABLE's size_in/size_out are built from, so an 80-byte struct made us copy 80
+bytes where stock sends 83 -- and on big-endian every field after `enable` is then shifted by
+three, so stock's enable=1 arrives as 0 and pattern_length picks up enable's second byte.
+Decoded 2026-08-19 -> port_scoping/a4_specs/W15_LTS_CONFIG_LAYOUT.md.
+
+🔴 CORRECTION 2026-08-19, SAME DAY: THIS HEADER FIRST LED WITH A DIFFERENT AND WRONG MECHANISM.
+It said sizeof is baked into the ioctl NUMBER (0x8050c908 vs stock's 0x8053c908), so "they were
+never being reached with stock's command at all". That is FALSE: `optic_ioctl` dispatches on
+`_IOC_TYPE` + `_IOC_NR` ONLY -- `nr == _IOC_NR(table[nr].id)` -- and never compares
+`_IOC_SIZE(cmd)` against the id. An 80-byte struct WAS dispatched; it then mis-copied.
+⭐ HOW I CAUGHT IT: the oracle's OWN mm_function_table slot 5 carries id=0x4004cb05 (size 4)
+against size_out=2. A shipping product does not have a broken monitoring verb, so id-size cannot
+be load-bearing for dispatch -- and reading our dispatcher confirmed it. ⇒ The patch is correct
+and still necessary; only its headline reason was. Both reasons were in the original text and I
+led with the weaker one, which is exactly the "a mechanism that merely EXPLAINS an observation is
+not the mechanism" trap this project already has on record.
+
+THE MEASUREMENT (five independent witnesses of 83, not one arithmetic derivation):
+  _IOC_SIZE(FIO_GOI_LTS_CFG_SET)  .rodata+0x4e8 = 0x8053c908 -> 83
+  _IOC_SIZE(FIO_GOI_LTS_CFG_GET)  .rodata+0x504 = 0x4053c909 -> 83
+  table size_in  (copy_from_user length, read from a DIFFERENT place) .rodata+0x4f0 = 0x53
+  table size_out (copy_to_user   length,            "            "  ) .rodata+0x510 = 0x53
+  getter's own memset: 7f60 `jal memset` with `addiu $6,$zero,0x53` in its DELAY SLOT
+Layout closes exactly with nothing left over: 4 (enable) + 1 (pattern_length) + 78 = 83.
+
+THE FIELD IS GENUINELY 32-BIT, and this is NOT the #186 narrow-read shape. The sole consumer
+goi_lts_trigger does `819c lw $2,0x780($2)` then `81a0 beqz $2` -- a whole-word test. No `lbu`
+at +0x0/+0x3 and no narrowing mask exists in any of the three functions; the only `lbu` in the
+setter is at +0x4 and the only `andi ...,0xff` is on the loop counter. On big-endian our 1-byte
+`bool` read the MOST significant byte, so stock's enable=1 arrived as 0 and pattern_length
+picked up enable's second byte.
+
+⛔ THE CLI COUNT STAYS 80. optic_cli_sscanf returns a count of CONVERSIONS, not bytes -- one
+`ret++` per array element in each of its mode-8/16/32 arms (drv_optic_cli_core.c). 1 + 1 + 78
+= 80 regardless of width. The old 80 matched the byte count only by coincidence, because every
+field happened to be 8-bit. I very nearly "fixed" it to 83, which would have failed the check
+on every well-formed command and printed usage instead of running the verb.
+
+⛔ RESIDUE FILED, NOT BUNDLED: the internal shadow optic_config.lts_enable is still `bool`
+where the oracle's optic_ctrl+0x780 is a 32-bit word, so set(5);get() reports 5 on stock and 1
+here. optic_config is ITSELF an ioctl payload, so widening that field moves everything after
+it -- a wire_layout_check question, not a struct edit. Kept out of this patch on purpose.
+
+diff -urN a/src/drv_optic_cli_misc.c b/src/drv_optic_cli_misc.c
+--- a/src/drv_optic_cli_misc.c	2026-08-19 14:58:03.543279812 +0100
++++ b/src/drv_optic_cli_misc.c	2026-08-19 14:58:03.546179810 +0100
+@@ -52,7 +52,7 @@
+ 		"Short Form: goilcs" OPTIC_CRLF
+ 		OPTIC_CRLF
+ 		"Input Parameter" OPTIC_CRLF
+-		"- bool enable" OPTIC_CRLF
++		"- uint32_t enable" OPTIC_CRLF
+ 		"- uint8_t pattern_length" OPTIC_CRLF
+ 		"- uint8_t pattern[78]" OPTIC_CRLF
+ 		OPTIC_CRLF
+@@ -67,7 +67,20 @@
+ 	if ((ret = optic_cli_check_help(p_cmd, usage, bufsize_max, p_out)) >= 0) {
+ 		return ret;
+ 	}
+-	ret = optic_cli_sscanf(p_cmd, "%bu %bu %bu[78]", &param.enable, &param.pattern_length, &param.pattern[0]);
++	/* #FAITHFUL-999zzzd: `enable` is a 32-bit field now, so its conversion must be 32-bit
++	   (%u == mode 32) rather than %bu (mode 8). With %bu the parser wrote ONE byte into a
++	   four-byte field and, on this big-endian target, that byte is the MOST significant one
++	   -- so `goilcs 1 ...` would have set enable = 0x01000000 and left three bytes
++	   uninitialised. This is exactly the #207 hazard (a CLI conversion list silently
++	   disagreeing with its payload struct) and no gate would have caught it.
++
++	   ⛔ THE `80` IS CORRECT AND MUST NOT BECOME 83. optic_cli_sscanf returns a count of
++	   CONVERSIONS, not of bytes: drv_optic_cli_core.c does one `ret++` per array ELEMENT in
++	   all three of its mode-8/16/32 arms, so this call is 1 + 1 + 78 = 80 conversions
++	   whatever the widths are. The old 80 coincided with the byte count only because every
++	   field was 8-bit. Changing it to 83 would make the check fail on every well-formed
++	   command and print usage instead of running the verb. */
++	ret = optic_cli_sscanf(p_cmd, "%u %bu %bu[78]", &param.enable, &param.pattern_length, &param.pattern[0]);
+ 	if (ret != 80) {
+ 		return optic_cli_check_help("-h", usage, bufsize_max, p_out);
+ 	}
+@@ -98,7 +111,7 @@
+ 		OPTIC_CRLF
+ 		"Output Parameter" OPTIC_CRLF
+ 		"- enum optic_errorcode errorcode" OPTIC_CRLF
+-		"- bool enable" OPTIC_CRLF
++		"- uint32_t enable" OPTIC_CRLF
+ 		"- uint8_t pattern_length" OPTIC_CRLF
+ 		"- uint8_t pattern[78]" OPTIC_CRLF
+ 		OPTIC_CRLF;
+diff -urN a/src/include/drv_optic_goi_interface.h b/src/include/drv_optic_goi_interface.h
+--- a/src/include/drv_optic_goi_interface.h	2026-08-19 14:58:03.543181898 +0100
++++ b/src/include/drv_optic_goi_interface.h	2026-08-19 14:58:03.543395579 +0100
+@@ -472,9 +472,40 @@
+ 	 Used by \ref FIO_GOI_LTS_CFG_SET and \ref FIO_GOI_LTS_CFG_GET. */
+ struct optic_lts_config {
+ 	/** Activation flag for Laser Training Sequence .
+-	- false: trigger is not allowed
+-	- true: LTS can be triggered */
+-	bool enable;
++	- 0: trigger is not allowed
++	- non-zero: LTS can be triggered
++
++	#FAITHFUL-999zzzd -- WIDENED bool -> uint32_t. This is an ABI fix, not a style change.
++
++	🔴 CORRECTED 2026-08-19: MY HEADLINE MECHANISM HERE WAS WRONG. I wrote that sizeof is
++	   baked into the ioctl NUMBER, so an 80-byte struct meant "we were not answering the
++	   command at all". optic_ioctl matches on _IOC_TYPE + _IOC_NR ONLY and never compares
++	   _IOC_SIZE against the table id -- so it WAS dispatched. The real defect is the next
++	   paragraph: the table's size_in/size_out come from this same sizeof. See the header.
++
++	⚠ 83 IS MEASURED FIVE INDEPENDENT WAYS, not derived from 4+1+78 arithmetic:
++	   _IOC_SIZE of the oracle's own SET id (.rodata+0x4e8 = 0x8053c908) and of its GET
++	   id (.rodata+0x504 = 0x4053c909); the table's size_in (.rodata+0x4f0) and size_out
++	   (.rodata+0x510), which are the actual copy_{from,to}_user lengths and are read
++	   from a different place than _IOC_SIZE; and the getter's own
++	   `memset(param, 0, 83)` -- `7f60 jal memset` with `addiu $6,$zero,0x53` in its
++	   DELAY SLOT. Spec: port_scoping/a4_specs/W15_LTS_CONFIG_LAYOUT.md.
++
++	⚠ AND IT IS A WHOLE-WORD TEST, not a byte in disguise. The only consumer,
++	   goi_lts_trigger, does `819c lw $2,0x780($2)` then `81a0 beqz $2` -- 32 bits. There
++	   is no `lbu` at +0x0 or +0x3 and no narrowing mask anywhere in the three functions,
++	   so this is not the #186 "narrow field read at the wrong half" shape; it is a
++	   genuinely 32-bit field. On BIG-ENDIAN our 1-byte read landed on the MOST
++	   significant byte, so stock's enable=1 arrived as 0 and every later field was
++	   shifted by three.
++
++	⛔ RESIDUE, DELIBERATELY NOT FIXED HERE: the internal shadow
++	   `optic_config.lts_enable` is still `bool`, where the oracle's shadow at
++	   optic_ctrl+0x780 is a full 32-bit word. So set(enable=5); get() reports 5 on stock
++	   and 1 here. Widening it is NOT a one-line change -- optic_config is itself an
++	   ioctl payload, so moving that field moves every field after it and is a
++	   wire_layout_check question, not a struct edit. Filed rather than bundled. */
++	uint32_t enable;
+ 	/** Pattern length for LTS, given in number of bytes, up to 78 is
+ 	    allowed. */
+ 	uint8_t pattern_length;

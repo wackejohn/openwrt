@@ -1,0 +1,178 @@
+diff -urN a/src/drv_onu_gpe.c b/src/drv_onu_gpe.c
+--- a/src/drv_onu_gpe.c	2026-08-28 14:37:36.131548890 +0100
++++ b/src/drv_onu_gpe.c	2026-08-28 14:37:36.134296869 +0100
+@@ -2776,8 +2776,33 @@
+ 	if (ret != ONU_STATUS_OK)
+ 		return ret;
+ 
+-	*out_activity = row.data.short_fwd_table_mac.activity;
+-	return ONU_STATUS_OK;
++	/* #FAITHFUL-PORT the cop_write_masked half of ORACLE anon@0x36640 (W125 §1.4).
++	   THE GATE, @0x36710-0x36718: `lbu $2,0x31($sp)` / `andi $2,$2,0x20` = data[2] BIT 21,
++	   which is `igmp` in our own struct gpe_short_fwd_table_mac_mc (bit tally checked, W133 §1.3).
++	   When CLEAR the oracle prints and returns -0xbc4 = -3012 WITHOUT touching the COP.
++	   ⚠ W125 §4.3: the string says "MC IPv4" on BOTH callers, IPv6 included — reproduce the
++	   text, do not "fix" it, and note name_source for bit 21 is `inferred` (that string is the
++	   only evidence). */
++	if (row.data.short_fwd_table_mac_mc.igmp == 0) {
++		ONU_DEBUG_ERR("%u.%u.%u.%u MC IPv4 entry IGMP flag mismatch",
++			      key4[0], key4[1], key4[2], key4[3]);
++		return GPE_STATUS_CONFIG_MISMATCH;	/* -3012, ORACLE @0x3674c */
++	}
++
++	/* READ-AND-CLEAR, @0x36750-0x36780: the OLD bit 8 goes out to the caller
++	   (`sb $4,0x0($3)`), then `ins $2,$zero,0x8,0x1` clears it in the row and the
++	   cleared row is stored back BEFORE the call (the store is in the jal's delay slot). */
++	*out_activity = row.data.short_fwd_table_mac_mc.activity;
++	row.data.short_fwd_table_mac_mc.activity = 0;
++
++	/* THE MASKED WRITE, @0x36768-0x3677c: entry+0x00 := 2 (table), entry+0x04 := 1 (cop),
++	   i.e. cop_tbl_cfg[1*8+2] = cop_tbl_cfg[10] = ONU_GPE_SHORT_FWD_TABLE_MAC (W125 §2.2) —
++	   exactly the composite id MC_SHORT_FWD_LIST_ID this function already resolved against,
++	   so the split is done for us by gpe_table_entry_intcmd_masked().
++	   ⛔ 0x200 IS A COPIED LITERAL, NOT A COMPUTED MASK.  See W125 §Q3 and §1.2's ⛔ above.
++	   ORACLE tail @0x36784-0x36798: rc in {0,8} is SUCCESS, else -4000 - rc — which is
++	   precisely cop_to_onu_errorcode(), reached through the wrapper below. */
++	return gpe_table_entry_intcmd_masked(p_dev->ctrl, &row, 0x200);
+ }
+ 
+ /* ===========================================================================
+diff -urN a/src/drv_onu_gpe_tables_api.h b/src/drv_onu_gpe_tables_api.h
+--- a/src/drv_onu_gpe_tables_api.h	2026-08-28 14:37:36.131387716 +0100
++++ b/src/drv_onu_gpe_tables_api.h	2026-08-28 14:37:36.132722160 +0100
+@@ -173,6 +173,10 @@
+ enum onu_errorcode gpe_table_entry_intcmd(struct onu_control *ctrl,
+ 					  struct gpe_table_entry *param,
+ 					  uint32_t cmd);
++/* #FAITHFUL-999zzzw9 (W133 §1.4) */
++enum onu_errorcode gpe_table_entry_intcmd_masked(struct onu_control *ctrl,
++						 struct gpe_table_entry *param,
++						 uint32_t mask);
+ enum onu_errorcode sce_cnt_get(struct onu_control *ctrl,
+ 			       struct gpe_table_entry *entry,
+ 			       uint32_t idx);
+diff -urN a/src/drv_onu_gpe_tables.c b/src/drv_onu_gpe_tables.c
+--- a/src/drv_onu_gpe_tables.c	2026-08-28 14:37:36.131433543 +0100
++++ b/src/drv_onu_gpe_tables.c	2026-08-28 14:37:36.133282336 +0100
+@@ -1338,6 +1338,44 @@
+ 	}
+ }
+ 
++/** #FAITHFUL-PORT the `cop_write_masked` dispatch arm.  ORACLE anon@0x36640 calls
++    `cop_write_masked(&entry, 0x200)` DIRECTLY at the COP layer with the SPLIT-form entry
++    (entry+0x00 = table, entry+0x04 = cop) and then applies the `& ~8` / `-4000 - rc` mapper
++    itself (W125 §1.4, §1.6).  This wrapper is that arm: it does the id split our
++    gpe_table_entry_intcmd() does, issues the masked write, and returns through the single
++    copy of the mapper.  It deliberately does NOT extend gpe_table_entry_intcmd()'s cmd
++    switch — that would change a 7-caller signature to serve one call site.
++    ⚠ No mask value other than 0xFFFFFFFF and 0x200 exists in 7.5.1 (W125 §3.4). This
++    function is not a general-purpose masked-write API; it has one caller. */
++enum onu_errorcode gpe_table_entry_intcmd_masked(struct onu_control *ctrl,
++						 struct gpe_table_entry *param,
++						 uint32_t mask)
++{
++	struct gpe_table_entry entry;
++	enum cop_errorcode cop_ret;
++
++	if (GPE_IS_PE_TABLE(param->id)) {
++		ONU_DEBUG_ERR("masked write is COP-only (table id %u)", param->id);
++		return ONU751_VALUE_RANGE_ERR;
++	}
++
++	memset(&entry, 0, sizeof(entry));
++	entry.id       = GPE_TABLE_ID(param->id);
++	entry.instance = GPE_TABLE_COP(param->id);
++	entry.index    = param->index;
++	entry.nil      = param->nil;
++	memcpy(&entry.data, &param->data, sizeof(entry.data));
++	memcpy(&entry.hashdata, &param->hashdata, sizeof(entry.hashdata));
++
++	cop_ret = cop_table_entry_write_masked(&entry, LINKC1_WRITE, mask);
++
++	/* ORACLE engine @0x4f470-0x4f480 writes the reply's low 10 bits back into the
++	   caller's entry+0x08; our cop_table_entry_write_masked() already does that. */
++	param->index = entry.index;
++
++	return cop_to_onu_errorcode(cop_ret, param);
++}
++
+ /** The gpe_table_entry_read function is used to read back a selected table
+     entry. It shall be used only for debugging purposes only.
+ */
+diff -urN a/src/drv_onu_ll_cop.c b/src/drv_onu_ll_cop.c
+--- a/src/drv_onu_ll_cop.c	2026-08-28 14:37:36.131325188 +0100
++++ b/src/drv_onu_ll_cop.c	2026-08-28 14:37:36.132638302 +0100
+@@ -1393,12 +1393,37 @@
+  * Level 2 - Data Link
+  * ======================================================================== */
+ 
+-/* The cop_table_entry_write function is used to write any COP table entry.
++/* #FAITHFUL-999zzzw9: cop_write_masked — ORACLE mod_onu.ko `cop_write_masked` @0x4f61c (8 B) and
++   its twin `cop_write` @0x4f614 (8 B).  Decode: a4_specs/W125 §Q3.1 / §3.1, code W133 §1.2.
++   THE TWO 8-BYTE SYMBOLS ARE ONE BODY WITH TWO ENTRY POINTS: each is a bare `j 0x4f360` into the
++   shared 376-byte write engine (both encode 0x08013cd8), and the ONLY difference is the DELAY SLOT
++   — `cop_write`'s is `addiu $5,$zero,-0x1`, hardwiring mask 0xFFFFFFFF, while `cop_write_masked`'s
++   is a `nop` so the caller's own $5 survives as the mask.  ⇒ one body plus a one-line wrapper; the
++   split IS the oracle's structure, so do NOT duplicate the body.
++   ⚠ THE MASK ONLY REACHES THE WIRE ON THE MULTI-WORD (FORMAT2) ARM, on BOTH sides: the engine's
++   `nwords == 1` and `type == 4` paths jump OVER the mask store and set msg+0x34 = 1 instead, so a
++   mask passed for a 32-bit or HASH table is a silent no-op in stock too.  Our single-word arm
++   already writes command[1] = 0 and selects FORMAT1 — the same thing.  Not a bug to "fix".
++   ⛔⛔ THE HARDWARE SEMANTICS OF THE MASK ARE UNRESOLVED AND MUST STAY THAT WAY.  W125 refutes five
++   of six lane-granularity hypotheses and states plainly that the survivor (per-BYTE write enable)
++   rests on ONE observation of ONE value and is an INFERENCE, not a decode.  `0x200` is the ONLY
++   non-0xFFFFFFFF mask in all of mod_onu.ko — the engine has EIGHT entry points and $5 == -1 at
++   every other one.  ⇒ COPY THE LITERAL AT THE ONE CALL SITE.  Do not author a new masked write and
++   do not synthesise a mask from a field offset. */
++enum cop_errorcode cop_table_entry_write(struct gpe_table_entry *entry,
++					 uint32_t command)
++{
++	/* ORACLE `cop_write` @0x4f614: its delay slot supplies mask = 0xFFFFFFFF. */
++	return cop_table_entry_write_masked(entry, command, 0xFFFFFFFF);
++}
++
++/* The cop_table_entry_write_masked function is the shared body (ORACLE anon@0x4f360).
+  * Upper driver layers should handle the access to this function.
+  * Direct use is only meant for debugging.
+  */
+-enum cop_errorcode cop_table_entry_write(struct gpe_table_entry *entry,
+-					 uint32_t command)
++enum cop_errorcode cop_table_entry_write_masked(struct gpe_table_entry *entry,
++						uint32_t command,
++						uint32_t mask)
+ {
+ 	enum cop_errorcode errorcode;
+ 	struct cop_message message;
+@@ -1427,8 +1452,7 @@
+ 	} else {
+ 		message.request_length = cop_round_up(LINKC1_HEADER_SIZE +
+ 						  wordsize);
+-		/* no masking supported */
+-		message.command[1]     = 0xFFFFFFFF;
++		message.command[1]     = mask;
+ 		message.format	       = COP_FRM_FORMAT2;
+ 	}
+ 
+diff -urN a/src/drv_onu_ll_cop.h b/src/drv_onu_ll_cop.h
+--- a/src/drv_onu_ll_cop.h	2026-08-28 14:37:36.131242943 +0100
++++ b/src/drv_onu_ll_cop.h	2026-08-28 14:37:36.131825631 +0100
+@@ -375,6 +375,19 @@
+ 					 uint32_t cmd);
+ 
+ /**
++   Table access function which writes a specific hardware coprocessor
++   table entry, applying a write MASK to the row.
++
++   \param table_data Table entry data
++   \param cmd 			COP command (WRITE, SEARCHW, etc.)
++   \param mask 			Row write mask, transmitted verbatim as the low word of
++				the first LINK2 beat. 0xFFFFFFFF = write every lane.
++*/
++enum cop_errorcode cop_table_entry_write_masked(struct gpe_table_entry *table_data,
++						uint32_t cmd,
++						uint32_t mask);
++
++/**
+    Table access function which reads a specific table entry.
+ 
+    \param table_data 	Table entry data

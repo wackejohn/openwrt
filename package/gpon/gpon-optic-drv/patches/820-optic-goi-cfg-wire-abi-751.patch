@@ -1,0 +1,420 @@
+#186 — the 7.5.1 `goi_cfg` wire payload was mis-laid-out FROM OFFSET 0x00, and because we are
+BIG-ENDIAN that truncated field 0 to ZERO and disabled the entire optic measurement loop.
+
+🔴🔴 THIS IS THE ROOT CAUSE OF #106 AND #182'S RESIDUE. They were never two defects.
+Full byte-for-byte decode: port_scoping/GOI_CFG_WIRE_MISREAD_DECODE_2026-08-10.txt
+
+THE CHAIN, every link measured, no bench step required:
+ 1. The oracle's payload is 50 bytes and `temp_monitor_interval` is **uint32_t at 0x00**.
+    `goi_cfg_get` @.text+0x71f8 does `memset(param, 0, 0x32)` (`addiu $6,$zero,0x32` @0x7218);
+    the 15 fields, their order and their C types come from the oracle's own usage[] help
+    (`strings -n 3 mod_optic.ko | grep -A17 'Long Form: goi_cfg_set'`), and the offsets from
+    its stores. THE STRUCT IS FULLY PACKED — which is why the oracle emits `swl`/`swr` PAIRS
+    for every 32-bit field rather than a single `sw`. Aligned it would be 52 bytes.
+ 2. Ours declared 28 bytes with `uint16_t temperature_check_time` at 0x00.
+ 3. `cp()` (drv_optic_devio.c) copies `table[nr].size_in` = sizeof(OUR struct) = 28 bytes from
+    the userland buffer, then reads them through OUR offsets. Dispatch is by _IOC_TYPE +
+    _IOC_NR only — `size` is explicitly commented out — so the mismatch does not reject the
+    ioctl, it silently truncates it. Userland is stock's byte-identical `optic.real` issuing
+    the BINARY ioctl (its strings carry "ERROR: goi_cfg_set ioctl access"), not a CLI string.
+ 4. Big-endian: stock writes 1000 as `00 00 03 E8`; a u16 read at 0x00 takes the HIGH half = 0.
+ 5. `optic_measure_thread` (drv_optic_common.c:1307-1316) computes
+    `cnt_temp = (check_time / p_ctrl->mm_interval) - 1` into a `static uint8_t`, with
+    `mm_interval = OPTIC_TIMER_MEASURE = 50`. So `0/50 - 1` UNDERFLOWS to **255**, the test
+    `cnt_temp < (check_time / mm_interval)` is `255 < 0` = FALSE on every tick, and
+    **`optic_mm_control()` was never called even once.**
+ 6. ⇒ the measurement type walk never completed, so `optic_mm_calibrate` never ran and
+    `drv_optic_mm.c:995` never requested `OPTIC_STATE_RUN`. The FSM parked at CALIBRATE(8)
+    (measured: identical `state_history` on r137/r138/r139) and every temperature read 0.
+
+⭐⭐ INDEPENDENTLY CONFIRMED FROM THE r139 BOOT LOG, which settles the contradiction the r139
+resume box flagged as UNRESOLVED ("with check_time=1000 the arithmetic says mm_control IS
+called, which contradicts the storm"). The `else` arm's `optic_dcdc_apd_update(): -4008` line
+repeats with a **median period of 60.0 ms (p10 59.9 / p90 60.1, n=2628 deltas)** = exactly ONE
+measure tick. With check_time=1000 that arm is taken 0 times in 20 ticks, so the storm could
+not exist AT ALL. Its mere existence proves check_time < 50; the layout proves it is 0.
+⇒ The storm was never cosmetic and never a dcdc_apd defect. It was the symptom.
+
+🔴 AND IT WAS NOT ONLY FIELD 0 — 11 OF THE 12 WIRE-CARRIED FIELDS WERE WRONG.
+Only `temperature_thres_mpdcorr` happened to land correctly, by coincidence. The two worst:
+  * ALL FOUR `temp_alarm_*` thresholds read 0/0/1/0 instead of 358/353/468/463. Our
+    over-temperature protection was running with NULL THRESHOLDS. This is the measured
+    explanation for the standing note "temp_alarm_yellow/red 0 — indistinguishable from NEVER
+    EVALUATED", and it is safety-relevant, not cosmetic.
+  * ALL THREE laser pin polarities were wrong (rx true where stock is false; bias and mod
+    false where stock is true) — consumed by optic_omu_*/tx/rx, i.e. the physical
+    BO_BIAS / BO_MOD / BO_RXD pin sense.
+Also `delay_tx_enable` 168 instead of 8, `laser_age` 768 instead of 0, `update_laser_age`
+59392 instead of 43200. And `optic_increase_age` (drv_optic_common.c:1232) was dividing
+`OPTIC_LASERAGE_UPDATE` by a ZERO `temperature_check_time` — silent on MIPS, where an integer
+divide by zero is architecturally undefined and does not trap, hence no oops.
+
+WHAT THIS PATCH DOES
+ * Re-lays `struct optic_goi_config` to the measured 15 fields / 50 bytes / packed, with the
+   oracle's field NAMES (so getter_field_check (6o) and cli_usage_check (6k) compare against
+   the oracle's usage[] on equal terms).
+ * Drops `delay_tx_disable`, `size_tx_fifo`, `temp_ref` from the WIRE. They survive as internal
+   `struct optic_config` members: the first two are written by goi_cfg_set's own chip-version
+   branch and never came off the wire anyway; `temp_ref` has no 7.5.1 writer at all.
+   ⭐ THAT RETIRES A BLOCKER CARRIED SINCE r131. The standing note says temp_ref "has no 7.5.1
+   writer … so it is permanently 0" — correct observation, wrong conclusion. temp_ref is an
+   OURS-ONLY field, exactly like vcore/vddr were in goi_range before patch 800. Nothing is
+   missing; it was never on this ABI.
+ * Adds the three real 7.5.1 fields we omitted: `tx_level_check_interval`,
+   `rogue_onu_threshold_p0/p1` (SIGNED — stock's values are -24).
+ * Widens the internal `temperature_check_time` / `temperature_thres_mpdcorr` /
+   `update_laser_age` to uint32_t so the wire value cannot be truncated on the way in.
+ * Fixes the CLI: 15 sscanf conversions at the right widths, both usage[] blocks, and the
+   get-side sprintf format LIFTED VERBATIM from the oracle's own literal (strings:2260).
+ * Adds `optic820_goi_config_is_50`, a compile-time assert. ⭐ That assert is the point: a
+   wrong size does not fail loudly, it reads the neighbouring field's bytes and reports a
+   plausible number. Breaking the build is the only way this stays visible.
+
+⚠ THIRD CONFIRMED INSTANCE OF THIS CLASS (bosa_tx/760, goi_range/800, goi_cfg/here).
+`optic_wire_check` compares SIZES and `getter_field_check` compares POPULATION — neither
+compares LAYOUT, which is why all three got through. A layout sweep is filed under #186.
+
+--- a/src/drv_optic_common.h
++++ b/src/drv_optic_common.h
+@@ -892,15 +892,41 @@
+ 	uint16_t current_threshold_low;
+ };
+ 
+-/** OPTIC config parameters */
++/** OPTIC config parameters
++
++   ⚠ INTERNAL names are 4.5.0's and are DELIBERATELY not renamed to the 7.5.1 wire names
++   (patch 820 changed only the wire struct, to keep the blast radius at the ABI edge).
++   The mapping, from `goi_cfg_set`:
++     temperature_check_time    <- temp_monitor_interval        (ms)
++     temperature_thres_mpdcorr <- temp_monitor_thres_mpd_corr
++     update_laser_age          <- laser_age_store_cycle        (s)
++     delay_tx_enable           <- tx_enable_delay
++     rx/bias/mod_polarity_regular <- polarity_rx/bias/mod
++     temp_alarm_*              <- temp_alarm_*                 (same names)
++   ⭐ delay_tx_disable / size_tx_fifo are INTERNAL-ONLY: written by goi_cfg_set's own
++   chip-version branch, never off the wire. temp_ref is internal-only AND has no 7.5.1
++   writer, so it stays 0 by construction — see the wire struct's comment. */
+ struct optic_config {
+-	/** time interval to check for a temperature change in ms */
+-	uint16_t temperature_check_time;
++	/** time interval to check for a temperature change in ms.
++	   🔴 uint32_t, NOT uint16_t: this is field 0 of the 7.5.1 wire payload and it is 32
++	   bits wide there. Narrowing it here re-introduces the big-endian truncation that
++	   patch 820 fixed (a u16 read of a big-endian u32 1000 yields 0, which underflowed
++	   optic_measure_thread's cnt_temp to 255 and disabled optic_mm_control entirely). */
++	uint32_t temperature_check_time;
+ 	/** threshold to force MPD offset cancelation and gain correction */
+-	uint8_t temperature_thres_mpdcorr;
++	uint32_t temperature_thres_mpdcorr;
+ 
+ 	/** laser age update cycle [seconds] */
+-	uint16_t update_laser_age;
++	uint32_t update_laser_age;
++
++	/** time interval to check the transmit power level in ms (7.5.1 wire, patch 820) */
++	uint32_t tx_level_check_interval;
++	/** rogue-ONU detection thresholds, power levels 0/1 [dBm, signed]
++	   (7.5.1 wire, patch 820). No consumer in our tree yet: they are STORED and
++	   REPORTED so `optic goicg` matches stock, and so the rogue-ONU port has its
++	   configuration already in the context when it lands. */
++	int32_t rogue_onu_threshold_p0;
++	int32_t rogue_onu_threshold_p1;
+ 
+ 	/** TX FiFo configuration: enable delay */
+ 	int16_t delay_tx_enable;
+--- a/src/include/drv_optic_goi_interface.h
++++ b/src/include/drv_optic_goi_interface.h
+@@ -147,41 +147,67 @@
+ 	uint8_t quality;
+ };
+ 
+-/** GOI configuration and operation parameters. */
++/** GOI configuration and operation parameters.
++
++   ⭐ 7.5.1 WIRE LAYOUT — MEASURED, DO NOT "TIDY" (patch 820, #186).
++   The oracle's `goi_cfg_get` @.text+0x71f8 does `memset(param, 0, 0x32)`
++   (`addiu $6,$zero,0x32` @0x7218) and then stores every field below; the offsets are
++   read off those stores and the ORDER + TYPES off the oracle's own `usage[]` help text
++   (`strings mod_optic.ko | grep -A17 'Long Form: goi_cfg_set'`). 15 fields, 50 bytes:
++
++     0x00 uint32_t temp_monitor_interval          0x1e uint16_t temp_alarm_yellow_set
++     0x04 uint32_t temp_monitor_thres_mpd_corr    0x20 uint16_t temp_alarm_yellow_clear
++     0x08 uint32_t laser_age_store_cycle          0x22 uint16_t temp_alarm_red_set
++     0x0c uint32_t laser_age                      0x24 uint16_t temp_alarm_red_clear
++     0x10 uint16_t tx_enable_delay                0x26 uint32_t tx_level_check_interval
++     0x12 uint32_t polarity_rx      <-- UNALIGNED 0x2a  int32_t rogue_onu_threshold_p0
++     0x16 uint32_t polarity_bias                  0x2e  int32_t rogue_onu_threshold_p1
++     0x1a uint32_t polarity_mod                   0x32 = end
++
++   🔴 THE STRUCT IS FULLY PACKED — there is NO pad at 0x12. That is not a guess: it is why
++   the oracle emits `swl`/`swr` PAIRS for every 32-bit field instead of a single `sw`. An
++   aligned layout would be 52 bytes and would shift every field from `polarity_rx` on.
++   ⚠ Store ADDRESS order is not field order (the oracle writes 0x22,0x24 before 0x1e,0x20 —
++   GCC reordering). Map by the usage[] field order, never by store sequence.
++
++   🔴🔴 WHY THE OLD LAYOUT WAS NOT MERELY A REPORTING BUG. It declared field 0 as
++   `uint16_t`, and we are BIG-ENDIAN: stock userland writes temp_monitor_interval = 1000
++   (0x000003E8) as `00 00 03 E8`, and a u16 read at offset 0x00 takes the HIGH half = 0.
++   `optic_measure_thread` then computes `cnt_temp = (0 / mm_interval) - 1` = 255 in a
++   uint8_t, so `cnt_temp < (check_time / mm_interval)` is `255 < 0` = FALSE on every tick
++   and `optic_mm_control()` was NEVER CALLED. See patch 820's header for the measured
++   confirmation (the -4008 storm's period is one measure tick, not twenty).
++
++   The three fields 4.5.0 carried here (`delay_tx_disable`, `size_tx_fifo`, `temp_ref`) are
++   NOT on the 7.5.1 wire. They survive as INTERNAL `struct optic_config` members:
++   the first two are written by `goi_cfg_set`'s own chip-version branch, and `temp_ref` has
++   no 7.5.1 writer at all — which is the whole explanation for it reading 0, not a defect. */
+ struct optic_goi_config {
+ 	/** Time interval to check for a temperature change, in ms. */
+-	uint16_t temperature_check_time;
++	uint32_t temp_monitor_interval;
+ 	/** Threshold to force MPD offset cancelation and gain correction. */
+-	uint8_t temperature_thres_mpdcorr;
++	uint32_t temp_monitor_thres_mpd_corr;
+ 
+ 	/** Laser age update cycle [seconds]. */
+-	uint16_t update_laser_age;
++	uint32_t laser_age_store_cycle;
+ 	/** Laser age offset [seconds]. */
+ 	uint32_t laser_age;
+ 
+ 	/** Transmit FIFO delay enable. */
+-	uint16_t delay_tx_enable;
+-	/** Transmit FIFO delay disable. */
+-	uint16_t delay_tx_disable;
+-	/** Transmit FIFO buffer size (delay, in number of
+-	    bits at 1.244 Gbit/s). */
+-	uint16_t size_tx_fifo;
+-
+-	/** Start temperature = Tref [K] */
+-	uint16_t temp_ref;
++	uint16_t tx_enable_delay;
+ 
+ 	/** Receive path pin polarity (BO_RXDP, BO_RXDN).
+ 	- true: Use the polarity as described in the hardware pin description.
+ 	- false: Exchange the functionality of BO_RXDP and BO_RXDN. */
+-	bool rx_polarity_regular;
++	uint32_t polarity_rx;
+ 	/** Transmit bias path pin polarity (BO_BIAS, BO_CBIAS).
+ 	- true: Use the polarity as described in the hardware pin description.
+ 	- false: Exchange the functionality of BO_BIAS and BO_CBIAS. */
+-	bool bias_polarity_regular;
++	uint32_t polarity_bias;
+ 	/** Transmit modulation path pin polarity (BO_MOD, BO_CMOD).
+ 	- true: Use the polarity as described in the hardware pin description.
+ 	- false: Exchange the functionality of BO_MOD and BO_CMOD. */
+-	bool mod_polarity_regular;
++	uint32_t polarity_mod;
+ 
+ 	/** Alarm temperature threshold to set a yellow alarm, in K. */
+ 	uint16_t temp_alarm_yellow_set;
+@@ -192,8 +218,23 @@
+ 	/** Alarm temperature threshold to clear a red alarm, in K. */
+ 	uint16_t temp_alarm_red_clear;
+ 
++	/** Time interval to check the transmit power level, in ms. */
++	uint32_t tx_level_check_interval;
++	/** Rogue-ONU detection threshold, power level 0 [dBm, signed]. */
++	int32_t rogue_onu_threshold_p0;
++	/** Rogue-ONU detection threshold, power level 1 [dBm, signed]. */
++	int32_t rogue_onu_threshold_p1;
++
+ } __PACKED__;
+ 
++/** Compile-time proof that the 7.5.1 goi_cfg wire payload is 50 bytes (patch 820, #186).
++   ⭐ THIS IS THE POINT OF THE ASSERT: adding, widening or aligning any field above silently
++   changes what `cp()` copies out of a stock-userland ioctl buffer, and a wrong size does not
++   fail — it reads the neighbouring field's bytes and reports a plausible number. Breaking the
++   build is the only way that stays visible. */
++typedef char optic820_goi_config_is_50[
++	(sizeof(struct optic_goi_config) == 50) ? 1 : -1];
++
+ /** Optical interface range definition for
+     temperatures, currents, and voltages. */
+ struct optic_range_config {
+--- a/src/drv_optic_goi.c
++++ b/src/drv_optic_goi.c
+@@ -61,14 +61,14 @@
+ 	if (param == NULL)
+ 		return OPTIC_STATUS_ERR;
+ 
+-	/* read config parameters */
+-	config->temperature_check_time =    param->temperature_check_time;
+-	config->temperature_thres_mpdcorr = param->temperature_thres_mpdcorr;
++	/* read config parameters -- 7.5.1 wire names (patch 820, #186) */
++	config->temperature_check_time =    param->temp_monitor_interval;
++	config->temperature_thres_mpdcorr = param->temp_monitor_thres_mpd_corr;
+ 
+-	config->update_laser_age =          param->update_laser_age;
++	config->update_laser_age =          param->laser_age_store_cycle;
+ 	p_ctrl->calibrate.timestamp =       param->laser_age;
+ 
+-	config->delay_tx_enable =           param->delay_tx_enable;
++	config->delay_tx_enable =           param->tx_enable_delay;
+ 
+  	/* GPONSW-924 -
+  	 * LDD Power Save truncates end of burst in extended burst
+@@ -82,17 +82,24 @@
+ 		config->size_tx_fifo = 436; /* bits -> 109 nibbles */
+ 		config->delay_tx_disable = 40;
+  	}
+-	config->temp_ref =                  param->temp_ref;
+-
+-	config->rx_polarity_regular =       param->rx_polarity_regular;
+-	config->bias_polarity_regular =     param->bias_polarity_regular;
+-	config->mod_polarity_regular =      param->mod_polarity_regular;
++	/* NOTE: `temp_ref` is NOT a 7.5.1 wire field (the oracle's goi_cfg_set usage[] has 15
++	   inputs and temp_ref is not one of them), so there is nothing to read here. It keeps
++	   its zero-initialised value -- see the wire struct's comment for why that is the
++	   ANSWER to the r131 "temp_ref has no writer" note rather than a symptom. */
++
++	config->rx_polarity_regular =       param->polarity_rx   ? true : false;
++	config->bias_polarity_regular =     param->polarity_bias ? true : false;
++	config->mod_polarity_regular =      param->polarity_mod  ? true : false;
+ 
+ 	config->temp_alarm_red_set =        param->temp_alarm_red_set;
+ 	config->temp_alarm_red_clear =      param->temp_alarm_red_clear;
+ 	config->temp_alarm_yellow_set =     param->temp_alarm_yellow_set;
+ 	config->temp_alarm_yellow_clear =   param->temp_alarm_yellow_clear;
+ 
++	config->tx_level_check_interval =   param->tx_level_check_interval;
++	config->rogue_onu_threshold_p0 =    param->rogue_onu_threshold_p0;
++	config->rogue_onu_threshold_p1 =    param->rogue_onu_threshold_p1;
++
+ 	/* ready to read tables & read configs */
+ 	p_ctrl->state.config_read[OPTIC_CONFIGTYPE_GOI] = true;
+ 	optic_state_set ( p_ctrl, OPTIC_STATE_CONFIG );
+@@ -122,27 +129,31 @@
+ 
+ 	memset ( param, 0, sizeof(struct optic_goi_config) );
+ 
+-	param->temperature_check_time =    config->temperature_check_time;
+-	param->temperature_thres_mpdcorr = config->temperature_thres_mpdcorr;
++	param->temp_monitor_interval =      config->temperature_check_time;
++	param->temp_monitor_thres_mpd_corr = config->temperature_thres_mpdcorr;
+ 
+-	param->update_laser_age =          config->update_laser_age;
++	param->laser_age_store_cycle =     config->update_laser_age;
+ 	param->laser_age =                 p_ctrl->calibrate.timestamp;
+ 
+-	param->delay_tx_enable =           config->delay_tx_enable;
+-	param->delay_tx_disable =          config->delay_tx_disable;
+-	param->size_tx_fifo =              config->size_tx_fifo;
+-
+-	param->temp_ref =                  config->temp_ref;
+-
+-	param->rx_polarity_regular =       config->rx_polarity_regular;
+-	param->bias_polarity_regular =     config->bias_polarity_regular;
+-	param->mod_polarity_regular =      config->mod_polarity_regular;
++	param->tx_enable_delay =           config->delay_tx_enable;
++
++	/* delay_tx_disable / size_tx_fifo / temp_ref are INTERNAL-ONLY on 7.5.1 -- they are
++	   absent from the oracle's goi_cfg_get output list, so reporting them here would put
++	   4 extra bytes each on the wire and shift every following field. */
++
++	param->polarity_rx =               config->rx_polarity_regular;
++	param->polarity_bias =             config->bias_polarity_regular;
++	param->polarity_mod =              config->mod_polarity_regular;
+ 
+ 	param->temp_alarm_red_set =        config->temp_alarm_red_set;
+ 	param->temp_alarm_red_clear =      config->temp_alarm_red_clear;
+ 	param->temp_alarm_yellow_set =     config->temp_alarm_yellow_set;
+ 	param->temp_alarm_yellow_clear =   config->temp_alarm_yellow_clear;
+ 
++	param->tx_level_check_interval =   config->tx_level_check_interval;
++	param->rogue_onu_threshold_p0 =    config->rogue_onu_threshold_p0;
++	param->rogue_onu_threshold_p1 =    config->rogue_onu_threshold_p1;
++
+ 	return OPTIC_STATUS_OK;
+ }
+ 
+--- a/src/drv_optic_cli.c
++++ b/src/drv_optic_cli.c
+@@ -410,21 +410,21 @@
+ 		"Short Form: goics" OPTIC_CRLF
+ 		OPTIC_CRLF
+ 		"Input Parameter" OPTIC_CRLF
+-		"- uint16_t temperature_check_time" OPTIC_CRLF
+-		"- uint8_t temperature_thres_mpdcorr" OPTIC_CRLF
+-		"- uint16_t update_laser_age" OPTIC_CRLF
++		"- uint32_t temp_monitor_interval" OPTIC_CRLF
++		"- uint32_t temp_monitor_thres_mpd_corr" OPTIC_CRLF
++		"- uint32_t laser_age_store_cycle" OPTIC_CRLF
+ 		"- uint32_t laser_age" OPTIC_CRLF
+-		"- uint16_t delay_tx_enable" OPTIC_CRLF
+-		"- uint16_t delay_tx_disable" OPTIC_CRLF
+-		"- uint16_t size_tx_fifo" OPTIC_CRLF
+-		"- uint16_t temp_ref" OPTIC_CRLF
+-		"- bool rx_polarity_regular \n   false = 0\n   true = 1" OPTIC_CRLF
+-		"- bool bias_polarity_regular \n   false = 0\n   true = 1" OPTIC_CRLF
+-		"- bool mod_polarity_regular \n   false = 0\n   true = 1" OPTIC_CRLF
++		"- uint16_t tx_enable_delay" OPTIC_CRLF
++		"- uint32_t polarity_rx" OPTIC_CRLF
++		"- uint32_t polarity_bias" OPTIC_CRLF
++		"- uint32_t polarity_mod" OPTIC_CRLF
+ 		"- uint16_t temp_alarm_yellow_set" OPTIC_CRLF
+ 		"- uint16_t temp_alarm_yellow_clear" OPTIC_CRLF
+ 		"- uint16_t temp_alarm_red_set" OPTIC_CRLF
+ 		"- uint16_t temp_alarm_red_clear" OPTIC_CRLF
++		"- uint32_t tx_level_check_interval" OPTIC_CRLF
++		"- int32_t rogue_onu_threshold_p0" OPTIC_CRLF
++		"- int32_t rogue_onu_threshold_p1" OPTIC_CRLF
+ 		OPTIC_CRLF
+ 		"Output Parameter" OPTIC_CRLF
+ 		"- enum optic_errorcode errorcode" OPTIC_CRLF
+@@ -437,7 +437,9 @@
+ 	if ((ret = optic_cli_check_help(p_cmd, usage, bufsize_max, p_out)) >= 0) {
+ 		return ret;
+ 	}
+-	ret = optic_cli_sscanf(p_cmd, "%hu %bu %hu %u %hu %hu %hu %hu %bu %bu %bu %hu %hu %hu %hu", &param.temperature_check_time, &param.temperature_thres_mpdcorr, &param.update_laser_age, &param.laser_age, &param.delay_tx_enable, &param.delay_tx_disable, &param.size_tx_fifo, &param.temp_ref, &param.rx_polarity_regular, &param.bias_polarity_regular, &param.mod_polarity_regular, &param.temp_alarm_yellow_set, &param.temp_alarm_yellow_clear, &param.temp_alarm_red_set, &param.temp_alarm_red_clear);
++	/* 15 conversions, widths matched to the 7.5.1 wire struct (patch 820, #186).
++	   ⚠ rogue_onu_threshold_p0/p1 are SIGNED (%d) -- stock's own values are -24. */
++	ret = optic_cli_sscanf(p_cmd, "%u %u %u %u %hu %u %u %u %hu %hu %hu %hu %u %d %d", &param.temp_monitor_interval, &param.temp_monitor_thres_mpd_corr, &param.laser_age_store_cycle, &param.laser_age, &param.tx_enable_delay, &param.polarity_rx, &param.polarity_bias, &param.polarity_mod, &param.temp_alarm_yellow_set, &param.temp_alarm_yellow_clear, &param.temp_alarm_red_set, &param.temp_alarm_red_clear, &param.tx_level_check_interval, &param.rogue_onu_threshold_p0, &param.rogue_onu_threshold_p1);
+ 	if (ret != 15) {
+ 		return optic_cli_check_help("-h", usage, bufsize_max, p_out);
+ 	}
+@@ -468,21 +470,21 @@
+ 		OPTIC_CRLF
+ 		"Output Parameter" OPTIC_CRLF
+ 		"- enum optic_errorcode errorcode" OPTIC_CRLF
+-		"- uint16_t temperature_check_time" OPTIC_CRLF
+-		"- uint8_t temperature_thres_mpdcorr" OPTIC_CRLF
+-		"- uint16_t update_laser_age" OPTIC_CRLF
++		"- uint32_t temp_monitor_interval" OPTIC_CRLF
++		"- uint32_t temp_monitor_thres_mpd_corr" OPTIC_CRLF
++		"- uint32_t laser_age_store_cycle" OPTIC_CRLF
+ 		"- uint32_t laser_age" OPTIC_CRLF
+-		"- uint16_t delay_tx_enable" OPTIC_CRLF
+-		"- uint16_t delay_tx_disable" OPTIC_CRLF
+-		"- uint16_t size_tx_fifo" OPTIC_CRLF
+-		"- uint16_t temp_ref" OPTIC_CRLF
+-		"- bool rx_polarity_regular \n   false = 0\n   true = 1" OPTIC_CRLF
+-		"- bool bias_polarity_regular \n   false = 0\n   true = 1" OPTIC_CRLF
+-		"- bool mod_polarity_regular \n   false = 0\n   true = 1" OPTIC_CRLF
++		"- uint16_t tx_enable_delay" OPTIC_CRLF
++		"- uint32_t polarity_rx" OPTIC_CRLF
++		"- uint32_t polarity_bias" OPTIC_CRLF
++		"- uint32_t polarity_mod" OPTIC_CRLF
+ 		"- uint16_t temp_alarm_yellow_set" OPTIC_CRLF
+ 		"- uint16_t temp_alarm_yellow_clear" OPTIC_CRLF
+ 		"- uint16_t temp_alarm_red_set" OPTIC_CRLF
+ 		"- uint16_t temp_alarm_red_clear" OPTIC_CRLF
++		"- uint32_t tx_level_check_interval" OPTIC_CRLF
++		"- int32_t rogue_onu_threshold_p0" OPTIC_CRLF
++		"- int32_t rogue_onu_threshold_p1" OPTIC_CRLF
+ 		OPTIC_CRLF;
+ #else
+ #undef usage
+@@ -493,7 +495,10 @@
+ 		return ret;
+ 	}
+ 	fct_ret = goi_cfg_get(p_dev, &param);
+-	return sprintf(p_out, "errorcode=%d temperature_check_time=%hu temperature_thres_mpdcorr=%u update_laser_age=%hu laser_age=%u delay_tx_enable=%hu delay_tx_disable=%hu size_tx_fifo=%hu temp_ref=%hu rx_polarity_regular=%u bias_polarity_regular=%u mod_polarity_regular=%u temp_alarm_yellow_set=%hu temp_alarm_yellow_clear=%hu temp_alarm_red_set=%hu temp_alarm_red_clear=%hu " OPTIC_CRLF, (int)fct_ret, param.temperature_check_time, param.temperature_thres_mpdcorr, param.update_laser_age, param.laser_age, param.delay_tx_enable, param.delay_tx_disable, param.size_tx_fifo, param.temp_ref, param.rx_polarity_regular, param.bias_polarity_regular, param.mod_polarity_regular, param.temp_alarm_yellow_set, param.temp_alarm_yellow_clear, param.temp_alarm_red_set, param.temp_alarm_red_clear);
++	/* Format lifted VERBATIM from the oracle's own literal @strings:2260 (patch 820, #186).
++	   The oracle passes OPTIC_CRLF as a trailing "%s" argument; we concatenate it, which is
++	   this tree's convention everywhere else and produces identical output. */
++	return sprintf(p_out, "errorcode=%d temp_monitor_interval=%u temp_monitor_thres_mpd_corr=%u laser_age_store_cycle=%u laser_age=%u tx_enable_delay=%hu polarity_rx=%u polarity_bias=%u polarity_mod=%u temp_alarm_yellow_set=%hu temp_alarm_yellow_clear=%hu temp_alarm_red_set=%hu temp_alarm_red_clear=%hu tx_level_check_interval=%u rogue_onu_threshold_p0=%d rogue_onu_threshold_p1=%d " OPTIC_CRLF, (int)fct_ret, param.temp_monitor_interval, param.temp_monitor_thres_mpd_corr, param.laser_age_store_cycle, param.laser_age, param.tx_enable_delay, param.polarity_rx, param.polarity_bias, param.polarity_mod, param.temp_alarm_yellow_set, param.temp_alarm_yellow_clear, param.temp_alarm_red_set, param.temp_alarm_red_clear, param.tx_level_check_interval, param.rogue_onu_threshold_p0, param.rogue_onu_threshold_p1);
+ }
+ 
+ /** Handle command

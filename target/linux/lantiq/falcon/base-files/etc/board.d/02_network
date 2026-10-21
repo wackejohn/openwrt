@@ -11,6 +11,44 @@ lantiq_setup_interfaces()
 	local board="$1"
 
 	case "$board" in
+	lantiq,falcon-sfp)
+		# ⛔ THE BOARD HAS NO `eth0`. The generic arm below declares lan on eth0, which does
+		#    not exist on this SFP stick. The two real netdevs are `lct0` (the local
+		#    management/data uplink) and `host` (the SGMII lane to the host cage).
+		# ⛔ AND THE LOGICAL NETWORK IS NAMED `lct`, NOT `lan` — #370, 2026-09-09. It is
+		#    named for a BOOT reason, not a preference: the vendor GPON userland addresses
+		#    it by that name and nothing else works if it is renamed —
+		#      /etc/init.d/lct.sh          `ifup lct`, network.lct.ifname -> LAN_PORT index,
+		#                                  network.lct.macaddr -> the punt-path unicast filter
+		#      /etc/init.d/omcid.sh:113    network.lct.ifname -> omcid's -gN argument
+		#      /opt/lantiq/bin/config_onu.sh:194-198 and the LuCI IP/MAC page (Map("network"),
+		#                                  NamedSection "lct"/"host")
+		#      omcid.real, sfp_i2c.real    literal `uci get network.{lct,host}.macaddr`
+		#    Declaring it `lan` instead would also make config_generate build a br-lan BRIDGE
+		#    over lct0 (generate_network forces ports for the network called "lan"), which is
+		#    a second device this datapath has no use for.
+		# ⇒ 192.168.1.1/24 IS the pristine OpenWrt default value; only the SECTION NAME
+		#    differs, and /etc/uci-defaults/90-gpon-network then adds `option zone lan` so the
+		#    STOCK firewall.config picks it up with no /etc/config/firewall overlay at all.
+		#    (ipaddr must be stated here: config_generate hardcodes 192.168.1.1 only for the
+		#    network literally called "lan"; any other name gets 192.168.$((addr_offset++)).1
+		#    = 192.168.2.1 — config_generate:93/167.)
+		ucidef_set_interface 'lct' device 'lct0' protocol 'static' \
+			ipaddr '192.168.1.1' netmask '255.255.255.0'
+		# `host` is the wire side. It carries no IP of its own; omcid/the GPE datapath owns it.
+		# ⚠ the key is `protocol`, not `proto`: ucidef_set_interface's own default-fill tests
+		#   `json_is_a protocol string` (uci-defaults.sh), and generate_network reads
+		#   `protocol`. The old `proto 'none'` here worked only by accident.
+		ucidef_set_interface 'host' device 'host' protocol 'none'
+		# `host6` is an IPv6 ALIAS of host and it is NOT decoration: omcid.real's
+		# me/omci_ipv6_host_config_data.c looks the interface up in UCI by that exact
+		# name (strings: `host6`, `UCI %s iface get failed`, `dhcpv6`), so OMCI IPv6
+		# Host Config Data has nothing to answer with if the section is absent.
+		# ⚠ UNEXERCISED — the whole OMCI-over-fibre path is. Kept because deleting it
+		#   is a silent regression on the day fibre is attempted, not because it is
+		#   measured working.
+		ucidef_set_interface 'host6' device '@host' protocol 'none'
+		;;
 	*)
 		ucidef_set_interface_lan 'eth0'
 		;;
@@ -35,6 +73,28 @@ lantiq_setup_macs()
 	local wan_mac=""
 
 	case "$board" in
+	lantiq,falcon-sfp)
+		# ⭐ DERIVE, DO NOT HARDCODE. The vendor already ships the derivation and nothing was
+		#    calling it: /lib/falcon.sh's falcon_mac_get offsets octet 5 of the U-Boot `ethaddr`
+		#    (from /proc/cmdline) — host +0, lct/lan +2 — with an fe/ff guard that flips to -2
+		#    to avoid overflowing. That guard is not incidental: the firmware author's own
+		#    changelog (2022.07.12) records adding it because the +2 made the stick unreachable
+		#    when octet 5 was ff or fe.
+		# ⚠ `ethaddr` arrives on the kernel cmdline via U-Boot's `addmisc`, so this works at
+		#    board_detect time (S10) without needing fw_printenv (S40).
+		# ⚠ falcon_base_mac_get falls back to ac:9a:96:00:00:00 on an invalid/absent value —
+		#    which is exactly what the LIVE unit reads today, so a fallback MAC is normal here,
+		#    not a fault.
+		if [ -r /lib/falcon.sh ]; then
+			. /lib/falcon.sh
+			# ⚠ these land as separate `config device` sections keyed on the
+			#   PORT name (generate_network), NOT as network.<iface>.macaddr —
+			#   which is why /etc/uci-defaults/90-gpon-network has to write the
+			#   network.lct.macaddr / network.host.macaddr the vendor scripts read.
+			ucidef_set_interface_macaddr "lct"  "$(falcon_mac_get lct0)"
+			ucidef_set_interface_macaddr "host" "$(falcon_mac_get host)"
+		fi
+		;;
 	esac
 
 	[ -n "$lan_mac" ] && ucidef_set_interface_macaddr "lan" "$lan_mac"

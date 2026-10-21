@@ -1,0 +1,314 @@
+Port three rows: ictrlg_gem_port_id_get, gpe_gem_port_dump and gpe_gem_port_counters_dump.
+
+All three were PORT-PENDING with blockers recorded in the ledger, and MEASUREMENT DISSOLVED EVERY
+ONE OF THEM. None needed an agent decode; each blocker was stale, mis-stated, or an artefact of the
+wrong probe.
+
+1. ictrlg_gem_port_id_get (oracle @0x58754, 64 B) — the reverse map gpix -> 12-bit gem_port_id, out
+   of the free_gpix software shadow. Its ledger row said "our free_gpix stores only the direction in
+   the whole word, so the reverse map has nothing to read". THAT WAS TRUE WHEN WRITTEN AND PATCH
+   #222 ALREADY FIXED IT: ictrlg_gem_port_set now packs both fields exactly as the oracle does
+   (andi 0xfff / sll 2 / andi 0x3 / or / sh), and it defined the three macros this function needs
+   (ICTRLG_GPIX_DIR_MASK 0x3, ICTRLG_GPIX_GEM_ID_SHIFT 2, ICTRLG_GPIX_GEM_ID_MASK 0xFFF). Nothing
+   rewrote the row when the blocker went away — the documented "task records systematically
+   overstate the defect" shape.
+   ⚠ It repeats r281's observable ordering property: `andi $4,$4,0xffff` comes BEFORE
+   `sltiu $2,$4,0x100`, so gpix == 0x10000 truncates to 0 and reads slot 0 instead of being
+   rejected. And the zero test is on the WHOLE word, not the gem-id field, matching
+   ictrlg_gpix_free_get's own `== 0` free-slot search.
+
+2+3. gpe_gem_port_dump (@0x2ba70, 164 B) and gpe_gem_port_counters_dump (@0x2bb14, 212 B) are
+   entries in the oracle's procfs dump registry — .data+0x1f4, stride 0x14 =
+   {name, dump_fn, dump_start_fn, 0, 0} — under "gpe_gem_port" and "gpe_gem_port_cnt". That is why
+   neither has a single R_MIPS_26 caller while both are LIVE, and it is only visible through the
+   pyelftools route: `readelf -rW | grep <addr>` is a GUARANTEED false absence for a table entry in
+   a REL object, because the addend lives in the target section's bytes, not the relocation record.
+   We already have the registry (proc_entries[] in drv_onu_linux.c) with ~40 sibling entries, so
+   these two slot straight in, in the oracle's own position — immediately before "gpe_table".
+
+   ⭐ THEIR RECORDED BLOCKER — "needs anon@0x2c6a4 plus 8 undecoded printers" for the gpe_table
+   family, and two unresolved anon callees here — WAS AN ARTEFACT OF re_callees' UNNAMED-TARGET
+   REPORTING. Gap-bounding from readelf -sW puts anon@0x260ac and anon@0x27d20 each immediately
+   before a 12-byte named symbol whose entire body is `lw $4,0x0($5)` / `j <anon>` / `move $5,$6`.
+   That is the documented stub/body split: the ioctl-shaped (p_dev, in, out) becomes body(*in, out).
+   So the two "unresolved" callees are gpe_gem_port_get and gpe_gem_total_counter_get — both
+   already ours, both ignoring p_dev, so a dump may pass NULL.
+
+TWO FAITHFULNESS DETAILS THAT A TIDIER VERSION WOULD GET WRONG, each stated at its site:
+  * gpe_gem_port_dump's column order is NOT the struct order. The six varargs are out+0x00, +0x04,
+    +0x08, +0x0c, +0x18, +0x10 — encryption_enable is printed BEFORE data_direction, matching the
+    header's "ENCRYPT  DIR", and gem_port_enable (+0x14) is not printed at all.
+  * gpe_gem_port_counters_dump's format has SIX conversions but TEN argument words, because four
+    are %llu. That is what makes the ten lw/sw pairs add up. Order is TX before RX: the buffer is
+    {gem, ictrlg(16 B), octrlg(16 B)} and the print emits octrlg (words 5..8) first, then ictrlg
+    (words 1..4), skipping word 0 because the id is already column one. ictrlg = RX and
+    octrlg = TX, which the struct field names confirm independently of the header.
+  * The counter getter is keyed on port.gem_port_index (lw $4,0x58($sp) in the first call's delay
+    slot), NOT on the gem_port_id. Our getter bounds that argument at 256, the index space, which
+    is consistent.
+
+Both format strings and the header were resolved by RELOCATION SYMBOL INDEX, never by name: this
+module has THIRTEEN symbols named $LC62, so a lookup by name is a 1-in-13 guess.
+
+diff -urN a/src/drv_onu_gpe_tables_api.h b/src/drv_onu_gpe_tables_api.h
+A FOURTH ROW LANDS AS A BUG FIX, SURFACED BY THE DUMPS: gpe_gem_port_get was rejecting on a return
+the oracle DISCARDS. Its shared body ends `jal gtc_port_id_get` / delay slot / `move $2,$zero`
+@0x2614c, so stock returns 0 on that path regardless of what the callee said; we returned -5, an
+ours-only rejection visible to userland. The other two arms (-5 out-of-range @0x260f8, -0xbc3
+ictrlg-failure @0x2613c) were already faithful and are untouched.
+⚠ Surfaced, not caused, by this patch: creating a caller made ko_audit union that body's callee set
+for the first time. That is the THIRD time this session a symbol becoming reachable has exposed a
+divergence that was always there (after onu_irq_fx700_lol_set's arity drift and onu_asc1_puts'
+empty stub) — METHOD 5 read from the opposite direction.
+
+diff -urN a/src/drv_onu_gpe.c b/src/drv_onu_gpe.c
+--- a/src/drv_onu_gpe.c	2026-08-27 23:43:13.591504721 +0100
++++ b/src/drv_onu_gpe.c	2026-08-27 23:43:13.592891382 +0100
+@@ -7723,8 +7723,23 @@
+ 		out->encryption_enable = false;
+ 		return GPE_STATUS_NOT_AVAILABLE;
+ 	}
+-	if (gtc_port_id_get(in->val, &valid, &out->encryption_enable) != 0)
+-		return ONU751_VALUE_RANGE_ERR;
++	/* 🔴 #FAITHFUL-PORT FIX (2026-08-27): THE ORACLE IGNORES THIS RETURN VALUE, AND WE
++	   WERE REJECTING ON IT. Its body (anon@0x260ac, the shared body behind the 12-byte
++	   gpe_gem_port_get stub) ends:
++	       26144  jal   gtc_port_id_get
++	       26148  addiu $6,$16,0x18      ; DELAY SLOT: a2 = &out->encryption_enable
++	       2614c  move  $2,$zero         ; <== return 0, UNCONDITIONALLY overwriting $2
++	   so `$2` — the callee's return — is discarded before the epilogue at 0x26150. Stock
++	   answers 0 on this path no matter what gtc_port_id_get says; we answered -5, an
++	   OURS-ONLY rejection userland can see.
++	   ⚠ The other two arms were already right and are left alone: the out-of-range arm
++	   returns -5 (`addiu $2,$zero,-0x5` @0x260f8, in a `j`'s delay slot) and the
++	   ictrlg-failure arm zeroes encryption_enable then returns -0xbc3 = NOT_AVAILABLE
++	   (@0x2613c). Only this third one diverged.
++	   ⚠ SURFACED, NOT CAUSED, by the gem-port dumps in this patch: creating a caller made
++	   ko_audit union this body's callee set for the first time. A symbol becoming reachable
++	   exposes a divergence that was always there — the third instance of that shape. */
++	(void)gtc_port_id_get(in->val, &valid, &out->encryption_enable);
+ 
+ 	return ONU_STATUS_OK;
+ }
+diff -urN a/src/drv_onu_gpe_tables_api.h b/src/drv_onu_gpe_tables_api.h
+--- a/src/drv_onu_gpe_tables_api.h	2026-08-27 23:43:13.591389435 +0100
++++ b/src/drv_onu_gpe_tables_api.h	2026-08-27 23:43:13.592726695 +0100
+@@ -343,6 +343,14 @@
+ /**
+    Dump the gpe tables.
+ */
++/** procfs view "gpe_gem_port" — one row per configured GEM port
++    (oracle gpe_gem_port_dump @0x2ba70). */
++void gpe_gem_port_dump(struct seq_file *s);
++
++/** procfs view "gpe_gem_port_cnt" — TX/RX frame and byte counters per GEM port
++    (oracle gpe_gem_port_counters_dump @0x2bb14). */
++void gpe_gem_port_counters_dump(struct seq_file *s);
++
+ void gpe_table_dump(struct seq_file *s);
+ void gpe_table_dsgem(struct seq_file *s);
+ void gpe_table_usgem(struct seq_file *s);
+diff -urN a/src/drv_onu_gpe_tables.c b/src/drv_onu_gpe_tables.c
+--- a/src/drv_onu_gpe_tables.c	2026-08-27 23:43:13.591274910 +0100
++++ b/src/drv_onu_gpe_tables.c	2026-08-27 23:43:13.592553280 +0100
+@@ -6015,6 +6015,104 @@
+ 	gpe_cop_table_display(s, ONU_GPE_FID_HASH_TABLE_ID, NULL);
+ }
+ 
++/* ===== #FAITHFUL-PORT: the two GEM-port procfs views =====
++   Oracle `gpe_gem_port_dump` @0x2ba70 (164 B) and `gpe_gem_port_counters_dump` @0x2bb14 (212 B),
++   both decoded personally 2026-08-27. They are entries in the oracle's own procfs dump registry
++   (`.data + 0x1f4`, stride 0x14 = {name, dump_fn, dump_start_fn, 0, 0}), under the names
++   "gpe_gem_port" and "gpe_gem_port_cnt" — which is why neither has a single R_MIPS_26 caller and
++   both are nonetheless LIVE. ⚠ Finding that took the pyelftools route: `readelf -rW | grep <addr>`
++   is a guaranteed false absence for a table entry in a REL object, because the addend lives in the
++   target section's BYTES, not in the relocation record.
++
++   ⭐ THEIR "UNRESOLVED ANON CALLEES" WERE NEVER A BLOCKER — they are functions we already have.
++   `re_callees` reports `anon@0x260ac` and `anon@0x27d20`, and gap-bounding from `readelf -sW` puts
++   each immediately BEFORE a 12-byte named symbol whose whole body is
++   `lw $4,0x0($5)` / `j <the anon>` / `move $5,$6` — the documented stub/body split, where the
++   ioctl-shaped `(p_dev, in, out)` becomes `body(*in, out)`. So `anon@0x260ac` is
++   `gpe_gem_port_get`'s body and `anon@0x27d20` is `gpe_gem_total_counter_get`'s, and we have both.
++   Ours ignore `p_dev` (`UNUSED_PARAM_DEV` / `(void)p_dev`), so a dump may pass NULL. */
++
++/** #FAITHFUL-PORT: oracle `gpe_gem_port_dump` @0x2ba70.
++    Loop `for (i = 0; i != 0x1000; i++)` — the `bne $16,$17` at 0x2baf0 against `$17 = 0x1000`,
++    with the increment in its DELAY SLOT, so it is an inequality test over 4096 gem port ids.
++    Prints a row only when the getter returns 0 (`bnez $2,0x2baf0` @0x2bab4).
++
++    ⚠⚠ THE COLUMN ORDER IS NOT THE STRUCT ORDER, AND THAT IS THE ORACLE'S. The six varargs are, in
++    order, out+0x00, +0x04, +0x08, +0x0c, **+0x18**, **+0x10** — i.e. `encryption_enable` is printed
++    BEFORE `data_direction`, matching the header's "ENCRYPT  DIR" while the struct has
++    data_direction, then gem_port_enable, then encryption_enable. ⚠ `gem_port_enable` (+0x14) is
++    deliberately NOT printed. Both strings were resolved by RELOCATION SYMBOL INDEX, never by name
++    (13 symbols in this module share the name `$LC62`, so a name lookup is a 1-in-13 guess). */
++void gpe_gem_port_dump(struct seq_file *s)
++{
++	uint32_t i;
++
++	seq_printf(s, "GEM PORT ID  GEM PORT IDX  OMCI  MC  ENCRYPT  DIR\n");
++
++	for (i = 0; i != ONU_GPE_MAX_GEM_PORT_ID; i++) {
++		struct gem_port_id in;
++		struct gpe_gem_port out;
++
++		in.val = i;
++		if (gpe_gem_port_get(NULL, &in, &out) != ONU_STATUS_OK)
++			continue;
++
++		seq_printf(s, "%11d  %12d  %4d  %2d  %7d  %3d\n",
++			   out.gem_port_id, out.gem_port_index,
++			   out.gem_port_is_omci, out.gem_port_is_mc,
++			   out.encryption_enable,		/* out+0x18, printed 5th */
++			   out.data_direction);			/* out+0x10, printed 6th */
++	}
++}
++
++/** #FAITHFUL-PORT: oracle `gpe_gem_port_counters_dump` @0x2bb14.
++    Same 4096-iteration loop, but TWO getters in sequence, and either failing skips the row
++    (`bnez $2` at 0x2bb58 and 0x2bb68 both branch to the increment):
++      1. the gem-port body, keyed on the loop index i;
++      2. the total-counter body, keyed on **`port.gem_port_index`** — `lw $4,0x58($sp)` in the
++         first call's DELAY SLOT, where sp+0x54 is the port struct, so sp+0x58 is its +0x04.
++         ⚠ NOT the gem_port_id. Our getter bounds that argument at 256, which is the gem-port
++         INDEX space and is therefore consistent.
++
++    ⚠ THE FORMAT TAKES SIX CONVERSIONS BUT TEN ARGUMENT WORDS, because four are `%llu`: the string
++    is "%11u  %12u  %9llu  %9llu  %9llu  %9llu". That is what makes the ten `lw`/`sw` pairs at
++    0x2bb6c..0x2bbbc add up, and it is why reading them as ten separate columns would be wrong.
++    ⚠ ORDER: TX before RX. The counter buffer is {gem, ictrlg(16 B), octrlg(16 B)} — our own
++    `gpe_gem_total_counter_get` writes it that way — and the print emits the OCTRLG pair first
++    (words 5..8) then the ICTRLG pair (words 1..4), with word 0 (the echoed gem id) skipped because
++    the id is already the first column. ictrlg = RX, octrlg = TX, which the struct field names
++    (`rx_frames`/`rx_bytes` vs `tx_frames`/`tx_bytes`) confirm independently of the header. */
++void gpe_gem_port_counters_dump(struct seq_file *s)
++{
++	uint32_t i;
++
++	seq_printf(s, "GEM PORT ID  GEM PORT IDX  TX FRAMES   TX BYTES  "
++		      "RX FRAMES   RX BYTES   \n");
++
++	for (i = 0; i != ONU_GPE_MAX_GEM_PORT_ID; i++) {
++		struct gem_port_id in;
++		struct gpe_gem_port port;
++		uint32_t cnt[9];
++		const struct gpe_cnt_ictrlg_gem_val *ic;
++		const struct gpe_cnt_octrlg_gem_val *oc;
++
++		in.val = i;
++		if (gpe_gem_port_get(NULL, &in, &port) != ONU_STATUS_OK)
++			continue;
++		if (gpe_gem_total_counter_get(NULL, &port.gem_port_index,
++					      cnt) != ONU_STATUS_OK)
++			continue;
++
++		ic = (const struct gpe_cnt_ictrlg_gem_val *)&cnt[1];
++		oc = (const struct gpe_cnt_octrlg_gem_val *)&cnt[5];
++
++		seq_printf(s, "%11u  %12u  %9llu  %9llu  %9llu  %9llu\n",
++			   i, port.gem_port_index,
++			   oc->tx_frames, oc->tx_bytes,		/* words 5..8, printed FIRST */
++			   ic->rx_frames, ic->rx_bytes);	/* words 1..4 */
++	}
++}
++
+ void gpe_table_fidass(struct seq_file *s)
+ {
+ 	gpe_cop_table_display(s, ONU_GPE_FID_ASSIGNMENT_TABLE_ID,
+diff -urN a/src/drv_onu_linux.c b/src/drv_onu_linux.c
+--- a/src/drv_onu_linux.c	2026-08-27 23:43:13.591439699 +0100
++++ b/src/drv_onu_linux.c	2026-08-27 23:43:13.592882688 +0100
+@@ -1109,6 +1109,11 @@
+ 	{"tmu_tbst",		tmu_tbst_dump, NULL, NULL},
+ 	{"tmu_ppt",		NULL, tmu_ppt_dump, tmu_ppt_dump_start},
+ 	{"tbm",			tbm_dump, NULL, NULL},
++	/* #FAITHFUL-PORT: the oracle registers these two in its own dump registry at
++	   .data+0x224 ("gpe_gem_port") and .data+0x238 ("gpe_gem_port_cnt"), immediately
++	   BEFORE its "gpe_table" entry at .data+0x24c — so this is the oracle's own order. */
++	{"gpe_gem_port",	gpe_gem_port_dump, NULL, NULL},
++	{"gpe_gem_port_cnt",	gpe_gem_port_counters_dump, NULL, NULL},
+ 	{"gpe_table",		gpe_table_dump, NULL, NULL},
+ 	{"gpe_dsgem",		gpe_table_dsgem, NULL, NULL},
+ 	{"gpe_usgem",		gpe_table_usgem, NULL, NULL},
+diff -urN a/src/drv_onu_ll_ictrlg.c b/src/drv_onu_ll_ictrlg.c
+--- a/src/drv_onu_ll_ictrlg.c	2026-08-27 23:43:13.591145016 +0100
++++ b/src/drv_onu_ll_ictrlg.c	2026-08-27 23:43:13.591878333 +0100
+@@ -223,6 +223,62 @@
+    this reads real MMIO while `ictrlg_gem_port_id_get` reads a .bss software shadow — they are
+    not two halves of one accessor.
+ */
++/** The REVERSE map: gpix -> the 12-bit gem_port_id, out of the software shadow.
++
++    #FAITHFUL-PORT of the oracle's `ictrlg_gem_port_id_get` @0x58754 (64 B), whole body decoded
++    personally 2026-08-27:
++
++        58754  andi  $4, $4, 0xffff        <- TRUNCATE TO 16 BITS *FIRST*
++        58758  sltiu $2, $4, 0x100         <- then bound against 256
++        5875c  beqz  $2, 0x5878c           -> return -1
++        58760  sll   $4, $4, 0x1             DELAY SLOT: byte offset = gpix * 2
++        58764  lui/addiu .bss -0x3750      -> .bss + 0x2C8B0  (== our free_gpix)
++        58770  lhu   $2, 0x0($4)           <- the u16 shadow entry
++        58774  beqz  $2, 0x5878c           -> entry 0 means UNUSED: return -1
++        5877c  ext   $2, $2, 0x2, 0xc      <- bits [13:2], twelve of them
++        58780  sh    $2, 0x0($5)           <- 16-bit store to the out-pointer
++        58788  move  $2, $zero               return 0
++
++    ⭐⭐ THE LEDGER ROW'S BLOCKER WAS STALE, AND THIS IS WHY THE ROW SAT OPEN. It read: "our
++    `free_gpix` stores only the direction in the whole word, so the reverse map has nothing to
++    read." That was true when it was written and **patch 999… / #222 already fixed it** —
++    `ictrlg_gem_port_set` now packs BOTH fields exactly as the oracle does
++    (`andi $3,$4,0xfff` / `sll $3,$3,0x2` / `andi $7,$17,0x3` / `or` / `sh`), and the three macros
++    this function needs were defined by that same patch. Nothing rewrote the row when the blocker
++    went away — the documented "task records systematically overstate the defect" shape.
++
++    ⚠⚠ THE TRUNCATION PRECEDES THE BOUND CHECK AND THE ORDER IS OBSERVABLE — the same property as
++    our `ictrlg_gem_port_is_valid` (r281). `gpix == 0x10000` truncates to 0 and reads slot 0
++    rather than being rejected, so the `& 0xffff` must stay AHEAD of the range test.
++
++    ⚠ `ext $2,$2,0x2,0xc` is a 12-BIT extract, so the shift and the mask are not interchangeable
++    with a bare `>> 2`: a stale bit 14 or 15 in the shadow would leak into the answer. Use both
++    macros, which is also what makes this the exact inverse of the setter's packing.
++
++    ⚠ THE ZERO-ENTRY TEST IS ON THE WHOLE WORD, not on the gem-id field. An entry whose direction
++    bits are set but whose gem-id is 0 is IN USE and returns 0 with `*gem_port_id == 0`; only a
++    fully zero word means "free". That matches `ictrlg_gpix_free_get`'s own `== 0` search.
++
++    ⛔ NOT the same function as `ictrlg_gpix_get`, which maps the OTHER way (gem_port_id -> gpix)
++    and reads real MMIO from ICTRLG.GPT. This one reads a .bss software shadow. The oracle holds
++    both; do not merge them. */
++int ictrlg_gem_port_id_get(const uint32_t gpix, uint16_t *gem_port_id)
++{
++	const uint32_t idx = gpix & 0xffff;	/* @0x58754, BEFORE the bound */
++	uint16_t entry;
++
++	if (idx >= ONU_GPE_MAX_GPIX)		/* @0x58758 sltiu 0x100 */
++		return -1;
++
++	entry = free_gpix[idx];			/* @0x58770 lhu */
++	if (entry == 0)				/* @0x58774 — 0 means the slot is free */
++		return -1;
++
++	*gem_port_id = (uint16_t)((entry >> ICTRLG_GPIX_GEM_ID_SHIFT)
++				  & ICTRLG_GPIX_GEM_ID_MASK);	/* @0x5877c ext 2,12 */
++	return 0;
++}
++
+ int ictrlg_gem_port_is_valid(const uint32_t gem_port_id)
+ {
+ 	const uint32_t id = gem_port_id & 0xffff;
+diff -urN a/src/drv_onu_ll_ictrlg.h b/src/drv_onu_ll_ictrlg.h
+--- a/src/drv_onu_ll_ictrlg.h	2026-08-27 23:43:13.591227962 +0100
++++ b/src/drv_onu_ll_ictrlg.h	2026-08-27 23:43:13.591972770 +0100
+@@ -63,6 +63,11 @@
+  */
+ /** Is gem_port_id marked VALID in ICTRLG.GPT? Returns 0/1 (oracle
+     ictrlg_gem_port_is_valid @0x58794). */
++/** gpix -> 12-bit gem_port_id, from the free_gpix software shadow. Returns 0, or -1 for an
++    out-of-range gpix or an unused slot (oracle ictrlg_gem_port_id_get @0x58754).
++    ⛔ NOT the inverse of ictrlg_gpix_get, which reads real ICTRLG.GPT MMIO. */
++int ictrlg_gem_port_id_get(const uint32_t gpix, uint16_t *gem_port_id);
++
+ int ictrlg_gem_port_is_valid(const uint32_t gem_port_id);
+ 
+ int ictrlg_gpix_get(const uint32_t gem_port_id, uint16_t *gem_port_index);

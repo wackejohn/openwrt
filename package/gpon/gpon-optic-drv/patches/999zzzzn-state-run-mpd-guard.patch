@@ -1,0 +1,105 @@
+diff -urN a/src/drv_optic_common.c b/src/drv_optic_common.c
+--- a/src/drv_optic_common.c	2026-08-25 18:12:27.955877340 +0100
++++ b/src/drv_optic_common.c	2026-08-25 18:12:27.956357499 +0100
+@@ -2767,6 +2767,101 @@
+ 		/* initialize the measurement */
+ 		p_ctrl->calibrate.measurement.mode = OPTIC_MEASUREMODE_INIT;
+ 		break;
++	case OPTIC_STATE_RUN: {
++		/* 999zzzzn state_run_mpd_guard — THE STATE-9 ARM WAS MISSING ENTIRELY. It is the
++		   largest block in the oracle's optic_state_set and the only one we had no case for.
++		   Its absence meant we entered RUN without ever checking that the MPD is producing
++		   anything, and without resetting the alarm state on the way in.
++		   ⭐⭐ THE ORACLE'S OWN STRING IS THE PROOF OF THE DECODE. $LC16, recovered verbatim
++		   from the oracle's .rodata, reads:
++		       \"bias/mod=0 -> call 2nd goi_init() before switching into RUN mode\"
++		   which describes this arm exactly, and is reproduced below so a later audit does not
++		   read its absence as a defect.
++		   ORACLE optic_state_set state-9 block @0x17f8..0x18b8, every line DATA:
++		     17f8  lw   $3, 0x78c($4)          ; current_state
++		     1800  bne  $3, 8, 0x18b0          ; cur != CALIBRATE -> straight to alarm reset
++		     1808  lbu  $4, 0x779($4)          ; tx_disable_pin  (ctx_access: written only by
++		                                       ;   optic_pin_cfg_set; read here + 5 others)
++		     180c  bne  $4, 0xff, 0x1824       ; pin used -> read it; else switch unconditionally
++		     1814  jal  optic_ll_fcsi_predriver_switch   ; a0 = 1 (OPTIC_ENABLE)
++		     1824  jal  optic_gpio_get         ; a0 = the pin
++		     182c  beqz $2, 0x1814             ; pin LOW -> predriver on; pin HIGH -> skip
++		     1838  addiu $17, $zero, 0x3       ; THREE rounds
++		     1844  jal  optic_mpd_bias_get     ; a1 = &bias   (sp+0x38)
++		     184c  bnez $2, ...                ; any error -> return it
++		     1854  jal  optic_mpd_mod_get      ; a1 = &mod    (sp+0x36)
++		     1868  bnez (bias) -> 0x18b0       ; either non-zero -> done, go to alarm reset
++		     1870  bnez (mod)  -> 0x18b0
++		     1878  jal  optic_debug_print      ; a0 = 2 = OPTIC_DBG_ERR, a1 = $LC16
++		     1880  jal  goi_init_ctrl          ; a0 = ctrl -- the '2nd goi_init'
++		     18a0  bnez $17, 0x1840            ; loop while rounds remain
++		     18a4  addiu $2, $zero, 0xfa5      ; exhausted -> return +4005, NO alarm reset
++		     18b0  jal  optic_alarm_state_reset; every OTHER path, then commit
++		   ⚠ THE ORACLE RE-TESTS bias/mod AFTER goi_init_ctrl (@0x1888/0x1894) AND THAT TEST
++		   CANNOT FIRE, so it is deliberately not reproduced. It re-loads the same two STACK
++		   slots that were just tested and found zero, and goi_init_ctrl receives only
++		   `$4 = $16` (ctrl) -- never their addresses (verified at 0x1880/0x1884). GCC reloads
++		   conservatively because the addresses escaped to optic_mpd_bias_get/_mod_get earlier;
++		   it is a compiler artefact, not a semantic re-check. Asserting the PROPERTY, not the
++		   emission (METHOD 9). The NEXT round re-reads through the getters, which is the real
++		   re-check and is preserved.
++		   ⚠ WHY THIS IS INERT ON HEALTHY HARDWARE, which is what makes it safe to add: the
++		   retry fires only when BOTH bias and modulation read zero. Stock reports
++		   bias_current 2263 and our own images report the same quantised ladder, so on a
++		   working optic the loop breaks on its first iteration and the only new behaviour is
++		   the alarm-state reset. It is a GUARD against entering RUN with a dead MPD.
++		   ⚠ AND IT IS BOUNDED: at most 3 prints per RUN transition, not per measurement tick.
++		   That distinction is the whole difference from the r194->r198 1012-line flood, which
++		   came from an ungated print on the ~1 Hz measure thread.
++		   ⛔ Do NOT hoist optic_alarm_state_reset above the retry: the exhaustion path returns
++		   +4005 WITHOUT calling it, and that asymmetry is the oracle's (0x18a8 jumps past
++		   0x18b0).
++		   ⚠ `init = false' IS THE ORACLE'S TWO-ARGUMENT FORM. 7.5.1 calls
++		   optic_mpd_bias_get(ctrl, &bias) with only a0/a1 (0x1844/0x1848, and again at
++		   0xfa28 which drv_optic_bosa.c already records); our port carries an extra
++		   `const bool init' that 7.5.1 does not have. The tree's own census settles which
++		   value maps to it: `init = true' has exactly TWO callers, both cal_init_* ioctl
++		   verbs, while `init = false' has fourteen and is every runtime path. So false is
++		   the oracle's behaviour here. ⛔ Do not "simplify" by dropping the parameter --
++		   that is a separate, pre-existing ARITY row with its own two callers to reconcile. */
++		enum optic_errorcode rret;
++
++		if (p_ctrl->state.current_state == OPTIC_STATE_CALIBRATE) {
++			uint16_t bias = 0;
++			uint16_t mod = 0;
++			uint8_t rounds = 3;
++
++			if ((p_ctrl->tx_disable_pin == OPTIC_PIN_UNUSED) ||
++			    (optic_gpio_get ( p_ctrl->tx_disable_pin ) == 0))
++				(void) optic_ll_fcsi_predriver_switch (
++								OPTIC_ENABLE );
++
++			while (rounds != 0) {
++				rret = optic_mpd_bias_get ( p_ctrl, false,
++							   &bias );
++				if (rret != OPTIC_STATUS_OK)
++					return rret;
++				rret = optic_mpd_mod_get ( p_ctrl, false,
++							  &mod );
++				if (rret != OPTIC_STATUS_OK)
++					return rret;
++				if ((bias != 0) || (mod != 0))
++					break;
++				OPTIC_DEBUG_ERR("bias/mod=0 -> call 2nd goi_init() "
++						"before switching into RUN mode");
++				(void) goi_init_ctrl ( p_ctrl );
++				rounds--;
++			}
++
++			if (rounds == 0)
++				return OPTIC_STATUS_NO_STATECHANGE;
++		}
++
++		rret = optic_alarm_state_reset ( p_ctrl );
++		if (rret != OPTIC_STATUS_OK)
++			return rret;
++		break;
++	}
+ 	default:
+ 		break;
+ 	}

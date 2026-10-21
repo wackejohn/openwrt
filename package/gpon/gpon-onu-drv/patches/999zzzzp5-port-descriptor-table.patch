@@ -1,0 +1,337 @@
+Subject: [999zzzzp5] the 8-row port-descriptor table .rodata+0x1E2A4 becomes DATA, and `dbg`/`dbc` get their net_pdu_write arms (#372)
+
+ORACLE: `.rodata+0x1E2A4`, stride 0x20, EIGHT rows, zero relocations in [0x1E2A4,0x1E3A4) — the per-port descriptor
+7.5.1 reads in SIX functions (net_rx_enable @0x678e8, net_lan_promisc_mode_enable @0x67a34, net_is_port_up @0x67b8c,
+net_pdu_write @0x67c48, net_mac_set @0x67f4c, net_uni_get @0x68150, each `sll <port>,<port>,0x5`) and WALKS in two more
+(onu_net_status_ani @0x68034 / _uni @0x680d0, from &tbl[0].f04 to &tbl[8].f04 step 0x20 — the independent proof of the
+row count). OURS carried two single-column arrays of it (999zzzzo2) and restated the rest as switch statements.
+CHANGE: the whole table lands as one `static const struct net_port_desc net_port_desc_tbl[8]`, every field named from
+its READER with the reading instruction's address; `net_uni_get` and `net_egress_cpu_port_get` become table reads;
+`net_is_port_up` gains the oracle's port-6 (always up) and port-7 (GPON link status) arms; `net_pdu_write` gains
+`dbg` (row 6, an exception-header port whose row is byte-for-byte `exc`'s) and `dbc` (row 7: a0 = 0xFA, a1 = 0xFE,
+ssb_equeue_write, constant tag 0x81000000).
+🔴 IT ALSO DOCUMENTS A LIVE WIRE DIVERGENCE THE FIELD-NAMING EXPOSED, WITHOUT FIXING IT HERE: the lct0..3 egress
+arm passes a1 = 0xFF (the function's `pix = 0xFF` initialiser, never assigned on that arm) where 7.5.1 passes 0 —
+`RVAL(0xFF, GPIX)` = 0x00FF0000 in cmd[3] instead of 0. The oracle's selector is `beq $3,$2` @0x67e58 (kind-bit4 vs
+direction-bit31); rows 1..4 set bit4 via `ori $11,$5,0x10` @0x67cc4 and leave bit31 clear (f10 is 0x80/0x88/0x90/
+0x98, neither 4 nor 8), the two disagree, the nibble at +0x15 is taken, and it is 0x00 in all four rows. W146 §3.4
+tabulated this in 2026-08 and it never reached the code.
+⚠ THE FIX IS SPLIT OUT ON PURPOSE. It is the only wire-visible change in the set and it lands on lct0, this bench's
+management path, so it is a one-line patch LATER in this same series (the lct-egress-gpix one) that can be reverted
+alone. ⇒ **THIS PATCH IS WIRE-NEUTRAL BY CONSTRUCTION**: it adds data, two port arms that are unreachable until the
+netdev patch, and two shape changes with identical results for ports 0..5.
+WHY FAITHFUL: every value is dumped from the oracle's FILE BYTES (.rodata file offset 0x6c8a0 + 0x1E2A4 = 0x8AB44) and
+every behaviour cites the instruction that reads it. Nothing is invented: bits 1/2/3 of `flags` are carried as data and
+stay dead because no shipped row sets them, exactly as in 7.5.1.
+GATE (proposed 2fr, two-binary): (a) the 8×0x20 = 256 bytes of `net_port_desc_tbl` in OUR `.rodata` compare BYTE-FOR-BYTE
+with the oracle's `.rodata+0x1E2A4` after accounting for our struct's byte members — a `readelf -x`/python check that
+reads BOTH modules, so it cannot pass vacuously; (b) `net_uni_get`'s and `net_egress_cpu_port_get`'s callee multisets stay
+EMPTY on both sides; (c) `net_pdu_write` reaches `ssb_equeue_write` and `ssb_iqueue_write` exactly once each, as the
+oracle does; (d) IMMEDIATE CENSUS, wire-neutrality: the `0xff` immediate count in `net_pdu_write`'s emitted span is
+UNCHANGED by this patch (it is the `pix` initialiser and it must still be there — the gpix patch is what removes it). ⚠ Do NOT gate on an instruction count for `net_uni_get` — GCC may inline it into its four callers.
+BLAST RADIUS: `net_egress_cpu_port_get` and `net_uni_get` change SHAPE (switch → table); both are file-local-ish helpers
+already in the baselines, so `byte_account`/`ko_audit` sizes move for them and for `net_pdu_write`/`net_is_port_up`.
+One new 256-byte `.rodata` object (`static_audit`: pre-register 1 row). NO MMIO address or value changes → `reg_effect`
+unchanged. `wire_layout` unchanged (no ioctl struct is touched). NO WIRE CHANGE AT ALL: ports 0..5 resolve to the same
+(qid, pix, writer, tag) they resolved to before, and ports 6/7 cannot be reached until the netdev patch lands.
+⚠ ports 6/7 remain unreachable from net_pdu_write until the netdev patch LATER in this same series creates their netdevs; this patch is the DATA half
+and is safe to land alone (METHOD 20, data-first).
+
+diff -urN a/src/drv_onu_lan.c b/src/drv_onu_lan.c
+--- a/src/drv_onu_lan.c	2026-09-09 17:28:25.039574209 +0100
++++ b/src/drv_onu_lan.c	2026-09-09 17:28:25.044483076 +0100
+@@ -5074,8 +5074,28 @@
+ 		ret = true;
+ 		break;
+ 	case ONU_NET_NETDEV_EXC_PORT:
++	/* #FAITHFUL-999zzzzp5 (#372): the ORACLE's own two remaining arms, which we had
++	   folded into `default: false`. net_is_port_up @0x67b44 dispatches on the PORT
++	   NUMBER, not on the descriptor:
++	     · `slti $2,$4,0x5` @0x67b48 -> port >= 5 goes to 0x67b6c, which tests
++	       `bne $4,$2(=7)` @0x67b70 and returns the CONSTANT 1 (`addiu $2,$zero,0x1`
++	       @0x67bc8) for every port that is not 7 -- i.e. `exc` (5) AND `dbg` (6) are
++	       ALWAYS UP, exactly as our exc arm already was.
++	     · port == 7 (`dbc`) falls through to 0x67b78 `jal onu_gpon_link_status_get`
++	       and returns `sltu $2,$zero,$2` @0x67b84 -- the SAME instrument port 0
++	       (`host`) uses, reached from `beqz $4,0x67b78` @0x67b5c. Consistent with the
++	       descriptor: rows 0 and 7 are the two with f04 == 2 (ANI side).
++	   ⚠ The oracle also returns 1 for a NEGATIVE port (`bgtz $4` @0x67b54 not taken
++	     and `beqz $4` @0x67b5c not taken -> `j 0x67bcc` @0x67b64 with `$2 = 1` in the
++	     delay slot). Unreachable here: our parameter is `uint8_t`. */
++	case ONU_NET_NETDEV_TAP_PORT:
+ 		ret = true;
+ 		break;
++
++	case ONU_NET_NETDEV_FE_PORT:
++		ret = onu_gpon_link_status_get() == 0 ? false : true;
++		break;
++
+ 	default:
+ 		break;
+ 	}
+@@ -5089,33 +5109,81 @@
+    drv_onu_common.c 0x800/0x1000). */
+ #define PSM_EVENT_EGRESS_TRAFFIC            0x1
+ 
+-/* #FAITHFUL-999zzzzo2 (#365): the two columns of the ORACLE's own 8-row port-descriptor
+-   table at .rodata+0x1E2A4 (stride 0x20, indexed sll $19,$19,0x5 @0x67c44) that
+-   net_pdu_write reads for its FIRST tag source. Dumped from the oracle's FILE BYTES
+-   (.rodata file offset 0x6c8a0 + 0x1E2A4), big-endian u32:
+-     idx  +04 (f04)  +08 (f08=uni)  +18 (f18)  +1c (f1c)
+-      0 host    2        0            0        0
+-      1 lct0    1        0            0        0
+-      2 lct1    1        1            0        0
+-      3 lct2    1        2            0        0
+-      4 lct3    1        3            0        0
+-      5 exc     0        0            0        0
+-      6 dbg     0        0            0        0
+-      7 dbc     2        0            1        0x81000000
+-   `tag = f1c` iff `f18 & 1` (0x67c80 beqz $10 / 0x67c88 lw $9,0x1c($2), the `move
+-   $9,$zero` at 0x67c84 being the beqz's DELAY SLOT and therefore the unconditional
+-   default). Only idx 7 sets it, so only `dbc` takes a CONSTANT tag; lct0-3 take the
+-   configured one via the f04 == 1 block below (0x67d28 bne $3,$2(=1)) and ports 0/5/6
+-   take none. Held as two arrays rather than one, because f18 and f1c are two independent
+-   fields and a "non-zero f1c means enabled" shortcut would silently mis-handle a future
+-   row with f18=1 and f1c=0.
+-   ⚠ RESIDUAL, stated not hidden: ports 6 (`dbg`) and 7 (`dbc`) have no `case` in the
+-     switch below (ONU_NET_NETDEV_TAP_PORT / _FE_PORT exist in drv_onu_lan_api_intern.h
+-     but no netdev is registered for them), so the idx-7 row is INERT in our tree today.
+-     It is carried here because it is the oracle's data and because the port-descriptor
+-     table itself is a separate, larger reconciliation. */
+-static const uint8_t  net_pdu_desc_tag_en[8] = { 0, 0, 0, 0, 0, 0, 0, 1 };
+-static const uint32_t net_pdu_desc_tag[8]    = { 0, 0, 0, 0, 0, 0, 0, 0x81000000U };
++/* #FAITHFUL-999zzzzp5 (#372): THE WHOLE 8-ROW PORT-DESCRIPTOR TABLE, replacing the two
++   single-column arrays 999zzzzo2 carried. ORACLE `.rodata+0x1E2A4`, stride 0x20, eight
++   rows, ZERO relocations in [0x1E2A4,0x1E3A4) -- 256 bytes of pure data, re-dumped here
++   from the oracle's FILE BYTES (.rodata file offset 0x6c8a0 + 0x1E2A4 = 0x8AB44),
++   big-endian u32. SEVEN functions index it, all with `sll <port>,<port>,0x5`:
++     net_rx_enable @0x678e8 . net_lan_promisc_mode_enable @0x67a34 . net_is_port_up
++     @0x67b8c . net_pdu_write @0x67c48 . net_mac_set @0x67f4c . net_uni_get @0x68150,
++   plus onu_net_status_ani @0x68034 / _uni @0x680d0, which WALK it (from `&tbl[0].f04`
++   = .rodata+0x1E2A8 to `&tbl[8].f04` = .rodata+0x1E3A8, step 0x20) -- and that walk is
++   the independent proof that the row count is exactly EIGHT.
++
++   Every field is named from its READER, never from its value:
++     +0x00 cpu_egress_idx  net_rx_enable @0x678f8 `lw $16,0x0($2)`; `bgez $16` rejects a
++                           negative; used BOTH as onu_control+(f00+0x3f6e)*4+4 (the RX
++                           enable mask word) and as the TMU bit shift `sllv $4,0x100,$16`
++                           @0x67990. Ours calls it net_egress_cpu_port_get().
++     +0x04 type            2 = ANI/PON side (host, dbc) . 1 = UNI/LAN (lct0..3) . 0 =
++                           internal (exc, dbg). Read by net_uni_get @0x6815c, net_is_port_up
++                           @0x67b98, net_lan_promisc_mode_enable @0x67a3c, net_mac_set
++                           @0x67f58 and net_pdu_write @0x67d20 -- every one comparing == 1.
++                           onu_net_status_ani selects rows == 2, _uni rows == 1.
++     +0x08 uni             the LAN index 0..3, read as a SIGNED BYTE at +0x0b
++                           (`lb $2,0xb($19)` @0x67d30, `lb $20,0xb($16)` @0x67f64), with
++                           -1 meaning "no UNI". Returned by net_uni_get @0x68170.
++     +0x0c kind            net_pdu_write's TX shape: 1 = direct (host, dbc), 2 = LCT
++                           (sets cmd bit 4, `ori $11,$5,0x10` @0x67cc4), 3 = the
++                           EXCEPTION-HEADER ports (`beq $7,$2(=3)` @0x67d94).
++     +0x10 qid             a0 to ssb_{i,e}queue_write, low 16 bits only
++                           (`andi $8,$4,0xffff` @0x67c70, `andi $4,$4,0xffff` @0x67da0).
++                           4 or 8 ALSO selects the INGRESS queue writer (`beq $8,$2(=8)`
++                           @0x67ccc / `bne $8,$2(=4)` @0x67cd4 -> set bit31 of the
++                           direction word, tested `andi $2,$2,0x80` @0x67e6c).
++     +0x14 pix_byte        a1 when the kind/direction bits AGREE (`beq $3,$2` @0x67e58 ->
++                           `lbu $5,0x32($sp)`, fed by `lbu $4,0x14($2)` @0x67c50).
++     +0x15 pix_nibble      a1 otherwise, LOW 4 BITS ONLY (`lbu $7,0x15($2)` @0x67c54 ->
++                           `ins $5,$7,0x0,0x4` @0x67c6c -> `andi $5,$5,0xf` @0x67e64).
++                           These two are two u8 fields of the +0x14 word, so the word is
++                           spelled as bytes here rather than as a u32.
++     +0x18 flags           bit0 -> tag = f1c (`beqz $10` @0x67c80 / `lw $9,0x1c($2)`
++                           @0x67c88, the `move $9,$zero` @0x67c84 being the DELAY SLOT and
++                           therefore the unconditional default) . bit1 -> cmd bit30
++                           (`ins $2,$5,0x1e,0x1` @0x67cfc) . bit2 -> cmd bit29
++                           (`ins $2,$3,0x1d,0x1` @0x67d14) . bit3 -> prepend a 2-byte
++                           header built from f1c[31:16] (@0x67c98-0x67cb4). NO SHIPPED ROW
++                           SETS bit1, bit2 or bit3, so only bit0 is live.
++     +0x1c tag             the constant 802.1Q tag, only row 7.
++   ⚠ The table is `const` and the oracle bounds NO reader (`net_uni_get` @0x68154 does
++     `sll $4,$4,0x5` on a u8 with no `sltiu` in its 48-byte span). Our readers keep the
++     ARRAY_SIZE bound they already had: every caller passes a netdev port 0..7, so the
++     bound cannot fire, and it is not a #FAITHFUL-DEVIATION for that reason -- it is the
++     shape our switch statements already had. */
++struct net_port_desc {
++	uint32_t cpu_egress_idx;	/* +0x00 */
++	uint32_t type;			/* +0x04: 2 = ANI, 1 = UNI, 0 = internal */
++	int32_t  uni;			/* +0x08, read as (int8_t) at +0x0b */
++	uint32_t kind;			/* +0x0c: 1 = direct, 2 = LCT, 3 = exc header */
++	uint32_t qid;			/* +0x10, low 16 bits = a0 */
++	uint8_t  pix_byte;		/* +0x14 */
++	uint8_t  pix_nibble;		/* +0x15, low 4 bits */
++	uint8_t  pad16, pad17;		/* +0x16/+0x17, zero in all 8 rows, no reader */
++	uint32_t flags;			/* +0x18 */
++	uint32_t tag;			/* +0x1c */
++};
++
++static const struct net_port_desc net_port_desc_tbl[8] = {
++	/*                    f00 f04 f08 f0c    f10   b14   b15  pad     f18         f1c */
++	/* 0 host */	{ 0,  2,  0,  1, 0x0004, 0x00, 0x04, 0, 0, 0x00000000U, 0x00000000U },
++	/* 1 lct0 */	{ 2,  1,  0,  2, 0x0080, 0x00, 0x00, 0, 0, 0x00000000U, 0x00000000U },
++	/* 2 lct1 */	{ 2,  1,  1,  2, 0x0088, 0x00, 0x00, 0, 0, 0x00000000U, 0x00000000U },
++	/* 3 lct2 */	{ 2,  1,  2,  2, 0x0090, 0x00, 0x00, 0, 0, 0x00000000U, 0x00000000U },
++	/* 4 lct3 */	{ 2,  1,  3,  2, 0x0098, 0x00, 0x00, 0, 0, 0x00000000U, 0x00000000U },
++	/* 5 exc  */	{ 2,  0,  0,  3, 0x0000, 0x00, 0x00, 0, 0, 0x00000000U, 0x00000000U },
++	/* 6 dbg  */	{ 2,  0,  0,  3, 0x0000, 0x00, 0x00, 0, 0, 0x00000000U, 0x00000000U },
++	/* 7 dbc  */	{ 2,  2,  0,  1, 0x00fa, 0xfe, 0x00, 0, 0, 0x00000001U, 0x81000000U },
++};
+ 
+ int net_pdu_write(const uint8_t netdev_port, const uint32_t plen,
+ 		  const uint8_t *data)
+@@ -5144,12 +5212,13 @@
+ 	if (!onu_is_initialized())
+ 		return -1;
+ 
+-	/* #FAITHFUL-999zzzzo2: tag source 1 — the per-port constant. Evaluated BEFORE the
+-	   port switch because the oracle evaluates it first (0x67c80) and lets the f04 == 1
+-	   block below OVERRIDE it (0x67d28..0x67d90). No shipped row sets both. */
+-	if (netdev_port < ARRAY_SIZE(net_pdu_desc_tag_en) &&
+-	    net_pdu_desc_tag_en[netdev_port])
+-		tag = net_pdu_desc_tag[netdev_port];
++	/* #FAITHFUL-999zzzzo2, retargeted by 999zzzzp5 onto the full descriptor table: tag
++	   source 1 — the per-port constant. Evaluated BEFORE the port switch because the
++	   oracle evaluates it first (0x67c80) and lets the f04 == 1 block below OVERRIDE it
++	   (0x67d28..0x67d90). No shipped row sets both. */
++	if (netdev_port < ARRAY_SIZE(net_port_desc_tbl) &&
++	    (net_port_desc_tbl[netdev_port].flags & 1))
++		tag = net_port_desc_tbl[netdev_port].tag;
+ 
+ 	switch (netdev_port) {
+ 	case ONU_NET_NETDEV_WAN_PORT:
+@@ -5164,6 +5233,24 @@
+ 	case ONU_NET_NETDEV_LAN2_PORT:
+ 	case ONU_NET_NETDEV_LAN3_PORT:
+ 		qid = net_uni_get(netdev_port) * 8 + 0x80;
++		/* 🔴 #FAITHFUL-999zzzzp5 (#372): a1 IS 0 ON THIS ARM AND WE SEND 0xFF.
++		   `pix` is initialised 0xFF at the top of this function and this arm never
++		   assigns it, so every lct0..3 egress command carries RVAL(0xFF, GPIX) =
++		   0x00FF0000 in cmd[3] where 7.5.1 carries 0.
++		   ORACLE, from the descriptor: a1 = (kind-bit4 == direction-bit31)
++		   ? desc.b14 : (desc.b15 & 0xF) -- `beq $3,$2` @0x67e58 with `lbu $5,0x32($sp)`
++		   in the DELAY SLOT and `lw $5,0x30($sp)` / `andi $5,$5,0xf` @0x67e60-0x67e64 on
++		   the fall-through. For rows 1..4 kind == 2 sets bit4 (`ori $11,$5,0x10`
++		   @0x67cc4) while f10 == 0x80|0x88|0x90|0x98 is neither 4 nor 8 so the direction
++		   bit stays 0 -- the two DISAGREE, the nibble is taken, and desc.b15 is 0x00 in
++		   all four rows. W146 3.4 already tabulated `1 lct0 | ssb_equeue_write | 0x80 |
++		   0 |` in 2026-08 and the value never reached the code.
++		   ⚠ THE FIX IS DELIBERATELY *NOT* IN THIS PATCH. It is the only WIRE-VISIBLE
++		     change in the set and it lands on lct0, which is this bench's management
++		     path, so it is split into its own one-line patch LATER in this same series
++		     (the lct-egress-gpix patch) that can be reverted alone without giving up the
++		     descriptor table. This patch is wire-neutral by construction: it adds data,
++		     two unreachable-today port arms, and two shape changes. */
+ 		ssb_write = ssb_equeue_write;
+ 		/* #FAITHFUL-999zzzzo2 (#365): tag sources 2 and 3, the ORACLE's f04 == 1
+ 		   arm — entered only for descriptor rows 1..4, i.e. lct0..3, i.e. exactly
+@@ -5198,6 +5285,13 @@
+ 		}
+ 		break;
+ 
++	/* #FAITHFUL-999zzzzp5 (#372): `dbg` (row 6) IS AN EXCEPTION-HEADER PORT, not an
++	   unhandled index. Its descriptor row is byte-for-byte row 5's -- f00 2, f04 0,
++	   f08 0, f0c 3, f10 0, f14 0, f18 0, f1c 0 -- so every decision net_pdu_write makes
++	   for `exc` it makes identically for `dbg`; the two differ only in their netdev
++	   NAME (mod_onu_netdev .rodata+0x174 -> .rodata.str1.4+0x2c4 "exc" / +0x2c8 "dbg")
++	   and in their callback slot. Our `default: ret = -1` silently dropped it. */
++	case ONU_NET_NETDEV_TAP_PORT:
+ 	case ONU_NET_NETDEV_EXC_PORT:
+ 		if (plen <= sizeof(union u_onu_exception_pkt_hdr)) {
+ 			ret = -1;
+@@ -5273,6 +5367,30 @@
+ 		}
+ 		break;
+ 
++	/* #FAITHFUL-999zzzzp5 (#372): `dbc` (row 7), the GPON DEBUG CHANNEL. Kind 1 =
++	   direct, so net_pdu_write takes the same shape it takes for `host`: no exception
++	   header, no length adjustment, the descriptor supplies both queue arguments.
++	     a0 = f10 & 0xffff = 0xFA (`andi $4,$4,0xffff` @0x67da0 on the kind != 3 path)
++	     a1 = desc.b14 = 0xFE   -- here the kind bit4 is CLEAR (f0c == 1, so
++	          `ori $11,$5,0x10` @0x67cc4 does not run) and the direction bit31 is also
++	          clear (f10 low 16 is 0xFA, neither 4 nor 8), so `beq $3,$2` @0x67e58 IS
++	          taken and the BYTE at +0x14 is used rather than the nibble.
++	     writer = ssb_equeue_write (direction bit31 clear, `beqz $2,0x67e94` @0x67e70)
++	     tag = 0x81000000, from f18 bit0 -> f1c, applied above.
++	   ⭐ This port is USERLAND-EXERCISED, which is why it is not "carried data": our
++	     own files/etc/init.d/dbc.sh (START=66, byte-identical to the spare's
++	     unpacked/device_gpon_stack/etc/init.d/dbc.sh) runs `ifconfig dbc 192.168.2.2`,
++	     sets a MAC derived from the GPON serial, adds a static ARP entry for the OLT at
++	     192.168.2.1 / 06:00:00:00:00:80, and can move dropbear onto it. It is gated on
++	     `falcon_olt_type_get` returning 1 or 2 (files/lib/falcon.sh:174 -- U-Boot
++	     `olt_type` or `uci gpon.default.olt_type`, default 0), so on this bench it is
++	     inert today; the netdev must exist for that path to work at all. */
++	case ONU_NET_NETDEV_FE_PORT:
++		qid = (uint8_t)(net_port_desc_tbl[netdev_port].qid & 0xFFFFU);
++		pix = net_port_desc_tbl[netdev_port].pix_byte;
++		ssb_write = ssb_equeue_write;
++		break;
++
+ 	default:
+ 		ret = -1;
+ 		break;
+@@ -5324,23 +5442,20 @@
+ 	return ssb_egress_data_read(info, data);
+ }
+ 
++/* #FAITHFUL-999zzzzp5 (#372): this is the descriptor's +0x00 column and nothing else, so
++   it is now READ from the table instead of restated as a switch. 350-faithful (B1) got
++   the two live values right -- 7.5.1 maps host to cpu-egress idx 0 and LAN0-3 + EXC to
++   idx 2 (EPFC2, 0x100<<2 = 0x400; the 4.5.0 tree mapped LAN to 1, armed the wrong TMU bit
++   and the punt IRQ never fired) -- but it had no row for `dbg`/`dbc`, whose f00 is also 2.
++   The ORACLE has no such helper: net_rx_enable @0x678f8 loads the column inline with
++   `lw $16,0x0($2)` and rejects only a NEGATIVE value (`bgez $16` @0x67910), which no
++   shipped row is. Our -1 arm therefore survives only as the out-of-range guard. */
+ int net_egress_cpu_port_get(const uint8_t netdev_port)
+ {
+-	switch (netdev_port) {
+-	case ONU_NET_NETDEV_WAN_PORT:
+-		return 0;
+-	case ONU_NET_NETDEV_LAN0_PORT:
+-	case ONU_NET_NETDEV_LAN1_PORT:
+-	case ONU_NET_NETDEV_LAN2_PORT:
+-	case ONU_NET_NETDEV_LAN3_PORT:
+-	case ONU_NET_NETDEV_EXC_PORT:
+-		/* 350-faithful (B1): 7.5.1 maps LAN0-3 + EXC/LCT to cpu-egress
+-		 * idx 2 (EPFC2, 0x100<<2=0x400). The 4.5.0 tree mapped LAN to 1
+-		 * (EPFC1, 0x200) -> armed the wrong TMU bit -> punt IRQ never fired. */
+-		return 2;
+-	default:
++	if (netdev_port >= ARRAY_SIZE(net_port_desc_tbl))
+ 		return -1;
+-	}
++
++	return (int)net_port_desc_tbl[netdev_port].cpu_egress_idx;
+ }
+ 
+ int net_port_get(const uint8_t uni)
+@@ -5368,20 +5483,20 @@
+ 	return port;
+ }
+ 
++/* #FAITHFUL-999zzzzp5 (#372): the ORACLE's net_uni_get @0x6814c is FOUR instructions of
++   table read -- `sll $4,$4,0x5` @0x68154, `lw $3,0x4($4)` @0x6815c (type), `bne $3,$2(=1)`
++   @0x68164 and `lw $2,0x8($4)` @0x68170 (uni) in the `jr $ra` delay slot, else -1 at
++   0x68178. Ours restated the same mapping as a switch, which was behaviourally identical
++   and is now redundant: the descriptor is the single source. */
+ int net_uni_get(const uint8_t netdev_port)
+ {
+-	switch (netdev_port) {
+-	case ONU_NET_NETDEV_LAN0_PORT:
+-		return 0;
+-	case ONU_NET_NETDEV_LAN1_PORT:
+-		return 1;
+-	case ONU_NET_NETDEV_LAN2_PORT:
+-		return 2;
+-	case ONU_NET_NETDEV_LAN3_PORT:
+-		return 3;
+-	default:
++	if (netdev_port >= ARRAY_SIZE(net_port_desc_tbl))
+ 		return -1;
+-	}
++
++	if (net_port_desc_tbl[netdev_port].type != 1)
++		return -1;
++
++	return (int)net_port_desc_tbl[netdev_port].uni;
+ }
+ 
+ /* 350-faithful (B1): aggregate per-cpu-egress-idx RX-enable refcount, private

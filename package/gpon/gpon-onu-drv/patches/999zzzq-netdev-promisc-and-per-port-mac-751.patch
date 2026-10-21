@@ -1,0 +1,522 @@
+Faithful 7.5.1: ndo_change_rx_flags + net_lan_promisc_mode_enable + per-port net_mac_set
+
+⭐ THE DECOY THAT HID THIS FOR MONTHS. 7.5.1 implements **`ndo_change_rx_flags`** and leaves
+**`ndo_set_rx_mode` NULL**; we did the exact opposite — an empty-bodied
+`onu_netdev_if_set_multicast_list` in the slot the oracle leaves NULL. A callee-set or
+symbol-presence check sees a handler in the ops table either way, so nothing flagged it.
+
+Proven from mod_onu_netdev.ko's RELOCATIONS, not from C signatures: the `net_device_ops` base is
+`.rodata+0xcc` — the named OBJECT `onu_ethtool_ops` at `.rodata+0x14` is 184 B and ends exactly
+there, and `.text+0x408/0x40c` computes `.rodata+0xcc` and stores it to `net_device+0xe8`. Then
+`base+0x18` relocates to `.text+0x658` and **`base+0x1c` has no relocation at all.**
+
+`.text+0x658`, decoded:
+
+    658  andi $5,$5,0x100   ; the CHANGED-flags ARGUMENT & IFF_PROMISC
+    65c  beqz $5,0x688
+    664  lw   $2,0x3c4($4)  ; netdev_priv(dev)->port_number
+    668  addiu $3,$2,-1
+    66c  sltiu $3,$3,4      ; ports 1..4 only
+    670  beqz $3,0x688
+    678  lw   $5,0xf4($4)   ; dev->flags, RE-READ
+    67c  move $4,$2
+    680  j    net_lan_promisc_mode_enable   ; TAIL CALL
+    684  ext  $5,$5,0x8,0x1 ; DELAY SLOT: arg1 = bit 8 of dev->flags
+
+⭐ The ARGUMENT and the FIELD are different values and the C keeps both: 0x658 tests the change
+mask the kernel passes, 0x678 re-reads dev->flags for the new state. Folding them into one test
+would be wrong even though both use bit 8. Both offsets were established from six in-module layout
+anchors (name@0, state@0x2c, netdev_ops@0xe8, ethtool_ops@0xec, type@0x108, addr_len@0x131), not
+from a remembered 3.10 struct.
+
+TWO EXPORTED FUNCTIONS WE SIMPLY DID NOT HAVE. mod_onu_netdev imports both by name:
+
+* `net_lan_promisc_mode_enable` @0x67a0c (248 B) — sets bit 0 of exception profile 1's INGRESS
+  mask, SAVING the previous mask per UNI index and restoring it on disable. We had no
+  implementation of the promiscuous-mode effect under ANY name: searching for the EFFECT rather
+  than the name, `promisc` gives 4 hits (all comments / SW_DBG / a userland tool),
+  `ONU_GPE_EXCEPTION_TABLE_ID` gives 4, and the single pre-existing
+  `gpe_exception_profile_setup` caller writes profile **6**, not 1.
+* `net_mac_set` @0x67ee0 (296 B) — per-LAN-PORT MAC via a reverse portmap search over
+  `onu_lport2pport`, the same shape our already-faithful `lan_port_mac_cfg_get/_set` use.
+  ⛔ **It is NOT a rename of our `net_lan_mac_set`**: that one takes no port, writes a single
+  global SCE MAC, and has a disjoint callee set.
+
+⚠⚠ THE RETURN-CODE ASYMMETRY IS ORACLE-EXACT AND MUST NOT BE TIDIED. On "GPE is not up",
+`net_lan_promisc_mode_enable` returns **-1** (0x67abc `j` + delay slot `addiu $16,$zero,-1`) and
+`net_mac_set` returns **0** (0x67f1c `move $3,$zero`, also a delay slot). In `net_mac_set` the
+range failure returns -1 from a DIFFERENT exit 4 bytes away (0x67fd8), and its range test is
+SIGNED (`slti`), so a negative port passes it. `rc` inside its loop is a plain assignment, never
+`|=` — the oracle's `move $3,$2` at 0x67fcc is the loop-head branch's delay slot, so the LAST
+matching port's code returns and a no-match loop returns the pre-loop 0.
+
+⛔⛔ THE STACK-SMASH TRAP, AND A DRAFT ON DISK THAT WALKS INTO IT. All three helpers this needs
+take `struct onu_device *`, and the net_* layer has no p_dev. `struct onu_device` embeds
+`io_buf[ONU_IO_BUF_SIZE]`, so a stack-local instance is a patch-580-class KERNEL STACK SMASH —
+and `FAITHFUL_DRIVER_REPLAN_2026-07-23/worktree/proposed_patches/full_drv_onu_lan.c.patch:308,383`
+does exactly that. DO NOT LIFT IT.
+⇒ This patch instead adds ctrl-taking CORES (`gpe_exception_profile_setup_ll`,
+`gpe_exception_profile_curr_cfg_get_ll`, `lan_port_mac_set_ll`) and leaves the p_dev forms as
+one-line forwarders, so every pre-existing caller is untouched. ⭐ That is also the ORACLE's own
+layering: p_dev appears only in the ABI wrapper, which does `lw $4,0x2d94($4)` and tail-calls the
+ctrl-taking worker (0x3cca4, 0x3cdb4).
+
+⚠ ONE SIDE EFFECT ACCEPTED KNOWINGLY: `lan_port_mac_set_ll` calls `gpe_table_entry_intcmd`
+directly, so `gpe_table_entry_set`'s `ONU_DEBUG_MSG("tes SET id=...")` trace no longer fires for
+LAN-port MAC writes. MSG is silent at ONU_DBG_ERR ⇒ diagnostic only.
+
+REFUTED, so nobody re-chases them: the `phy_*` imports are NOT a gap — every `phy_*` call sits
+behind a 3-deep guard on `pdev->dev.platform_data[0]`, which is NULL with no copper PHY, so the
+whole path is dead in STOCK too. And `net_buf_ops_register`'s NULL-arm defect is already fixed
+under #219.
+
+Evidence: port_scoping/a4_specs/W32_NETDEV_PROMISC_MAC_LANDING.md (663 lines), which also records
+four corrections to W28 — including that W28's "blocked on a missing
+gpe_exception_profile_curr_cfg_get" is STALE (our `gpe_exception_profile_setup` already had the
+exact 6-arg RMW) and that its `ndo_set_mac_address` decode was wrong in two places.
+
+diff -urN a/netdev/drv_onu_netdev.c b/netdev/drv_onu_netdev.c
+⚠⚠ NAMING, AND MY FIRST DRAFT HAD IT BACKWARDS — recorded because the gate caught it.
+The ORACLE's `gpe_exception_profile_setup` IS the ctrl-taking WORKER: ko_audit measured it
+reading FOUR argument registers. My first draft named our worker `_ll` and left the oracle's name
+on a one-line p_dev forwarder, which (a) produced an ARITY-DRIFT row (oracle 4 args, ours 1) and
+(b) broke build_verify's "gpe_modules_init reaches gpe_exception_profile_setup exactly once"
+clause, because GCC inlined the forwarder and left only `gpe_exception_profile_setup_ll` in the
+slice. ⇒ The WORKER carries the oracle's name and the p_dev ABI form is `_dev`. Same for
+`gpe_exception_profile_curr_cfg_get`, which the oracle also names. That is what W32 §6.4 said to
+do in the first place; I deviated for "safety" and the deviation was the less faithful option.
+
+⭐ ALSO VERIFIED RATHER THAN ASSUMED: no lock was lost. ko_audit raised MISSING-CALLEE rows for
+`onu_spin_lock_get/release` on three functions, which looked like I had dropped locking by going
+around `gpe_table_entry_set`. Measured: `gpe_table_entry_set` is itself only a diagnostic MSG plus
+`gpe_table_entry_intcmd`, and BOTH `gpe_table_entry_intcmd` and `gpe_table_entry_intresp` take the
+lock internally (2 sites each) — and `re_callees` confirms the new core still reaches both. Those
+rows are factoring artefacts of the core/wrapper split, one frame deeper than a per-function
+callee comparison looks.
+
+diff -urN a/netdev/drv_onu_netdev.c b/netdev/drv_onu_netdev.c
+--- a/netdev/drv_onu_netdev.c	2026-08-20 14:20:18.989148108 +0100
++++ b/netdev/drv_onu_netdev.c	2026-08-20 14:20:18.997977439 +0100
+@@ -42,7 +42,7 @@
+ STATIC int onu_netdev_if_stop(struct net_device *dev);
+ STATIC int onu_netdev_if_hard_start_xmit(struct sk_buff *skb,
+ 					 struct net_device *dev);
+-STATIC void onu_netdev_if_set_multicast_list(struct net_device *dev);
++STATIC void onu_netdev_if_change_rx_flags(struct net_device *dev, int change);
+ STATIC int onu_netdev_if_do_ioctl(struct net_device *dev, struct ifreq *rq,
+ 				  int cmd);
+ STATIC void onu_netdev_if_tx_timeout(struct net_device *dev, unsigned int txqueue);
+@@ -57,7 +57,14 @@
+ 	.ndo_open = onu_netdev_if_open,
+ 	.ndo_stop = onu_netdev_if_stop,
+ 	.ndo_start_xmit = onu_netdev_if_hard_start_xmit,
+-	.ndo_set_rx_mode = onu_netdev_if_set_multicast_list,
++	/* #FAITHFUL 999zzzq: 7.5.1 implements ndo_change_rx_flags and leaves ndo_set_rx_mode
++	   NULL. Proven from mod_onu_netdev.ko's relocations, not from signatures: the
++	   net_device_ops base is .rodata+0xcc (the named OBJECT onu_ethtool_ops at .rodata+0x14
++	   is 184 B and ends exactly there, and .text+0x408/0x40c stores .rodata+0xcc into
++	   net_device+0xe8), base+0x18 relocates to .text+0x658, and base+0x1c has NO relocation
++	   at all. We had the opposite: an empty-bodied handler in the slot the oracle leaves
++	   NULL, which is the decoy that hid the gap for months. */
++	.ndo_change_rx_flags = onu_netdev_if_change_rx_flags,
+ 	.ndo_eth_ioctl = onu_netdev_if_do_ioctl,
+ 	.ndo_tx_timeout = onu_netdev_if_tx_timeout,
+ 	.ndo_set_mac_address = onu_netdev_if_set_mac_address
+@@ -440,29 +447,42 @@
+ 	SW_DBG("TX timeout on %s\n", dev->name);
+ }
+ 
+-STATIC void onu_netdev_if_set_multicast_list(struct net_device *dev)
++/* #FAITHFUL 999zzzq — oracle mod_onu_netdev.ko .text+0x658, a TAIL `j` so it is void:
++	 658  andi  $5,$5,0x100      ; the CHANGED-flags ARGUMENT & IFF_PROMISC
++	 65c  beqz  $5,0x688         ; not a promisc change -> return
++	 664  lw    $2,0x3c4($4)     ; netdev_priv(dev)->port_number
++	 668  addiu $3,$2,-1
++	 66c  sltiu $3,$3,4          ; (port - 1) < 4  =>  ports 1..4 only
++	 670  beqz  $3,0x688
++	 678  lw    $5,0xf4($4)      ; dev->flags, RE-READ
++	 67c  move  $4,$2            ; arg0 = port_number
++	 680  j     net_lan_promisc_mode_enable      ; TAIL CALL
++	 684  ext   $5,$5,0x8,0x1    ; DELAY SLOT: arg1 = bit 8 of dev->flags
++   ⭐ THE ARGUMENT AND THE FIELD ARE DIFFERENT VALUES and the C must keep both: 0x658 tests
++   the CHANGE mask the kernel passes, and 0x678 RE-READS dev->flags for the new state. Folding
++   them into one test would be wrong even though both use the 0x100 bit.
++   ⚠ dev+0xf4 = dev->flags was established from six in-module layout anchors (name@0,
++   state@0x2c, netdev_ops@0xe8, ethtool_ops@0xec, type@0x108, addr_len@0x131) and NOT from a
++   remembered 3.10 struct; dev+0x3c4 = netdev_priv(dev) likewise, corroborated by the probe's
++   own `sw $17,0x3c4($16)` writing priv->port_number.
++   ⚠ The (port-1) < 4 guard is REDUNDANT with net_lan_promisc_mode_enable's own reject, but it
++   IS emitted, so it is kept. ndo_change_rx_flags still exists in 6.12
++   (linux-6.12.94/include/linux/netdevice.h:1377), so this is not a KAPI row. */
++STATIC void onu_netdev_if_change_rx_flags(struct net_device *dev, int change)
+ {
+ 	struct onu_netdev_if_priv *priv = netdev_priv(dev);
+ 
+-	(void)priv;
++	if (!(change & IFF_PROMISC))
++		return;
+ 
+-	SW_DBG("set multicast list on %s\n", dev->name);
++	if ((uint32_t)(priv->port_number - 1) >= 4)
++		return;
+ 
+-	if (dev->flags & IFF_PROMISC) {
+-		/* enable unknown packets */
+-		SW_DBG("enable promisc mode on %s\n", dev->name);
+-	} else {
+-		/* disable unknown packets */
+-	}
++	SW_DBG("promisc change on %s -> %d\n", dev->name,
++	       (dev->flags & IFF_PROMISC) ? 1 : 0);
+ 
+-#if (LINUX_VERSION_CODE < KERNEL_VERSION(2,6,35))
+-	if (dev->flags & IFF_PROMISC || dev->flags & IFF_ALLMULTI ||
+-	    dev->mc_count) {
+-		/* enable multicast packets */
+-	} else {
+-		/* disable multicast packets */
+-	}
+-#endif
++	(void)net_lan_promisc_mode_enable(priv->port_number,
++					  (dev->flags & IFF_PROMISC) ? 1 : 0);
+ }
+ 
+ STATIC int onu_netdev_if_set_mac_address(struct net_device *dev, void *p)
+@@ -474,17 +494,12 @@
+ 
+ 	eth_hw_addr_set(dev, addr->sa_data);
+ 
+-	switch (priv->port_number) {
+-	case ONU_NET_NETDEV_LAN0_PORT:
+-	case ONU_NET_NETDEV_LAN1_PORT:
+-	case ONU_NET_NETDEV_LAN2_PORT:
+-	case ONU_NET_NETDEV_LAN3_PORT:
+-		if (net_lan_mac_set(addr->sa_data) != 0)
+-			return -1;
+-		break;
+-	default:
+-		break;
+-	}
++	/* #FAITHFUL 999zzzq: the PORT FILTER BELONGS INSIDE net_mac_set, not here — the oracle
++	   applies it as `(1 << port) & 0xe1` there, and moving it is what makes the return codes
++	   come out right (a filtered port is a SILENT SUCCESS, not a skipped call). Our old
++	   net_lan_mac_set took no port at all and wrote one global SCE MAC. */
++	if (net_mac_set(priv->port_number, addr->sa_data) != 0)
++		return -1;
+ 
+ 	return 0;
+ }
+@@ -526,7 +541,7 @@
+ 	dev->open = onu_netdev_if_open;
+ 	dev->hard_start_xmit = onu_netdev_if_hard_start_xmit;
+ 	dev->stop = onu_netdev_if_stop;
+-	dev->set_multicast_list = onu_netdev_if_set_multicast_list;
++	dev->set_multicast_list = NULL;	/* 999zzzq: the oracle leaves ndo_set_rx_mode NULL */
+ 	dev->do_ioctl = onu_netdev_if_do_ioctl;
+ 	dev->tx_timeout = onu_netdev_if_tx_timeout;
+ 	dev->watchdog_timeo = ONU_TX_TIMEOUT;
+diff -urN a/src/drv_onu_gpe.c b/src/drv_onu_gpe.c
+--- a/src/drv_onu_gpe.c	2026-08-20 14:20:18.988705126 +0100
++++ b/src/drv_onu_gpe.c	2026-08-20 14:20:18.997355130 +0100
+@@ -104,6 +104,7 @@
+ #include "drv_onu_ll_tod.h"
+ #include "drv_onu_tse.h"
+ #include "drv_onu_tse_config.h"	/* 999zzzo: cop_tbl_cfg[] for the COP block-alignment test */
++#include "drv_onu_lan_api_intern.h"	/* 999zzzq: net_uni_get + the two net_* prototypes */
+ 
+ #define UNUSED_PARAM_DEV (void)p_dev
+ #define UNUSED_PARAM (void)param
+@@ -359,8 +360,12 @@
+ }
+ 
+ /* #FAITHFUL-AUDIT default-exc: forward decl (the RMW worker is defined later in this file) */
+-enum onu_errorcode gpe_exception_profile_setup(struct onu_device *p_dev, uint32_t profile,
++enum onu_errorcode gpe_exception_profile_setup(struct onu_control *ctrl, uint32_t profile,
+ 	uint32_t ing_set, uint32_t ing_clr, uint32_t egr_set, uint32_t egr_clr);
++enum onu_errorcode gpe_exception_profile_setup_dev(struct onu_device *p_dev, uint32_t profile,
++	uint32_t ing_set, uint32_t ing_clr, uint32_t egr_set, uint32_t egr_clr);
++enum onu_errorcode gpe_exception_profile_curr_cfg_get(struct onu_control *ctrl, uint32_t profile,
++	uint32_t *p_ing, uint32_t *p_egr);
+ 
+ STATIC enum onu_errorcode gpe_lan_port_table_init(struct onu_device *p_dev)
+ {
+@@ -1635,7 +1640,9 @@
+    +0xd8 OMITTED (table primitives lock internally, as prior ports). */
+ static uint8_t lan_mac_cache[11][6];		/* oracle ctrl+0x10000+0x2f0+lport*6 */
+ 
+-static enum onu_errorcode lan_port_mac_set(struct onu_device *p_dev, uint32_t lport, const uint8_t *mac)
++/* #FAITHFUL 999zzzq: ctrl-taking core, so net_mac_set can reach it. See the ⛔ note on
++   gpe_exception_profile_setup — never a stack onu_device. */
++static enum onu_errorcode lan_port_mac_set_ll(struct onu_control *ctrl, uint32_t lport, const uint8_t *mac)
+ {
+ 	struct gpe_table tbl;
+ 	struct gpe_table_entry entry;
+@@ -1645,19 +1652,30 @@
+ 	tbl.id = ONU_GPE_LAN_PORT_TABLE_ID;	/* 0x43 */
+ 	tbl.instance = ONU_GPE_ALL_PE_MASK;	/* 0x3f */
+ 	tbl.index = lport;
+-	ret = gpe_table_entry_get(p_dev, &tbl, &entry);		/* oracle @0x49ed8: intresp cmd5 GET */
++	memcpy(&entry, &tbl, sizeof(struct gpe_table));		/* oracle @0x49ed8: intresp cmd5 GET */
++	entry.result = 0;
++	ret = TABLE_GET(ctrl, &entry);
+ 	if (ret != ONU_STATUS_OK)
+ 		return ret;
+ 	entry.data.message.data[6] = (entry.data.message.data[6] & 0xffff0000u) |
+ 				     ((uint32_t)mac[0] << 8) | mac[1];		/* sh low-16 (oracle @0x49f2c) */
+ 	entry.data.message.data[7] = ((uint32_t)mac[2] << 24) | ((uint32_t)mac[3] << 16) |
+ 				     ((uint32_t)mac[4] << 8) | mac[5];		/* sw (oracle @0x49f34) */
+-	ret = gpe_table_entry_set(p_dev, &entry);		/* oracle @0x49f30: intcmd cmd0 SET */
++	/* ⚠ SIDE EFFECT ACCEPTED KNOWINGLY: going straight to intcmd skips
++	   gpe_table_entry_set's ONU_DEBUG_MSG("tes SET id=...") trace for LAN-port MAC writes.
++	   MSG is silent at ONU_DBG_ERR, so it is diagnostic-only and not observable. */
++	ret = gpe_table_entry_intcmd(ctrl, &entry, ONU_GPE_COP_SET);	/* oracle @0x49f30 */
+ 	if (ret == ONU_STATUS_OK && lport < 11)			/* cache only on success (oracle @0x49f6c) */
+ 		memcpy(lan_mac_cache[lport], mac, 6);
+ 	return ret;
+ }
+ 
++/* The p_dev form, for the single pre-existing caller (lan_port_mac_cfg_set). */
++static enum onu_errorcode lan_port_mac_set(struct onu_device *p_dev, uint32_t lport, const uint8_t *mac)
++{
++	return lan_port_mac_set_ll(p_dev->ctrl, lport, mac);
++}
++
+ enum onu_errorcode lan_port_mac_cfg_get(struct onu_device *p_dev, const void *in, void *out)
+ {
+ 	uint32_t pport = *(const uint32_t *)in;
+@@ -6182,7 +6200,7 @@
+ 	   ingress_exception_flag_mask |= 0x1. VERIFIED vs .ko: profile=6, ing_set=0x1 -- NOT the
+ 	   0x10488000 our old #42 recipe used (that value is absent from the entire oracle .ko). */
+ 	{
+-		enum onu_errorcode err = gpe_exception_profile_setup(p_dev, 6, 0x1, 0, 0, 0);
++		enum onu_errorcode err = gpe_exception_profile_setup(p_dev->ctrl, 6, 0x1, 0, 0, 0);
+ 		if (err != ONU_STATUS_OK)
+ 			return err;
+ 	}
+@@ -12888,11 +12906,29 @@
+      - whole RMW is wrapped in onu_spin_lock_get/release on a DEDICATED lock
+        (global_onu_locks[+240]), not the mailbox lock used by read/write.
+ */
++/* #FAITHFUL 999zzzq: a ctrl-TAKING CORE, added so the net_* layer can reach this RMW
++   without a `struct onu_device`.
++   ⛔⛔ WHY IT IS A NEW FUNCTION AND NOT A SIGNATURE CHANGE, AND WHY NOTHING MAY EVER BUILD A
++   STACK onu_device HERE: `struct onu_device` embeds `io_buf[ONU_IO_BUF_SIZE]`, so a
++   stack-local instance is a patch-580-class KERNEL STACK SMASH. A ready-made draft on disk
++   does exactly that — FAITHFUL_DRIVER_REPLAN_2026-07-23/worktree/proposed_patches/
++   full_drv_onu_lan.c.patch:308,383 — DO NOT LIFT IT.
++   ⭐ The oracle's own layering is the same shape: p_dev appears ONLY in the ABI wrapper, which
++   does `lw $4,0x2d94($4)` (= p_dev->ctrl) and TAIL-CALLS the ctrl-taking worker (0x3cca4,
++   0x3cdb4). Splitting a core is therefore the faithful structure, not a workaround.
++   ⭐⭐ AND THE NAMING MATTERS, WHICH MY FIRST DRAFT GOT BACKWARDS. The ORACLE's
++   `gpe_exception_profile_setup` IS the ctrl-taking worker — ko_audit measured it reading FOUR
++   argument registers. Naming our worker `_ll` and leaving the oracle's name on a 1-arg p_dev
++   forwarder produced an ARITY-DRIFT row against the oracle AND broke build_verify's
++   `gpe_modules_init reaches gpe_exception_profile_setup exactly once` clause, because the
++   inlined forwarder left only `gpe_exception_profile_setup_ll` in the slice. The faithful
++   naming is: the WORKER carries the oracle's name, and the p_dev ABI form is the one with the
++   new name (`_dev`). */
+ enum onu_errorcode
+-gpe_exception_profile_setup(struct onu_device *p_dev,
+-			    uint32_t profile,
+-			    uint32_t ing_set, uint32_t ing_clr,
+-			    uint32_t egr_set, uint32_t egr_clr)
++gpe_exception_profile_setup(struct onu_control *ctrl,
++			       uint32_t profile,
++			       uint32_t ing_set, uint32_t ing_clr,
++			       uint32_t egr_set, uint32_t egr_clr)
+ {
+ 	struct gpe_table tbl;
+ 	struct gpe_table_entry entry;
+@@ -12910,7 +12946,11 @@
+ 	tbl.instance = ONU_GPE_ALL_PE_MASK;          /* 0x3F */
+ 	tbl.index    = profile;
+ 
+-	ret = gpe_table_entry_get(p_dev, &tbl, &entry);
++	/* gpe_table_entry_get() open-coded on ctrl — it IS these three lines
++	   (drv_onu_gpe_tables.c), and it is the only reason that helper needed a p_dev. */
++	memcpy(&entry, &tbl, sizeof(struct gpe_table));
++	entry.result = 0;
++	ret = TABLE_GET(ctrl, &entry);
+ 	if (ret == ONU_STATUS_OK) {
+ 		/* Masked RMW: new = (SET | current) & ~CLR, per word. */
+ 		entry.data.exception.ingress_exception_flag_mask =
+@@ -12930,7 +12970,7 @@
+ 		entry.instance = ONU_GPE_ALL_PE_MASK;
+ 		entry.index    = profile;
+ 
+-		ret = gpe_table_entry_intcmd(p_dev->ctrl, &entry,
++		ret = gpe_table_entry_intcmd(ctrl, &entry,
+ 					     ONU_GPE_COP_SET);
+ 	}
+ 
+@@ -12939,6 +12979,130 @@
+ 	return ret;
+ }
+ 
++/* The p_dev-taking form both pre-existing callers use. One line, so the split cannot drift. */
++enum onu_errorcode
++gpe_exception_profile_setup_dev(struct onu_device *p_dev,
++			    uint32_t profile,
++			    uint32_t ing_set, uint32_t ing_clr,
++			    uint32_t egr_set, uint32_t egr_clr)
++{
++	return gpe_exception_profile_setup(p_dev->ctrl, profile,
++					      ing_set, ing_clr, egr_set, egr_clr);
++}
++
++/* #FAITHFUL 999zzzq: the READ half, which net_lan_promisc_mode_enable needs to SAVE the mask
++   before it overwrites it. Same descriptor as the RMW above (id 78, instance 0x3F,
++   index = profile). The oracle reads both words and its promisc caller DISCARDS the egress
++   one — we still return it, because a getter that drops half its data is a trap for the next
++   caller. */
++enum onu_errorcode
++gpe_exception_profile_curr_cfg_get(struct onu_control *ctrl, uint32_t profile,
++				      uint32_t *p_ing, uint32_t *p_egr)
++{
++	struct gpe_table tbl;
++	struct gpe_table_entry entry;
++	enum onu_errorcode ret;
++
++	if (profile >= ONU_GPE_EXCEPTION_TABLE_SIZE)
++		return ONU751_VALUE_RANGE_ERR;
++
++	memset(&tbl, 0, sizeof(tbl));
++	tbl.id       = ONU_GPE_EXCEPTION_TABLE_ID;
++	tbl.instance = ONU_GPE_ALL_PE_MASK;
++	tbl.index    = profile;
++
++	memcpy(&entry, &tbl, sizeof(struct gpe_table));
++	entry.result = 0;
++	ret = TABLE_GET(ctrl, &entry);
++	if (ret != ONU_STATUS_OK)
++		return ret;
++
++	if (p_ing)
++		*p_ing = entry.data.exception.ingress_exception_flag_mask;
++	if (p_egr)
++		*p_egr = entry.data.exception.egress_exception_flag_mask;
++
++	return ONU_STATUS_OK;
++}
++
++/* #FAITHFUL 999zzzq — oracle net_lan_promisc_mode_enable @0x67a0c, 248 B, EXPORTED.
++   mod_onu_netdev.ko imports it by name and calls it from ndo_change_rx_flags; we had NO
++   implementation of the promiscuous-mode effect under any name (searched for the EFFECT, not
++   the name: `promisc` = 4 hits, all comments/SW_DBG/a userland tool;
++   ONU_GPE_EXCEPTION_TABLE_ID = 4 hits; the sole gpe_exception_profile_setup caller writes
++   profile 6, not 1).
++
++   What it does: exception profile 1's INGRESS mask, bit 0, is the promisc flag. On ENABLE it
++   SAVES the current ingress mask per LAN port and sets bit 0; on DISABLE it RESTORES the saved
++   mask. The save array is 4 entries indexed by the UNI index, matching the oracle's own
++   int32_t[4] in .bss.
++   ⚠ RETURNS -1 WHEN GPE IS DOWN, and its sibling net_mac_set returns 0 on the same condition
++   (0x67abc `j` + delay slot `addiu $16,$zero,-1`, against net_mac_set's 0x67f1c
++   `move $3,$zero`). That asymmetry is oracle-exact — do NOT "tidy" the two into agreement.
++   ⚠ The DISABLE arm jumps PAST the re-save, so a disable never updates the saved value. */
++int net_lan_promisc_mode_enable(uint32_t netdev_port, uint8_t enable)
++{
++	static uint32_t saved_ing[4];	/* oracle: an int32_t[4] in .bss, indexed 0..3 */
++	struct onu_control *ctrl = &onu_control[0];
++	uint32_t ing = 0, egr = 0;
++	enum onu_errorcode ret;
++	int idx;
++
++	if (!ctrl->gpe_init)			/* oracle: gpe_is_initialized @0x2ba60 */
++		return -1;
++
++	idx = net_uni_get((uint8_t)netdev_port);
++	if (idx < 0 || idx >= 4)		/* desc[].f4 != 1 or f8 == -1 -> -1 */
++		return -1;
++
++	if (enable) {
++		ret = gpe_exception_profile_curr_cfg_get(ctrl, 1, &ing, &egr);
++		if (ret != ONU_STATUS_OK)
++			return (int)ret;
++		saved_ing[idx] = ing;		/* the egress word is read and DISCARDED (oracle) */
++		return (int)gpe_exception_profile_setup(ctrl, 1, 1, 0, 0, 0);
++	}
++
++	ing = saved_ing[idx];
++	return (int)gpe_exception_profile_setup(ctrl, 1, ing, !(ing & 1) ? 1 : 0, 0, 0);
++}
++
++/* #FAITHFUL 999zzzq — oracle net_mac_set @0x67ee0, 296 B, EXPORTED. Per-LAN-PORT MAC, which is
++   what our ours-only net_lan_mac_set is NOT: that one takes no port and writes a single global
++   SCE MAC, and its callee set is disjoint from this one's. Not a rename.
++   The loop is a REVERSE PORTMAP SEARCH over onu_lport2pport — the identical shape our already
++   faithful lan_port_mac_cfg_get/_set use.
++   ⚠ THREE emission details, all oracle-exact and all easy to "tidy" wrongly:
++     · the range test is SIGNED (`slti $2,$4,0x8` @0x67ee4), so a negative port passes it;
++     · not-initialised returns **0**, not -1 (0x67f1c `move $3,$zero` in the DELAY SLOT), while
++       the range failure returns -1 (0x67fd8) — two different exits, 4 bytes apart;
++     · `rc` is a PLAIN ASSIGNMENT inside the loop, never `|=`: the oracle's `move $3,$2` at
++       0x67fcc is the loop-head branch's delay slot, so the LAST matching port's code is what
++       returns, and a no-match loop returns the pre-loop 0. */
++int net_mac_set(uint32_t netdev_port, const uint8_t *mac)
++{
++	struct onu_control *ctrl = &onu_control[0];
++	uint32_t i;
++	int pport, rc = 0;
++
++	if ((int32_t)netdev_port >= 8)		/* SIGNED (oracle slti) */
++		return -1;
++	if (!ctrl->gpe_init)
++		return 0;			/* ⚠ ZERO, unlike the promisc sibling's -1 */
++	if ((1u << netdev_port) & 0xe1u)	/* ports 0,5,6,7: silent success, no write */
++		return 0;
++
++	pport = net_uni_get((uint8_t)netdev_port);
++	if (pport < 0)
++		return -1;
++
++	for (i = 0; i < onu_lport2pport.cnt_lport; i++)
++		if (onu_lport2pport.map[i] == (uint8_t)pport)
++			rc = (int)lan_port_mac_set_ll(ctrl, i, mac);	/* LAST rc wins */
++
++	return rc;
++}
++
+ enum onu_errorcode
+ gpe_exception_profile_cfg_set(struct onu_device *p_dev,
+ 			      const struct gpe_exception_profile_cfg *param)
+@@ -12951,7 +13115,7 @@
+ 	   -> ingress field (data+8), cfg->egress_exception_mask -> egress field
+ 	   (data+4). Note the arg pairing crossover: ingress is args 3/4,
+ 	   egress is args 5/6. */
+-	return gpe_exception_profile_setup(p_dev,
++	return gpe_exception_profile_setup(p_dev->ctrl,
+ 			param->exception_profile,
+ 			param->ingress_exception_mask,
+ 			~param->ingress_exception_mask,
+diff -urN a/src/drv_onu_lan_api_intern.h b/src/drv_onu_lan_api_intern.h
+--- a/src/drv_onu_lan_api_intern.h	2026-08-20 14:20:18.989024055 +0100
++++ b/src/drv_onu_lan_api_intern.h	2026-08-20 14:20:18.997578831 +0100
+@@ -155,6 +155,15 @@
+ */
+ int net_lan_mac_set(const uint8_t *mac);
+ 
++/** 999zzzq: set the MAC of ONE LAN port — the oracle's net_mac_set @0x67ee0. Returns 0 on
++    success, 0 ALSO when GPE is not initialised, and -1 on a bad port. */
++int net_mac_set(uint32_t netdev_port, const uint8_t *mac);
++
++/** 999zzzq: enable/disable promiscuous mode for one LAN port by setting bit 0 of exception
++    profile 1's ingress mask, saving/restoring the previous mask. The oracle's
++    net_lan_promisc_mode_enable @0x67a0c. Returns -1 when GPE is not initialised. */
++int net_lan_promisc_mode_enable(uint32_t netdev_port, uint8_t enable);
++
+ /** \todo add description
+ */
+ uint8_t net_lan_max_port_get(void);
+diff -urN a/src/drv_onu_linux.c b/src/drv_onu_linux.c
+--- a/src/drv_onu_linux.c	2026-08-20 14:20:18.989072686 +0100
++++ b/src/drv_onu_linux.c	2026-08-20 14:20:18.997726287 +0100
+@@ -2573,6 +2573,8 @@
+ EXPORT_SYMBOL(onu_mac_link_status_get);
+ EXPORT_SYMBOL(onu_mac_packet_count_get);
+ EXPORT_SYMBOL(net_lan_mac_set);
++EXPORT_SYMBOL(net_mac_set);			/* 999zzzq: mod_onu_netdev imports it by name */
++EXPORT_SYMBOL(net_lan_promisc_mode_enable);	/* 999zzzq: ditto */
+ EXPORT_SYMBOL(net_lan_max_port_get);
+ 
+ #ifdef ONU_DBG_EXPORTS

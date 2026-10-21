@@ -1,0 +1,102 @@
+#106 / r130 aftermath — bound temp_index so the newly-reachable MPD path cannot OOB the kernel
+
+⭐ CONTEXT, AND IT IS GOOD NEWS. Patch 710 unwedged the optic FSM. r130 became the first image
+in this project's history where `goi_init_ctrl` ran past its state gate:
+    goi_init_ctrl -> optic_bosa_init -> optic_mpd_codeword_calc -> optic_calc_codeword
+That whole subtree had NEVER executed. It panicked on its first run, at the first unchecked
+array index it reached. Opening a gate that has been shut since the port began means everything
+behind it is unexercised 4.5.0 code; this is the first of those, not a regression from 710.
+
+THE PANIC, and the arithmetic reproduces it exactly with no free parameter:
+    CPU 0 Unable to handle kernel paging request at virtual address c0649d2a
+    epc == optic_calc_codeword+0x48 ... ra == optic_mpd_codeword_calc+0x78
+    4760: sll  $2, $6, 0x2      ; temp_index*4
+    4768: addu $2, $2, $6       ; *5
+    476c: sll  $2, $2, 0x3      ; *40  = sizeof(struct optic_table_temperature_corr)
+    4774: lhu  $2, 0x2($2)      ; factor[1] = OPTIC_CFACTOR_MPDRESP   <-- FAULT
+  temp_index is `uint16_t temp_ext_corr - config.range.tabletemp_extcorr_min`, unchecked.
+  temp_ext_corr comes from goi_init_ctrl's
+      calibrate.temperature_ext = config.temp_ref << OPTIC_FLOAT2INTSHIFT_TEMPERATURE
+  and **`temp_ref` HAS NO 7.5.1 COUNTERPART** — measured, not assumed: the oracle's own
+  `goi_cfg_set` usage[] lists FIFTEEN input fields and temp_ref is not one of them, so stock
+  userland has no way to set it and it stays 0.
+  Stock `optic goircg` on this unit: tabletemp_extcorr_min=223.
+  ⇒ temp_index = 0 - 223 = 65313 (uint16), 65313*40 = 2 612 520 B past the table. Matches BadVA.
+
+WHAT THIS PATCH IS — AND IS NOT
+  It is a BOUND, and it is a DELIBERATE non-faithfulness, in the same class as the #110
+  drain-loop iteration cap: it fires only where we would otherwise take a fatal exception, so
+  it cannot change behaviour on any input that was already in range. Recorded, not hidden.
+  ⚠ IT IS NOT THE FIX. The open question is what the oracle seeds `temperature_ext` with, and
+  two hypotheses are already REFUTED by measurement rather than by argument:
+    * "it measures the temperature in goi_init_ctrl" — NO. The oracle's goi_init_ctrl callee
+      set is 15 named functions (`./re_callees.py --ko mod_optic goi_init_ctrl`) and contains
+      no temperature measurement at all.
+    * "read optic_mpd_codeword_calc in the oracle" — cannot, by name: it is a name-stripped
+      static, so this needs the anonymous-layer work (#81) or a targeted address hunt.
+
+⭐ SO THE GUARD IS ALSO THE INSTRUMENT, and that is the point of shipping it now. The ERR print
+carries temp_ext_corr, BOTH range bounds, temperature_ext and temp_ref. OPTIC_DEBUG_ERR prints
+at the default level (onu_debug_lvl = ERR), unlike MSG/WRN — so on the next boot the log states
+the actual numbers, and its ABSENCE would equally be evidence that the path stopped earlier.
+A boot that panics destroys all in-band access; a boot that logs and continues is a measurement.
+That is the whole trade: turn a dead end into a reading.
+
+⚠ EXPECT r131 TO STILL FAIL ITS OPTIC ACCEPTANCE. With temperature_ext wrong, the codeword calc
+is refused rather than computed, so optic_bosa_init will still not complete. What r131 must
+deliver is: NO panic, the box stays reachable, and the ERR line names the numbers. Do not read a
+surviving boot as "the optic works".
+
+Two earlier failures in the same r130 boot, logged and NOT propagated by the 4.5.0 code, are
+recorded here because they are the next things in line and both predate this patch:
+    optic_bosa_init/optic_dcdc_apd_update: -4008
+    optic_bosa_init/optic_ll_mpd_init:     -4016
+⚠ And a stock-vs-clone divergence worth chasing with them: stock reports chip=2594
+fuse_format=1, the r129 clone reported chip=2593 fuse_format=0. fuse_format drives how
+optic_ll_status_fuses_get is interpreted before optic_ll_fcsi_fuses_set writes it, so a wrong
+format is a plausible cause of the -4016 immediately above.
+
+--- a/src/drv_optic_calc.c
++++ b/src/drv_optic_calc.c
+@@ -1593,6 +1593,41 @@
+ 	if (codeword == NULL)
+ 		return OPTIC_STATUS_ERR;
+ 
++	/* #FAITHFUL-720: BOUND temp_index. This is a DELIBERATE non-faithfulness with a stated
++	   reason, in the same class as the #110 drain-loop iteration bound -- it fires only
++	   where we would otherwise take a fatal exception, so it cannot change behaviour on any
++	   input that was already valid.
++	   🔴 WHY IT IS NEEDED, measured on r130: `temp_index` is uint16 and is computed as
++	   `temp_ext_corr - tabletemp_extcorr_min`, with NO range test. goi_init_ctrl seeds
++	   `calibrate.temperature_ext = config.temp_ref << SHIFT`, and `temp_ref` is a 4.5.0-only
++	   config field -- the 7.5.1 goi_cfg_set ABI has FIFTEEN input fields and temp_ref is not
++	   among them (oracle usage[] for goi_cfg_set), so stock userland never writes it and it
++	   stays 0. On this unit tabletemp_extcorr_min is 223 (stock `optic goircg`), so
++	   temp_index = 0 - 223 = 65313, and `table_corr[65313]` is 2.6 MB past the table:
++	       r130 panic, BadVA c0649d2a, epc optic_calc_codeword+0x48
++	       lhu $2, 0x2($2)  after  sll $2,$2,3  -- row stride 40, offset 2 = CFACTOR_MPDRESP
++	   This path had NEVER executed before r130, because the optic FSM could not leave
++	   OPTIC_STATE_CONFIG (patch 710). Opening that gate is what exposed it.
++	   ⚠ THE GUARD IS NOT THE FIX -- IT IS THE INSTRUMENT. The real question is what the
++	   oracle seeds temperature_ext with, and that is still open: the oracle's goi_init_ctrl
++	   callee set (15 named, `./re_callees.py --ko mod_optic goi_init_ctrl`) contains NO
++	   temperature measurement, which REFUTES the obvious "it measures it" hypothesis, and
++	   `optic_mpd_codeword_calc` is a name-stripped static so it cannot be read by name.
++	   ⇒ the ERR print below exists to answer that from the HARDWARE side on the next boot:
++	   OPTIC_DEBUG_ERR prints at the default level (ONU_DBG_ERR), so unlike MSG/WRN its
++	   ABSENCE would also be evidence. Filed under #106. */
++	if (temp_ext_corr < p_ctrl->config.range.tabletemp_extcorr_min ||
++	    temp_ext_corr > p_ctrl->config.range.tabletemp_extcorr_max) {
++		OPTIC_DEBUG_ERR("codeword: temp_ext_corr=%u outside extcorr range [%u..%u] "
++				"(temperature_ext=%u, temp_ref=%u) -- refusing OOB table read",
++				temp_ext_corr,
++				p_ctrl->config.range.tabletemp_extcorr_min,
++				p_ctrl->config.range.tabletemp_extcorr_max,
++				p_ctrl->calibrate.temperature_ext,
++				p_ctrl->config.temp_ref);
++		return OPTIC_STATUS_POOR;
++	}
++
+ 	if (p_ctrl->config.debug_mode == true) {
+ 		if (p0 == true)
+ 			dref = p_ctrl->config.debug.dref_p0;

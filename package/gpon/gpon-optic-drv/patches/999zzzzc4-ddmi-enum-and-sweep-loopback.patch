@@ -1,0 +1,150 @@
+Faithful 7.5.1 (W57 §0-§2, ATOMIC PAIR): land the oracle's measurement-type numbering — insert
+OPTIC_MEASURE_VOLTAGE_DDMI at 16, move POWER_RSSI_1490 to 19, MAX 19 -> 20, add the 5th gain
+selector at ctrl+0x16e — AND convert the sweep's skip to the oracle's LOOP-BACK form, in ONE patch.
+
+⛔⛔ THESE TWO EDITS MUST NOT BE SPLIT, AND THAT IS THE WHOLE POINT OF THIS PATCH.
+`AUDIT_FIX_LOG.md:1609-1612` filed this as "the only step in the DDMI plan that can stop the driver",
+and the mechanism is now measured rather than suspected. Our sweep was:
+
+    if (++type < OPTIC_MEASURE_MAX) {
+            if (type == OPTIC_MEASURE_POWER_RSSI_1490)   /* skip */
+                    type++;
+            ret = optic_mm_prepare (p_ctrl, type);
+
+That is correct ONLY while RSSI_1490 sits below MAX-1. The reorder parks it AT MAX-1 (19 of 20), so
+the skip would increment to MAX, hand MAX to optic_mm_prepare, take its `default:' reject, and leave
+meas->mode at INIT — the optic FSM never reaches CALIBRATE, hence never RUN, hence the measurement
+thread never runs. Invisible to every symbol, size and table-slot instrument.
+
+⭐ THE FIX IS THE ORACLE'S OWN CONTROL FLOW, NOT AN INVENTION. optic_mm_ctrl @0x98c8 does not skip
+with a straight-line increment; it BRANCHES BACK INTO THE BOUND TEST:
+
+    98c8: addiu $5,$5,0x1        ++type
+    98cc: andi  $5,$5,0xff       (uint8_t)
+    98d0: sltiu $2,$5,0x14       type < MAX(20)?
+    98d4: bnez  $2,0x98e8        in range -> the skip test
+    98d8: addiu $2,$zero,0x2     (delay slot) 2 = CALIBRATE
+    98dc: sw    $2,0x174($16)    else  meas->mode = CALIBRATE
+    98e8: beq   $5,$3,0x98cc     $3 = 0x13 = 19 -> BACK to the bound test
+    98ec: addiu $5,$5,0x1        (delay slot) the increment
+
+So skipping the last type falls out of the loop and cleanly sets CALIBRATE. Ported as
+`do { type++; } while (type == RSSI_1490);' followed by the bound test — behaviourally identical for
+every input, and independent of where the skipped type sits in the enum.
+
+⭐ AND IT REFUTES A SUSPICION RAISED WHILE MEASURING IT. The skipped constant is 0x13 = 19, and 19 is
+POWER_RSSI_1490 in the ORACLE's numbering — so our skip-by-NAME was faithful all along. The
+in-session worry that we skip the wrong type (because ours is 16) is REFUTED: both sides skip the
+same NAME, and only the integer differs. Nothing about the skip's target changes here.
+
+WHAT THE NUMBERING RESTS ON — two independent reads that agree, neither using a macro value:
+  (a) the value-selector (anon fn @0x93b8) maps each type to its destination field, and every index
+      lands on exactly the matching member: 16 -> ctrl+0x582 meas_voltage_ddmi, 17 -> 0x57e
+      _1550_rf, 18 -> 0x580 _1550_rssi, 19 -> 0x57a _1490_rssi.
+  (b) optic_ll_mm_prepare's 20-entry jump table at .rodata+0x5940: our own RSSI_1490 arm's register
+      pair (mode ? 0xc00 : 0x1400) IS table entry 19, and our RF_1550/RSSI_1550 arms are 17/18.
+  ⇒ exactly ONE of our members moves. A pre-existing comment at drv_optic_mm.c:405-415, decoded by an
+  earlier session, states the same mapping — arrived at independently, so it corroborates rather
+  than merely repeats.
+
+BLAST RADIUS OF THE REORDER, MEASURED NOT ASSUMED: every type-indexed array is dimensioned
+[OPTIC_MEASURE_MAX] and indexed by enum NAME, never by a literal (channel[], measure_history[][],
+measure_index[], average[] in drv_optic_common.h), channel[] is read-only with no positional
+initializer, and OPTIC_MM_AVG_DEPTH(type) ignores its argument. So the reorder relabels slots; it
+does not re-index data. MAX 19 -> 20 does grow those four arrays and shifts every optic_control field
+after them — optic_control is kernel-private and ours already runs +0x1f8 higher than the oracle's,
+so absolute offsets were never the invariant, but re-check offsets relative to a shared anchor with
+./struct_offset.py.
+
+⬜ THIS PATCH IS DELIBERATELY INERT ON ITS OWN. Nothing yet prepares, produces or reports type 16:
+prepare arm 16, the producer arm, and mm slot 10 land in the three patches after this one (W57 §7).
+An inert-but-safe step is the correct shape here — the ONE ordering that must never happen is the
+getter before the producer, which would publish a structural zero.
+
+diff -urN a/src/drv_optic_common.h b/src/drv_optic_common.h
+--- a/src/drv_optic_common.h	2026-08-22 19:50:56.519284756 +0100
++++ b/src/drv_optic_common.h	2026-08-22 19:50:56.522266489 +0100
+@@ -351,9 +351,28 @@
+ 	OPTIC_MEASURE_VBE1,
+ 	OPTIC_MEASURE_VBE2,
+ 	OPTIC_MEASURE_VOLTAGE_PN,
+-	OPTIC_MEASURE_POWER_RSSI_1490,
++	/* #FAITHFUL-W57 §1 -- THE ORACLE'S TAIL NUMBERING, and it is not ours.
++	   Measured off mod_optic.ko two independent ways that agree:
++	     (a) the value-selector (anon fn @0x93b8) maps type -> destination
++	         field, and each index lands on exactly the matching member --
++	         16 -> ctrl+0x582 meas_voltage_ddmi, 17 -> 0x57e _1550_rf,
++	         18 -> 0x580 _1550_rssi, 19 -> 0x57a _1490_rssi;
++	     (b) optic_ll_mm_prepare's 20-entry jump table (.rodata+0x5940):
++	         our RSSI_1490 arm's own register pair (mode ? 0xc00 : 0x1400)
++	         IS table entry 19, while our RF_1550/RSSI_1550 arms are 17/18.
++	   ⇒ landing oracle type 16 moves EXACTLY ONE of our members
++	   (POWER_RSSI_1490, 16 -> 19); 17 and 18 keep their values. It is not a
++	   cascade, and the ioctl table is a DIFFERENT numbering space that does
++	   not move at all (mm slot 10 is a plain append).
++	   ⛔ THE REORDER AND THE SWEEP FIX IN drv_optic_mm.c ARE ONE PATCH ON
++	   PURPOSE -- see the #FAITHFUL-W57 §0 comment there. Reordering alone
++	   parks RSSI_1490 at MAX-1, where our old straight-line skip would hand
++	   MAX to optic_mm_prepare and never set mode = CALIBRATE: the optic FSM
++	   stalls and no instrument that counts symbols or table slots sees it. */
++	OPTIC_MEASURE_VOLTAGE_DDMI,
+ 	OPTIC_MEASURE_POWER_RF_1550,
+ 	OPTIC_MEASURE_POWER_RSSI_1550,
++	OPTIC_MEASURE_POWER_RSSI_1490,
+ 	OPTIC_MEASURE_MAX,
+ 	OPTIC_MEASURE_NONE
+ };
+@@ -492,6 +511,12 @@
+ 	uint8_t gain_selector_pn;
+ 	uint8_t gain_selector_1490rx;
+ 	uint8_t gain_selector_1550rf;
++	/* #FAITHFUL-W57 §2 -- the gain selector for oracle type 16, at
++	   ctrl+0x16e. Established WITHOUT any macro or bit name, which is what
++	   makes it checkable: the selector reads ctrl+0x16d for type 17 and
++	   ctrl+0x16f for type 18, and those two are our _1550rf and _1550rx.
++	   There is exactly ONE byte between them, and type 16 reads it. */
++	uint8_t gain_selector_ddmi;
+ 	uint8_t gain_selector_1550rx;
+ 
+ 	/** voltage offset for pn junction measurement */
+diff -urN a/src/drv_optic_mm.c b/src/drv_optic_mm.c
+--- a/src/drv_optic_mm.c	2026-08-22 19:50:56.519413369 +0100
++++ b/src/drv_optic_mm.c	2026-08-22 19:50:56.523470187 +0100
+@@ -1194,10 +1194,33 @@
+ 					OPTIC_MM_AVG_DEPTH(type))
+ 						return ret;
+ 
+-				if (++type < OPTIC_MEASURE_MAX) {
+-					/* skip RSSI, not part of cyclic measurements */
+-					if (type == OPTIC_MEASURE_POWER_RSSI_1490)
+-						type++;
++				/* #FAITHFUL-W57 §0 -- THE ORACLE'S SKIP IS A LOOP
++				   BACK INTO THE BOUND TEST, not a straight-line
++				   type++. optic_mm_ctrl @0x98c8:
++				     98c8 addiu $5,$5,1      ++type
++				     98cc andi  $5,$5,0xff
++				     98d0 sltiu $2,$5,0x14   type < MAX(20)?
++				     98d4 bnez  -> 0x98e8    in range
++				     98dc sw $2,0x174($16)   else mode = CALIBRATE
++				     98e8 beq $5,$3,0x98cc   $3 = 0x13 = 19:
++				                             BACK to the bound test
++				     98ec addiu $5,$5,1      (delay slot) the ++
++				   That re-test is the whole point: it is why 7.5.1 can
++				   park the skipped type at MAX-1 and still fall out to
++				   CALIBRATE. The straight-line form this replaces was
++				   correct ONLY while RSSI_1490 sat at 16; at 19 it
++				   would hand MAX to optic_mm_prepare, take its
++				   `default:' reject, and leave mode at INIT forever.
++				   ⛔ Do not "simplify" this back to an if -- the loop
++				   is what makes the code independent of WHERE the
++				   skipped type sits in the enum. */
++				do {
++					type++;
++					/* skip RSSI 1490: measured on demand by
++					   optic_mm_power_get, not swept */
++				} while (type == OPTIC_MEASURE_POWER_RSSI_1490);
++
++				if (type < OPTIC_MEASURE_MAX) {
+ 					ret = optic_mm_prepare (p_ctrl, type);
+ 					if (ret != OPTIC_STATUS_OK)
+ 						return ret;

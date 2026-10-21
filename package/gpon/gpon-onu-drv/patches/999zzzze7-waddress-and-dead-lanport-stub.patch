@@ -1,0 +1,119 @@
+GCC 15 singletons: keep the faithful -Waddress test, delete the dead lanport stub
+
+Two one-off warning classes from the GCC 15 census on mod_onu. They resolve in OPPOSITE
+directions, which is the point worth recording: a warning being correct does not tell you whether
+the CODE is wrong.
+
+── (a) -Waddress, drv_onu_notifier.c:58, in onu_get_by_name — CODE IS CORRECT, KEEP IT ──
+    if (onu_nfc_device[i].name == NULL)
+`name` is `char name[IFNAMSIZ]`, so the member decays to `&onu_nfc_device[i]` and can never be
+NULL. GCC 15 is right that the comparison is always false.
+
+⛔ BUT 7.5.1 EMITS THE SAME DEAD TEST, so "fixing" it would ADD a divergence, not remove a bug.
+Oracle `onu_get_by_name` @0x68670 (100 B, LOCAL):
+    @0x6867c  addiu $2,$2,0x8f0   ; $2 = &onu_nfc_device[0]   (.data+0x8f0)
+    @0x68680  addiu $7,$2,0x55    ; end = base + 85 = base + 5*17
+    @0x68684  beqz  $2,0x686bc    ; <-- the same always-false test, on the entry POINTER,
+                                  ;     branching to...
+    @0x686bc  addiu $2,$2,0x11    ; ...the increment -- i.e. exactly our `continue`
+So the two sides are structurally identical here, and the decode incidentally CONFIRMS two things
+we had only from the header: stride 0x11 = 17 = sizeof(char[16] + u8), and span 0x55 = 5*17, i.e.
+MAX_ONU_NOTIFIER_DEVICE == 5 verified against the binary.
+
+⇒ The comparison is KEPT and the warning is silenced at that one site with a scoped
+`#pragma GCC diagnostic push/ignored/pop`. This is the narrow, justified case the sibling
+gpon-sfp-i2c-drv Makefile already prescribes -- suppress an INDIVIDUAL site with a note saying
+which warning and why -- as opposed to the blanket KCFLAGS="-Wno-error" this whole effort exists
+to delete.
+⚠ Harmless in effect either way: all 5 slots are statically initialised, so the `continue` has
+nothing to skip. The only input that could reach an empty slot is the empty string, and stock has
+the identical exposure. Noted rather than "fixed", for the reason above.
+⚠ onu_get_by_name is not dead code -- it is one of the three symbols mod_onu_led_trigger imports
+(with onu_get_stats and onu_get_flags), so this function really does run.
+
+── (b) -Wunused-function, drv_onu_gpe_tables.c:7159 — CODE IS DEAD, DELETE IT ──
+`gpe_custom_table_lanport` had an EMPTY body and ZERO references: one occurrence in the entire
+file, its own definition. Its two siblings are wired -- gpe_custom_table_bridge (5 occurrences,
+via gpe_table_bridge) and gpe_custom_table_bridgeport (2, via gpe_table_bridgeport) -- and
+`gpe_table_lanport` deliberately passes NULL instead, exactly as gpe_table_pmapper does, because
+7.5.1 raw-dumps that table.
+
+⚠ DO NOT confuse it with the LIVE five-printer lanport family
+(gpe_custom_lanport_{general,vlan,acc_ctrl,tfc_mgmt,oam}_table_entry), each with its own
+gpe_table_lanport_* wrapper. That family is untouched. The oracle carries ZERO
+`gpe_custom_table_*` FUNC symbols and zero such strings, so the family cannot be adjudicated by
+name against the binary; the discriminator used here is our own reference count, which is exact.
+
+⇒ The stub is deleted and its explanatory note MOVED to the NULL call site, where the decision
+actually lives. A note in dead code documents nothing.
+
+NO BEHAVIOUR CHANGE in either half: (a) keeps the identical emission and only scopes a diagnostic,
+(b) removes a function that was never called. Brace deltas were asserted equal on both sides of
+all three edits.
+
+diff -urN a/src/drv_onu_gpe_tables.c b/src/drv_onu_gpe_tables.c
+--- a/src/drv_onu_gpe_tables.c	2026-09-04 14:13:43.514465075 +0100
++++ b/src/drv_onu_gpe_tables.c	2026-09-04 14:13:43.535786129 +0100
+@@ -7156,13 +7156,6 @@
+ 	seq_printf(s, "\n");
+ }
+ 
+-STATIC void gpe_custom_table_lanport(struct seq_file *s, 
+-					struct table_meta_info *m,
+-					struct gpe_table_entry *e)
+-{
+-	(void)s; (void)m; (void)e; /* 7.5.1: raw-dump via NULL custom_dump; struct repacked */
+-}
+-
+ STATIC void gpe_custom_table_bridge(struct seq_file *s, 
+ 				    struct table_meta_info *m,
+ 				    struct gpe_table_entry *e)
+@@ -7693,6 +7686,17 @@
+ 	gpe_pe_table_display(s, ONU_GPE_PMAPPER_TABLE_ID, NULL);
+ }
+ 
++/* #FAITHFUL-KEEP(999zzzze7): the NULL below is DELIBERATE and is the whole reason the
++   `gpe_custom_table_lanport` stub that used to sit at drv_onu_gpe_tables.c:7159 is gone.
++   7.5.1 raw-dumps this table via a NULL custom_dump (the struct is repacked), exactly as
++   gpe_table_pmapper above does. That stub had an EMPTY body and ZERO references -- one
++   occurrence in the whole file, its own definition -- while its two siblings
++   gpe_custom_table_bridge (5 occurrences) and gpe_custom_table_bridgeport (2) ARE wired.
++   ⚠ Do not confuse it with the LIVE five-printer lanport family
++   (gpe_custom_lanport_{general,vlan,acc_ctrl,tfc_mgmt,oam}_table_entry), each of which has
++   its own gpe_table_lanport_* wrapper. The deleted stub was a placeholder for a decision
++   that had already been made HERE; the note belongs at the decision, not in dead code.
++   Surfaced by GCC 15 -Wunused-function. */
+ void gpe_table_lanport(struct seq_file *s)
+ {
+ 	gpe_pe_table_display(s, ONU_GPE_LAN_PORT_TABLE_ID,
+diff -urN a/src/drv_onu_notifier.c b/src/drv_onu_notifier.c
+--- a/src/drv_onu_notifier.c	2026-09-04 14:13:43.514389523 +0100
++++ b/src/drv_onu_notifier.c	2026-09-04 14:13:43.514623473 +0100
+@@ -55,8 +55,27 @@
+ 		return NULL;
+ 
+ 	for (i=0;i<MAX_ONU_NOTIFIER_DEVICE;i++) {
++		/* #FAITHFUL-KEEP(999zzzze7): this comparison IS always false -- `name` is
++		   `char name[IFNAMSIZ]`, so `onu_nfc_device[i].name` decays to
++		   `&onu_nfc_device[i]` and can never be NULL. GCC 15's -Waddress is RIGHT.
++		   ⛔ DO NOT "FIX" IT: 7.5.1 EMITS THE SAME DEAD TEST, so changing it would
++		   introduce a divergence rather than remove a bug. Oracle onu_get_by_name
++		   @0x68670 (100 B, LOCAL) decodes as:
++		     @0x6867c  addiu $2,$2,0x8f0   ; $2 = &onu_nfc_device[0]  (.data+0x8f0)
++		     @0x68680  addiu $7,$2,0x55    ; end = base + 85 = base + 5*17
++		     @0x68684  beqz  $2,0x686bc    ; <-- THE SAME always-false test, on the
++		                                   ;     entry POINTER, branching to...
++		     @0x686bc  addiu $2,$2,0x11    ; ...the increment, i.e. exactly `continue`
++		   Stride 0x11 = 17 = sizeof(char[16] + u8) and span 0x55 = 5*17 both match
++		   ours, so MAX_ONU_NOTIFIER_DEVICE == 5 is confirmed against the binary too.
++		   ⚠ Harmless in effect either way: all 5 slots are statically initialised, so
++		   the `continue` has nothing to skip. The only input that could reach an empty
++		   slot is the empty string, and stock has the identical exposure. */
++#pragma GCC diagnostic push
++#pragma GCC diagnostic ignored "-Waddress"
+ 		if (onu_nfc_device[i].name == NULL)
+ 			continue;
++#pragma GCC diagnostic pop
+ 		if (strcmp(name, onu_nfc_device[i].name) == 0) {
+ 			return &onu_nfc_device[i];
+ 		}

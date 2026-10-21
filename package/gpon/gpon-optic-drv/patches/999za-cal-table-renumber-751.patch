@@ -1,0 +1,1626 @@
+999za — cal ioctl table 34..67 RENUMBERED TO THE ORACLE'S ORDER (#209), the atomic ABI flip.
+
+WHAT WAS WRONG.  Our cal_function_table was the 4.5.0 layout from slot 34 up.  31 of the 68
+slots held a DIFFERENT verb from the oracle's, so stock userland issuing a cal ioctl reached
+whichever of our verbs happened to sit at that NR — with plausible sizes at both ends, which
+is why no size-based check could see it.  Measured worst case, and it is live:
+
+  * stock's FIO_CAL_MPD_POWERSAVE_SET (slot 42, 4/0) reached our cal_mpd_cfratio_set,
+    whose id 0x8004d02a is BYTE-IDENTICAL.  A power-save request wrote coarse/fine ratios.
+  * stock's FIO_CAL_DCDC_APD_VOLTAGE_SET (slot 44) reached our cal_mpd_cfratio_find.
+  * stock's FIO_CAL_MPD_POWERSAVE_GET (slot 43, 0/4) reached our cal_mpd_cfratio_get.
+
+THE FIVE PIECES, in ONE patch because the split is the hazard:
+
+1. struct optic_cfratio WIDENED 4 B -> 6 B and its members renamed to the oracle's.  Ours
+   was the 4.5.0 ancestor {ratio_p0, ratio_p1}: two fields where the oracle has three, and
+   at the WRONG offsets (the oracle's p0/p1 are at +2/+4), so even the two we had were
+   misplaced.  Plus optic_cfratio_set (10 B), optic_cfratio_get_in (4 B) and the union
+   optic_cfratio_get (6 B = max(4,6), which is what the _IOWR id encodes).
+   ⛔ THIS IS WHY THE CFRATIO GROUP COULD NOT LAND IN PATCH A.  The struct's size is baked
+     into both its ioctl id and its table row, and slot 42 is where stock sends a 4-byte
+     POWERSAVE_SET — so widening it BEFORE the renumber turns a wrong-field write into a
+     6-byte read of a 4-byte user buffer.  Strictly worse than either change alone.
+
+2. The four cfratio handlers.  cal_cfratio_set / cal_cfratio_get REPLACE our two (new
+   payload, and the getter's arity goes TE1out -> TE2); cal_dbg_cfratio_set /
+   cal_dbg_cfratio_get are new.  Slot 56 is the verb three ctrl cells were waiting for:
+   until now the debug override arms at drv_optic_mpd.c:1451-1452, :1602 and
+   drv_optic_ll_mpd.c:2053, :2299 could only read what optic_mpd_cfr_calibration last
+   computed, never a userland-chosen value.
+   ⛔ cal_cfratio_get LATCHES `pl` BEFORE ITS memset, and that order is load-bearing:
+     optic_ll_copy passes ONE buffer as both in and out (drv_optic_linux.c:629), so the
+     6-byte clear destroys the 4-byte input and every request would answer for
+     POWERLEVEL_0.  The CLI path uses two distinct buffers and HIDES this, so a console
+     probe cannot detect it — ./te2_alias_check.py is the check.
+
+3. 31 NR changes (10 MOVE + 21 PARK) + 21 NEW ids.  The parked ones go to NR 68..88, above
+   OPTIC_CAL_MAX, so _IOC_NR(id) < OPTIC_CAL_MAX rejects them.  Their handlers and CLI
+   wrappers STAY and remain usable on the bench — every CLI wrapper calls its handler
+   directly, never through the table (verified) — while becoming unreachable by ioctl,
+   which is correct because stock never issues them.
+
+4. cal_function_table rows 34..67 rewritten.  Rows 0..33 are untouched.
+
+5. Seven RENAMES to the oracle's own names: cal_mpd_tia_offset_{set,get,find} ->
+   cal_mpd_offset_*, cal_mpd_dbg_tia_offset_{set,get} -> cal_mpd_dbg_offset_*, and
+   cal_mpd_cfratio_{set,get} -> cal_cfratio_*.  The CLI verbs rename too.
+
+MEASURED, NOT INFERRED — and it corrected the spec twice.  The implementation spec flagged
+the wire field's spelling as `inferred` and reconstructed the usage[] text.  Reading the
+oracle's own strings settled both:
+    strings -n 3 mod_optic.ko | grep -A14 '^Long Form: cal_cfratio_set$'
+  * the field is `pl`, NOT `powerlevel` — which also matches 999z's
+    struct optic_gain_correction_set.pl, so the two neighbours now agree
+  * usage[] carries three "   OPTIC_POWERLEVEL_N = N" lines the reconstruction omitted
+  * the five offset short forms the plan never specified: calmos / calmog / calmdos /
+    calmdog / calmof
+  * cal_dbg_scalefactor has NO CLI verb in the oracle — a measured ABSENCE, so the
+    decision not to invent one is now evidenced rather than asserted
+
+BENCH_DEVIATION, labelled, on slots 54/55.  The oracle applies NO bound to `pl` (verified
+absence at 3 sites in this family) and mis-stores for pl > 2.  `pl` is a full 32-bit wire
+value, so ctrl + 2*pl reaches anywhere in the 4 GB space — an arbitrary kernel write (54)
+and read (55) primitive from an ioctl.  We reject with OPTIC_STATUS_POOR (-4001), which is
+this family's own literal: exactly the -0xfa1 that the sibling range check
+cal_mpd_dbg_cal_current_set @0x108b0 returns.  Consistent with 999z's slots 62/63.
+  COST: stock returns 0 for pl > 2; we return -4001.
+  RE-EVAL TRIGGER: a stock capture issuing these verbs with pl > 2 and depending on the 0.
+  ⛔ NOT -5 / VALUE_RANGE_ERR — that enum is mod_onu's and is absent from drv_optic_error.h.
+
+NOT IN THIS PATCH, deliberately: CLI wrappers for the twelve verbs 999y/999z added.  They
+are additive, call their handlers directly, and cannot affect the success criterion, so a
+wrapper typo must not be able to block the flip.  They land as 999zb.
+
+VERIFY: ./optic_table_dump.py --table cal --diff-only  must go 31 -> 0 differing slots.
+  The 2 SIZE-ONLY rows (slot 4 DEBUG_STATUS_GET 0/1 vs 0/4, slot 41 MPD_LEVEL_FIND 3/4 vs
+  12/4) are #211 and are EXPECTED to keep firing — they are not part of the renumber.
+diff -urN a/src/drv_optic_api.h b/src/drv_optic_api.h
+--- a/src/drv_optic_api.h	2026-08-13 18:01:43.822662838 +0100
++++ b/src/drv_optic_api.h	2026-08-13 18:01:43.832332232 +0100
+@@ -440,21 +440,21 @@
+ enum optic_errorcode cal_mpd_dbg_ref_codeword_get ( struct optic_device *p_dev,
+  						    struct optic_dbg_refcw
+ 						    *param );
+-enum optic_errorcode cal_mpd_tia_offset_set ( struct optic_device *p_dev,
++enum optic_errorcode cal_mpd_offset_set ( struct optic_device *p_dev,
+ 					      const struct optic_tia_offset_set
+ 					      *param );
+-enum optic_errorcode cal_mpd_tia_offset_get ( struct optic_device *p_dev,
++enum optic_errorcode cal_mpd_offset_get ( struct optic_device *p_dev,
+ 					      const struct optic_tia_offset_get_in
+ 					      *param_in,
+ 					      struct optic_tia_offset_get_out
+ 					      *param_out );
+-enum optic_errorcode cal_mpd_dbg_tia_offset_set ( struct optic_device *p_dev,
++enum optic_errorcode cal_mpd_dbg_offset_set ( struct optic_device *p_dev,
+                                                   const struct optic_dbg_tia_offset
+ 						  *param );
+-enum optic_errorcode cal_mpd_dbg_tia_offset_get ( struct optic_device *p_dev,
++enum optic_errorcode cal_mpd_dbg_offset_get ( struct optic_device *p_dev,
+  						  struct optic_dbg_tia_offset
+  						  *param );
+-enum optic_errorcode cal_mpd_tia_offset_find ( struct optic_device *p_dev );
++enum optic_errorcode cal_mpd_offset_find ( struct optic_device *p_dev );
+ enum optic_errorcode cal_mpd_level_set ( struct optic_device *p_dev,
+ 				         const struct optic_level_set *param );
+ enum optic_errorcode cal_mpd_level_get ( struct optic_device *p_dev,
+@@ -467,10 +467,17 @@
+ 					  *param_in,
+ 					  struct optic_level_find_out
+ 					  *param_out );
+-enum optic_errorcode cal_mpd_cfratio_set ( struct optic_device *p_dev,
++enum optic_errorcode cal_cfratio_set ( struct optic_device *p_dev,
++				       const struct optic_cfratio_set
++				       *param );
++enum optic_errorcode cal_cfratio_get ( struct optic_device *p_dev,
++				       const struct optic_cfratio_get_in
++				       *param_in,
++				       struct optic_cfratio *param_out );
++enum optic_errorcode cal_dbg_cfratio_set ( struct optic_device *p_dev,
+ 					   const struct optic_cfratio
+ 					   *param );
+-enum optic_errorcode cal_mpd_cfratio_get ( struct optic_device *p_dev,
++enum optic_errorcode cal_dbg_cfratio_get ( struct optic_device *p_dev,
+ 					   struct optic_cfratio *param );
+ enum optic_errorcode cal_mpd_cfratio_find ( struct optic_device *p_dev );
+ enum optic_errorcode cal_mpd_powersave_set ( struct optic_device *p_dev,
+diff -urN a/src/drv_optic_cal.c b/src/drv_optic_cal.c
+--- a/src/drv_optic_cal.c	2026-08-13 18:01:43.822583760 +0100
++++ b/src/drv_optic_cal.c	2026-08-13 18:01:43.844126719 +0100
+@@ -1234,7 +1234,7 @@
+ 
+ 	Note: Offset values are not shifted to use integer format.
+ */
+-enum optic_errorcode cal_mpd_tia_offset_set ( struct optic_device *p_dev,
++enum optic_errorcode cal_mpd_offset_set ( struct optic_device *p_dev,
+ 					      const struct optic_tia_offset_set
+ 					      *param )
+ {
+@@ -1253,14 +1253,14 @@
+ 	if (ret != OPTIC_STATUS_OK)
+ 		return ret;
+ 
+-	cal->dac_offset_tia_c[gainbank] =      param->tia_offset_coarse;
+-	cal->dac_offset_tia_f[gainbank] =      param->tia_offset_fine;
++	cal->dac_offset_tia_c[gainbank] =      param->mpd_offset_coarse;
++	cal->dac_offset_tia_f[gainbank] =      param->mpd_offset_fine;
+ 	/* 999o — the P0 delta.  THIS IS THE WRITER THAT MAKES THE READ IN
+ 	   optic_mpd_codeword_set NON-VACUOUS; see the patch header. */
+-	cal->dac_offset_delta_p0_c[gainbank] = param->tia_offset_p0_coarse;
+-	cal->dac_offset_delta_p0_f[gainbank] = param->tia_offset_p0_fine;
+-	cal->dac_offset_delta_p1_c[gainbank] = param->tia_offset_p1_coarse;
+-	cal->dac_offset_delta_p1_f[gainbank] = param->tia_offset_p1_fine;
++	cal->dac_offset_delta_p0_c[gainbank] = param->delta_offset_p0_coarse;
++	cal->dac_offset_delta_p0_f[gainbank] = param->delta_offset_p0_fine;
++	cal->dac_offset_delta_p1_c[gainbank] = param->delta_offset_p1_coarse;
++	cal->dac_offset_delta_p1_f[gainbank] = param->delta_offset_p1_fine;
+ 
+ 	if ((p_ctrl->config.debug_mode == false) &&
+ 	    (gainbank == gainbank_active)) {
+@@ -1280,7 +1280,7 @@
+ 
+ 	Note: Offset values are not shifted to use integer format.
+ */
+-enum optic_errorcode cal_mpd_tia_offset_get ( struct optic_device *p_dev,
++enum optic_errorcode cal_mpd_offset_get ( struct optic_device *p_dev,
+ 					      const struct
+ 					      optic_tia_offset_get_in
+ 					      *param_in,
+@@ -1298,12 +1298,12 @@
+ 
+ 	memset ( param_out, 0, sizeof(struct optic_tia_offset_get_out) );
+ 
+-	param_out->tia_offset_coarse =    cal->dac_offset_tia_c[gainbank];
+-	param_out->tia_offset_fine =      cal->dac_offset_tia_f[gainbank];
+-	param_out->tia_offset_p0_coarse = cal->dac_offset_delta_p0_c[gainbank];
+-	param_out->tia_offset_p0_fine =   cal->dac_offset_delta_p0_f[gainbank];
+-	param_out->tia_offset_p1_coarse = cal->dac_offset_delta_p1_c[gainbank];
+-	param_out->tia_offset_p1_fine =   cal->dac_offset_delta_p1_f[gainbank];
++	param_out->mpd_offset_coarse =    cal->dac_offset_tia_c[gainbank];
++	param_out->mpd_offset_fine =      cal->dac_offset_tia_f[gainbank];
++	param_out->delta_offset_p0_coarse = cal->dac_offset_delta_p0_c[gainbank];
++	param_out->delta_offset_p0_fine =   cal->dac_offset_delta_p0_f[gainbank];
++	param_out->delta_offset_p1_coarse = cal->dac_offset_delta_p1_c[gainbank];
++	param_out->delta_offset_p1_fine =   cal->dac_offset_delta_p1_f[gainbank];
+ 
+ 	return OPTIC_STATUS_OK;
+ }
+@@ -1314,7 +1314,7 @@
+ 
+ 	Note: Offset values are not shifted to use integer format.
+ */
+-enum optic_errorcode cal_mpd_dbg_tia_offset_set ( struct optic_device *p_dev,
++enum optic_errorcode cal_mpd_dbg_offset_set ( struct optic_device *p_dev,
+ 					          const struct
+ 					          optic_dbg_tia_offset *param )
+ {
+@@ -1346,12 +1346,12 @@
+ 	if (p_ctrl->config.debug_mode == false)
+ 		return OPTIC_STATUS_CAL_DEBUG_DISABLED;	/* +4801, oracle @0x11cc8 */
+ 
+-	cal->dbg_dac_offset_tia_c =      param->tia_offset_coarse;
+-	cal->dbg_dac_offset_tia_f =      param->tia_offset_fine;
+-	cal->dbg_dac_offset_delta_p0_c = param->tia_offset_p0_coarse;
+-	cal->dbg_dac_offset_delta_p0_f = param->tia_offset_p0_fine;
+-	cal->dbg_dac_offset_delta_p1_c = param->tia_offset_p1_coarse;
+-	cal->dbg_dac_offset_delta_p1_f = param->tia_offset_p1_fine;
++	cal->dbg_dac_offset_tia_c =      param->mpd_offset_coarse;
++	cal->dbg_dac_offset_tia_f =      param->mpd_offset_fine;
++	cal->dbg_dac_offset_delta_p0_c = param->delta_offset_p0_coarse;
++	cal->dbg_dac_offset_delta_p0_f = param->delta_offset_p0_fine;
++	cal->dbg_dac_offset_delta_p1_c = param->delta_offset_p1_coarse;
++	cal->dbg_dac_offset_delta_p1_f = param->delta_offset_p1_fine;
+ 
+ 	/* 999v — UNCONDITIONAL, AND A TAIL CALL.  The oracle's @0x11d48 is `j
+ 	   optic_mpd_tia_offset_set` with the sixth store (`sh $2,0x53c($6)`) in its DELAY SLOT, so
+@@ -1378,7 +1378,7 @@
+ 
+ 	Note: Offset values are not shifted to use integer format.
+ */
+-enum optic_errorcode cal_mpd_dbg_tia_offset_get ( struct optic_device *p_dev,
++enum optic_errorcode cal_mpd_dbg_offset_get ( struct optic_device *p_dev,
+ 					          struct optic_dbg_tia_offset
+ 					          *param )
+ {
+@@ -1390,12 +1390,12 @@
+ 
+ 	memset ( param, 0, sizeof(struct optic_dbg_tia_offset) );
+ 
+-	param->tia_offset_coarse =    cal->dbg_dac_offset_tia_c;
+-	param->tia_offset_fine =      cal->dbg_dac_offset_tia_f;
+-	param->tia_offset_p0_coarse = cal->dbg_dac_offset_delta_p0_c;
+-	param->tia_offset_p0_fine =   cal->dbg_dac_offset_delta_p0_f;
+-	param->tia_offset_p1_coarse = cal->dbg_dac_offset_delta_p1_c;
+-	param->tia_offset_p1_fine =   cal->dbg_dac_offset_delta_p1_f;
++	param->mpd_offset_coarse =    cal->dbg_dac_offset_tia_c;
++	param->mpd_offset_fine =      cal->dbg_dac_offset_tia_f;
++	param->delta_offset_p0_coarse = cal->dbg_dac_offset_delta_p0_c;
++	param->delta_offset_p0_fine =   cal->dbg_dac_offset_delta_p0_f;
++	param->delta_offset_p1_coarse = cal->dbg_dac_offset_delta_p1_c;
++	param->delta_offset_p1_fine =   cal->dbg_dac_offset_delta_p1_f;
+ 
+ 	return OPTIC_STATUS_OK;
+ }
+@@ -1415,7 +1415,7 @@
+ 	      to recover DAC level setting.
+ 	Note: All MPD DAC accessing routines have to block access via dac_lock!
+ */
+-enum optic_errorcode cal_mpd_tia_offset_find ( struct optic_device *p_dev )
++enum optic_errorcode cal_mpd_offset_find ( struct optic_device *p_dev )
+ {
+ 	struct optic_control *p_ctrl = p_dev->p_ctrl;
+ 	enum optic_errorcode ret;
+@@ -1654,69 +1654,206 @@
+ }
+ 
+ /**
+-	Sets the level DAC coarse/fine ratio for P0 and P1 level DAC.
+-	Coarse/fine ratio can be calculated by driver.
++	Sets the coarse/fine ratio of the MPD OTA offset DAC and the P0/P1 level DAC, for
++	the transmit power level given in the payload.
+ 
+ 	Note: codewords are shifted by OPTIC_FLOAT2INTSHIFT_COARSEFINERATIO
+ 	      to use integer format.
+ */
+-enum optic_errorcode cal_mpd_cfratio_set ( struct optic_device *p_dev,
++enum optic_errorcode cal_cfratio_set ( struct optic_device *p_dev,
++				       const struct optic_cfratio_set
++				       *param )
++{
++	struct optic_control *p_ctrl = p_dev->p_ctrl;
++	uint32_t pl;
++
++	/* 999x — THE ORACLE GUARDS THIS.  cal_cfratio_set @0x108e0 opens with
++	   `beqz $5, 0x1093c` and returns -1 (`addiu $2,$zero,-0x1` @0x10940).
++	   ⚠ Its NEIGHBOUR cal_mpd_powersave_set has NO such guard and we correctly do not
++	     add one there.  Two adjacent verbs, two conventions — do not normalise them. */
++	if (param == NULL)
++		return OPTIC_STATUS_ERR;		/* -1, oracle @0x10940 */
++
++	/* ⚠⚠ THE POWER LEVEL COMES FROM THE WIRE, NOT FROM calibrate.powerlevel.
++	     @0x108e8 `lwl $2,0x0($5)` + @0x108f4 `lwr $2,0x3($5)` is an unaligned 32-bit
++	     load of wire bytes 0..3; @0x10900 `sll $3,$2,0x1` / @0x10904 `addu $3,$4,$3`
++	     then forms ctrl + 2*pl, and all three stores use that $3.
++	   🔴 THIS IS 2 OF ONLY 4 SITES IN THE WHOLE DRIVER THAT INDEX 0x514/0x51a/0x520 BY
++	     ANYTHING OTHER THAN THE ACTIVE LEVEL (the other 2 are cal_cfratio_get).  The 31
++	     remaining references use ctrl+0x558 = calibrate.powerlevel — which is also why
++	     there is deliberately no accessor macro for these arrays: one that folded in
++	     calibrate.powerlevel would be correct at 31 sites and SILENTLY WRONG at these 4. */
++	pl = (uint32_t) param->pl;
++
++	/* 🔴 BENCH_DEVIATION — NOT ORACLE-FAITHFUL, and consistent with 999z's slots 62/63.
++	   The oracle applies NO bound (verified absence across 3 sites in this family) and
++	   writes out of bounds for pl > 2.  `pl` is a full 32-bit wire value, so ctrl + 2*pl
++	   reaches anywhere in the 4 GB space — an arbitrary kernel WRITE primitive from an
++	   ioctl.  We reject instead.
++	   COST, stated: stock returns 0 for pl > 2 (having mis-stored); we return -4001.
++	   RE-EVAL TRIGGER: any stock userland capture issuing FIO_CAL_CFRATIO_SET with
++	   pl > 2 and depending on the 0.
++	   ⭐ The literal is this family's OWN: OPTIC_STATUS_POOR = -4001 is exactly the
++	     -0xfa1 that the sibling range check cal_mpd_dbg_cal_current_set @0x108b0
++	     returns.  ⛔ NOT -5 / VALUE_RANGE_ERR — that enum is mod_onu's and does not
++	     exist in drv_optic_error.h. */
++	if (pl >= OPTIC_POWERLEVEL_MAX)
++		return OPTIC_STATUS_POOR;		/* -4001 */
++
++	/* ⚠⚠ THE OWNER TRAP: coarse_fine_ratio_mpd is a DIRECT struct optic_control member
++	     while ratio_p0/ratio_p1 live under .calibrate.  Store order is the oracle's:
++	     0x514, then 0x51a, then 0x520.
++	   🔴 The FIRST store is NEW — our 4.5.0 ancestor never touched 0x514 at all, so a
++	     userland-supplied MPD ratio had no path into the driver. */
++	p_ctrl->coarse_fine_ratio_mpd[pl] = param->coarse_fine_ratio_mpd;	/* 0x514[pl] */
++	p_ctrl->calibrate.ratio_p0[pl]    = param->coarse_fine_ratio_p0;	/* 0x51a[pl] */
++	p_ctrl->calibrate.ratio_p1[pl]    = param->coarse_fine_ratio_p1;	/* 0x520[pl] */
++
++	/* ⛔ NO config.debug_mode gate — verified absence.  The oracle's complete 100-byte
++	   body is 25 instructions and its ONLY conditional branch is the NULL test.  Slot 54
++	   is the LIVE calibration path; slot 56 is its debug shadow and only that one is
++	   gated.  Do not copy the gate across because the names look alike. */
++	return OPTIC_STATUS_OK;				/* 0, oracle @0x10914 */
++}
++
++/**
++	Reads back the coarse/fine ratio of the MPD OTA offset DAC and the P0/P1 level DAC,
++	for the transmit power level given in the payload.
++
++	Note: codewords are shifted by OPTIC_FLOAT2INTSHIFT_COARSEFINERATIO
++	      to use integer format.
++*/
++enum optic_errorcode cal_cfratio_get ( struct optic_device *p_dev,
++				       const struct optic_cfratio_get_in
++				       *param_in,
++				       struct optic_cfratio *param_out )
++{
++	struct optic_control *p_ctrl = p_dev->p_ctrl;
++	uint32_t pl;
++
++	/* Both pointers are checked and both branch to the SAME -1 epilogue:
++	     11338: beqz $5, 0x113a8   (in  == NULL)
++	     11340: beqz $6, 0x113a8   (out == NULL)
++	     113ac: addiu $2,$zero,-0x1 */
++	if ((param_in == NULL) || (param_out == NULL))
++		return OPTIC_STATUS_ERR;		/* -1, oracle @0x113ac */
++
++	/* ⛔⛔ LATCH THE POWER LEVEL *BEFORE* THE memset.  THIS LINE ORDER IS LOAD-BEARING.
++	   param_in and param_out ARE THE SAME POINTER on every ioctl path we have:
++	     drv_optic_linux.c:629      p_entry2(p_dev, p_dev->io_buf, p_dev->io_buf)
++	     drv_optic_linux.c:865-867  ditto, the RSSI-1490 special case
++	     drv_optic_devio.c:222-224  ditto
++	   — exactly like the oracle's optic_ll_copy (`move $6,$5` in the jalr delay slot
++	   @0x1aae4).  So the 6-byte clear below overwrites all 4 bytes of the input, and
++	   reading pl afterwards yields 0: every request would silently answer for
++	   OPTIC_POWERLEVEL_0.
++	   ⭐ THE ORACLE ORDERS IT THIS WAY ON PURPOSE: `lwl $4,0x0($5)` @0x11348 and
++	     `lwr $4,0x3($5)` @0x11350 both PRECEDE the first `sb $zero,0x0($6)` @0x11354,
++	     and `sll $3,$4,0x1` @0x1135c consumes the REGISTER copy, not memory.
++	     cal_gain_correction_get @0x11610 has the identical ordering — 2 sites.
++	   ⚠ The CLI path uses two DISTINCT stack buffers and therefore HIDES this bug
++	     completely.  `optic calcg` returning sane numbers is NOT evidence the order is
++	     right; the source order is the only guarantee, and ./te2_alias_check.py is the
++	     check. */
++	pl = (uint32_t) param_in->pl;
++
++	/* 7.5.1 @0x11354-0x1136c: six `sb $zero` over out+0..out+5. */
++	memset ( param_out, 0, sizeof(struct optic_cfratio) );
++
++	/* 🔴 BENCH_DEVIATION, same call and same reasoning as cal_cfratio_set above — this
++	   direction is an out-of-bounds READ rather than a write.  See that comment for the
++	   cost and the re-eval trigger. */
++	if (pl >= OPTIC_POWERLEVEL_MAX)
++		return OPTIC_STATUS_POOR;		/* -4001 */
++
++	/* ⚠⚠ THE OWNER TRAP again, and the WIRE power level rather than the active one.
++	   🔴 The _mpd word is NEW on this side too: our ancestor returned only the two
++	     .calibrate arrays, so the oracle's FIRST output word had no producer. */
++	param_out->coarse_fine_ratio_mpd = p_ctrl->coarse_fine_ratio_mpd[pl];	/* 0x514[pl] */
++	param_out->coarse_fine_ratio_p0  = p_ctrl->calibrate.ratio_p0[pl];	/* 0x51a[pl] */
++	param_out->coarse_fine_ratio_p1  = p_ctrl->calibrate.ratio_p1[pl];	/* 0x520[pl] */
++
++	return OPTIC_STATUS_OK;				/* 0, oracle @0x1134c */
++}
++
++/**
++	Sets the DEBUG coarse/fine ratio shadows for the MPD OTA offset DAC and the P0/P1
++	level DACs. Debug mode has to be activated for this.
++
++	Note: ratios are shifted by OPTIC_FLOAT2INTSHIFT_COARSEFINERATIO to use integer
++	      format.
++*/
++enum optic_errorcode cal_dbg_cfratio_set ( struct optic_device *p_dev,
+ 					   const struct optic_cfratio
+ 					   *param )
+ {
+ 	struct optic_control *p_ctrl = p_dev->p_ctrl;
+ 
+-	/* 999x — THE ORACLE GUARDS THIS AND WE DID NOT.  cal_cfratio_set @0x108e0 opens with
+-	   `beqz $5, 0x1093c` and returns -1 (`addiu $2,$zero,-0x1` @0x10940).  We dereferenced
+-	   `param` immediately below, so a NULL payload was a kernel NULL deref rather than an
+-	   error return.  Third instance of this family in two patches (cal_mpd_dbg_offset_set's
+-	   sibling and cal_mpd_level_get's double-`param_in` were the other two). */
+-	if (param == NULL)
+-		return OPTIC_STATUS_ERR;
++	/* ⚠⚠ THE ORDER OF THESE TWO TESTS IS ABI-VISIBLE AND IT IS NULL-FIRST.
++	     7.5.1 cal_dbg_cfratio_set @0x10944:
++	       10944: beqz  $5, 0x1099c          ; param == NULL  -> the -1 epilogue
++	       10948: lw    $3, 0x1460($4)       ; DELAY SLOT: ctrl
++	       1094c: lw    $4, 0x77c($3)        ; the debug-mode flag
++	       10950: beqz  $4, 0x109a0          ; !debug -> return the 4801 already in $2
++	       10954: addiu $2, $zero, 0x12c1    ; DELAY SLOT (unconditional): $2 = +4801
++	   ⇒ with param NULL *and* debug OFF the oracle returns -1, NOT +4801.  Swapping the
++	     two tests changes what stock userland reads in exactly that case. */
++	if (param == NULL)
++		return OPTIC_STATUS_ERR;		/* -1, oracle @0x1099c */
++
++	/* 🔴 POSITIVE STATUS, AND THE STORES ARE SKIPPED.  Gate polarity: the error is
++	   returned when the flag is ZERO, i.e. calibration debug mode must be ENABLED
++	   (FIO_CAL_DEBUG_ENABLE) before this setter does anything.  The oracle exits BEFORE
++	   its three `sh`, so config state is left untouched — do not store and then report.
++	   All 8 module sites of the +4801 literal are SETTERS. */
++	if (p_ctrl->config.debug_mode == false)
++		return OPTIC_STATUS_CAL_DEBUG_DISABLED;	/* +4801, oracle @0x10954 */
+ 
+-	/* ⬜ #206 part 2 / 999y — THE ORACLE INDEXES BY THE *WIRE* POWER LEVEL, NOT THIS ONE.
+-	   cal_cfratio_set reads wire bytes 0..3 as a u32 power level (@0x108e8 `lwl $2,0x0($5)`
+-	   + @0x108f4 `lwr $2,0x3($5)`), then `sll $3,$2,1` / `addu $3,$4,$3` and stores to
+-	   0x514($3), 0x51a($3) AND 0x520($3) — three arrays, indexed by the caller's choice.
+-	   OUR payload (struct optic_cfratio) has no powerlevel field and we write only two of
+-	   the three arrays, so we use the ACTIVE level here.
+-	   ⇒ IDENTICAL BEHAVIOUR TODAY (calibrate.powerlevel is 0 on our bench) and a STATED
+-	     divergence, not an oversight.  999y adds the field, the third store, and the rename
+-	     to the oracle's `cal_cfratio_set`.
+-	   ⚠ 999y MUST also fix drv_optic_cli.c:5312/5313/5326/5357/5358/5369 in the SAME patch —
+-	     widening this payload without the wrapper's sscanf/sprintf and its hardcoded
+-	     conversion count is #207's exact failure, and every gate stayed green last time. */
+-	p_ctrl->calibrate.ratio_p0[p_ctrl->calibrate.powerlevel] = param->ratio_p0;
+-	p_ctrl->calibrate.ratio_p1[p_ctrl->calibrate.powerlevel] = param->ratio_p1;
++	/* ⚠⚠ THE OWNER TRAP: dbg_coarse_fine_ratio_mpd is a DIRECT optic_control member,
++	     the two _p cells are under .calibrate.
++	   ⚠ NO range check on any of the three values — the oracle has none.  There is no
++	     index here either: these are SCALARS, not the [pl] arrays above. */
++	p_ctrl->dbg_coarse_fine_ratio_mpd = param->coarse_fine_ratio_mpd;	/* 0x53e */
++	p_ctrl->calibrate.dbg_ratio_p0    = param->coarse_fine_ratio_p0;	/* 0x540 */
++	p_ctrl->calibrate.dbg_ratio_p1    = param->coarse_fine_ratio_p1;	/* 0x542 */
+ 
+-	return OPTIC_STATUS_OK;
++	return OPTIC_STATUS_OK;				/* 0, oracle @0x10960 */
+ }
+ 
+ /**
+-	Reads back the level DAC coarse/fine ratio of P0 and P1 level DAC.
+-	Coarse/fine ratio can be calculated by driver.
++	Reads back the DEBUG coarse/fine ratio shadows for the MPD OTA offset DAC and the
++	P0/P1 level DACs.
+ 
+-	Note: codewords are shifted by OPTIC_FLOAT2INTSHIFT_COARSEFINERATIO
+-	      to use integer format.
++	Note: ratios are shifted by OPTIC_FLOAT2INTSHIFT_COARSEFINERATIO to use integer
++	      format.
+ */
+-enum optic_errorcode cal_mpd_cfratio_get ( struct optic_device *p_dev,
++enum optic_errorcode cal_dbg_cfratio_get ( struct optic_device *p_dev,
+ 					   struct optic_cfratio *param )
+ {
+ 	struct optic_control *p_ctrl = p_dev->p_ctrl;
+ 
+ 	if (param == NULL)
+-		return OPTIC_STATUS_ERR;
++		return OPTIC_STATUS_ERR;		/* -1, oracle @0x1140c */
+ 
++	/* 7.5.1 @0x113b8-0x113cc: six `sb $zero` over out+0..out+5.  Behaviourally dead —
++	   all six bytes are written below — but it IS emitted, so keep it.
++	   ⚠ And it is NOT actually dead from the CLI: cli_cal_dbg_cfratio_get passes an
++	     UNINITIALISED stack struct, so deleting this as "dead" would expose stack
++	     garbage through the console. */
+ 	memset ( param, 0, sizeof(struct optic_cfratio) );
+ 
+-	/* ⬜ #206 part 2 / 999y — same wire-vs-active power level split as the setter: the
+-	   oracle's cal_cfratio_get @0x11338 loads the level from wire bytes 0..3
+-	   (`lwl $4,0x0($5)` / `lwr $4,0x3($5)`) and returns 0x514/0x51a/0x520 at THAT index,
+-	   six bytes out.  We return two of the three at the ACTIVE index. */
+-	param->ratio_p0 = p_ctrl->calibrate.ratio_p0[p_ctrl->calibrate.powerlevel];
+-	param->ratio_p1 = p_ctrl->calibrate.ratio_p1[p_ctrl->calibrate.powerlevel];
+-
+-	return OPTIC_STATUS_OK;
++	/* ⚠⚠ THE OWNER TRAP: the _mpd cell is a DIRECT struct optic_control member while
++	     the two _p cells live under .calibrate.  Grepping the field name finds them; it
++	     does not tell you the owner. */
++	param->coarse_fine_ratio_mpd = p_ctrl->dbg_coarse_fine_ratio_mpd;	/* 0x53e */
++	param->coarse_fine_ratio_p0  = p_ctrl->calibrate.dbg_ratio_p0;		/* 0x540 */
++	param->coarse_fine_ratio_p1  = p_ctrl->calibrate.dbg_ratio_p1;		/* 0x542 */
++
++	/* ⛔ NO config.debug_mode GATE HERE, and that is not an omission.  The oracle's
++	   96-byte body contains no `lw $x,0x77c` and its only branch is the NULL test
++	   @0x113b0.  The getter is readable with debug mode OFF — the same asymmetry as
++	   slot 37.  ⇒ Do NOT "normalise" this against its own setter twin above. */
++	return OPTIC_STATUS_OK;				/* 0, oracle @0x113d4 */
+ }
+ 
+ /**
+@@ -2755,6 +2892,19 @@
+ 	(sizeof (struct optic_target_level_find_in) == 8) ? 1 : -1];
+ typedef char optic751_target_level_find_union_is_8[
+ 	(sizeof (union optic_target_level_find) == 8) ? 1 : -1];
++/* 999za — the cfratio payload sizes.  struct optic_cfratio serves THREE slots (55 OUT,
++   56 IN, 57 OUT) and its ids 0xc006d037 / 0x8006d038 / 0x4006d039 all encode 6 in the 13
++   size bits at bit 16, so a drift here is a wire-ABI break at three verbs at once.
++   ⭐ optic_cfratio_set == 10 is only reachable with NO padding: naturally aligned that
++     struct would be 12, so this assert is what makes __PACKED__ load-bearing rather than
++     decorative. */
++typedef char optic751_cfratio_is_6[(sizeof (struct optic_cfratio) == 6) ? 1 : -1];
++typedef char optic751_cfratio_set_is_10[
++	(sizeof (struct optic_cfratio_set) == 10) ? 1 : -1];
++typedef char optic751_cfratio_get_in_is_4[
++	(sizeof (struct optic_cfratio_get_in) == 4) ? 1 : -1];
++typedef char optic751_cfratio_get_is_6[
++	(sizeof (union optic_cfratio_get) == 6) ? 1 : -1];
+ 
+ const struct optic_entry cal_function_table[OPTIC_CAL_MAX] =
+ {
+@@ -2830,74 +2980,79 @@
+                                         		cal_mpd_dbg_ref_codeword_set),
+ /* 33 */  TE1out (FIO_CAL_MPD_DBG_REF_CODEWORD_GET,     sizeof(struct optic_dbg_refcw),
+ 							cal_mpd_dbg_ref_codeword_get),
+-/* 34 */  TE1in  (FIO_CAL_MPD_TIA_OFFSET_SET,           sizeof(struct optic_tia_offset_set),
+-                                        		cal_mpd_tia_offset_set),
+-/* 35 */  TE2    (FIO_CAL_MPD_TIA_OFFSET_GET,           sizeof(struct optic_tia_offset_get_in),
+-						        sizeof(struct optic_tia_offset_get_out),
+-							cal_mpd_tia_offset_get),
+-/* 36 */  TE1in  (FIO_CAL_MPD_DBG_TIA_OFFSET_SET,       sizeof(struct optic_dbg_tia_offset),
+-                                        		cal_mpd_dbg_tia_offset_set),
+-/* 37 */  TE1out (FIO_CAL_MPD_DBG_TIA_OFFSET_GET,       sizeof(struct optic_dbg_tia_offset),
+-							cal_mpd_dbg_tia_offset_get),
+-/* 38 */  TE0    (FIO_CAL_MPD_TIA_OFFSET_FIND,          cal_mpd_tia_offset_find),
++/* 34 */  TE1in  (FIO_CAL_MPD_OFFSET_SET,               sizeof(struct optic_tia_offset_set),
++							cal_mpd_offset_set),
++/* 35 */  TE2    (FIO_CAL_MPD_OFFSET_GET,               sizeof(struct optic_tia_offset_get_in),
++							sizeof(struct optic_tia_offset_get_out),
++							cal_mpd_offset_get),
++/* 36 */  TE1in  (FIO_CAL_MPD_DBG_OFFSET_SET,           sizeof(struct optic_dbg_tia_offset),
++							cal_mpd_dbg_offset_set),
++/* 37 */  TE1out (FIO_CAL_MPD_DBG_OFFSET_GET,           sizeof(struct optic_dbg_tia_offset),
++							cal_mpd_dbg_offset_get),
++/* 38 */  TE0    (FIO_CAL_MPD_OFFSET_FIND,              cal_mpd_offset_find),
+ /* 39 */  TE1in  (FIO_CAL_MPD_LEVEL_SET,                sizeof(struct optic_level_set),
+-                                        		cal_mpd_level_set),
++							cal_mpd_level_set),
+ /* 40 */  TE2    (FIO_CAL_MPD_LEVEL_GET,                sizeof(struct optic_level_get_in),
+ 							sizeof(struct optic_level_get_out),
+-                                        		cal_mpd_level_get),
++							cal_mpd_level_get),
+ /* 41 */  TE2    (FIO_CAL_MPD_LEVEL_FIND,               sizeof(struct optic_level_find_in),
+ 							sizeof(struct optic_level_find_out),
+ 							cal_mpd_level_find),
+-/* 42 */  TE1in  (FIO_CAL_MPD_CFRATIO_SET,              sizeof(struct optic_cfratio),
+-                                        		cal_mpd_cfratio_set),
+-/* 43 */  TE1out (FIO_CAL_MPD_CFRATIO_GET,              sizeof(struct optic_cfratio),
+-                                        		cal_mpd_cfratio_get),
+-/* 44 */  TE0    (FIO_CAL_MPD_CFRATIO_FIND,             cal_mpd_cfratio_find),
+-/* 45 */  TE1in  (FIO_CAL_MPD_POWERSAVE_SET,            sizeof(struct optic_powersave),
+-                                        		cal_mpd_powersave_set),
+-/* 46 */  TE1out (FIO_CAL_MPD_POWERSAVE_GET,            sizeof(struct optic_powersave),
+-                                        		cal_mpd_powersave_get),
+-/* 47 */  TE1in  (FIO_CAL_FCSI_PREDRIVER_SET,           sizeof(struct optic_fcsi_predriver),
+-                                        		cal_fcsi_predriver_set),
+-/* 48 */  TE1out (FIO_CAL_FCSI_PREDRIVER_GET,           sizeof(struct optic_fcsi_predriver),
+-                                        		cal_fcsi_predriver_get),
+-/* 49 */  TE1in  (FIO_CAL_DCDC_APD_VOLTAGE_SET,         sizeof(struct optic_voltage),
+-                                        		cal_dcdc_apd_voltage_set),
+-/* 50 */  TE1out (FIO_CAL_DCDC_APD_VOLTAGE_GET,         sizeof(struct optic_voltage),
+-                                        		cal_dcdc_apd_voltage_get),
+-/* 51 */  TE1in  (FIO_CAL_DCDC_CORE_VOLTAGE_SET,        sizeof(struct optic_voltage),
+-                                        		cal_dcdc_core_voltage_set),
+-/* 52 */  TE1out (FIO_CAL_DCDC_CORE_VOLTAGE_GET,        sizeof(struct optic_voltage),
+-                                        		cal_dcdc_core_voltage_get),
+-/* 53 */  TE1in  (FIO_CAL_DCDC_DDR_VOLTAGE_SET,         sizeof(struct optic_voltage),
+-                                        		cal_dcdc_ddr_voltage_set),
+-/* 54 */  TE1out (FIO_CAL_DCDC_DDR_VOLTAGE_GET,         sizeof(struct optic_voltage),
+-                                        		cal_dcdc_ddr_voltage_get),
+-/* 55 */  TE1in  (FIO_CAL_LASERDELAY_SET,               sizeof(struct optic_laserdelay),
+-                                        		cal_laser_delay_set),
+-/* 56 */  TE1out (FIO_CAL_LASERDELAY_GET,               sizeof(struct optic_laserdelay),
+-                                        		cal_laser_delay_get),
+-/* 57 */  TE1in  (FIO_CAL_MM_DARK_CORR_SET,             sizeof(struct optic_rssi_1490_dark),
+-                                        		cal_mm_dark_corr_set),
+-/* 58 */  TE1out (FIO_CAL_MM_DARK_CORR_GET,             sizeof(struct optic_rssi_1490_dark),
+-                                        		cal_mm_dark_corr_get),
+-/* 59 */  TE0    (FIO_CAL_MM_DARK_CORR_FIND,            cal_mm_dark_corr_find),
+-/* 60 */  TE1out (FIO_CAL_FUSES_GET,                    sizeof(struct optic_fusing),
+-                                        		cal_fusing_get),
+-/* 61 */  TE1in  (FIO_CAL_TSCALREF_SET,                 sizeof(struct optic_tscalref),
+-                                        		cal_tscalref_set),
+-/* 62 */  TE1out (FIO_CAL_TSCALREF_GET,                 sizeof(struct optic_tscalref),
+-                                        		cal_tscalref_get),
+-/* 63 */  TE2    (FIO_CAL_MEASURE_RSSI_1490_GET,        sizeof(struct optic_measure_rssi_1490_get_in),
+-                                                        sizeof(struct optic_measure_rssi_1490_get_out),
+-                                        		cal_measure_rssi_1490_get),
+-/* 64 */  TE1out (FIO_CAL_CURRENT_OFFSET_GET,           sizeof(struct optic_current_fine),
+-                                        		cal_current_offset_get),
+-/* 65 */  TE1in (FIO_CAL_RX_OFFSET_SET,                 sizeof(struct optic_rx_offset),
+-                                        		cal_rx_offset_set),
+-/* 66 */  TE1out (FIO_CAL_RX_OFFSET_GET,                sizeof(struct optic_rx_offset),
+-                                        		cal_rx_offset_get),
+-/* 67 */  TE0 (FIO_CAL_RX_OFFSET_FIND,                  cal_rx_offset_find),
++/* 42 */  TE1in  (FIO_CAL_MPD_POWERSAVE_SET,            sizeof(struct optic_powersave),
++							cal_mpd_powersave_set),
++/* 43 */  TE1out (FIO_CAL_MPD_POWERSAVE_GET,            sizeof(struct optic_powersave),
++							cal_mpd_powersave_get),
++/* 44 */  TE1in  (FIO_CAL_DCDC_APD_VOLTAGE_SET,         sizeof(struct optic_voltage),
++							cal_dcdc_apd_voltage_set),
++/* 45 */  TE1out (FIO_CAL_DCDC_APD_VOLTAGE_GET,         sizeof(struct optic_voltage),
++							cal_dcdc_apd_voltage_get),
++/* 46 */  TE1out (FIO_CAL_FUSES_GET,                    sizeof(struct optic_fusing),
++							cal_fusing_get),
++/* 47 */  TE2    (FIO_CAL_MEASURE_RSSI_1490_GET,        sizeof(struct optic_measure_rssi_1490_get_in),
++							sizeof(struct optic_measure_rssi_1490_get_out),
++							cal_measure_rssi_1490_get),
++/* 48 */  TE1out (FIO_CAL_CURRENT_OFFSET_GET,           sizeof(struct optic_current_fine),
++							cal_current_offset_get),
++/* 49 */  TE1in  (FIO_CAL_RX_OFFSET_SET,                sizeof(struct optic_rx_offset),
++							cal_rx_offset_set),
++/* 50 */  TE1out (FIO_CAL_RX_OFFSET_GET,                sizeof(struct optic_rx_offset),
++							cal_rx_offset_get),
++/* 51 */  TE0    (FIO_CAL_RX_OFFSET_FIND,               cal_rx_offset_find),
++/* 52 */  TE1in  (FIO_CAL_MPD_TRIMMING_SET,             sizeof(struct optic_mpd_trimming),
++							cal_mpd_trimming_set),
++/* 53 */  TE1out (FIO_CAL_MPD_TRIMMING_GET,             sizeof(struct optic_mpd_trimming),
++							cal_mpd_trimming_get),
++/* 54 */  TE1in  (FIO_CAL_CFRATIO_SET,                  sizeof(struct optic_cfratio_set),
++							cal_cfratio_set),
++/* 55 */  TE2    (FIO_CAL_CFRATIO_GET,                  sizeof(struct optic_cfratio_get_in),
++							sizeof(struct optic_cfratio),
++							cal_cfratio_get),
++/* 56 */  TE1in  (FIO_CAL_DBG_CFRATIO_SET,              sizeof(struct optic_cfratio),
++							cal_dbg_cfratio_set),
++/* 57 */  TE1out (FIO_CAL_DBG_CFRATIO_GET,              sizeof(struct optic_cfratio),
++							cal_dbg_cfratio_get),
++/* 58 */  TE1in  (FIO_CAL_DBG_SCALEFACTOR_SET,          sizeof(struct optic_dbg_scalefactor),
++							cal_dbg_scalefactor_set),
++/* 59 */  TE1out (FIO_CAL_DBG_SCALEFACTOR_GET,          sizeof(struct optic_dbg_scalefactor),
++							cal_dbg_scalefactor_get),
++/* 60 */  TE1in  (FIO_CAL_LASER_AGE_SET,                sizeof(struct optic_timestamp),
++							cal_laser_age_set),
++/* 61 */  TE2    (FIO_CAL_TARGET_LEVEL_FIND,            sizeof(struct optic_target_level_find_in),
++							sizeof(struct optic_level_find_out),
++							cal_target_level_find),
++/* 62 */  TE1in  (FIO_CAL_GAIN_CORRECTION_SET,          sizeof(struct optic_gain_correction_set),
++							cal_gain_correction_set),
++/* 63 */  TE2    (FIO_CAL_GAIN_CORRECTION_GET,          sizeof(struct optic_gain_correction_get_in),
++							sizeof(struct optic_gain_correction_get_out),
++							cal_gain_correction_get),
++/* 64 */  TE1in  (FIO_CAL_DBG_GAIN_CORRECTION_SET,      sizeof(struct optic_gain_correction_dbg),
++							cal_dbg_gain_correction_set),
++/* 65 */  TE1out (FIO_CAL_DBG_GAIN_CORRECTION_GET,      sizeof(struct optic_gain_correction_dbg),
++							cal_dbg_gain_correction_get),
++/* 66 */  TE1in  (FIO_CAL_DBG_MPDXT_SET,                sizeof(struct optic_dbg_mpdxt),
++							cal_dbg_mpdxt_set),
++/* 67 */  TE1out (FIO_CAL_DBG_MPDXT_GET,                sizeof(struct optic_dbg_mpdxt),
++							cal_dbg_mpdxt_get),
+ 
+ 
+ };
+diff -urN a/src/drv_optic_cli.c b/src/drv_optic_cli.c
+--- a/src/drv_optic_cli.c	2026-08-13 18:01:43.822715908 +0100
++++ b/src/drv_optic_cli.c	2026-08-13 18:01:43.844457320 +0100
+@@ -4913,7 +4913,7 @@
+    \param[in] p_cmd     Input commands
+    \param[in] p_out     Output FD
+ */
+-static int cli_cal_mpd_tia_offset_set(
++static int cli_cal_mpd_offset_set(
+ 	struct optic_device *p_dev,
+ 	const char *p_cmd,
+ 	const uint32_t bufsize_max,
+@@ -4925,17 +4925,17 @@
+ 
+ #ifndef OPTIC_DEBUG_DISABLE
+ 	static const char usage[] =
+-		"Long Form: cal_mpd_tia_offset_set" OPTIC_CRLF
+-		"Short Form: calmtos" OPTIC_CRLF
++		"Long Form: cal_mpd_offset_set" OPTIC_CRLF
++		"Short Form: calmos" OPTIC_CRLF
+ 		OPTIC_CRLF
+ 		"Input Parameter" OPTIC_CRLF
+ 		"- enum optic_gainbank gainbank" OPTIC_CRLF
+-		"- int16_t tia_offset_coarse" OPTIC_CRLF
+-		"- int16_t tia_offset_p0_coarse (999q)" OPTIC_CRLF
+-		"- int16_t tia_offset_p0_fine (999q)" OPTIC_CRLF
+-		"- int16_t tia_offset_fine" OPTIC_CRLF
+-		"- int16_t tia_offset_p1_coarse" OPTIC_CRLF
+-		"- int16_t tia_offset_p1_fine" OPTIC_CRLF
++		"- int16_t mpd_offset_coarse" OPTIC_CRLF
++		"- int16_t delta_offset_p0_coarse (999q)" OPTIC_CRLF
++		"- int16_t delta_offset_p0_fine (999q)" OPTIC_CRLF
++		"- int16_t mpd_offset_fine" OPTIC_CRLF
++		"- int16_t delta_offset_p1_coarse" OPTIC_CRLF
++		"- int16_t delta_offset_p1_fine" OPTIC_CRLF
+ 		OPTIC_CRLF
+ 		"Output Parameter" OPTIC_CRLF
+ 		"- enum optic_errorcode errorcode" OPTIC_CRLF
+@@ -4954,11 +4954,11 @@
+ 	   uninitialised stack halfwords straight into calibrate.dac_offset_delta_p0_c/f.
+ 	   999o widened the struct; this wrapper was not updated with it. */
+ 	memset ( &param, 0, sizeof(param) );
+-	ret = optic_cli_sscanf(p_cmd, "%u %hd %hd %hd %hd %hd %hd", &param.gainbank, &param.tia_offset_coarse, &param.tia_offset_fine, &param.tia_offset_p0_coarse, &param.tia_offset_p0_fine, &param.tia_offset_p1_coarse, &param.tia_offset_p1_fine);
++	ret = optic_cli_sscanf(p_cmd, "%u %hd %hd %hd %hd %hd %hd", &param.gainbank, &param.mpd_offset_coarse, &param.mpd_offset_fine, &param.delta_offset_p0_coarse, &param.delta_offset_p0_fine, &param.delta_offset_p1_coarse, &param.delta_offset_p1_fine);
+ 	if (ret != 7) {
+ 		return optic_cli_check_help("-h", usage, bufsize_max, p_out);
+ 	}
+-	fct_ret = cal_mpd_tia_offset_set(p_dev, &param);
++	fct_ret = cal_mpd_offset_set(p_dev, &param);
+ 	return sprintf(p_out, "errorcode=%d " OPTIC_CRLF, (int)fct_ret);
+ }
+ 
+@@ -4968,7 +4968,7 @@
+    \param[in] p_cmd     Input commands
+    \param[in] p_out     Output FD
+ */
+-static int cli_cal_mpd_tia_offset_get(
++static int cli_cal_mpd_offset_get(
+ 	struct optic_device *p_dev,
+ 	const char *p_cmd,
+ 	const uint32_t bufsize_max,
+@@ -4981,20 +4981,20 @@
+ 
+ #ifndef OPTIC_DEBUG_DISABLE
+ 	static const char usage[] =
+-		"Long Form: cal_mpd_tia_offset_get" OPTIC_CRLF
+-		"Short Form: calmtog" OPTIC_CRLF
++		"Long Form: cal_mpd_offset_get" OPTIC_CRLF
++		"Short Form: calmog" OPTIC_CRLF
+ 		OPTIC_CRLF
+ 		"Input Parameter" OPTIC_CRLF
+ 		"- enum optic_gainbank gainbank" OPTIC_CRLF
+ 		OPTIC_CRLF
+ 		"Output Parameter" OPTIC_CRLF
+ 		"- enum optic_errorcode errorcode" OPTIC_CRLF
+-		"- int16_t tia_offset_coarse" OPTIC_CRLF
+-		"- int16_t tia_offset_p0_coarse (999q)" OPTIC_CRLF
+-		"- int16_t tia_offset_p0_fine (999q)" OPTIC_CRLF
+-		"- int16_t tia_offset_fine" OPTIC_CRLF
+-		"- int16_t tia_offset_p1_coarse" OPTIC_CRLF
+-		"- int16_t tia_offset_p1_fine" OPTIC_CRLF
++		"- int16_t mpd_offset_coarse" OPTIC_CRLF
++		"- int16_t delta_offset_p0_coarse (999q)" OPTIC_CRLF
++		"- int16_t delta_offset_p0_fine (999q)" OPTIC_CRLF
++		"- int16_t mpd_offset_fine" OPTIC_CRLF
++		"- int16_t delta_offset_p1_coarse" OPTIC_CRLF
++		"- int16_t delta_offset_p1_fine" OPTIC_CRLF
+ 		OPTIC_CRLF;
+ #else
+ #undef usage
+@@ -5008,9 +5008,9 @@
+ 	if (ret != 1) {
+ 		return optic_cli_check_help("-h", usage, bufsize_max, p_out);
+ 	}
+-	fct_ret = cal_mpd_tia_offset_get(p_dev, &param_in, &param_out);
++	fct_ret = cal_mpd_offset_get(p_dev, &param_in, &param_out);
+ 	/* 999q — print all SIX fields; 999o added the P0 pair and this printed four. */
+-	return sprintf(p_out, "errorcode=%d tia_offset_coarse=%hd tia_offset_fine=%hd tia_offset_p0_coarse=%hd tia_offset_p0_fine=%hd tia_offset_p1_coarse=%hd tia_offset_p1_fine=%hd " OPTIC_CRLF, (int)fct_ret, param_out.tia_offset_coarse, param_out.tia_offset_fine, param_out.tia_offset_p0_coarse, param_out.tia_offset_p0_fine, param_out.tia_offset_p1_coarse, param_out.tia_offset_p1_fine);
++	return sprintf(p_out, "errorcode=%d mpd_offset_coarse=%hd mpd_offset_fine=%hd delta_offset_p0_coarse=%hd delta_offset_p0_fine=%hd delta_offset_p1_coarse=%hd delta_offset_p1_fine=%hd " OPTIC_CRLF, (int)fct_ret, param_out.mpd_offset_coarse, param_out.mpd_offset_fine, param_out.delta_offset_p0_coarse, param_out.delta_offset_p0_fine, param_out.delta_offset_p1_coarse, param_out.delta_offset_p1_fine);
+ }
+ 
+ /** Handle command
+@@ -5019,7 +5019,7 @@
+    \param[in] p_cmd     Input commands
+    \param[in] p_out     Output FD
+ */
+-static int cli_cal_mpd_dbg_tia_offset_set(
++static int cli_cal_mpd_dbg_offset_set(
+ 	struct optic_device *p_dev,
+ 	const char *p_cmd,
+ 	const uint32_t bufsize_max,
+@@ -5031,16 +5031,16 @@
+ 
+ #ifndef OPTIC_DEBUG_DISABLE
+ 	static const char usage[] =
+-		"Long Form: cal_mpd_dbg_tia_offset_set" OPTIC_CRLF
+-		"Short Form: calmdtos" OPTIC_CRLF
++		"Long Form: cal_mpd_dbg_offset_set" OPTIC_CRLF
++		"Short Form: calmdos" OPTIC_CRLF
+ 		OPTIC_CRLF
+ 		"Input Parameter" OPTIC_CRLF
+-		"- int16_t tia_offset_coarse" OPTIC_CRLF
+-		"- int16_t tia_offset_p0_coarse (999q)" OPTIC_CRLF
+-		"- int16_t tia_offset_p0_fine (999q)" OPTIC_CRLF
+-		"- int16_t tia_offset_fine" OPTIC_CRLF
+-		"- int16_t tia_offset_p1_coarse" OPTIC_CRLF
+-		"- int16_t tia_offset_p1_fine" OPTIC_CRLF
++		"- int16_t mpd_offset_coarse" OPTIC_CRLF
++		"- int16_t delta_offset_p0_coarse (999q)" OPTIC_CRLF
++		"- int16_t delta_offset_p0_fine (999q)" OPTIC_CRLF
++		"- int16_t mpd_offset_fine" OPTIC_CRLF
++		"- int16_t delta_offset_p1_coarse" OPTIC_CRLF
++		"- int16_t delta_offset_p1_fine" OPTIC_CRLF
+ 		OPTIC_CRLF
+ 		"Output Parameter" OPTIC_CRLF
+ 		"- enum optic_errorcode errorcode" OPTIC_CRLF
+@@ -5056,11 +5056,11 @@
+ 	/* 999q — see the note on cli_cal_mpd_tia_offset_set: same uninitialised-stack
+ 	   exposure, same cause (999o widened struct optic_dbg_tia_offset). */
+ 	memset ( &param, 0, sizeof(param) );
+-	ret = optic_cli_sscanf(p_cmd, "%hd %hd %hd %hd %hd %hd", &param.tia_offset_coarse, &param.tia_offset_fine, &param.tia_offset_p0_coarse, &param.tia_offset_p0_fine, &param.tia_offset_p1_coarse, &param.tia_offset_p1_fine);
++	ret = optic_cli_sscanf(p_cmd, "%hd %hd %hd %hd %hd %hd", &param.mpd_offset_coarse, &param.mpd_offset_fine, &param.delta_offset_p0_coarse, &param.delta_offset_p0_fine, &param.delta_offset_p1_coarse, &param.delta_offset_p1_fine);
+ 	if (ret != 6) {
+ 		return optic_cli_check_help("-h", usage, bufsize_max, p_out);
+ 	}
+-	fct_ret = cal_mpd_dbg_tia_offset_set(p_dev, &param);
++	fct_ret = cal_mpd_dbg_offset_set(p_dev, &param);
+ 	return sprintf(p_out, "errorcode=%d " OPTIC_CRLF, (int)fct_ret);
+ }
+ 
+@@ -5070,7 +5070,7 @@
+    \param[in] p_cmd     Input commands
+    \param[in] p_out     Output FD
+ */
+-static int cli_cal_mpd_dbg_tia_offset_get(
++static int cli_cal_mpd_dbg_offset_get(
+ 	struct optic_device *p_dev,
+ 	const char *p_cmd,
+ 	const uint32_t bufsize_max,
+@@ -5082,17 +5082,17 @@
+ 
+ #ifndef OPTIC_DEBUG_DISABLE
+ 	static const char usage[] =
+-		"Long Form: cal_mpd_dbg_tia_offset_get" OPTIC_CRLF
+-		"Short Form: calmdtog" OPTIC_CRLF
++		"Long Form: cal_mpd_dbg_offset_get" OPTIC_CRLF
++		"Short Form: calmdog" OPTIC_CRLF
+ 		OPTIC_CRLF
+ 		"Output Parameter" OPTIC_CRLF
+ 		"- enum optic_errorcode errorcode" OPTIC_CRLF
+-		"- int16_t tia_offset_coarse" OPTIC_CRLF
+-		"- int16_t tia_offset_p0_coarse (999q)" OPTIC_CRLF
+-		"- int16_t tia_offset_p0_fine (999q)" OPTIC_CRLF
+-		"- int16_t tia_offset_fine" OPTIC_CRLF
+-		"- int16_t tia_offset_p1_coarse" OPTIC_CRLF
+-		"- int16_t tia_offset_p1_fine" OPTIC_CRLF
++		"- int16_t mpd_offset_coarse" OPTIC_CRLF
++		"- int16_t delta_offset_p0_coarse (999q)" OPTIC_CRLF
++		"- int16_t delta_offset_p0_fine (999q)" OPTIC_CRLF
++		"- int16_t mpd_offset_fine" OPTIC_CRLF
++		"- int16_t delta_offset_p1_coarse" OPTIC_CRLF
++		"- int16_t delta_offset_p1_fine" OPTIC_CRLF
+ 		OPTIC_CRLF;
+ #else
+ #undef usage
+@@ -5102,9 +5102,9 @@
+ 	if ((ret = optic_cli_check_help(p_cmd, usage, bufsize_max, p_out)) >= 0) {
+ 		return ret;
+ 	}
+-	fct_ret = cal_mpd_dbg_tia_offset_get(p_dev, &param);
++	fct_ret = cal_mpd_dbg_offset_get(p_dev, &param);
+ 	/* 999q — print all SIX fields; see the sibling getter. */
+-	return sprintf(p_out, "errorcode=%d tia_offset_coarse=%hd tia_offset_fine=%hd tia_offset_p0_coarse=%hd tia_offset_p0_fine=%hd tia_offset_p1_coarse=%hd tia_offset_p1_fine=%hd " OPTIC_CRLF, (int)fct_ret, param.tia_offset_coarse, param.tia_offset_fine, param.tia_offset_p0_coarse, param.tia_offset_p0_fine, param.tia_offset_p1_coarse, param.tia_offset_p1_fine);
++	return sprintf(p_out, "errorcode=%d mpd_offset_coarse=%hd mpd_offset_fine=%hd delta_offset_p0_coarse=%hd delta_offset_p0_fine=%hd delta_offset_p1_coarse=%hd delta_offset_p1_fine=%hd " OPTIC_CRLF, (int)fct_ret, param.mpd_offset_coarse, param.mpd_offset_fine, param.delta_offset_p0_coarse, param.delta_offset_p0_fine, param.delta_offset_p1_coarse, param.delta_offset_p1_fine);
+ }
+ 
+ /** Handle command
+@@ -5113,7 +5113,7 @@
+    \param[in] p_cmd     Input commands
+    \param[in] p_out     Output FD
+ */
+-static int cli_cal_mpd_tia_offset_find(
++static int cli_cal_mpd_offset_find(
+ 	struct optic_device *p_dev,
+ 	const char *p_cmd,
+ 	const uint32_t bufsize_max,
+@@ -5124,8 +5124,8 @@
+ 
+ #ifndef OPTIC_DEBUG_DISABLE
+ 	static const char usage[] =
+-		"Long Form: cal_mpd_tia_offset_find" OPTIC_CRLF
+-		"Short Form: calmtof" OPTIC_CRLF
++		"Long Form: cal_mpd_offset_find" OPTIC_CRLF
++		"Short Form: calmof" OPTIC_CRLF
+ 		OPTIC_CRLF
+ 		"Output Parameter" OPTIC_CRLF
+ 		"- enum optic_errorcode errorcode" OPTIC_CRLF
+@@ -5138,7 +5138,7 @@
+ 	if ((ret = optic_cli_check_help(p_cmd, usage, bufsize_max, p_out)) >= 0) {
+ 		return ret;
+ 	}
+-	fct_ret = cal_mpd_tia_offset_find(p_dev);
++	fct_ret = cal_mpd_offset_find(p_dev);
+ 	return sprintf(p_out, "errorcode=%d " OPTIC_CRLF, (int)fct_ret);
+ }
+ 
+@@ -5293,7 +5293,122 @@
+    \param[in] p_cmd     Input commands
+    \param[in] p_out     Output FD
+ */
+-static int cli_cal_mpd_cfratio_set(
++static int cli_cal_cfratio_set(
++	struct optic_device *p_dev,
++	const char *p_cmd,
++	const uint32_t bufsize_max,
++	char *p_out)
++{
++	int ret = 0;
++	enum optic_errorcode fct_ret = (enum optic_errorcode) 0;
++	struct optic_cfratio_set param;
++
++#ifndef OPTIC_DEBUG_DISABLE
++	static const char usage[] =
++		"Long Form: cal_cfratio_set" OPTIC_CRLF
++		"Short Form: calcs" OPTIC_CRLF
++		OPTIC_CRLF
++		"Input Parameter" OPTIC_CRLF
++		"- enum optic_powerlevel pl" OPTIC_CRLF
++		"   OPTIC_POWERLEVEL_0 = 0" OPTIC_CRLF
++		"   OPTIC_POWERLEVEL_1 = 1" OPTIC_CRLF
++		"   OPTIC_POWERLEVEL_2 = 2" OPTIC_CRLF
++		"- uint16_t coarse_fine_ratio_mpd" OPTIC_CRLF
++		"- uint16_t coarse_fine_ratio_p0" OPTIC_CRLF
++		"- uint16_t coarse_fine_ratio_p1" OPTIC_CRLF
++		OPTIC_CRLF
++		"Output Parameter" OPTIC_CRLF
++		"- enum optic_errorcode errorcode" OPTIC_CRLF
++		OPTIC_CRLF;
++#else
++#undef usage
++#define usage ""
++#endif
++
++	if ((ret = optic_cli_check_help(p_cmd, usage, bufsize_max, p_out)) >= 0) {
++		return ret;
++	}
++	/* 🔴 #207 — N = 4, and this is the riskiest of the four because the failure is
++	   SILENT.  The payload went 2 fields -> 4; leaving the old "%hu %hu" / ret != 2 in
++	   place would still COMPILE and still pass its own count check, and then `pl` and
++	   coarse_fine_ratio_mpd come from UNINITIALISED STACK — with `pl` used immediately
++	   as an array index.  Oracle $LC27 = "%u %hu %hu %hu", count asserted at
++	   `addiu $3,$zero,0x4` @0x1cfec. */
++	ret = optic_cli_sscanf(p_cmd, "%u %hu %hu %hu", &param.pl,
++			       &param.coarse_fine_ratio_mpd,
++			       &param.coarse_fine_ratio_p0,
++			       &param.coarse_fine_ratio_p1);
++	if (ret != 4) {
++		return optic_cli_check_help("-h", usage, bufsize_max, p_out);
++	}
++	fct_ret = cal_cfratio_set(p_dev, &param);
++	return sprintf(p_out, "errorcode=%d " OPTIC_CRLF, (int)fct_ret);
++}
++
++/** Handle command
++
++   \param[in] p_dev     OPTIC device pointer
++   \param[in] p_cmd     Input commands
++   \param[in] p_out     Output FD
++*/
++static int cli_cal_cfratio_get(
++	struct optic_device *p_dev,
++	const char *p_cmd,
++	const uint32_t bufsize_max,
++	char *p_out)
++{
++	int ret = 0;
++	enum optic_errorcode fct_ret = (enum optic_errorcode) 0;
++	struct optic_cfratio_get_in param_in;
++	struct optic_cfratio param_out;
++
++#ifndef OPTIC_DEBUG_DISABLE
++	static const char usage[] =
++		"Long Form: cal_cfratio_get" OPTIC_CRLF
++		"Short Form: calcg" OPTIC_CRLF
++		OPTIC_CRLF
++		"Input Parameter" OPTIC_CRLF
++		"- enum optic_powerlevel pl" OPTIC_CRLF
++		"   OPTIC_POWERLEVEL_0 = 0" OPTIC_CRLF
++		"   OPTIC_POWERLEVEL_1 = 1" OPTIC_CRLF
++		"   OPTIC_POWERLEVEL_2 = 2" OPTIC_CRLF
++		OPTIC_CRLF
++		"Output Parameter" OPTIC_CRLF
++		"- enum optic_errorcode errorcode" OPTIC_CRLF
++		"- uint16_t coarse_fine_ratio_mpd" OPTIC_CRLF
++		"- uint16_t coarse_fine_ratio_p0" OPTIC_CRLF
++		"- uint16_t coarse_fine_ratio_p1" OPTIC_CRLF
++		OPTIC_CRLF;
++#else
++#undef usage
++#define usage ""
++#endif
++
++	if ((ret = optic_cli_check_help(p_cmd, usage, bufsize_max, p_out)) >= 0) {
++		return ret;
++	}
++	/* 🔴 #207 — N = 1, and BOTH the scan and the count check are NEW here.  The old
++	   wrapper had neither, which was consistent only while size_in == 0.  Adding `pl`
++	   to the payload without both would leave it as uninitialised stack feeding an
++	   array index.  Oracle $LC7 = "%u", count at `addiu $3,$zero,0x1` @0x1cef4. */
++	ret = optic_cli_sscanf(p_cmd, "%u", &param_in.pl);
++	if (ret != 1) {
++		return optic_cli_check_help("-h", usage, bufsize_max, p_out);
++	}
++	/* ⚠ Two DISTINCT stack buffers here, so this wrapper does NOT exercise the ioctl
++	   path's param_in/param_out aliasing.  A sane answer from `optic calcg 1` is not
++	   evidence that the handler's latch-before-memset order is correct. */
++	fct_ret = cal_cfratio_get(p_dev, &param_in, &param_out);
++	return sprintf(p_out, "errorcode=%d coarse_fine_ratio_mpd=%hu coarse_fine_ratio_p0=%hu coarse_fine_ratio_p1=%hu " OPTIC_CRLF, (int)fct_ret, param_out.coarse_fine_ratio_mpd, param_out.coarse_fine_ratio_p0, param_out.coarse_fine_ratio_p1);
++}
++
++/** Handle command
++
++   \param[in] p_dev     OPTIC device pointer
++   \param[in] p_cmd     Input commands
++   \param[in] p_out     Output FD
++*/
++static int cli_cal_dbg_cfratio_set(
+ 	struct optic_device *p_dev,
+ 	const char *p_cmd,
+ 	const uint32_t bufsize_max,
+@@ -5305,12 +5420,13 @@
+ 
+ #ifndef OPTIC_DEBUG_DISABLE
+ 	static const char usage[] =
+-		"Long Form: cal_mpd_cfratio_set" OPTIC_CRLF
+-		"Short Form: calmcs" OPTIC_CRLF
++		"Long Form: cal_dbg_cfratio_set" OPTIC_CRLF
++		"Short Form: caldcs" OPTIC_CRLF
+ 		OPTIC_CRLF
+ 		"Input Parameter" OPTIC_CRLF
+-		"- uint16_t ratio_p0" OPTIC_CRLF
+-		"- uint16_t ratio_p1" OPTIC_CRLF
++		"- uint16_t coarse_fine_ratio_mpd" OPTIC_CRLF
++		"- uint16_t coarse_fine_ratio_p0" OPTIC_CRLF
++		"- uint16_t coarse_fine_ratio_p1" OPTIC_CRLF
+ 		OPTIC_CRLF
+ 		"Output Parameter" OPTIC_CRLF
+ 		"- enum optic_errorcode errorcode" OPTIC_CRLF
+@@ -5323,11 +5439,16 @@
+ 	if ((ret = optic_cli_check_help(p_cmd, usage, bufsize_max, p_out)) >= 0) {
+ 		return ret;
+ 	}
+-	ret = optic_cli_sscanf(p_cmd, "%hu %hu", &param.ratio_p0, &param.ratio_p1);
+-	if (ret != 2) {
++	/* 🔴 #207 — N = 3.  Oracle $LC26 = "%hu %hu %hu", count asserted at
++	   `addiu $3,$zero,0x3` @0x1ce2c.  All three fields are filled by the scan, so
++	   there is no uninitialised-stack path in this one. */
++	ret = optic_cli_sscanf(p_cmd, "%hu %hu %hu", &param.coarse_fine_ratio_mpd,
++			       &param.coarse_fine_ratio_p0,
++			       &param.coarse_fine_ratio_p1);
++	if (ret != 3) {
+ 		return optic_cli_check_help("-h", usage, bufsize_max, p_out);
+ 	}
+-	fct_ret = cal_mpd_cfratio_set(p_dev, &param);
++	fct_ret = cal_dbg_cfratio_set(p_dev, &param);
+ 	return sprintf(p_out, "errorcode=%d " OPTIC_CRLF, (int)fct_ret);
+ }
+ 
+@@ -5337,7 +5458,7 @@
+    \param[in] p_cmd     Input commands
+    \param[in] p_out     Output FD
+ */
+-static int cli_cal_mpd_cfratio_get(
++static int cli_cal_dbg_cfratio_get(
+ 	struct optic_device *p_dev,
+ 	const char *p_cmd,
+ 	const uint32_t bufsize_max,
+@@ -5349,13 +5470,14 @@
+ 
+ #ifndef OPTIC_DEBUG_DISABLE
+ 	static const char usage[] =
+-		"Long Form: cal_mpd_cfratio_get" OPTIC_CRLF
+-		"Short Form: calmcg" OPTIC_CRLF
++		"Long Form: cal_dbg_cfratio_get" OPTIC_CRLF
++		"Short Form: caldcg" OPTIC_CRLF
+ 		OPTIC_CRLF
+ 		"Output Parameter" OPTIC_CRLF
+ 		"- enum optic_errorcode errorcode" OPTIC_CRLF
+-		"- uint16_t ratio_p0" OPTIC_CRLF
+-		"- uint16_t ratio_p1" OPTIC_CRLF
++		"- uint16_t coarse_fine_ratio_mpd" OPTIC_CRLF
++		"- uint16_t coarse_fine_ratio_p0" OPTIC_CRLF
++		"- uint16_t coarse_fine_ratio_p1" OPTIC_CRLF
+ 		OPTIC_CRLF;
+ #else
+ #undef usage
+@@ -5365,8 +5487,12 @@
+ 	if ((ret = optic_cli_check_help(p_cmd, usage, bufsize_max, p_out)) >= 0) {
+ 		return ret;
+ 	}
+-	fct_ret = cal_mpd_cfratio_get(p_dev, &param);
+-	return sprintf(p_out, "errorcode=%d ratio_p0=%hu ratio_p1=%hu " OPTIC_CRLF, (int)fct_ret, param.ratio_p0, param.ratio_p1);
++	/* 🔴 #207 — N = 0 (no scan at all, size_in == 0), so there is deliberately NO
++	   `if (ret != N)` here; 3 sprintf conversions = the 3 struct fields in wire order.
++	   ⚠ `param` is passed UNINITIALISED and the handler's memset is what defines it —
++	     the same shape as the wrapper this replaces. */
++	fct_ret = cal_dbg_cfratio_get(p_dev, &param);
++	return sprintf(p_out, "errorcode=%d coarse_fine_ratio_mpd=%hu coarse_fine_ratio_p0=%hu coarse_fine_ratio_p1=%hu " OPTIC_CRLF, (int)fct_ret, param.coarse_fine_ratio_mpd, param.coarse_fine_ratio_p0, param.coarse_fine_ratio_p1);
+ }
+ 
+ /** Handle command
+@@ -6422,16 +6548,18 @@
+ optic_cli_command_add("calmrcg", "cal_mpd_ref_codeword_get", cli_cal_mpd_ref_codeword_get);
+ optic_cli_command_add("calmdrcs", "cal_mpd_dbg_ref_codeword_set", cli_cal_mpd_dbg_ref_codeword_set);
+ optic_cli_command_add("calmdrcg", "cal_mpd_dbg_ref_codeword_get", cli_cal_mpd_dbg_ref_codeword_get);
+-optic_cli_command_add("calmtos", "cal_mpd_tia_offset_set", cli_cal_mpd_tia_offset_set);
+-optic_cli_command_add("calmtog", "cal_mpd_tia_offset_get", cli_cal_mpd_tia_offset_get);
+-optic_cli_command_add("calmdtos", "cal_mpd_dbg_tia_offset_set", cli_cal_mpd_dbg_tia_offset_set);
+-optic_cli_command_add("calmdtog", "cal_mpd_dbg_tia_offset_get", cli_cal_mpd_dbg_tia_offset_get);
+-optic_cli_command_add("calmtof", "cal_mpd_tia_offset_find", cli_cal_mpd_tia_offset_find);
++optic_cli_command_add("calmos", "cal_mpd_offset_set", cli_cal_mpd_offset_set);
++optic_cli_command_add("calmog", "cal_mpd_offset_get", cli_cal_mpd_offset_get);
++optic_cli_command_add("calmdos", "cal_mpd_dbg_offset_set", cli_cal_mpd_dbg_offset_set);
++optic_cli_command_add("calmdog", "cal_mpd_dbg_offset_get", cli_cal_mpd_dbg_offset_get);
++optic_cli_command_add("calmof", "cal_mpd_offset_find", cli_cal_mpd_offset_find);
+ optic_cli_command_add("calmls", "cal_mpd_level_set", cli_cal_mpd_level_set);
+ optic_cli_command_add("calmlg", "cal_mpd_level_get", cli_cal_mpd_level_get);
+ optic_cli_command_add("calmlf", "cal_mpd_level_find", cli_cal_mpd_level_find);
+-optic_cli_command_add("calmcs", "cal_mpd_cfratio_set", cli_cal_mpd_cfratio_set);
+-optic_cli_command_add("calmcg", "cal_mpd_cfratio_get", cli_cal_mpd_cfratio_get);
++optic_cli_command_add("calcs", "cal_cfratio_set", cli_cal_cfratio_set);
++optic_cli_command_add("calcg", "cal_cfratio_get", cli_cal_cfratio_get);
++optic_cli_command_add("caldcs", "cal_dbg_cfratio_set", cli_cal_dbg_cfratio_set);
++optic_cli_command_add("caldcg", "cal_dbg_cfratio_get", cli_cal_dbg_cfratio_get);
+ optic_cli_command_add("calmcf", "cal_mpd_cfratio_find", cli_cal_mpd_cfratio_find);
+ optic_cli_command_add("calmps", "cal_mpd_powersave_set", cli_cal_mpd_powersave_set);
+ optic_cli_command_add("calmpg", "cal_mpd_powersave_get", cli_cal_mpd_powersave_get);
+diff -urN a/src/include/drv_optic_cal_interface.h b/src/include/drv_optic_cal_interface.h
+--- a/src/include/drv_optic_cal_interface.h	2026-08-13 18:01:43.822472451 +0100
++++ b/src/include/drv_optic_cal_interface.h	2026-08-13 18:01:43.843988890 +0100
+@@ -555,21 +555,21 @@
+ 	/** Gainbank: power level0..2 + global */
+ 	enum optic_gainbank gainbank;
+ 	/** Coarse offset (offset DAC) */
+-	int16_t tia_offset_coarse;
++	int16_t mpd_offset_coarse;
+ 	/** Fine offset (offset DAC) */
+-	int16_t tia_offset_fine;
++	int16_t mpd_offset_fine;
+ 	/** 999o / #204 — +0x08 the P0 level-DAC delta pair.  ⚠ THESE TWO WERE ABSENT AND THE
+ 	    PAYLOAD WAS 12 BYTES WHERE THE ORACLE DECLARES 16, so this ioctl's _IOC_SIZE differed
+ 	    from stock's and there was NO WAY for userland to deliver a P0 delta at all.
+ 	    The oracle's field order is coarse · fine · P0coarse · P0fine · P1coarse · P1fine,
+ 	    so the pair goes HERE — before the P1 pair, not appended.
+ 	    Evidence: CAL_TABLE_34_67_WIRE_LAYOUT_2026-08-13.md slot 34. */
+-	int16_t tia_offset_p0_coarse;
+-	int16_t tia_offset_p0_fine;
++	int16_t delta_offset_p0_coarse;
++	int16_t delta_offset_p0_fine;
+ 	/** Coarse offset (level 1 DAC delta) */
+-	int16_t tia_offset_p1_coarse;
++	int16_t delta_offset_p1_coarse;
+ 	/** Fine offset (level 1 DAC delta) */
+-	int16_t tia_offset_p1_fine;
++	int16_t delta_offset_p1_fine;
+ } __PACKED__;
+ 
+ /** MPD TIA gain input value. */
+@@ -581,21 +581,21 @@
+ /** MPD TIA offset output value. */
+ struct optic_tia_offset_get_out {
+ 	/** Coarse offset (offset DAC) */
+-	int16_t tia_offset_coarse;
++	int16_t mpd_offset_coarse;
+ 	/** Fine offset (offset DAC) */
+-	int16_t tia_offset_fine;
++	int16_t mpd_offset_fine;
+ 	/** 999o / #204 — +0x04 the P0 level-DAC delta pair.  ⚠ THESE TWO WERE ABSENT AND THE
+ 	    PAYLOAD WAS 8 BYTES WHERE THE ORACLE DECLARES 12, so this ioctl's _IOC_SIZE differed
+ 	    from stock's and there was NO WAY for userland to deliver a P0 delta at all.
+ 	    The oracle's field order is coarse · fine · P0coarse · P0fine · P1coarse · P1fine,
+ 	    so the pair goes HERE — before the P1 pair, not appended.
+ 	    Evidence: CAL_TABLE_34_67_WIRE_LAYOUT_2026-08-13.md slot 35. */
+-	int16_t tia_offset_p0_coarse;
+-	int16_t tia_offset_p0_fine;
++	int16_t delta_offset_p0_coarse;
++	int16_t delta_offset_p0_fine;
+ 	/** Coarse offset (level 1 DAC delta) */
+-	int16_t tia_offset_p1_coarse;
++	int16_t delta_offset_p1_coarse;
+ 	/** Fine offset (level 1 DAC delta) */
+-	int16_t tia_offset_p1_fine;
++	int16_t delta_offset_p1_fine;
+ } __PACKED__;
+ 
+ /** MPD TIA offset value. Used by \ref FIO_CAL_MPD_DBG_TIA_OFFSET_GET */
+@@ -610,21 +610,21 @@
+    \ref FIO_CAL_MPD_DBG_TIA_OFFSET_GET */
+ struct optic_dbg_tia_offset {
+ 	/** Coarse offset (offset DAC) */
+-	int16_t tia_offset_coarse;
++	int16_t mpd_offset_coarse;
+ 	/** Fine offset (offset DAC) */
+-	int16_t tia_offset_fine;
++	int16_t mpd_offset_fine;
+ 	/** 999o / #204 — +0x04 the P0 level-DAC delta pair.  ⚠ THESE TWO WERE ABSENT AND THE
+ 	    PAYLOAD WAS 8 BYTES WHERE THE ORACLE DECLARES 12, so this ioctl's _IOC_SIZE differed
+ 	    from stock's and there was NO WAY for userland to deliver a P0 delta at all.
+ 	    The oracle's field order is coarse · fine · P0coarse · P0fine · P1coarse · P1fine,
+ 	    so the pair goes HERE — before the P1 pair, not appended.
+ 	    Evidence: CAL_TABLE_34_67_WIRE_LAYOUT_2026-08-13.md slot 36 and 37 (one struct serves both). */
+-	int16_t tia_offset_p0_coarse;
+-	int16_t tia_offset_p0_fine;
++	int16_t delta_offset_p0_coarse;
++	int16_t delta_offset_p0_fine;
+ 	/** Coarse offset (level 1 DAC delta) */
+-	int16_t tia_offset_p1_coarse;
++	int16_t delta_offset_p1_coarse;
+ 	/** Fine offset (level 1 DAC delta) */
+-	int16_t tia_offset_p1_fine;
++	int16_t delta_offset_p1_fine;
+ } __PACKED__;
+ 
+ 
+@@ -759,17 +759,75 @@
+ 	struct optic_level_find_out out;
+ };
+ 
+-/** MPD coarse/fine-ratio. Used by \ref FIO_CAL_MPD_CFRATIO_SET and
+-   \ref FIO_CAL_MPD_CFRATIO_GET. */
++/** MPD coarse/fine-ratio triple, one ioctl payload shared by three verbs.
++    Used as the OUTPUT of \ref FIO_CAL_CFRATIO_GET (slot 55) and
++    \ref FIO_CAL_DBG_CFRATIO_GET (slot 57), and as the INPUT of
++    \ref FIO_CAL_DBG_CFRATIO_SET (slot 56).
++    999za — WIDENED 4 B -> 6 B and the two old members RENAMED.  Ours was the 4.5.0
++      ancestor {ratio_p0, ratio_p1}: two fields where the oracle has three, and at the
++      WRONG wire offsets (the oracle's p0/p1 sit at +2/+4, not +0/+2), so even the two
++      we already had were misplaced on the wire.
++    ⭐ ONE declaration on purpose: the oracle shares a single sprintf format string
++      ($LC25, .rodata.str1.4+0x3bc4) between slots 55 and 57, which is its own evidence
++      that one struct backs all three.  Three identical declarations is how a payload
++      drifts apart later (#186).
++    ⚠ `errorcode` is NOT a member — it is the handler's return value at arg+0 of the
++      12-byte ioctl header and is not counted in size_in/size_out. */
+ struct optic_cfratio {
++	/** MPD OTA offset DAC coarse/fine ratio
++	    << \ref OPTIC_FLOAT2INTSHIFT_COARSEFINERATIO */
++	uint16_t coarse_fine_ratio_mpd;
+ 	/** Coarse/fine ratio for
+ 	    P0 << \ref OPTIC_FLOAT2INTSHIFT_COARSEFINERATIO */
+-	uint16_t ratio_p0;
++	uint16_t coarse_fine_ratio_p0;
+ 	/** Coarse/fine ratio for
+ 	    P1 << \ref OPTIC_FLOAT2INTSHIFT_COARSEFINERATIO */
+-	uint16_t ratio_p1;
++	uint16_t coarse_fine_ratio_p1;
+ } __PACKED__;
+ 
++/** MPD coarse/fine-ratio, per transmit power level. Used by \ref FIO_CAL_CFRATIO_SET.
++    ⚠ The power level is taken FROM THE WIRE, not from calibrate.powerlevel: the oracle
++      loads wire bytes 0..3 as an unaligned uint32_t (@0x108e8 `lwl $2,0x0($5)` +
++      @0x108f4 `lwr $2,0x3($5)`) and indexes ctrl+0x514 / 0x51a / 0x520 with
++      `sll $3,$2,1` / `addu $3,$4,$3`.
++    ⭐ The member is named `pl`, MEASURED from the oracle's own usage[] text
++      ("- enum optic_powerlevel pl"), not inferred — and it matches 999z's
++      struct optic_gain_correction_set.pl. */
++struct optic_cfratio_set {
++	/** Transmit power level to program (OPTIC_POWERLEVEL_0/1/2). */
++	enum optic_powerlevel pl;
++	/** MPD OTA offset DAC coarse/fine ratio
++	    << \ref OPTIC_FLOAT2INTSHIFT_COARSEFINERATIO */
++	uint16_t coarse_fine_ratio_mpd;
++	/** Coarse/fine ratio for
++	    P0 << \ref OPTIC_FLOAT2INTSHIFT_COARSEFINERATIO */
++	uint16_t coarse_fine_ratio_p0;
++	/** Coarse/fine ratio for
++	    P1 << \ref OPTIC_FLOAT2INTSHIFT_COARSEFINERATIO */
++	uint16_t coarse_fine_ratio_p1;
++} __PACKED__;
++
++/** Transmit power level selector. Used by \ref FIO_CAL_CFRATIO_GET. */
++struct optic_cfratio_get_in {
++	/** Transmit power level to read back (OPTIC_POWERLEVEL_0/1/2). */
++	enum optic_powerlevel pl;
++} __PACKED__;
++
++/** MPD coarse/fine-ratio read-back. Used by \ref FIO_CAL_CFRATIO_GET.
++    🔴 THE TWO MEMBERS SHARE STORAGE, AND THAT IS NOT A CONVENIENCE — IT IS THE ABI.
++      optic_ll_copy passes ONE buffer as both `in` and `out` (drv_optic_linux.c:629), so
++      the handler's 6-byte output physically overwrites its own 4-byte input.  The union
++      states that in the type system, and sizeof(union) == max(4,6) == 6 is exactly the
++      size the oracle's _IOWR id 0xc006d037 encodes.
++    ⚠ MUST be declared AFTER struct optic_cfratio — a union member has to be a COMPLETE
++      type at its point of use, and a forward declaration is not enough. */
++union optic_cfratio_get {
++	/** power level input value. */
++	struct optic_cfratio_get_in in;
++	/** coarse/fine ratio output value. */
++	struct optic_cfratio out;
++};
++
+ /** Pre-driver settings. Used by \ref FIO_CAL_FCSI_PREDRIVER_SET and
+    \ref FIO_CAL_FCSI_PREDRIVER_GET*/
+ struct optic_fcsi_predriver {
+@@ -1381,7 +1439,7 @@
+    - OPTIC_STATUS_OK, if successful
+    - An error code in case of error.
+ */
+-#define FIO_CAL_MPD_TIA_OFFSET_SET _IOW(OPTIC_CAL_MAGIC, 34, struct optic_tia_offset_set)
++#define FIO_CAL_MPD_TIA_OFFSET_SET _IOW(OPTIC_CAL_MAGIC, 86, struct optic_tia_offset_set)
+ 
+ /**
+    Read back the TIA offset and p1 level delta offset of the specified
+@@ -1396,7 +1454,7 @@
+    - OPTIC_STATUS_OK, if successful
+    - An error code in case of error.
+ */
+-#define FIO_CAL_MPD_TIA_OFFSET_GET _IOWR(OPTIC_CAL_MAGIC, 35, union optic_tia_offset_get)
++#define FIO_CAL_MPD_TIA_OFFSET_GET _IOWR(OPTIC_CAL_MAGIC, 85, union optic_tia_offset_get)
+ 
+ /**
+    Set the TIA offset and p1 level delta offset for the debug mode.
+@@ -1410,7 +1468,7 @@
+    - OPTIC_STATUS_OK, if successful
+    - An error code in case of error.
+ */
+-#define FIO_CAL_MPD_DBG_TIA_OFFSET_SET _IOW(OPTIC_CAL_MAGIC, 36, struct optic_dbg_tia_offset )
++#define FIO_CAL_MPD_DBG_TIA_OFFSET_SET _IOW(OPTIC_CAL_MAGIC, 83, struct optic_dbg_tia_offset )
+ 
+ /**
+    Read the TIA offset and p1 level delta offset of the debug mode.
+@@ -1424,7 +1482,7 @@
+    - OPTIC_STATUS_OK, if successful
+    - An error code in case of error.
+ */
+-#define FIO_CAL_MPD_DBG_TIA_OFFSET_GET _IOR(OPTIC_CAL_MAGIC, 37, struct optic_dbg_tia_offset )
++#define FIO_CAL_MPD_DBG_TIA_OFFSET_GET _IOR(OPTIC_CAL_MAGIC, 82, struct optic_dbg_tia_offset )
+ 
+ /**
+    Start the internal driver offset cancellation, which measure TIA offset
+@@ -1438,7 +1496,7 @@
+    - OPTIC_STATUS_OK, if successful
+    - An error code in case of error.
+ */
+-#define FIO_CAL_MPD_TIA_OFFSET_FIND _IO(OPTIC_CAL_MAGIC, 38 )
++#define FIO_CAL_MPD_TIA_OFFSET_FIND _IO(OPTIC_CAL_MAGIC, 84 )
+ 
+ /**
+    Set the digital codeword into P0 or P1 level DAC.
+@@ -1497,7 +1555,7 @@
+    - OPTIC_STATUS_OK, if successful
+    - An error code in case of error.
+ */
+-#define FIO_CAL_MPD_CFRATIO_SET _IOW(OPTIC_CAL_MAGIC, 42, struct optic_cfratio )
++#define FIO_CAL_MPD_CFRATIO_SET _IOW(OPTIC_CAL_MAGIC, 81, struct optic_cfratio )
+ 
+ /**
+    Read back the coarse/fine ratio of the P0 and P1 level DAC.
+@@ -1511,7 +1569,7 @@
+    - OPTIC_STATUS_OK, if successful
+    - An error code in case of error.
+ */
+-#define FIO_CAL_MPD_CFRATIO_GET _IOR(OPTIC_CAL_MAGIC, 43, struct optic_cfratio )
++#define FIO_CAL_MPD_CFRATIO_GET _IOR(OPTIC_CAL_MAGIC, 80, struct optic_cfratio )
+ 
+ /**
+    Start the internal driver coarse/fine ratio calculation for P0 and P1.
+@@ -1523,7 +1581,7 @@
+    - OPTIC_STATUS_OK, if successful
+    - An error code in case of error.
+ */
+-#define FIO_CAL_MPD_CFRATIO_FIND _IO(OPTIC_CAL_MAGIC, 44 )
++#define FIO_CAL_MPD_CFRATIO_FIND _IO(OPTIC_CAL_MAGIC, 79 )
+ 
+ /**
+    Set the powersave mode.
+@@ -1536,7 +1594,7 @@
+    - OPTIC_STATUS_OK, if successful
+    - An error code in case of error.
+ */
+-#define FIO_CAL_MPD_POWERSAVE_SET _IOW(OPTIC_CAL_MAGIC, 45, struct optic_powersave )
++#define FIO_CAL_MPD_POWERSAVE_SET _IOW(OPTIC_CAL_MAGIC, 42, struct optic_powersave )
+ 
+ /**
+    Reads back the powersave mode.
+@@ -1550,7 +1608,7 @@
+    - OPTIC_STATUS_OK, if successful
+    - An error code in case of error.
+ */
+-#define FIO_CAL_MPD_POWERSAVE_GET _IOR(OPTIC_CAL_MAGIC, 46, struct optic_powersave )
++#define FIO_CAL_MPD_POWERSAVE_GET _IOR(OPTIC_CAL_MAGIC, 43, struct optic_powersave )
+ 
+ /**
+    Sets the fcsi predriver setting directly into hardware.
+@@ -1564,7 +1622,7 @@
+    - OPTIC_STATUS_OK, if successful
+    - An error code in case of error.
+ */
+-#define FIO_CAL_FCSI_PREDRIVER_SET _IOW(OPTIC_CAL_MAGIC, 47, struct optic_fcsi_predriver )
++#define FIO_CAL_FCSI_PREDRIVER_SET _IOW(OPTIC_CAL_MAGIC, 73, struct optic_fcsi_predriver )
+ 
+ /**
+    Reads back the fcsi predriver setting directly from hardware.
+@@ -1578,7 +1636,7 @@
+    - OPTIC_STATUS_OK, if successful
+    - An error code in case of error.
+ */
+-#define FIO_CAL_FCSI_PREDRIVER_GET _IOR(OPTIC_CAL_MAGIC, 48, struct optic_fcsi_predriver )
++#define FIO_CAL_FCSI_PREDRIVER_GET _IOR(OPTIC_CAL_MAGIC, 72, struct optic_fcsi_predriver )
+ 
+ /**
+    Sets the DCDC APD voltage. Duty Cycle Saturation is calculated automatically.
+@@ -1592,7 +1650,7 @@
+    - OPTIC_STATUS_OK, if successful
+    - An error code in case of error.
+ */
+-#define FIO_CAL_DCDC_APD_VOLTAGE_SET _IOW(OPTIC_CAL_MAGIC, 49, struct optic_voltage )
++#define FIO_CAL_DCDC_APD_VOLTAGE_SET _IOW(OPTIC_CAL_MAGIC, 44, struct optic_voltage )
+ 
+ /**
+    Reads back the DCDC APD voltage.
+@@ -1606,7 +1664,7 @@
+    - OPTIC_STATUS_OK, if successful
+    - An error code in case of error.
+ */
+-#define FIO_CAL_DCDC_APD_VOLTAGE_GET _IOR(OPTIC_CAL_MAGIC, 50, struct optic_voltage )
++#define FIO_CAL_DCDC_APD_VOLTAGE_GET _IOR(OPTIC_CAL_MAGIC, 45, struct optic_voltage )
+ 
+ /**
+    Sets the DCDC CORE voltage. Duty Cycle Saturation is calculated automatically.
+@@ -1620,7 +1678,7 @@
+    - OPTIC_STATUS_OK, if successful
+    - An error code in case of error.
+ */
+-#define FIO_CAL_DCDC_CORE_VOLTAGE_SET _IOW(OPTIC_CAL_MAGIC, 51, struct optic_voltage )
++#define FIO_CAL_DCDC_CORE_VOLTAGE_SET _IOW(OPTIC_CAL_MAGIC, 69, struct optic_voltage )
+ 
+ /**
+    Reads back the DCDC CORE voltage.
+@@ -1634,7 +1692,7 @@
+    - OPTIC_STATUS_OK, if successful
+    - An error code in case of error.
+ */
+-#define FIO_CAL_DCDC_CORE_VOLTAGE_GET _IOR(OPTIC_CAL_MAGIC, 52, struct optic_voltage )
++#define FIO_CAL_DCDC_CORE_VOLTAGE_GET _IOR(OPTIC_CAL_MAGIC, 68, struct optic_voltage )
+ 
+ /**
+    Sets the DCDC DDR voltage. Duty Cycle Saturation is calculated automatically.
+@@ -1648,7 +1706,7 @@
+    - OPTIC_STATUS_OK, if successful
+    - An error code in case of error.
+ */
+-#define FIO_CAL_DCDC_DDR_VOLTAGE_SET _IOW(OPTIC_CAL_MAGIC, 53, struct optic_voltage )
++#define FIO_CAL_DCDC_DDR_VOLTAGE_SET _IOW(OPTIC_CAL_MAGIC, 71, struct optic_voltage )
+ 
+ /**
+    Reads back the DCDC DDR voltage.
+@@ -1662,7 +1720,7 @@
+    - OPTIC_STATUS_OK, if successful
+    - An error code in case of error.
+ */
+-#define FIO_CAL_DCDC_DDR_VOLTAGE_GET _IOR(OPTIC_CAL_MAGIC, 54, struct optic_voltage )
++#define FIO_CAL_DCDC_DDR_VOLTAGE_GET _IOR(OPTIC_CAL_MAGIC, 70, struct optic_voltage )
+ 
+ /**
+    Set the bit delay for the laser transmission signal.
+@@ -1676,7 +1734,7 @@
+    - OPTIC_STATUS_OK, if successful
+    - An error code in case of error.
+ */
+-#define FIO_CAL_LASERDELAY_SET _IOW(OPTIC_CAL_MAGIC, 55, struct optic_laserdelay )
++#define FIO_CAL_LASERDELAY_SET _IOW(OPTIC_CAL_MAGIC, 75, struct optic_laserdelay )
+ 
+ /**
+    Read the bit delay for the laser transmission signal.
+@@ -1690,7 +1748,7 @@
+    - OPTIC_STATUS_OK, if successful
+    - An error code in case of error.
+ */
+-#define FIO_CAL_LASERDELAY_GET _IOR(OPTIC_CAL_MAGIC, 56, struct optic_laserdelay )
++#define FIO_CAL_LASERDELAY_GET _IOR(OPTIC_CAL_MAGIC, 74, struct optic_laserdelay )
+ 
+ /**
+    Set the RSSI 1490 dark correction factor.
+@@ -1704,7 +1762,7 @@
+    - OPTIC_STATUS_OK, if successful
+    - An error code in case of error.
+ */
+-#define FIO_CAL_MM_DARK_CORR_SET _IOW(OPTIC_CAL_MAGIC, 57, struct optic_rssi_1490_dark )
++#define FIO_CAL_MM_DARK_CORR_SET _IOW(OPTIC_CAL_MAGIC, 78, struct optic_rssi_1490_dark )
+ 
+ /**
+    Read the RSSI 1490 dark correction factor.
+@@ -1718,7 +1776,7 @@
+    - OPTIC_STATUS_OK, if successful
+    - An error code in case of error.
+ */
+-#define FIO_CAL_MM_DARK_CORR_GET _IOR(OPTIC_CAL_MAGIC, 58, struct optic_rssi_1490_dark )
++#define FIO_CAL_MM_DARK_CORR_GET _IOR(OPTIC_CAL_MAGIC, 77, struct optic_rssi_1490_dark )
+ 
+ /**
+    (Re)calculate the RSSI 1490 dark correction factor.
+@@ -1731,7 +1789,7 @@
+    - OPTIC_STATUS_OK, if successful
+    - An error code in case of error.
+ */
+-#define FIO_CAL_MM_DARK_CORR_FIND _IO(OPTIC_CAL_MAGIC, 59 )
++#define FIO_CAL_MM_DARK_CORR_FIND _IO(OPTIC_CAL_MAGIC, 76 )
+ 
+ /**
+    Read fusing informations.
+@@ -1745,7 +1803,7 @@
+    - OPTIC_STATUS_OK, if successful
+    - An error code in case of error.
+ */
+-#define FIO_CAL_FUSES_GET _IOR(OPTIC_CAL_MAGIC, 60, struct optic_fusing)
++#define FIO_CAL_FUSES_GET _IOR(OPTIC_CAL_MAGIC, 46, struct optic_fusing)
+ 
+ /**
+    Write Tscal ref value.
+@@ -1759,7 +1817,7 @@
+    - OPTIC_STATUS_OK, if successful
+    - An error code in case of error.
+ */
+-#define FIO_CAL_TSCALREF_SET _IOW(OPTIC_CAL_MAGIC, 61, struct optic_tscalref)
++#define FIO_CAL_TSCALREF_SET _IOW(OPTIC_CAL_MAGIC, 88, struct optic_tscalref)
+ 
+ /**
+    Read Tscal ref value.
+@@ -1773,7 +1831,7 @@
+    - OPTIC_STATUS_OK, if successful
+    - An error code in case of error.
+ */
+-#define FIO_CAL_TSCALREF_GET _IOR(OPTIC_CAL_MAGIC, 62, struct optic_tscalref)
++#define FIO_CAL_TSCALREF_GET _IOR(OPTIC_CAL_MAGIC, 87, struct optic_tscalref)
+ 
+ /**
+    Read measurement values for RSSI 1490 in a exclusive mode.
+@@ -1787,7 +1845,7 @@
+    - OPTIC_STATUS_OK, if successful
+    - An error code in case of error.
+ */
+-#define FIO_CAL_MEASURE_RSSI_1490_GET _IOWR(OPTIC_CAL_MAGIC, 63, union optic_measure_rssi_1490_get)
++#define FIO_CAL_MEASURE_RSSI_1490_GET _IOWR(OPTIC_CAL_MAGIC, 47, union optic_measure_rssi_1490_get)
+ 
+ /**
+    Read current offset.
+@@ -1801,7 +1859,7 @@
+    - OPTIC_STATUS_OK, if successful
+    - An error code in case of error.
+ */
+-#define FIO_CAL_CURRENT_OFFSET_GET _IOR(OPTIC_CAL_MAGIC, 64, struct optic_current_fine)
++#define FIO_CAL_CURRENT_OFFSET_GET _IOR(OPTIC_CAL_MAGIC, 48, struct optic_current_fine)
+ 
+ /**
+    Set RX offset.
+@@ -1815,7 +1873,7 @@
+    - OPTIC_STATUS_OK, if successful
+    - An error code in case of error.
+ */
+-#define FIO_CAL_RX_OFFSET_SET _IOW(OPTIC_CAL_MAGIC, 65, struct optic_rx_offset)
++#define FIO_CAL_RX_OFFSET_SET _IOW(OPTIC_CAL_MAGIC, 49, struct optic_rx_offset)
+ 
+ /**
+    Reads RX offset.
+@@ -1829,7 +1887,7 @@
+    - OPTIC_STATUS_OK, if successful
+    - An error code in case of error.
+ */
+-#define FIO_CAL_RX_OFFSET_GET _IOR(OPTIC_CAL_MAGIC, 66, struct optic_rx_offset)
++#define FIO_CAL_RX_OFFSET_GET _IOR(OPTIC_CAL_MAGIC, 50, struct optic_rx_offset)
+ 
+ /**
+    Starts RX offset cancellation.
+@@ -1841,7 +1899,69 @@
+    - OPTIC_STATUS_OK, if successful
+    - An error code in case of error.
+ */
+-#define FIO_CAL_RX_OFFSET_FIND _IO(OPTIC_CAL_MAGIC, 67)
++#define FIO_CAL_RX_OFFSET_FIND _IO(OPTIC_CAL_MAGIC, 51)
++
++/* ─────────────────────────────────────────────────────────────────────────────────────
++   999za / #209 — THE 21 ids THE ORACLE HAS AT 34-38 AND 52-67 AND WE DID NOT.
++
++   ⭐ Seven of the 21 are RENAMES, not new verbs: 34-38 are the tia_offset -> offset
++     family with payloads UNCHANGED, and 54/55 are cfratio with a NEW payload and (for
++     55) a NEW arity.  The seven old names are parked above at NR 80-86.
++   ⭐ Every `_IOWR` slot takes the UNION so the encoded size is max(size_in, size_out)
++     with no hand-written number anywhere.
++   ⚠ The names are the oracle's own, MEASURED from its usage[] strings — not guessed.
++   ───────────────────────────────────────────────────────────────────────────────────── */
++
++/** Set the MPD OTA offset DAC coarse/fine offsets for one gain bank.  Oracle slot 34.  16/0. */
++#define FIO_CAL_MPD_OFFSET_SET _IOW(OPTIC_CAL_MAGIC, 34, struct optic_tia_offset_set)
++/** Read back the MPD OTA offset DAC offsets for one gain bank.  Oracle slot 35.  4/12. */
++#define FIO_CAL_MPD_OFFSET_GET _IOWR(OPTIC_CAL_MAGIC, 35, union optic_tia_offset_get)
++/** Set the DEBUG MPD offset shadows.  Oracle slot 36.  12/0. */
++#define FIO_CAL_MPD_DBG_OFFSET_SET _IOW(OPTIC_CAL_MAGIC, 36, struct optic_dbg_tia_offset )
++/** Read back the DEBUG MPD offset shadows.  Oracle slot 37.  0/12. */
++#define FIO_CAL_MPD_DBG_OFFSET_GET _IOR(OPTIC_CAL_MAGIC, 37, struct optic_dbg_tia_offset )
++/** Start the internal MPD offset search.  Oracle slot 38.  0/0. */
++#define FIO_CAL_MPD_OFFSET_FIND _IO(OPTIC_CAL_MAGIC, 38 )
++/** Set the five MPD trimming values.  Oracle slot 52.  20/0. */
++#define FIO_CAL_MPD_TRIMMING_SET _IOW(OPTIC_CAL_MAGIC, 52, struct optic_mpd_trimming )
++/** Read back the five MPD trimming values.  Oracle slot 53.  0/20. */
++#define FIO_CAL_MPD_TRIMMING_GET _IOR(OPTIC_CAL_MAGIC, 53, struct optic_mpd_trimming )
++/** Set the coarse/fine ratio triple for one transmit power level.  Oracle slot 54.  10/0.
++    id 0x800ad036 = 4<<29 | 10<<16 | 0xd0<<8 | 54. */
++#define FIO_CAL_CFRATIO_SET _IOW(OPTIC_CAL_MAGIC, 54, struct optic_cfratio_set )
++/** Read back the coarse/fine ratio triple for one transmit power level.  Oracle slot 55.
++    4/6, id 0xc006d037 = 6<<29 | 6<<16 | 0xd0<<8 | 55.
++    ⚠ _IOWR, not _IOR: the 4-byte power-level input is only copied in from userland
++      because _IOC_DIR carries _IOC_WRITE (drv_optic_linux.c:620-621).  Get this wrong and
++      `pl` never arrives at all. */
++#define FIO_CAL_CFRATIO_GET _IOWR(OPTIC_CAL_MAGIC, 55, union optic_cfratio_get )
++/** Set the DEBUG coarse/fine ratio shadows.  Oracle slot 56.  6/0, id 0x8006d038. */
++#define FIO_CAL_DBG_CFRATIO_SET _IOW(OPTIC_CAL_MAGIC, 56, struct optic_cfratio )
++/** Read back the DEBUG coarse/fine ratio shadows.  Oracle slot 57.  0/6, id 0x4006d039. */
++#define FIO_CAL_DBG_CFRATIO_GET _IOR(OPTIC_CAL_MAGIC, 57, struct optic_cfratio )
++/** Set the DEBUG MPD scale factor.  Oracle slot 58.  2/0. */
++#define FIO_CAL_DBG_SCALEFACTOR_SET _IOW(OPTIC_CAL_MAGIC, 58, struct optic_dbg_scalefactor )
++/** Read back the DEBUG MPD scale factor.  Oracle slot 59.  0/2. */
++#define FIO_CAL_DBG_SCALEFACTOR_GET _IOR(OPTIC_CAL_MAGIC, 59, struct optic_dbg_scalefactor )
++/** Set the accumulated laser age.  Oracle slot 60.  4/0. */
++#define FIO_CAL_LASER_AGE_SET _IOW(OPTIC_CAL_MAGIC, 60, struct optic_timestamp )
++/** Run the target-level search.  Oracle slot 61.  8/4.
++    ⚠ The payload is the UNION (8 B = max(8,4)), never struct optic_level_find_out (4 B):
++      the id encodes the size and stock will not match a 4. */
++#define FIO_CAL_TARGET_LEVEL_FIND _IOWR(OPTIC_CAL_MAGIC, 61, union optic_target_level_find )
++/** Set the gain-correction factors for one power level.  Oracle slot 62.  8/0. */
++#define FIO_CAL_GAIN_CORRECTION_SET _IOW(OPTIC_CAL_MAGIC, 62, struct optic_gain_correction_set )
++/** Read back the gain-correction factors for one power level.  Oracle slot 63.  4/4. */
++#define FIO_CAL_GAIN_CORRECTION_GET _IOWR(OPTIC_CAL_MAGIC, 63, union optic_gain_correction_get )
++/** Set the DEBUG gain-correction shadows.  Oracle slot 64.  4/0. */
++#define FIO_CAL_DBG_GAIN_CORRECTION_SET _IOW(OPTIC_CAL_MAGIC, 64, struct optic_gain_correction_dbg )
++/** Read back the DEBUG gain-correction shadows.  Oracle slot 65.  0/4. */
++#define FIO_CAL_DBG_GAIN_CORRECTION_GET _IOR(OPTIC_CAL_MAGIC, 65, struct optic_gain_correction_dbg )
++/** Set the DEBUG MPD cross-talk value.  Oracle slot 66.  2/0. */
++#define FIO_CAL_DBG_MPDXT_SET _IOW(OPTIC_CAL_MAGIC, 66, struct optic_dbg_mpdxt )
++/** Read back the DEBUG MPD cross-talk value.  Oracle slot 67.  0/2. */
++#define FIO_CAL_DBG_MPDXT_GET _IOR(OPTIC_CAL_MAGIC, 67, struct optic_dbg_mpdxt )
++
+ 
+ 
+ #define OPTIC_CAL_MAX                              68

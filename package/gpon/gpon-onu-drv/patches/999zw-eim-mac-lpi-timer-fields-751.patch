@@ -1,0 +1,71 @@
+--- a/src/drv_onu_ll_eim.c
++++ b/src/drv_onu_ll_eim.c
+@@ -668,10 +668,67 @@
+ 	cnt->def_trans = (uint64_t)eim_r32(top_pdi.eim_mib_def_trans[port]);
+ }
+ 
++/* #FAITHFUL-PORT (#178, patch 999zw) — the two LPI TIMER fields of MAC_CTRL_4.
++
++   ORACLE `eim_mac_lpi_enable` @0x521bc, 296 B, void(uint8_t port, uint8_t enable).
++   It performs THREE SEPARATE read-modify-writes on ONE register — MAC_CTRL_4 at
++   `*eim + (port & 3) * 40 + 0x44` (= our `mac_pdi[port].ctrl_4`, offset 0x44 in
++   `struct eim_mac_pdi_a2x`, so the address was already right) — in this order:
++
++     1. bits [6:0]   WAIT   <- 0x14 (=20) when enabling, 0 when disabling
++     2. bits [14:8]  GWAIT  <- 0x32 (=50) when enabling, 0 when disabling
++     3. bit  7       LPIEN  <- 0x80      when enabling, 0 when disabling
++
++   Ours did only step 3, so the LPI wait timers stayed at whatever reset left them:
++   the feature was switched on without ever being configured. That is the whole of
++   the 96 B-vs-296 B size gap #178 recorded, and #178 was RIGHT — worth saying,
++   because the task register's documented habit is to OVERSTATE. Measured, not
++   assumed: our body is one eim_w32_mask, the oracle's is three RMWs.
++
++   ⚠ THE ORDER IS LOAD-BEARING AND MUST NOT BE "TIDIED". Bit 7 sits BETWEEN the two
++   fields it arms, and the oracle deliberately programs both timers BEFORE flipping
++   the enable. Writing LPIEN first would arm the MAC with unconfigured timers for the
++   duration of two more register writes. Nothing in C or in the build stops a later
++   edit from reordering these three calls, and no size check would notice.
++
++   ⚠ THREE SEPARATE RMWs, not one. The oracle issues a fresh onu_register_read before
++   each write (3 reads + 3 writes to the same address). Merging them into a single
++   masked write would be smaller, faster, and NOT what stock does.
++
++   VERIFIED IMMEDIATES, matched on OPERAND POSITION per the companion trap (a bare
++   hex grep also matches llvm-objdump's `<.text+0xNNN>` branch-target annotations):
++     `ori   $5, $5, 0x14`     @0x52244  (WAIT  set, enable arm)
++     `ori   $5, $2, 0x3200`   @0x52264  (GWAIT set, enable arm; 0x32 << 8)
++     `addiu $5, $zero, -0x80` @0x52204  (~0x7F clear mask, both arms)
++     `addiu $3, $zero, 0x80`  @0x52290  (LPIEN set, in the DELAY SLOT of `j 0x52218`)
++     `move  $3, $zero`        @0x522e0  (LPIEN clear, delay slot of the disable arm)
++   The two arms share one exit block that sits PHYSICALLY BETWEEN them, so the order
++   above is read off the branch graph (BB0->BB3->BB2 / BB0->BB1->BB4->BB2), NOT off
++   address order — address order is not execution order.
++
++   Field NAMES come from our own register header (drv_onu_reg_eim.h: WAIT_MASK 0x7F,
++   GWAIT_MASK 0x7F00), not from the oracle binary, which names neither. The oracle's
++   `lpic*`/`lpit*` strings are a RED HERRING — they belong to the TMU register-name
++   list at 0xBD404000, not to EIM.
++
++   NOT CHANGED, deliberately: the oracle masks `enable & 0xff` before testing it and
++   does not range-check `port` (it silently wraps via `andi $4,$4,0x3`). Ours takes a
++   `bool` and already masks the port identically, so both already match. */
++#define ONU_EIM_LPI_WAIT	0x14
++#define ONU_EIM_LPI_GWAIT	0x32
++
+ void eim_mac_lpi_enable(const uint8_t port_id, const bool en)
+ {
++	const uint8_t port = port_id & 0x3;
++
++	eim_w32_mask(EIM_MAC_CTRL_4_WAIT_MASK,
++		     en ? (ONU_EIM_LPI_WAIT << EIM_MAC_CTRL_4_WAIT_OFFSET) : 0,
++		     mac_pdi[port].ctrl_4);
++	eim_w32_mask(EIM_MAC_CTRL_4_GWAIT_MASK,
++		     en ? (ONU_EIM_LPI_GWAIT << EIM_MAC_CTRL_4_GWAIT_OFFSET) : 0,
++		     mac_pdi[port].ctrl_4);
+ 	eim_w32_mask(EIM_MAC_CTRL_4_LPIEN, en ? EIM_MAC_CTRL_4_LPIEN : 0,
+-		     mac_pdi[port_id & 0x3].ctrl_4);
++		     mac_pdi[port].ctrl_4);
+ }
+ 
+ void eim_mac_frame_length_set(const uint16_t val)

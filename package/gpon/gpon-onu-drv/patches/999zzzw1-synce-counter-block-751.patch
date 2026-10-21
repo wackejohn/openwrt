@@ -1,0 +1,418 @@
+Port the SyncE runtime slice of onu_timer_exec_COUNTER (oracle 0x21b8c..0x21d98), plus the four
+functions it needs: lan_sgmii_intf_squelch, anon@0x1e9b0, anon@0x4ABF4 and onu_irq_fx700_ld_cfg.
+
+Our ONU_TIMER_COUNTER arm had the PEE handling, onu_counter_update and the BWMAP double-buffer
+rotate, and NONE of the SyncE state machine — so recovered-clock bring-up, the FX700
+loss-of-lock handshake and the "changed to synchronized" transition never ran at all.
+
+Decoded in port_scoping/a4_specs/W114_SYNCE_COUNTER_BLOCK.md, which resolved four fields that had
+no identification before it: ctrl+0x1364D (u8 RSSI-LOS latch), ctrl+0xE9A0 (u32 PLOAM O-state, and
+"== 1" is O1 on the oracle's own authority — the neighbouring string is "Reboot forced due GTC
+stuck in O1"), anon@0x1e9b0 (a genuinely anonymous 128-B leaf) and $LC62.
+
+ALL THE STATE ALREADY EXISTED IN OUR TREE, which is why this is a ~1:1 transcription rather than a
+layout exercise: synce_status_word, synce_cfg_store, synce_capability, synce_pin_store,
+synce_b13508/b13510/b13511, synce_w1350c and synce_w13524 are all present from patches 930/940.
+Only two fields are new (synce_b1364d, synce_b1364e), and both are deliberately non-const because
+their writers — the onu_rssi_*_los_handle pair — are separate unported rows.
+
+FOUR ORDER FACTS, each a store in a DELAY SLOT that therefore commits on BOTH arms of its branch.
+A literal transcription gets every one of them wrong:
+  * synce_status_word = 1 commits BEFORE onu_irq_fx700_lol_set runs (it is that jal's delay slot)
+  * synce_w1350c increments on both arms of the "== 4" test — putting it inside the if freezes the
+    counter at 3 and SyncE never declares sync
+  * synce_b13511 decrements on both arms of the "== 0" test
+  * DECLARE_SYNCHRONIZED is reached from one forward fall-through and TWO backward jumps, so it is
+    one shared block, not duplicated code
+
+Three things deliberately reproduced rather than "fixed":
+  * On the lock 0->1 tick the squelch is called TWICE with en=1 in one invocation. The CFG forces
+    it; it is not a decode artefact.
+  * synce_los_pin_hold ends in `xori $2,$2,0x1` — a bit-0 FLIP, not a logical `!`. Unreachable
+    difference today (the field only holds {0,1}) but the emission is the contract.
+  * onu_irq_fx700_ld_cfg caches the gpio_to_irq result UNCONDITIONALLY, including the negative
+    error value, because that store is a delay slot. Storing only on success would retry the
+    request every tick.
+
+`noinline` on synce_los_pin_hold IS LOAD-BEARING. The oracle has two callers; we port one, and at
+that call site GCC can prove mode == 0 and would delete the other three arms of the switch —
+correct for today's caller, silently absent when onu_gtc_ds_handle's caller lands. This is the
+hazard CLAUDE.md records for #110 D7 Part B, confirmed from the binary by W114.
+
+ONE KERNEL-API HAZARD IS REPRODUCED, NOT FIXED, AND THE REASONING IS EXPLICIT.
+onu_irq_fx700_ld_cfg calls request_threaded_irq() and gpio_free() from a timer_list callback, i.e.
+softirq, and both can sleep on 6.12. Stock has the identical latent violation: the oracle arms its
+timer with add_timer() (one relocation, measured), so its callback is softirq too. The path is
+unreachable unless SyncE is provisioned (synce_capability != 0) and the ">= 0" guard fires it at
+most once. Deferring the request to a workqueue would be a real behavioural divergence on a path
+this unit never takes, so it is documented at the site instead, with the workqueue hand-off named
+as the fix IF a splat ever appears.
+
+A prior claim retired by this work: LAN_SGMII_INTF_SQUELCH_ORACLE_SPEC_2026-08-17.md §6.4 flagged
+0x21bcc-0x21bf4 as a busy-wait polling the O-state, put it in the same class as the
+optic_ll_mpd_* 4.5-minute spin, and demanded a follow-up RE pass before porting this parent. That
+pass is done and REFUTES it: 0x21bd0 is an UNCONDITIONAL `j 0x21c4c`, so control leaves after one
+instruction and the state is sampled at most once per tick. The spec has been rewritten.
+
+SAFETY. lan_sgmii_intf_squelch(ctrl, 1) does zero sgmii+0x74 bits [14:4] — the host-lane TX
+amplitude — which is the only bench management path. What makes it safe is the gate, not the
+effect: it opens only when sgmii_squelch_enable != 0 AND synce_mode == 1 exactly, and
+synce_capability is 0 until lan_synce_pin_cfg_set succeeds. At synce_mode 2 or >= 3 all three call
+sites are no-ops. No lock, no udelay and no busy-wait anywhere in the closure.
+
+diff -urN a/src/drv_onu_common.c b/src/drv_onu_common.c
+--- a/src/drv_onu_common.c	2026-08-27 19:30:38.914904499 +0100
++++ b/src/drv_onu_common.c	2026-08-27 19:30:38.916855474 +0100
+@@ -1802,6 +1802,12 @@
+ 		ploam_ctx->bwm_early_cur = 0;
+ 		ploam_ctx->bwm_late_cur = 0;
+ 
++		/* #FAITHFUL-PORT: the oracle's onu_timer_exec_COUNTER runs its SyncE slice
++		   (0x21b8c..0x21d98) right after the BWMAP rotate above. Ours lives in
++		   drv_onu_gpe.c because every field it touches is a file-static there; see
++		   W114_SYNCE_COUNTER_BLOCK.md and the block comment at its definition. */
++		lan_synce_timer_tick(ctrl);
++
+ 		onu_timer_start(ONU_TIMER_COUNTER, ONU_TIMER_COUNTER_VALUE);
+ 	} else if (timer_no == ONU_TIMER_LAN_PORT_POLL) {
+ 		if (onu_lan_status_update(ctrl) < ONU_STATUS_OK)
+diff -urN a/src/drv_onu_gpe.c b/src/drv_onu_gpe.c
+--- a/src/drv_onu_gpe.c	2026-08-27 19:30:38.914557525 +0100
++++ b/src/drv_onu_gpe.c	2026-08-27 19:30:38.916352285 +0100
+@@ -5554,6 +5554,318 @@
+     label string, and on failure prints the pin number and returns -1 (@0x4ca54 addiu $3,$zero,-1);
+     on success returns 0 (@0x4ca38 move $3,$zero). Note the oracle takes `ctrl` and derives the pin
+     itself, so ours takes no argument — the state is our file-static equivalent. */
++/** Gate the SGMII TX-amplitude squelch on the SyncE configuration.
++    #FAITHFUL-PORT of the oracle's `lan_sgmii_intf_squelch` @0x4a4b0 (60 B), decoded personally
++    2026-08-27 — the whole body:
++
++        4a4b0  lui   $2, 0x1            ; $2 = 0x10000
++        4a4b4  addu  $2, $4, $2         ; $2 = ctrl + 0x10000
++        4a4b8  lwl/lwr $3, 0x3516       ; ctrl+0x13516  (unaligned u32)
++        4a4c0  beqz  $3, 0x4a4e4        ; zero -> return, doing nothing
++        4a4c4  andi  $4, $5, 0xff       ;   DELAY SLOT: squelch & 0xff formed unconditionally
++        4a4c8  lwl/lwr $3, 0x3512       ; ctrl+0x13512
++        4a4d4  bne   $3, 1, 0x4a4e4     ; != 1 -> return, doing nothing
++        4a4dc  j     lan_sgmii_intf_squelch_force   ; TAIL CALL with a0 = squelch & 0xff
++
++    ⭐ Both gate fields are already named in our tree: ctrl+0x13516 is synce_cfg_store[4..7] =
++    `sgmii_squelch_enable` and ctrl+0x13512 is synce_cfg_store[0..3] = `synce_mode` — which is
++    exactly the pair the CLI verb takes ("uint32_t sgmii_squelch_enable"). So the gate reads
++    "squelch only when SyncE squelch is enabled AND we are in synce_mode 1".
++
++    ⚠ THE ORDER IS THE ORACLE'S: the enable is tested FIRST, then the mode. Both are unaligned
++    u32 reads of the same 8-byte store.
++
++    ⚠ VOID BY DESIGN. On both early-exit paths the oracle leaves $2 undefined — it holds
++    `ctrl + 0x10000` on the first and the literal 1 on the second — so the return value is not
++    part of the contract and every caller ignores it. On the taken path the value is whatever
++    lan_sgmii_intf_squelch_force returns, and ours is void.
++
++    ⛔ DO NOT COLLAPSE THIS INTO lan_sgmii_intf_squelch_force. ko_audit already refuses the
++    rename (ko_audit.py:414): the oracle's squelch CALLS squelch_force, so a name-only map would
++    merge a caller into its callee. Our three existing squelch_force(0) sites in
++    lan_synce_cfg_set are the oracle's OWN direct calls (@0x4a45c/@0x4a47c/@0x4a48c, inside
++    lan_synce_cfg_set which spans 0x4a334..0x4a4b0) and must stay direct. */
++void lan_sgmii_intf_squelch(struct onu_control *ctrl, const uint8_t squelch)
++{
++	(void)ctrl;	/* our SyncE state is file-static in this TU, not reached through ctrl */
++
++	if (synce_u32(&synce_cfg_store[4]) == 0)	/* @0x4a4c0 */
++		return;
++	if (synce_u32(&synce_cfg_store[0]) != 1)	/* @0x4a4d4 */
++		return;
++
++	lan_sgmii_intf_squelch_force(squelch & 0xff);	/* @0x4a4dc TAIL CALL */
++}
++
++/* ===== #FAITHFUL-PORT: the SyncE runtime slice of onu_timer_exec_COUNTER =====
++   Oracle `onu_timer_exec_COUNTER` @0x21b58, the span 0x21b8c..0x21d98. Decoded in
++   port_scoping/a4_specs/W114_SYNCE_COUNTER_BLOCK.md (control flow, every callee argument taken
++   from its DELAY SLOT, and four previously-unknown fields identified).
++
++   ⭐ STRUCTURAL NOTE: the oracle inlines all of this into onu_timer_exec_COUNTER. Ours is a
++   separate function called from onu_timer_exec's ONU_TIMER_COUNTER arm, because every field it
++   touches is a file-static in THIS translation unit (our onu_control layout diverges above
++   0x10000, per the project rule). Behaviourally identical; the call site is at the same point in
++   the tick, after the BWMAP double-buffer rotate.
++
++   ⛔⛔ FOUR ORDER FACTS THAT A LITERAL TRANSCRIPTION GETS WRONG. Each is a store or an assignment
++   sitting in a DELAY SLOT, so it commits on BOTH arms of its branch:
++     1. `synce_status_word = 1` (@0x21c10) is the delay slot of the `jal onu_irq_fx700_lol_set`,
++        so the lock is committed BEFORE the callee runs.
++     2. `holdoff` increments on BOTH arms of the `== 4` test (@0x21cf0). Putting the increment
++        inside the `if` freezes the counter at 3 and SyncE never declares sync.
++     3. `dncnt` decrements on BOTH arms of the `== 0` test (@0x21d30).
++     4. DECLARE_SYNCHRONIZED is reached from THREE places — one forward fall-through and two
++        BACKWARD jumps (@0x21cf8, @0x21d74) — so it must be one shared block, not duplicated.
++
++   ⛔ AND ONE HAZARD REPRODUCED DELIBERATELY, NOT FIXED: on the lock 0->1 transition tick the
++   oracle calls the squelch TWICE with en=1 (@0x21bb4 then @0x21c64) in the same invocation. The
++   CFG forces it; it is not a decode artefact. Do not "optimise" one away.
++
++   ⚠ SAFETY, measured (W114 Q3.2): lan_sgmii_intf_squelch(ctrl, 1) DOES zero sgmii+0x74 bits
++   [14:4] — the host-lane TX amplitude — and would drop the SGMII link that is our only bench
++   management path. What makes that safe is the GATE, not the effect: it opens only when
++   sgmii_squelch_enable != 0 AND synce_mode == 1 exactly, so at synce_mode 2 or >= 3 all three
++   call sites are no-ops. And `synce_capability` is 0 until lan_synce_pin_cfg_set succeeds, which
++   gates the whole block. */
++
++/** oracle ctrl+0x1364D — the RSSI-LOS latch (u8). W114 Q4(b): exactly two writers, `sb` @0x20e68
++    and @0x20ed0, both inside the onu_rssi_*_los_handle pair which is NOT yet ported.
++    ⚠ A PRIOR SPEC CLAIMED THIS FIELD HAS "no writer yet" — that was true of OUR TREE and was
++    written as though it were a property of the binary. It has two.
++    🔴🔴 `volatile` IS LOAD-BEARING AND WAS ADDED AFTER MEASUREMENT — an earlier version of this
++    patch said "deliberately NOT `const`, so the compiler cannot fold them", and THE EMITTED CODE
++    REFUTED THAT. A file-static with no writer anywhere in the TU is as good as `const` to GCC: it
++    proved both bytes permanently 0, folded `d` and the `synce_b1364e` test away, and collapsed
++    synce_los_pin_hold's FOUR arms into 48 bytes against the oracle's 128 — mode 0 and mode >= 3
++    merged into a bare `return 0`. `noinline` does NOT prevent that; it stops inlining, not
++    interprocedural constant propagation.
++    ⭐ And `volatile` is CORRECT here on the merits, not a workaround: the oracle's writers are
++    reached from a LOS-pin callback registered into mod_optic, i.e. genuinely asynchronous with
++    respect to this reader. Two independent instruments agreed on the defect — the disassembly and
++    static_audit's NEW-inert-file-static clause. */
++static volatile uint8_t synce_b1364d;
++
++/** oracle ctrl+0x1364E — read by synce_los_pin_hold's mode 0 and mode 1 arms (u8). Same status:
++    no writer in our tree yet. `volatile` for the reason given above — measured, not assumed. */
++static volatile uint8_t synce_b1364e;
++
++/** Should the LOS pin be held asserted?  #FAITHFUL-PORT of the oracle's `anon@0x1e9b0`
++    (0x1e9b0..0x1ea30, 128 B, leaf, no name in the binary). W114 Q4(a).
++
++    ⛔⛔ `noinline` IS LOAD-BEARING AND MUST NOT BE REMOVED. The oracle has TWO callers: the
++    mode-0 arm below (where GCC can PROVE mode == 0, because that arm is only reached from
++    `beqz` on the same field) and one inside onu_gtc_ds_handle @0x21688 where mode is
++    unconstrained. We currently port only the first. Without `noinline` GCC constant-folds
++    mode == 0 and DELETES the mode 1/2/default arms — code that is correct for today's single
++    caller and silently absent when the second one lands. This is the exact hazard CLAUDE.md
++    records for #110 D7 Part B ("porting it now hands GCC a constant and it folds the arm away").
++
++    ⚠ THE FINAL OPERATION IS `xori $2,$2,0x1` (@0x1ea24) — A BIT-0 FLIP, NOT A LOGICAL `!`.
++    The value comes from an 8-bit load, so for a stored 2 the oracle returns 3 where `!2` gives 0.
++    GCC had the boolean-normalising idiom available (it emitted `sltiu` 20 bytes away in
++    onu_gpon_link_status_get) and chose not to use it here. In practice the field only ever holds
++    {0,1}, so the difference is unreachable today — assert the property, port the `^ 1`. */
++static noinline int synce_los_pin_hold(void)
++{
++	const uint32_t mode = synce_u32(&synce_cfg_store[0]);	/* ctrl+0x13512, unaligned */
++	/* `sltu $2,$zero,$2` @0x1e9cc sits in the DELAY SLOT of the `beq` @0x1e9c8, so this
++	   normalisation to 0/1 ALWAYS happens, on every arm. */
++	const int d = (synce_b1364d != 0);
++
++	if (mode == 1) {					/* @0x1e9c8 */
++		if (d)
++			return 1;				/* @0x1e9fc */
++		if (synce_b1364e)
++			return 1;				/* @0x1ea04-0x1ea10 */
++		return synce_b13510 ^ 1;			/* @0x1ea20/0x1ea24 — NOT `!` */
++	}
++	if (mode == 0) {					/* @0x1e9d0 */
++		if (d)
++			return 1;				/* @0x1e9e8 */
++		return (synce_b1364e != 0);			/* @0x1e9f0/0x1e9f8 */
++	}
++	if (mode == 2) {					/* @0x1e9d8 */
++		if (d)
++			return 1;				/* @0x1ea18 */
++		return synce_b13510 ^ 1;			/* falls into 0x1ea20 */
++	}
++	return d;						/* mode >= 3, @0x1e9e0 */
++}
++
++/** The FX700 loss-of-lock hard-IRQ handler. #FAITHFUL-PORT of `anon@0x4ABF4` (76 B, W114 Q5.2).
++    Sets the byte the timer block reads at @0x21cc0 — the two halves of the FX700 mechanism are
++    this ISR and the timer tick. Census of displacement 0x3508 is 4 sites: exactly ONE setter
++    (here) and three clearers (the timer, lan_synce_cfg_set, and the timer's own reset arm). */
++static irqreturn_t onu_irq_fx700_lol_isr(int irq, void *dev_id)
++{
++	(void)irq;
++	lan_synce_fail_handle((struct onu_control *)dev_id);	/* @0x4ac04, a0 = dev_id */
++	synce_b13508 = 1;					/* @0x4ac1c */
++	ONU_DEBUG_MSG("LOS pin asserted by FX700 LOL");		/* @0x4ac24, level 1 */
++	return IRQ_HANDLED;					/* @0x4ac34 returns literal 1 */
++}
++
++/** Request the FX700 LOL interrupt, once. #FAITHFUL-PORT of the oracle's
++    `onu_irq_fx700_ld_cfg` @0x4cacc (228 B, W114 Q5.1).
++
++    ⭐ NAME TRAP, and CLAUDE.md's "symbol names can lie" applies twice here:
++      · The oracle's `onu_irq_fx700_ld_cfg` and `onu_irq_fx700_lol_set` are ONE IRQ LINE, not two:
++        both take their GPIO from the same field (ctrl+0x1351A = our synce_pin_store[0]) and the
++        devname this function passes is literally "fx700_lol". `ld_cfg` REQUESTS it once;
++        `lol_set` ENABLES/DISABLES it.
++      · Do NOT confuse this with our existing `onu_gpio_fx700_ld_cfg()` (patch 940), which is the
++        oracle's onu_gpio_fx700_ld_cfg @0x4ca6c — a gpio_request of the same pin. That is the
++        request this function's gpio_free is correctly PAIRED with, which is why gpio_free here
++        does not need the onu_gpio_claim_mask guard that onu_gpio005_mode_set needs.
++
++    ⚠ THE CACHE STORE IS UNCONDITIONAL — it is the delay slot of `bgez $2,0x4cb38` @0x4cb00, so
++    the irq value is written back even when it is the NEGATIVE error value. That is what makes the
++    `>= 0` test at the top a one-shot guard in the failure case too; a port that stores only on
++    success would retry the request every tick.
++
++    🔴🔴 A REPRODUCED KERNEL-API HAZARD, DELIBERATELY NOT "FIXED". This runs from a timer_list
++    callback, i.e. SOFTIRQ, and request_threaded_irq() and gpio_free() can both sleep on 6.12.
++    Stock has the same latent violation: the oracle arms its timer with add_timer() (1 relocation,
++    measured), so its callback is softirq too. The path is unreachable unless SyncE is provisioned
++    (synce_capability != 0), and the `>= 0` guard means it can fire at most once per
++    lan_synce_pin_cfg_set. ⇒ Porting it faithfully reproduces stock exactly, including the latent
++    bug; deferring the request to a workqueue would be a real behavioural divergence on a path our
++    unit never takes. If SyncE is ever provisioned on this hardware, expect a
++    "sleeping function called from invalid context" splat here FIRST, and hand the request off to a
++    workqueue at that point — do not pre-emptively diverge. */
++static int onu_irq_fx700_ld_cfg(void)
++{
++	const uint32_t pin = synce_u32(&synce_pin_store[0]);	/* ctrl+0x1351A, unaligned */
++	int rc = 0;			/* @0x4caf0, delay slot of the bgez — always runs */
++	int irq;
++
++	if ((int32_t)synce_w13524 >= 0)		/* @0x4cae8/@0x4caec — already requested */
++		return 0;
++
++	irq = gpio_to_irq(pin);			/* @0x4caf8 (__gpio_to_irq in 3.10) */
++	synce_w13524 = (uint32_t)irq;		/* @0x4cb04 — UNCONDITIONAL, see the note above */
++
++	if (irq < 0) {
++		ONU_DEBUG_ERR("gpio_to_irq(%u) failed", pin);	/* @0x4cb1c, level 2 */
++		rc = -1;					/* @0x4cb20, delay slot */
++		gpio_free(pin);					/* @0x4cb28 */
++		return rc;
++	}
++
++	rc = request_threaded_irq((unsigned int)irq,
++				  onu_irq_fx700_lol_isr,	/* a1 = anon@0x4ABF4 */
++				  NULL,				/* a2 = NULL, @0x4cb5c */
++				  2,				/* a3 = literal 2, @0x4cb64 */
++				  "fx700_lol",			/* sp+0x10 = $LC73 */
++				  &onu_control[0]);		/* sp+0x14 */
++	if (rc == 0)					/* @0x4cb68 */
++		return 0;
++
++	gpio_free(pin);					/* @0x4cb78 */
++	ONU_DEBUG_ERR("irq request for gpio_irq %d failed", (int32_t)synce_w13524);  /* @0x4cb8c */
++	return rc;
++}
++
++/** One SyncE tick. See the block comment above for the four delay-slot order facts. */
++void lan_synce_timer_tick(struct onu_control *ctrl)
++{
++	const uint32_t mode = synce_u32(&synce_cfg_store[0]);	/* B1 @0x21b8c */
++	uint32_t lockv;
++
++	if (mode == 0) {					/* -> MODE0_ARM @0x21d7c */
++		/* The `jal` @0x21d7c has a `nop` delay slot, so a0 is the function's own incoming
++		   ctrl. On this edge mode is provably 0 — which is exactly why synce_los_pin_hold
++		   must stay `noinline`. */
++		if (synce_los_pin_hold() == 0)			/* @0x21d84 bnez SKIPS the update */
++			onu_los_pin_update(0);			/* @0x21d8c, a0 = 0 in the delay slot */
++		return;
++	}
++
++	if (synce_capability == 0)				/* B2 @0x21b9c */
++		return;
++
++	lockv = synce_status_word;				/* B3 @0x21ba8 */
++	if (lockv == 0) {
++		lan_sgmii_intf_squelch(ctrl, 1);		/* CALL 1 @0x21bb4 */
++
++		if (synce_b1364d != 0) {			/* B4 @0x21bbc */
++			lockv = synce_status_word;		/* B5 @0x21bd4, in a j's delay slot */
++		} else if (mode != 2 &&
++			   (uint32_t)ctrl->ploam_ctx.curr_state < 2) {
++			/* B6 @0x21bd8. ⭐ ctrl+0xE9A0 is the PLOAM O-state (W114 Q4(c)); `< 2`
++			   means still O0/O1, i.e. not yet ranged. THIS IS A SINGLE SAMPLE, NOT A
++			   SPIN — a prior spec called 0x21bcc-0x21bf4 a busy-wait and demanded a
++			   follow-up decode before porting this parent; W114 REFUTED it, because
++			   0x21bd0 is an UNCONDITIONAL `j 0x21c4c`, so the cycle never closes. */
++			lockv = synce_status_word;		/* @0x21bd4 */
++		} else {
++			/* B7 @0x21bf8: START the recovered-clock chain. */
++			synce_status_word = 1;			/* @0x21c10 — DELAY SLOT of the
++								   next call: commits FIRST */
++			onu_irq_fx700_lol_set(1);		/* @0x21c0c */
++			(void)optic_ntr_freq_set(0);		/* @0x21c14 */
++			(void)optic_ntr_enable(1);		/* @0x21c1c */
++			(void)onu_gpio_val_set(synce_u32(&synce_pin_store[4]), 1, 0);  /* @0x21c30 */
++			(void)optic_dll_enable(1);		/* @0x21c38 */
++			(void)onu_irq_fx700_ld_cfg();		/* @0x21c40 */
++			lockv = synce_status_word;		/* @0x21c48 re-read, now 1 */
++		}
++	}
++
++	if (lockv != 1)						/* TEST_LOCK1 @0x21c4c */
++		return;
++
++	lan_sgmii_intf_squelch(ctrl, 1);			/* CALL 2 @0x21c64 */
++
++	if (synce_b13510 == 0) {				/* B10 @0x21c6c */
++		onu_irq_fx700_lol_set(1);			/* B12 @0x21cb8, idempotent */
++
++		if (synce_b13508 != 0) {			/* @0x21cc0 — set only by the ISR */
++			synce_b13508 = 0;			/* B13 @0x21ccc */
++			synce_w1350c = 0;			/* @0x21cd4, forward j's delay slot */
++		} else if ((int32_t)synce_w1350c < 5) {		/* B14 @0x21cdc — `slti`, SIGNED */
++			synce_w1350c = synce_w1350c + 1;	/* @0x21cf0 — DELAY SLOT of the
++								   `bne`: commits on BOTH arms */
++			if (synce_w1350c == 4) {
++				synce_b13510 = (uint8_t)lockv;	/* @0x21cf4, lockv is provably 1 */
++				synce_b13511 = 0;		/* @0x21cfc, BACKWARD j's delay slot */
++				goto declare_synchronized;	/* @0x21cf8 -> 0x21c78 */
++			}
++		}
++		/* synce_w1350c >= 5 saturates: no store, no increment. */
++
++		if (synce_b13511 != 0) {			/* B15 @0x21d00 */
++			if (mode == 1) {			/* B16 @0x21d14 */
++				synce_b13511 = (uint8_t)(synce_b13511 - 1);
++							/* @0x21d30 — DELAY SLOT of the `beqz`:
++							   commits on BOTH arms */
++				if (synce_b13511 == 0 &&
++				    (uint32_t)ctrl->ploam_ctx.curr_state == 1) {
++					/* B18 @0x21d44. O1 on the oracle's own authority: the
++					   neighbouring string is "Reboot forced due GTC stuck in
++					   O1". Float the TS pin and stop the NTR. */
++					(void)onu_gpio_dir_input_set(
++						synce_u32(&synce_pin_store[4]) & 0xff);  /* @0x21d58 */
++					(void)optic_ntr_enable(0);		/* @0x21d60 */
++				}
++			}
++		}
++
++		if (synce_b13510 == 0)				/* B17/B19 @0x21d34..0x21d6c */
++			return;
++		/* @0x21d74 falls BACKWARD into the shared block. */
++	}
++
++declare_synchronized:
++	/* B11 @0x21c78 — reached from the forward fall-through at 0x21c74 and from TWO backward
++	   jumps (0x21cf8, 0x21d74). One shared block by construction. */
++	onu_los_pin_update(0);					/* @0x21c78 */
++	lan_sgmii_intf_squelch(ctrl, 0);			/* CALL 3 @0x21c84 — the only un-squelch */
++	synce_status_word = 2;					/* @0x21c9c */
++	ONU_DEBUG_MSG("Synchronous Ethernet changed to synchronized.");	/* @0x21ca4, level 1 */
++}
++
+ static int32_t onu_gpio_fx700_ts_cfg(void)
+ {
+ 	uint32_t pin = synce_u32(&synce_pin_store[4]);
+diff -urN a/src/drv_onu_ll_eim.h b/src/drv_onu_ll_eim.h
+--- a/src/drv_onu_ll_eim.h	2026-08-27 19:30:38.914855660 +0100
++++ b/src/drv_onu_ll_eim.h	2026-08-27 19:30:38.916645550 +0100
+@@ -429,6 +429,14 @@
+     1 from there — do not invent a squelch path. */
+ void lan_sgmii_intf_squelch_force(const uint8_t squelch);
+ 
++/** The SyncE-gated squelch (oracle lan_sgmii_intf_squelch @0x4a4b0). ⛔ NOT the same
++    function as _force above — the oracle's squelch CALLS _force. */
++void lan_sgmii_intf_squelch(struct onu_control *ctrl, const uint8_t squelch);
++
++/** One SyncE tick, called from onu_timer_exec's ONU_TIMER_COUNTER arm.
++    #FAITHFUL-PORT of onu_timer_exec_COUNTER's 0x21b8c..0x21d98 slice (W114). */
++void lan_synce_timer_tick(struct onu_control *ctrl);
++
+ /*! @} */
+ 
+ /*! @} */

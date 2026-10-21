@@ -1,0 +1,366 @@
+#192 / patch 940 — bosa slots 18-21: the TX-power getter and the TX_FAULT pin trio.
+
+WHAT THIS IS
+  Four absent 7.5.1 handlers plus the three `optic_control` pin bytes they read. It is the
+  step that makes patch 930's `optic_calc_mpd_tx_power` REACHABLE: `bosa_tx_power_get` is
+  its only caller anywhere in the oracle, so before this patch that function sat in our
+  module with zero relocations pointing at it.
+
+  slot 18  FIO_BOSA_TX_POWER_GET         0/4   bosa_tx_power_get         @0xf4e4   24 B
+  slot 19  FIO_BOSA_TX_FAULT_PIN_OUTPUT  0/0   bosa_tx_fault_pin_output  @0xf33c  112 B
+  slot 20  FIO_BOSA_TX_FAULT_PIN_INPUT   0/0   bosa_tx_fault_pin_input   @0xf3ac   76 B
+  slot 21  FIO_BOSA_TX_FAULT_PIN_FREE    0/0   bosa_tx_fault_pin_free    @0xebf0    8 B
+  OPTIC_BOSA_MAX 18 -> 22.
+
+WHY ALL FOUR AT ONCE, INCLUDING THE ONE THAT DOES NOTHING
+  `optic_ioctl` asserts `_IOC_NR(id) == index`. Slots must be filled CONTIGUOUSLY or the
+  table self-check fails at the first ioctl on the hole. Slot 21's oracle body is literally
+  `jr $ra ; move $2,$zero`, so it contributes no behaviour — it contributes the absence of
+  a gap. This is the same constraint that stopped bosa getting anything in patch 920.
+
+WHY IT IS NOW UNBLOCKED, AND THE SEQUENCING LESSON BEHIND IT
+  Every callee these four need was landed by the two preceding patches, measured not
+  assumed (`./re_callees.py --ko <oracle> <fn>` on each):
+    bosa_tx_power_get        -> optic_calc_mpd_tx_power                      (patch 930)
+    bosa_tx_fault_pin_output -> optic_gpio_free, optic_gpio_init, optic_gpio_set  (920)
+    bosa_tx_fault_pin_input  -> optic_gpio_free, optic_gpio_set_input            (920)
+    bosa_tx_fault_pin_free   -> nothing at all
+  That is the DATA-FIRST ordering paying off. The original plan sequenced these table
+  APPENDS FIRST, on the reasoning "append-only => zero ABI risk" — true about ABI and false
+  about data, because the bodies read state the later patches introduce. Ordering by ABI
+  risk and ordering by dependency depth point in OPPOSITE directions.
+
+THE THREE PIN BYTES (drv_optic_common.h)
+  tx_fault_pin (ctrl+0x778) · tx_disable_pin (0x779) · tx_disable_irq (0x77a), all uint8_t,
+  all defaulting to OPTIC_PIN_UNUSED == 0xFF in optic_ctrl_reset.
+  ⚠ THE ONE-BYTE WIDTH IS THE ORACLE'S OWN NARROWING. `optic_pin_cfg_set`'s wire payload is
+    `{uint32_t tx_disable_pin; uint32_t tx_fault_pin;}` — read with `lwl/lwr`, so the
+    payload struct is unaligned/packed — and the handler immediately does
+    `andi $19,$2,0xff` / `andi $18,$17,0xff` before `sb`. All 17 accessors that
+    `./ctx_access.py 0x778 --optic` finds use `lbu`/`sb`. Declaring these uint32_t would be
+    the #186 mistake with the polarity reversed.
+  ⚠ THE DEFAULT IS 0xFF AND THAT MATTERS MORE THAN THE WIDTH. optic_ctrl_reset @0x1f28 is
+    `sb $3,0x778($16)` with $3 = -1 set at @0x1e9c, and 0x1e9c..0x1f28 contains zero
+    branches, so the value reaches the store on every path. Seeding 0 instead would make
+    all three readers try to claim GPIO 0 on a board where that pin is something else.
+
+BENCH EXPECTATION, STATED BEFORE THE BOOT
+  ⬜ NOTHING OBSERVABLE, and the reason is specific: `tx_fault_pin` stays 0xFF because its
+     only writer, `optic_pin_cfg_set`, is not ported. So slots 19/20 early-return and touch no
+     GPIO, and slot 18 returns 0 because mpd_actual is always 0 (see patch 930's header: the
+     7.5.1 TX-power path is vestigial, its writer is ORACLE-DEAD, and STOCK reports
+     meas_power_1490_rssi=0 too).
+  🔴🔴 CORRECTION, SAME DAY: THIS HEADER ORIGINALLY SAID optic_pin_cfg_set IS "IN NO DISPATCH
+     TABLE IN THE ORACLE ... exactly one call site, in unnamed .text". THAT IS FALSE. It is
+     `event_function_table` SLOT 3 (8 in / 0 out, pointer in `p_entry1`) and
+     `optic_pin_cfg_get` is slot 4 (0/8) — verified against the 2023 binary with
+     `./optic_table_dump.py --table event --oracle-only`.
+     ⇒ HOW THE WRONG CLAIM WAS PRODUCED, because the shape matters more than the fact: I
+       swept the tables with `for t in optic bosa goi mm omu`, got no hit, and concluded
+       ABSENCE. `event` was never in the list. That is the documented probe-hygiene failure —
+       a search over a set that cannot contain the answer returns a confident zero — and an
+       absence claim needs a METHOD with its FULL SCANNED SPAN stated, which mine did not
+       have. `./optic_table_dump.py --list` prints all 14 tables and would have prevented it.
+     ⇒ THE CONSEQUENCE IS THE OPPOSITE OF WHAT THE WRONG CLAIM IMPLIED. The writers are not
+       #165 CLI work; they are a MISSING ABI TABLE. `event_function_table` is absent from our
+       module ENTIRELY (oracle 140 B, 5 rows, magic 0xdc) — the only table `optic_wire_check`
+       reports as MISSING rather than short. Porting it is what makes this patch's three pin
+       bytes writable, and slots 0/1/2 have NULL in ALL THREE handler positions because
+       `optic_ioctl` services them INLINE, so it is 2 handlers plus 3 inline paths, not 5
+       handlers. Spec: `port_scoping/BERT_MM_EVENT_ORACLE_SPEC_2026-08-11.md` GROUP 3.
+  ⇒ Do NOT write a probe that expects a non-zero TX power. A zero here is the CORRECT
+     answer and matches stock; a probe asserting otherwise would be measuring the wrong
+     thing and would eventually be "fixed" by breaking the driver.
+
+DELIBERATE NON-OBVIOUS FAITHFULNESS, three items, each with its evidence in the code
+  1. `optic_gpio_init(pin, as_output = 0, ...)` inside a function named `_output`. The
+     oracle really passes `move $5,$zero` @0xf370; the direction comes from the
+     `optic_gpio_set(pin, 0)` that follows, which per patch 920 calls
+     gpio_direction_output(pin, 0) and actively drives the pin LOW (open-drain emulation).
+  2. `_output` propagates optic_gpio_init's error; `_input` DISCARDS
+     optic_gpio_set_input's and returns 0 unconditionally (`move $2,$zero` @0xf3ec on the
+     single merged exit). The asymmetry is the oracle's, not a slip.
+  3. slot 21 frees nothing.
+
+  The GPIO label is "tx_fault", resolved BY SYMBOL INDEX (sym#181 -> .rodata.str1.4+0x2024)
+  rather than read off a `strings` dump, because $LC names repeat once per translation unit.
+
+WHAT IS EXPLICITLY NOT IN THIS PATCH
+  `optic_pin_cfg_set` / `optic_pin_cfg_get` (the WRITERS) and `optic_irq_tx_disable_init`
+  (144 B, LOCAL in the oracle, absent from our tree). They are one coherent unit and they
+  are CLI-reachable only, so they belong with the #165 CLI work rather than here.
+
+GATE: build_verify 2de.
+diff -urN a/src/drv_optic_api.h b/src/drv_optic_api.h
+--- a/src/drv_optic_api.h	2026-08-11 16:12:16.017754306 +0100
++++ b/src/drv_optic_api.h	2026-08-11 16:12:16.019197568 +0100
+@@ -266,6 +266,11 @@
+ 					  struct optic_int_coeff *param );
+ enum optic_errorcode bosa_stable_get ( struct optic_device *p_dev,
+ 				       struct optic_stable *param );
++enum optic_errorcode bosa_tx_power_get ( struct optic_device *p_dev,
++					 uint32_t *power );
++enum optic_errorcode bosa_tx_fault_pin_output ( struct optic_device *p_dev );
++enum optic_errorcode bosa_tx_fault_pin_input ( struct optic_device *p_dev );
++enum optic_errorcode bosa_tx_fault_pin_free ( struct optic_device *p_dev );
+ 
+ /* Calibration block -> drv_optic_cal_interface.h, drv_optic_cal.c */
+ enum optic_errorcode cal_debug_enable ( struct optic_device *p_dev );
+diff -urN a/src/drv_optic_bosa.c b/src/drv_optic_bosa.c
+--- a/src/drv_optic_bosa.c	2026-08-11 16:12:16.017811304 +0100
++++ b/src/drv_optic_bosa.c	2026-08-11 16:12:16.019374612 +0100
+@@ -1035,6 +1035,120 @@
+ 
+ /* ------------------------------------------------------------------------- */
+ 
++/* #FAITHFUL-PORT 7.5.1 bosa_tx_power_get @0xf4e4 (24 B) — #192, patch 940.
++   The ONLY caller of optic_calc_mpd_tx_power in the whole oracle, which is why porting
++   it here is what makes that function (landed in patch 930) reachable at all.
++
++   Oracle body, all five instructions:
++       lw $4, 0x1460($4)   ; a0 = p_dev->p_ctrl
++       sb $zero, 0x0($5)   ; \
++       sb $zero, 0x1($5)   ;  | zero the 4-byte output first
++       sb $zero, 0x2($5)   ;  |
++       j  optic_calc_mpd_tx_power    ; TAIL CALL, a0=ctrl a1=p_out
++       sb $zero, 0x3($5)   ; /  delay slot => UNCONDITIONAL, so all four bytes are zeroed
++   ⚠ FOUR `sb` RATHER THAN ONE `sw` IS A CODEGEN DETAIL, NOT A SEMANTIC ONE. The oracle's
++     own optic_calc_mpd_tx_power stores its result with an aligned `sw $2,0x0($17)`, so the
++     pointer IS 4-aligned in practice; GCC simply could not prove it here. Writing
++     `*power = 0` is equivalent and is what the C says.
++   ⭐ The pre-zero is not redundant: optic_calc_mpd_tx_power returns early WITHOUT touching
++     *power on each of its four error paths, so without this the caller would read stack
++     garbage on any arithmetic error. */
++enum optic_errorcode bosa_tx_power_get ( struct optic_device *p_dev,
++					 uint32_t *power )
++{
++	struct optic_control *p_ctrl = p_dev->p_ctrl;
++
++	*power = 0;
++
++	return optic_calc_mpd_tx_power ( p_ctrl, power );
++}
++
++/* #FAITHFUL-PORT 7.5.1 bosa_tx_fault_pin_output @0xf33c (112 B) — #192, patch 940.
++   Claim TX_FAULT as an output and drive it LOW.
++
++   Oracle sequence:
++       ctrl = p_dev->p_ctrl                       ; lw 0x1460($4)
++       ret = 0                                    ; move $16,$zero -- DELAY SLOT of the
++                                                  ;   beq, so it is UNCONDITIONAL
++       if (ctrl->tx_fault_pin == 0xFF) goto out   ; lbu +0x778, beq against 0xFF
++       optic_gpio_free ( pin )                    ; return ignored
++       ret = optic_gpio_init ( pin, 0, NULL, "tx_fault" )
++       if (ret != 0) goto out                     ; bnez $2, with `move $16,$2` in the
++                                                  ;   delay slot => ret takes the init
++                                                  ;   result on BOTH paths
++       optic_gpio_set ( pin, 0 )                  ; return ignored
++   out: return ret
++   ⚠ `optic_gpio_init(pin, as_output = 0, ...)` IN A FUNCTION CALLED `_output` IS NOT A
++     TRANSCRIPTION SLIP — the oracle really passes `move $5,$zero` @0xf370. The direction
++     is set by the optic_gpio_set that follows: per patch 920, optic_gpio_set(pin, 0)
++     takes the else-arm and calls gpio_direction_output(pin, 0), i.e. it ACTIVELY DRIVES
++     THE PIN LOW (open-drain emulation, where dir==1 would release it to high-Z).
++   ⚠ arg 3 is NULL here where optic_pin_cfg_set passes &ctrl->tx_disable_irq: this call
++     site does not want an IRQ.
++   ⭐ The label string is "tx_fault", resolved BY SYMBOL INDEX (sym#181 -> .rodata.str1.4
++     + 0x2024) rather than by eye, because $LC names repeat once per translation unit.
++     The same symbol backs the label in bosa_tx_fault_pin_input below.
++   ⬜ NOT BENCH-OBSERVABLE: tx_fault_pin is 0xFF until optic_pin_cfg_set (CLI verb
++     `opticpcs`, not ported and not called by our bring-up) runs, so this early-returns
++     and touches no GPIO. That is the same situation as onu_los_pin_value being -1. */
++enum optic_errorcode bosa_tx_fault_pin_output ( struct optic_device *p_dev )
++{
++	struct optic_control *p_ctrl = p_dev->p_ctrl;
++	enum optic_errorcode ret = OPTIC_STATUS_OK;
++
++	if (p_ctrl->tx_fault_pin == OPTIC_PIN_UNUSED)
++		return ret;
++
++	optic_gpio_free ( p_ctrl->tx_fault_pin );
++
++	ret = optic_gpio_init ( p_ctrl->tx_fault_pin, 0, NULL, "tx_fault" );
++	if (ret != OPTIC_STATUS_OK)
++		return ret;
++
++	optic_gpio_set ( p_ctrl->tx_fault_pin, 0 );
++
++	return ret;
++}
++
++/* #FAITHFUL-PORT 7.5.1 bosa_tx_fault_pin_input @0xf3ac (76 B) — #192, patch 940.
++   Release TX_FAULT to high-Z by re-claiming it as an input.
++
++   Oracle sequence:
++       if (ctrl->tx_fault_pin == 0xFF) goto out
++       optic_gpio_free ( pin )
++       optic_gpio_set_input ( pin, "tx_fault" )
++   out: return 0
++   🔴 IT RETURNS 0 UNCONDITIONALLY — `move $2,$zero` @0xf3ec sits on the single merged
++      exit path, so optic_gpio_set_input's return is DISCARDED. That is an ASYMMETRY with
++      _output above, which does propagate optic_gpio_init's error, and it is deliberate in
++      the oracle rather than an accident of one path: the two functions were compiled from
++      visibly different source. Do not "make them consistent". */
++enum optic_errorcode bosa_tx_fault_pin_input ( struct optic_device *p_dev )
++{
++	struct optic_control *p_ctrl = p_dev->p_ctrl;
++
++	if (p_ctrl->tx_fault_pin == OPTIC_PIN_UNUSED)
++		return OPTIC_STATUS_OK;
++
++	optic_gpio_free ( p_ctrl->tx_fault_pin );
++	(void) optic_gpio_set_input ( p_ctrl->tx_fault_pin, "tx_fault" );
++
++	return OPTIC_STATUS_OK;
++}
++
++/* #FAITHFUL-PORT 7.5.1 bosa_tx_fault_pin_free @0xebf0 (8 B) — #192, patch 940.
++   🔴 THE WHOLE ORACLE BODY IS `jr $ra ; move $2,$zero`. It does not read p_dev, does not
++      call optic_gpio_free, and has no callees at all (re_callees: empty set). The verb
++      exists in the ABI and does nothing.
++   ⇒ An empty body IS the faithful port. Adding the optic_gpio_free the name implies would
++     be an invention, and it would free a pin the _input path may still be using. */
++enum optic_errorcode bosa_tx_fault_pin_free ( struct optic_device *p_dev )
++{
++	(void) p_dev;
++
++	return OPTIC_STATUS_OK;
++}
++
+ const struct optic_entry bosa_function_table[OPTIC_BOSA_MAX] =
+ {
+ /*  0 */  TE1in  (FIO_BOSA_RX_CFG_SET,          sizeof(struct optic_bosa_rx_config),
+@@ -1068,6 +1182,11 @@
+ 						bosa_int_coeff_get),
+ /* 17 */  TE1out (FIO_BOSA_STABLE_GET,          sizeof(struct optic_stable),
+ 						bosa_stable_get),
++/* 18 */  TE1out (FIO_BOSA_TX_POWER_GET,        sizeof(uint32_t),
++						bosa_tx_power_get),
++/* 19 */  TE0    (FIO_BOSA_TX_FAULT_PIN_OUTPUT, bosa_tx_fault_pin_output),
++/* 20 */  TE0    (FIO_BOSA_TX_FAULT_PIN_INPUT,  bosa_tx_fault_pin_input),
++/* 21 */  TE0    (FIO_BOSA_TX_FAULT_PIN_FREE,   bosa_tx_fault_pin_free),
+ 
+ 
+ };
+diff -urN a/src/drv_optic_common.c b/src/drv_optic_common.c
+--- a/src/drv_optic_common.c	2026-08-11 16:12:16.017673684 +0100
++++ b/src/drv_optic_common.c	2026-08-11 16:12:16.019087520 +0100
+@@ -2570,6 +2570,16 @@
+ 		     writer before concluding a config field is dead. */
+ 		p_ctrl->config.temp_ref = 300;
+ 
++		/* 7.5.1 optic_ctrl_reset @0x1f28 `sb $3,0x778($16)` with $3 = 0xFF
++		   (`addiu $3,$zero,-0x1` @0x1e9c; 0x1e9c..0x1f28 is straight-line, so the
++		   value reaches the store on every path). The oracle emits ONE store here
++		   because its three pin bytes are adjacent; ours are three members, so
++		   three stores. THE VALUE IS THE POINT: 0 would mean "GPIO 0" and every
++		   reader would try to claim it. */
++		p_ctrl->tx_fault_pin   = OPTIC_PIN_UNUSED;
++		p_ctrl->tx_disable_pin = OPTIC_PIN_UNUSED;
++		p_ctrl->tx_disable_irq = OPTIC_PIN_UNUSED;
++
+ 		p_ctrl->config.fcsi.gvs = 0;               /* use reset value */
+ 		p_ctrl->calibrate.rx_offset = 0;
+ 
+diff -urN a/src/drv_optic_common.h b/src/drv_optic_common.h
+--- a/src/drv_optic_common.h	2026-08-11 16:12:16.017610194 +0100
++++ b/src/drv_optic_common.h	2026-08-11 16:12:16.018790570 +0100
+@@ -1197,6 +1197,28 @@
+ 	/** number of internal temperature measurements to allow a 
+ 	    range check only if stable */
+ 	uint32_t temp_measure;
++	/** 7.5.1 ctrl+0x778 — the TX_FAULT GPIO number, or OPTIC_PIN_UNUSED.
++	    ⚠ ONE BYTE, and that is the oracle's own narrowing, not ours: the
++	      optic_pin_cfg_set wire payload is `{uint32_t tx_disable_pin; uint32_t
++	      tx_fault_pin;}` (read with lwl/lwr, so the payload is unaligned/packed) and
++	      the handler stores `andi $18,$17,0xff` — `sb` to +0x778, `lbu` back. Every
++	      one of the 17 accessors ctx_access finds uses lbu/sb.
++	    ⚠ THE DEFAULT IS 0xFF, NOT 0. optic_ctrl_reset @0x1f28 does
++	      `sb $3,0x778($16)` with $3 = -1 from `addiu $3,$zero,-0x1` @0x1e9c, and
++	      0x1e9c..0x1f28 is straight-line (zero branches). Getting this wrong would
++	      make every reader try to claim GPIO 0. */
++	uint8_t tx_fault_pin;
++	/** 7.5.1 ctrl+0x779 — the TX_DISABLE GPIO number, or OPTIC_PIN_UNUSED. Same
++	    width and same 0xFF default; written by optic_pin_cfg_set (not yet ported). */
++	uint8_t tx_disable_pin;
++	/** 7.5.1 ctrl+0x77a — the IRQ number optic_gpio_init returns for TX_DISABLE.
++	    ⚠ It is an OUTPUT of optic_gpio_init, not an input: optic_pin_cfg_set passes
++	      `addiu $6,$16,0x77a` as arg 3 and then feeds the stored value to
++	      optic_irq_tx_disable_init(irq, enable). Neither that function nor
++	      optic_pin_cfg_set is ported yet (#192), so this field currently has no
++	      writer — it is here because the three bytes are one config unit and
++	      splitting them would invite a second, divergent home for the pair. */
++	uint8_t tx_disable_irq;
+ };
+ /* driver context */
+ 
+@@ -1383,6 +1405,15 @@
+    gpio_request — the string survived the 4.5.0 -> 7.5.1 refactor unchanged, which is what
+    makes the correspondence certain rather than plausible. */
+ 
++/** "no pin configured" sentinel for tx_fault_pin / tx_disable_pin / tx_disable_irq.
++    ⚠ 0xFF, and it is load-bearing in FIVE oracle functions: optic_ctrl_reset seeds it,
++      optic_pin_cfg_set tests it before freeing/claiming, and
++      bosa_tx_fault_pin_output/input plus optic_bosa_tx_enable early-return on it.
++    ⚠ It is NOT the same shape as probe_assert's zero-vacuity rule (#163): a 0xFF here
++      means "not configured" and a 0 means "GPIO 0", so a probe that treats 0 as absent
++      would read this field exactly backwards. */
++#define OPTIC_PIN_UNUSED 0xFF
++
+ /** claim a GPIO (7.5.1 optic_gpio_init @0x14c00, 260 B). */
+ enum optic_errorcode optic_gpio_init ( const uint8_t pin, const uint8_t as_output,
+ 				       uint8_t *p_irq, const char *label );
+diff -urN a/src/include/drv_optic_bosa_interface.h b/src/include/drv_optic_bosa_interface.h
+--- a/src/include/drv_optic_bosa_interface.h	2026-08-11 16:12:16.017508743 +0100
++++ b/src/include/drv_optic_bosa_interface.h	2026-08-11 16:12:16.017969953 +0100
+@@ -513,7 +513,49 @@
+ */
+ #define FIO_BOSA_STABLE_GET _IOR(OPTIC_BOSA_MAGIC, 17, struct optic_stable)
+ 
+-#define OPTIC_BOSA_MAX                              18
++/**
++   Read the TX optical power derived from the two MPD loops.
++
++   \param uint32_t power  TX power, scale 2^13/125 (see optic_calc_mpd_tx_power)
++
++   \remarks 7.5.1 slot 18, oracle id 0x4004cf12 -- decoded with the MIPS ioctl
++            encoding (dir bits at 29 where READ==2, 13 size bits at 16), which gives
++            _IOR(0xcf, 18, 4 bytes). Do NOT re-derive this with the asm-generic
++            layout; that mistake once produced 489 phantom violations.
++   \remarks The payload is a bare uint32_t, not a struct: the oracle's usage[] text
++            lists a single unnamed 4-byte output and size_out is 4.
++*/
++#define FIO_BOSA_TX_POWER_GET _IOR(OPTIC_BOSA_MAGIC, 18, uint32_t)
++
++/**
++   Claim the TX_FAULT pin as an OUTPUT and drive it low.
++
++   \remarks 7.5.1 slot 19, oracle id 0x2000cf13 => dir NONE => _IO. No payload.
++*/
++#define FIO_BOSA_TX_FAULT_PIN_OUTPUT _IO(OPTIC_BOSA_MAGIC, 19)
++
++/**
++   Claim the TX_FAULT pin as an INPUT (release it to high-Z).
++
++   \remarks 7.5.1 slot 20, oracle id 0x2000cf14 => _IO. No payload.
++*/
++#define FIO_BOSA_TX_FAULT_PIN_INPUT _IO(OPTIC_BOSA_MAGIC, 20)
++
++/**
++   Release the TX_FAULT pin.
++
++   \remarks 7.5.1 slot 21, oracle id 0x2000cf15 => _IO. No payload.
++   \remarks ⚠ THE ORACLE'S HANDLER FREES NOTHING -- @0xebf0 is 8 bytes,
++            `jr $ra ; move $2,$zero`, and it does not even dereference p_dev.
++            An empty body is the FAITHFUL port, not an omission.
++*/
++#define FIO_BOSA_TX_FAULT_PIN_FREE _IO(OPTIC_BOSA_MAGIC, 21)
++
++/* ⚠ 18 -> 22. Slots MUST be filled CONTIGUOUSLY: optic_ioctl asserts
++   _IOC_NR(id) == index, so bumping the bound without adding all four rows leaves
++   zero slots whose assertion fails on the first ioctl at that index. That is why
++   these four land together even though only slot 18 does real work today. */
++#define OPTIC_BOSA_MAX                              22
+ 
+ 
+ 

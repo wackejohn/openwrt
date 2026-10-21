@@ -1,0 +1,372 @@
+#183: the optical-power path — 7.5.1 SPLITS it in two, and our single generic function had THREE
+      arithmetic defects. Also removes the last `factor[]` index above 0, which is what was
+      blocking OPTIC_CFACTOR_MAX 5 -> 2.
+
+DERIVED ENTIRELY FROM THE ORACLE'S INSTRUCTION STREAM. There is no fiber-less way to confirm an
+optical-power reading, so the binary has to be sufficient. Raw listings for all four functions plus
+the anon multiply helper: port_scoping/POWER_PATH_ORACLE_DUMP_2026-08-10.txt
+Row map and the D2 ordering argument:  port_scoping/TEMP_CORR_ROW_ORACLE_SPEC_2026-08-10.md
+
+THE SPLIT
+---------
+    optic_calc_power           oracle @0x6824,  80 B, THREE args, NO table access
+    optic_calc_power_rssi1490  oracle @0x6874, 476 B, the parabolic 1490 path  <-- WAS ABSENT
+Ours was one 216-B `optic_calc_power(factor_index, …)` generic over the cfactor enum — 4.5.0
+architecture that 7.5.1 replaced. All four power callees are reached only from optic_mm_power_get.
+
+🔴 THREE REAL DEFECTS IN THE 1490 MATH (not a refactor — the numbers were wrong)
+-------------------------------------------------------------------------------
+(1) NO UNDERFLOW GUARD. Ours: `temp3 = (meas_value - dark_curr)` on uint16_t, untested.
+    Oracle @68c0 `sltu $3,$16,$17`; if dark >= meas it stores *power = 0 (@68d0, in the DELAY
+    SLOT so unconditionally) and returns the rangecheck status. Ours wrapped to ~65535 and
+    produced a huge power reading whenever the dark current exceeded the measurement.
+(2) WRONG DIVISORS, AND ONE DIVISION TOO MANY. Ours divided the linear term by 1<<11 immediately,
+    the parabolic term by 1<<11 then again by 1<<14, and summed two already-divided quotients.
+    The oracle divides the parabolic term by 1<<14 (@691c 0x4000), multiplies by delta, ADDS the
+    UNDIVIDED linear term, and divides the SUM by 1<<8 exactly once (@69a8 0x100).
+    ⚠ Our `shift` was computed from named constants as CURRENT_FINE(14)+PSCALREF(11)-POWER(14) = 11.
+      The oracle uses LITERAL 0x4000 / 0x100 / 0x800. The literals are transcribed rather than
+      re-derived, so the difference stays visible and nobody "simplifies" it back to `1<<shift`.
+(3) UNSIGNED ARITHMETIC ON A SIGNED INPUT. `parabolic_ref` is int16_t (patch 830 fixed its width,
+    and the oracle confirms it with `lh $21,0x4e($sp)` @68a4 — a SIGNED halfword load), so the
+    parabolic term can be negative. Ours used optic_uint_div_rounded throughout, wrapping it. The
+    oracle uses optic_div_round_i32 for BOTH interior divides, then takes an explicit absolute
+    value (@6a04-6a0c `sra $2,$4,0x1f ; xor $4,$2,$4 ; subu $4,$4,$2`) and only then divides
+    UNSIGNED by 1<<11 (@6a10, 0x800 = OPTIC_FLOAT2INTSHIFT_CORRFACTOR).
+
+🔴 AND THE 1550 ARMS APPLIED A FACTOR THAT DOES NOT EXIST
+--------------------------------------------------------
+Ours called the generic function with OPTIC_CFACTOR_RSSI1550 / OPTIC_CFACTOR_RF1550, so it
+multiplied by `factor[3]` and `factor[4]`. The oracle's row has **2 factor slots**, and its 1550
+arms go through the 3-arg optic_calc_power = `round(a*b/256)` with **no factor multiply at all**.
+⇒ Dropping them is the faithful behaviour, and it is what makes OPTIC_CFACTOR_MAX 5 -> 2 safe:
+  after this patch nothing in our power path indexes factor[] above 0 either. The `factor[0]` read
+  in the 1490 arm is at a FIXED offset with no index arithmetic, exactly as the oracle does it
+  (@69d4 `lhu $5,0x0($20)` where $20 = base + idx*32).
+
+ARGUMENT MAP (oracle, -0x38 frame; args 5+ arrive at +0x48..+0x54)
+------------------------------------------------------------------
+    $4       range            @68b8 -> optic_rangecheck_etemp_corr($4,$5,&idx)
+    $5       temperature_ext  @6898 andi 0xffff
+    $6       t_corr base      @68b4 move $20,$6 ; @69cc addu $20,$20,idx*32
+    $7       scal_ref         @689c andi $19,$7,0xffff
+    sp+0x4a  meas_value       @68a0 lhu $17
+    sp+0x4e  parabolic_ref    @68a4 lh  $21   <-- SIGNED
+    sp+0x52  dark_ref         @68a8 lhu $16
+    sp+0x54  *power           @687c lw  $18   NULL -> -1
+Note *power moved to LAST; ours had it 7th of 9.
+
+⚠ ABSTRACTION NOTE, deliberate: the oracle's mult/div helpers carry an error out-param (a shared
+slot at sp+0x10 that every arm tests and bails on). Ours (`optic_int_div_rounded`,
+`optic_uint_div_rounded`) do not. That difference lives in the helper layer and predates this
+patch, so the error plumbing is OMITTED rather than invented — inventing it would mean writing
+overflow detection the oracle's helpers have and ours do not, which is a separate change.
+
+⬜ STILL DEFERRED, and now unblocked rather than blocked: `OPTIC_CFACTOR_MAX = 5 -> 2` (the row
+   becomes 32 B and every offset in the spec's member table lands). It touches ~30 references in
+   the proc/table-dump layer, none of which affect the measured power. Kept out so this patch is
+   exactly the arithmetic fix.
+
+--- a/src/drv_optic_calc.h
++++ b/src/drv_optic_calc.h
+@@ -199,16 +199,26 @@
+ 					       struct optic_fuses *fuses,
+                                                uint16_t *current_1490,
+                                                bool *is_positive );
+-enum optic_errorcode optic_calc_power ( const enum optic_cfactor factor_index,
++/* #183, patch 870 — 7.5.1 SPLITS the power calculation in two, and neither half looks like the
++   4.5.0 generic-over-factor_index function this replaced.
++     optic_calc_power            oracle @0x6824,  80 B, THREE args, no table access at all
++     optic_calc_power_rssi1490   oracle @0x6874, 476 B, the parabolic 1490 path
++   Derivation with every divisor and branch anchored to an instruction:
++   port_scoping/TEMP_CORR_ROW_ORACLE_SPEC_2026-08-10.md and
++   port_scoping/POWER_PATH_ORACLE_DUMP_2026-08-10.txt */
++enum optic_errorcode optic_calc_power ( const uint16_t a,
++					const uint16_t b,
++					uint16_t *power );
++enum optic_errorcode optic_calc_power_rssi1490 (
+ 					const struct optic_config_range *range,
+ 					const uint16_t temperature_ext,
+ 					struct optic_table_temperature_corr
+ 					*t_corr,
+ 					const uint16_t scal_ref,
+ 					const uint16_t meas_value,
+-					uint16_t *power,
+-					const uint16_t parabolic_ref,
+-					const uint16_t dark_ref);
++					const int16_t parabolic_ref,
++					const uint16_t dark_ref,
++					uint16_t *power );
+ enum optic_errorcode optic_calc_thresh_current ( const uint16_t
+ 						 rssi_1490_scal_ref,
+ 						 const uint16_t threshold,
+--- a/src/drv_optic_calc.c
++++ b/src/drv_optic_calc.c
+@@ -2669,105 +2669,128 @@
+ 	/note: meas_value is current for RSSI_1490
+ 		and voltage for RF_1550 and RSSI 1550
+ */
+-enum optic_errorcode optic_calc_power ( const enum optic_cfactor factor_index,
++/* #FAITHFUL-PORT 7.5.1 optic_calc_power @0x6824 (80 B). THREE arguments and no table access.
++   Oracle body, complete:
++       683c  beqz  $6, ...            out-ptr NULL -> -1  (OPTIC_STATUS_ERR)
++       6844  mul   $4, $5, $4         a * b
++       684c  jal   optic_div_round_u32
++       6850  addiu $5, $zero, 0x100   DELAY SLOT: divisor = 256 = 1<<8
++       6854  sw    $2, 0x0($16)       *power = round(a*b / 256)
++   ⭐ 1<<8 is OPTIC_FLOAT2INTSHIFT_VOLTAGE_FINE(14) + PSCALREF(11) - POWER(14) - CORRFACTOR(11)?
++   NO — do not derive it. The oracle uses a LITERAL 0x100 and that is what is transcribed. Our
++   4.5.0 code computed a `shift` from named constants and got 11; the oracle's divisor here is 8.
++   Writing the literal keeps the two visibly different so nobody "simplifies" it back.
++   ⚠ Callers: the two 1550 arms of optic_mm_power_get, which in 7.5.1 apply NO temperature
++   correction factor at all — consistent with the oracle's row having no RSSI1550/RF1550 slot. */
++enum optic_errorcode optic_calc_power ( const uint16_t a,
++					const uint16_t b,
++					uint16_t *power )
++{
++	uint32_t temp;
++
++	if (power == NULL)
++		return OPTIC_STATUS_ERR;
++
++	temp = (uint32_t) a * (uint32_t) b;
++	*power = (uint16_t) optic_uint_div_rounded ( temp, 0x100 );
++
++	return OPTIC_STATUS_OK;
++}
++
++/* #FAITHFUL-PORT 7.5.1 optic_calc_power_rssi1490 @0x6874 (476 B). ABSENT from our tree before
++   this patch; the 4.5.0 generic optic_calc_power was doing this job with the wrong arithmetic.
++   Oracle argument map ($4,$5,$6,$7 then the stack at +0x48..+0x54 of a -0x38 frame):
++       $4          range              68b8 jal optic_rangecheck_etemp_corr($4,$5,&idx)
++       $5          temperature_ext    6898 andi ...,0xffff
++       $6          t_corr base        68b4 move $20,$6 ; 69cc addu $20,$20,idx*32
++       $7          scal_ref           689c andi $19,$7,0xffff
++       sp+0x4a     meas_value         68a0 lhu  $17          (u16)
++       sp+0x4e     parabolic_ref      68a4 lh   $21          🔴 SIGNED — matches patch 830's int16_t
++       sp+0x52     dark_ref           68a8 lhu  $16          (u16)
++       sp+0x54     *power             687c lw   $18          NULL -> -1
++
++   🔴🔴 THREE REAL DEFECTS IN WHAT THIS REPLACES, not a refactor:
++   (1) NO UNDERFLOW GUARD. Ours did `temp3 = (meas_value - dark_curr)` on uint16_t with no test.
++       Oracle @68c0: `sltu $3,$16,$17` = dark < meas; if NOT, it stores *power = 0 (@68d0, in the
++       delay slot, so unconditionally) and returns the rangecheck status. Ours wrapped to ~65535
++       and produced a huge power reading from a dark current above the measurement.
++   (2) WRONG DIVISORS AND ONE DIVISION TOO MANY. Ours divided the linear term by 1<<11
++       immediately, the parabolic term by 1<<11 and then by 1<<14, and summed the two quotients.
++       The oracle divides the parabolic term by 1<<14, multiplies by delta, ADDS the UNDIVIDED
++       linear term, and divides the SUM by 1<<8 exactly once (@691c 0x4000, @69a8 0x100).
++   (3) UNSIGNED ARITHMETIC ON A SIGNED INPUT. `parabolic_ref` is int16_t, so the parabolic term
++       can be negative. Ours used optic_uint_div_rounded throughout, wrapping it. The oracle uses
++       optic_div_round_i32 for BOTH interior divides (@6920, @69ac), then takes an explicit
++       absolute value (@6a04-6a0c `sra $2,$4,0x1f ; xor ; subu`) and only then divides unsigned
++       by 1<<11 (@6a10, 0x800 = OPTIC_FLOAT2INTSHIFT_CORRFACTOR).
++   ⚠ ABSTRACTION NOTE, deliberate and pre-existing: the oracle's helpers carry an error out-param
++   (a shared slot at sp+0x10 that every arm tests) and ours do not. That difference is in the
++   helper layer, not introduced here, so the error plumbing is omitted rather than invented. */
++enum optic_errorcode optic_calc_power_rssi1490 (
+ 					const struct optic_config_range *range,
+ 					const uint16_t temperature_ext,
+ 					struct optic_table_temperature_corr
+ 					*t_corr,
+ 					const uint16_t scal_ref,
+ 					const uint16_t meas_value,
+-					uint16_t *power,
+-					const uint16_t parabolic_ref,
+-					const uint16_t dark_curr)
++					const int16_t parabolic_ref,
++					const uint16_t dark_ref,
++					uint16_t *power )
+ {
+-	enum optic_errorcode ret = OPTIC_STATUS_OK;
+-	uint32_t temp, temp2;
+-	uint16_t temp3;
++	enum optic_errorcode ret;
+ 	uint16_t temp_index;
+-	int8_t shift;
+-
+-	if (factor_index == OPTIC_CFACTOR_RSSI1490) {
+-		shift = OPTIC_FLOAT2INTSHIFT_CURRENT_FINE +
+-		        OPTIC_FLOAT2INTSHIFT_PSCALREF -
+-		        OPTIC_FLOAT2INTSHIFT_POWER;
+-	}
+-	else {
+-		shift = OPTIC_FLOAT2INTSHIFT_VOLTAGE_FINE +
+-		        OPTIC_FLOAT2INTSHIFT_PSCALREF -
+-		        OPTIC_FLOAT2INTSHIFT_POWER;
+-	}
++	uint16_t delta;
++	uint16_t corr_factor;
++	int32_t t, p;
+ 
+ 	if (power == NULL)
+ 		return OPTIC_STATUS_ERR;
+ 
+ 	ret = optic_rangecheck_etemp_corr ( range, temperature_ext,
+-						  &temp_index );
++					    &temp_index );
++
++	/* oracle @68c0-68d0: the dark-current guard, and *power = 0 sits in the branch's DELAY SLOT
++	   so it is written on this path regardless. The rangecheck's status is what propagates. */
++	if (dark_ref >= meas_value) {
++		*power = 0;
++		return ret;
++	}
+ 	if (ret != OPTIC_STATUS_OK)
+ 		return ret;
+ 
+-	/**
+-	meas_power_1490_rssi = meas_current_1490_rssi * rssi_1490_scal_ref
+-
+-	meas_current_1490_rssi: [mA] << OPTIC_FLOAT2INTSHIFT_CURRENT_FINE
+-	rssi_1490_scal_ref: [mW/mA] << OPTIC_FLOAT2INTSHIFT_PSCALREF
+-	meas_power_1490_rssi: [mW] << OPTIC_FLOAT2INTSHIFT_POWER
+-
+-	shift =  OPTIC_FLOAT2INTSHIFT_CURRENT_FINE + OPTIC_FLOAT2INTSHIFT_PSCALREF - OPTIC_FLOAT2INTSHIFT_POWER
++	delta = meas_value - dark_ref;
+ 
+-	meas_power_1490_rssi = meas_current_1490_rssi * rssi_1490_scal_ref >> shift
+-
+-	GPONSW-747:
+-	RSSI1490 parabolic correction
+-
+-	rssi1490_parab_ref: [mW/mA^2] << OPTIC_FLOAT2INTSHIFT_PSCALREF
+-	rssi1490_dark_ref: [mA] << OPTIC_FLOAT2INTSHIFT_PSCALREF
+-
+-	RSSI1490 = RSSI1490scal * (RSSI1490current - RSSI1490dark_ref) +
+-					RSSI1490parab_ref * (RSSI1490current - RSSI1490dark_ref)^2
+-
+-
+- 	temp = (meas_current_1490_rssi - rssi1490_dark_ref)
+-	meas_power_1490_rssi = temp * rssi_1490_scal_ref >> shift
+-							+ temp^2 * rssi1490_parab_ref >> (shift+OPTIC_FLOAT2INTSHIFT_CURRENT_FINE)
+-
+-	*/
+-
+-	/**
+-	meas_power_1550_x = meas_voltage_1550_x * x_1550_scal_ref
+-
+-	meas_voltage_1550_x: [V] << OPTIC_FLOAT2INTSHIFT_VOLTAGE_FINE
+-	x_1550_scal_ref: [mW/V] << OPTIC_FLOAT2INTSHIFT_PSCALREF
+-	meas_power_1550_x: [mW] << OPTIC_FLOAT2INTSHIFT_POWER
+-
+-	shift =  OPTIC_FLOAT2INTSHIFT_VOLTAGE_FINE + OPTIC_FLOAT2INTSHIFT_PSCALREF - OPTIC_FLOAT2INTSHIFT_POWER
+-
+-	meas_power_1550_x = meas_voltage_1550_x * x_1550_scal_ref >> shift
+-
+-	*/
+-
+-	temp3 = (meas_value-dark_curr);
+-
+-	temp = temp3 * scal_ref;
+-	temp = optic_uint_div_rounded ( temp, 1 << shift );
+-
+-	if(factor_index == OPTIC_CFACTOR_RSSI1490 ) {
+-		/* temp^2 * rssi1490_parab_ref >> shift2 */
+-		temp2 = temp3 * parabolic_ref;
+-		temp2 = optic_uint_div_rounded ( temp2, 1 << shift );
+-		temp2 = temp2 * temp3;
+-		temp2 = optic_uint_div_rounded ( temp2, 1 << OPTIC_FLOAT2INTSHIFT_CURRENT_FINE );
+-
+-		temp += temp2;
++	/* parabolic term: (delta * parabolic_ref) / 2^14, then * delta.  Oracle @68fc-6968. */
++	t = 0;
++	if ((delta != 0) && (parabolic_ref != 0)) {
++		t = optic_int_div_rounded ( (int32_t) delta *
++					    (int32_t) parabolic_ref, 0x4000 );
++		if (t != 0)
++			t = t * (int32_t) delta;
++		else
++			t = 0;
+ 	}
+ 
+-	/**
+-	corr_power_1490_rssi = meas_power_1490_rssi * corr_factor
+-	corr_factor: << OPTIC_FLOAT2INTSHIFT_CORRFACTOR
+-	*/
+-	temp *= t_corr[temp_index].factor[factor_index].corr_factor;
+-	temp = optic_uint_div_rounded ( temp, 1 << shift );
+-
+-	*power = (uint16_t) temp;
++	/* linear term ADDED UNDIVIDED, then ONE divide by 2^8. Oracle @6974-69ac. */
++	p = t;
++	if (scal_ref != 0)
++		p += (int32_t) delta * (int32_t) scal_ref;
++	p = optic_int_div_rounded ( p, 0x100 );
++
++	/* the temperature-correction factor is factor[0] — the row's FIRST slot, read at a FIXED
++	   offset with no index arithmetic (oracle @69d4 `lhu $5,0x0($20)` where $20 = base+idx*32).
++	   ⚠ 7.5.1 has only TWO factor slots and index 0 is the one this path consumes; there is no
++	   RSSI1550/RF1550 factor at all. See the spec's D2 section. */
++	corr_factor = t_corr[temp_index].factor[0].corr_factor;
++	if ((p != 0) && (corr_factor != 0))
++		p = p * (int32_t) corr_factor;
++	else
++		p = 0;
++
++	/* explicit absolute value, THEN an unsigned divide by 1<<CORRFACTOR. Oracle @6a04-6a1c. */
++	if (p < 0)
++		p = -p;
++	*power = (uint16_t) optic_uint_div_rounded ( (uint32_t) p, 0x800 );
+ 
+ 	return ret;
+ }
+--- a/src/drv_optic_mm.c
++++ b/src/drv_optic_mm.c
+@@ -1511,15 +1511,16 @@
+ 	if (ret != OPTIC_STATUS_OK)
+ 		return ret;
+ 
+-	ret = optic_calc_power ( OPTIC_CFACTOR_RSSI1490,
+-				 &(p_ctrl->config.range),
++	/* #183, patch 870: the 1490 arm is its own oracle function (@0x6874), and *power is its
++	   LAST argument. See drv_optic_calc.c for the three arithmetic defects this replaces. */
++	ret = optic_calc_power_rssi1490 ( &(p_ctrl->config.range),
+ 				 cal->temperature_ext,
+ 				 p_ctrl->table_temperature_corr,
+ 				 meas->rssi_1490_scal_ref,
+ 				 cal->meas_current_1490_rssi,
+-				 &(cal->meas_power_1490_rssi),
+ 				 meas->rssi_1490_parabolic_ref,
+-				 meas->meas_dark_current_1490_rssi);
++				 meas->meas_dark_current_1490_rssi,
++				 &(cal->meas_power_1490_rssi));
+ 	/* GPONSW-685 */
+ 	if(!cal->meas_current_1490_rssi_is_positive)
+ 		cal->meas_power_1490_rssi = 0;
+@@ -1527,25 +1528,21 @@
+ 	if (ret != OPTIC_STATUS_OK)
+ 		return ret;
+ 
+-	ret = optic_calc_power ( OPTIC_CFACTOR_RSSI1550,
+-				 &(p_ctrl->config.range),
+-				 cal->temperature_ext,
+-				 p_ctrl->table_temperature_corr,
++	/* #183, patch 870: the two 1550 arms are the GENERIC 3-arg optic_calc_power (@0x6824) —
++	   `*power = round(a*b / 256)`. 🔴 THEY APPLY NO TEMPERATURE-CORRECTION FACTOR IN 7.5.1.
++	   Ours multiplied by factor[OPTIC_CFACTOR_RSSI1550] and factor[OPTIC_CFACTOR_RF1550], i.e.
++	   slots 3 and 4 — which DO NOT EXIST in the oracle's 2-slot row. Dropping them is the
++	   faithful behaviour AND it is what unblocks OPTIC_CFACTOR_MAX 5->2 (see the spec's D2):
++	   after this patch nothing in our power path indexes factor[] above 0 either. */
++	ret = optic_calc_power ( cal->meas_voltage_1550_rssi,
+ 				 meas->rssi_1550_scal_ref,
+-				 cal->meas_voltage_1550_rssi,
+-				 &(cal->meas_power_1550_rssi),
+-				 0, 0);
++				 &(cal->meas_power_1550_rssi));
+ 	if (ret != OPTIC_STATUS_OK)
+ 		return ret;
+ 
+-	ret = optic_calc_power ( OPTIC_CFACTOR_RF1550,
+-				 &(p_ctrl->config.range),
+-				 cal->temperature_ext,
+-				 p_ctrl->table_temperature_corr,
++	ret = optic_calc_power ( cal->meas_voltage_1550_rf,
+ 				 meas->rf_1550_scal_ref,
+-				 cal->meas_voltage_1550_rf,
+-				 &(cal->meas_power_1550_rf),
+-				 0, 0);
++				 &(cal->meas_power_1550_rf));
+ 	if (ret != OPTIC_STATUS_OK)
+ 		return ret;
+ 

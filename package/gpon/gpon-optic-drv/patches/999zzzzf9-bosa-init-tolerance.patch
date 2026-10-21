@@ -1,0 +1,128 @@
+# #FAITHFUL-PORT — the fan-in, part 4: `optic_bosa_init`'s calibration and its TOLERANCE CONTRACT.
+# Spec: port_scoping/a4_specs/W78_OTA_CALIBRATION_CALL_SITES.md §13 and §16 row 12.
+# 
+# The oracle calls `optic_mpd_ota_calibration` at `0xf8b4` with **no predicate on the call itself** —
+# only the requirement that the whole preceding init chain returned 0, and all four of those checks
+# (`optic_mpd_init`, `optic_mpd_loopmode`, `optic_ll_fcsi_init_bosa_2nd`, `optic_powersave_set`) already
+# exist above it in our tree. What we ran instead was the 4.5.0 pair, which shares ZERO callees with it
+# and is ABSENT from the oracle (census in `999zzzzf7`'s comment).
+# 
+# ⭐ THE TOLERANCE CONTRACT IS THE POINT, AND IT MAKES US MORE PERMISSIVE — closer to 7.5.1 *and* safer.
+# The oracle classifies the return against an EXACT four-value set before deciding (W78 §13, branch
+# addresses `0xf8bc` / `0xf8c8` / `0xf8d0`+`0xf8d4`):
+#     `0` · `+4313` · `-4314` · `-4315`  ⇒ TOLERATED — printed at `a0 = 1` (WRN), and then the value is
+#                                          **DISCARDED**: the `sp+0x20` return stash is overwritten at
+#                                          `0xf924`, so the caller sees **0**. The code never escapes.
+#     anything else                      ⇒ **`-4002`, AND SILENTLY** — a jump straight to `0xf724`,
+#                                          bypassing the shared print block at `0xf714`.
+# **Before this patch ANY non-zero aborted the whole optic bring-up**, so the three soft-failure codes
+# 7.5.1 explicitly tolerates (`gain correction not possible`, `ref level not found`, `offset not found`)
+# would each have failed init. All three already have enum names in our tree.
+# 
+# ⛔ THE `ignore_error` GUARD IS LEFT IN PLACE ON PURPOSE, AND THAT IS NOT AN OVERSIGHT. The oracle's
+# aborts are unconditional — #197 records `ignore_error` as 4.5.0 scaffolding with 34 guard sites where
+# the oracle has ZERO — but removing it *here* is precisely the **r194→r198 brick**: `optic_bosa_init`
+# returning `-4002` makes `goi_init` abort, the FSM never reaches RUN, the measurement thread never
+# runs, and every `meas_*` field reads 0. That cost four images. #197 is a separate tracked divergence
+# and must be retired deliberately, never as a side effect of a fan-in patch.
+# 
+# ⚠ ON TIMING, because this admits four calibrations onto the BOOT path. The callee holds
+# `IFXOS_MutexGet(ctrl+0x108)` across sweeps W59 §10.1 bounds loosely as "multi-minute" — but W59 §12
+# item 2 **explicitly disclaims that figure as not its own and not re-derived**, so it is not something
+# to plan around. The reliable argument is structural: **7.5.1 makes this call unconditionally on its
+# own init path**, so whatever those sweeps cost, stock pays it at every bring-up. Nothing in this
+# patch is sourced from a bench reading; if the cost turns out to be real it is a property of the
+# faithful design, not of this port.
+# 
+# ⚠ Two orphaned local arrays deleted (`calibrate`, `dac_coarse`/`dac_fine`). `ret` STAYS — unlike the
+# f7 sites, `optic_bosa_init` uses it throughout. 🔴 Same near-trap as f7: `calibrate` is also a struct
+# member (`p_ctrl->calibrate.*`), so a bare token grep shows surviving uses that are a different
+# object; verified within this function's span (1035..1359).
+# 
+# PRE-REGISTERED EFFECT: `re_callees --callers optic_mpd_ota_calibration` goes **8 → 9**, leaving THREE
+# unwired — `bosa_dualloop_ctrl` (blocked on W79), `optic_bosa_powerlevel_set` and `optic_timer_handler`
+# (both go with the timer arm). Expect `ko_audit` rows at `optic_bosa_init` as the old pair drops out.
+
+diff -urN a/src/drv_optic_bosa.c b/src/drv_optic_bosa.c
+--- a/src/drv_optic_bosa.c	2026-08-25 09:06:06.040753541 +0100
++++ b/src/drv_optic_bosa.c	2026-08-25 09:06:06.042759233 +0100
+@@ -1070,9 +1070,6 @@
+ 	enum optic_powerlevel pl = p_ctrl->calibrate.powerlevel;
+ 	uint16_t ibias, imod;
+ 	bool ignore_error;
+-	static const bool calibrate[2] = { OPTIC_MPD_CALIBRATE_P0, 
+-		OPTIC_MPD_CALIBRATE_P1 };
+-	int16_t dac_coarse[2], dac_fine[2];
+ 
+ 	ignore_error = (p_ctrl->config.run_mode &
+ 	                (1<<OPTIC_RUNMODE_ERROR_IGNORE)) ? true : false;
+@@ -1238,24 +1235,51 @@
+ 		if (!ignore_error)
+ 			return OPTIC_STATUS_INIT_FAIL;
+ 
+-/* BEGIN: do offset and gain correction like in dualloop(): */
+-	/* standard flow: MPD calibration for P0 and P1 */
+-	/* gain correction with offset cancelation */
+-	ret = optic_mpd_calibrate_level ( p_ctrl,
+-			OPTIC_MPD_CALIBRATE_OFFSET, calibrate,
+-			dac_coarse, dac_fine);
+-
+-	if (ret != OPTIC_STATUS_OK)
+-		if (!ignore_error)
+-			return OPTIC_STATUS_INIT_FAIL;
+-
+-	ret = optic_mpd_codeword_calc ( p_ctrl, calibrate,
+-					OPTIC_MPD_CALIBRATE_OFFSET,
+-					dac_coarse, dac_fine );
+-	if (ret != OPTIC_STATUS_OK)
+-		if (!ignore_error)
+-			return OPTIC_STATUS_INIT_FAIL;
+-/* END: do offset and gain correction like in dualloop(): */
++/* #FAITHFUL-999zzzzf9 -- the oracle runs optic_mpd_ota_calibration here, @0xf8b4, and it is
++	   UNCONDITIONAL: W78 SS16 row 12 / SS13 show no predicate on the call itself, only the requirement
++	   that the whole preceding init chain returned 0 (optic_mpd_init, optic_mpd_loopmode,
++	   optic_ll_fcsi_init_bosa_2nd, optic_powersave_set -- all four already checked above).
++	   What we ran instead was a DIFFERENT algorithm, not a decomposition: our
++	   optic_mpd_calibrate_level + optic_mpd_codeword_calc share ZERO callees with it and are both
++	   ABSENT from the oracle (4.5.0 scaffolding). See 999zzzzf7's comment for the full census.
++
++	   ⭐ THE TOLERANCE CONTRACT IS THE POINT OF THIS PATCH, and it makes us MORE permissive, i.e.
++	   closer to 7.5.1 AND safer. The oracle classifies the return against an EXACT four-value set
++	   and only then decides (W78 SS13, from the branch addresses 0xf8bc / 0xf8c8 / 0xf8d0+0xf8d4):
++	       0 . +4313 . -4314 . -4315   -> TOLERATED: printed, then the value is DISCARDED
++	                                      (the sp+0x20 return stash is overwritten at 0xf924, so the
++	                                       caller sees 0 -- the code never escapes this function)
++	       anything else               -> -4002, AND WITH NO PRINT (a jump straight to 0xf724,
++	                                      bypassing the shared print block at 0xf714)
++	   Before this patch ANY non-zero aborted init, so the three soft-failure codes that 7.5.1
++	   tolerates would have failed the whole optic bring-up.
++
++	   ⛔ THE ignore_error GUARD IS DELIBERATELY LEFT IN PLACE AND IS NOT PART OF THIS PATCH.
++	   The oracle's aborts are unconditional (#197: ignore_error is 4.5.0 scaffolding with 34 guard
++	   sites and the oracle has ZERO), but removing it HERE is precisely the r194->r198 brick:
++	   optic_bosa_init returning -4002 makes goi_init abort, the FSM never reaches RUN, the
++	   measurement thread never runs, and every meas_* field reads 0. #197 is a separate, tracked
++	   divergence and must be retired deliberately, not as a side effect of a fan-in patch.
++
++	   ⚠ ON TIMING, because this admits four calibrations onto the BOOT path: the callee holds
++	   IFXOS mutex ctrl+0x108 across sweeps that W59 SS10.1 bounds loosely at 'multi-minute' -- but
++	   W59 SS12 item 2 explicitly disclaims that figure as not its own and not re-derived. The
++	   structural argument is the reliable one: 7.5.1 makes this call unconditionally on its own
++	   init path, so whatever the sweeps cost, stock pays it at every bring-up. Nothing here is
++	   sourced from a bench reading. */
++	ret = optic_mpd_ota_calibration ( p_ctrl );
++	if ((ret != OPTIC_STATUS_OK) &&
++	    (ret != OPTIC_STATUS_MPD_GAIN_CORR_IMPOSSIBLE) &&
++	    (ret != OPTIC_STATUS_MPD_REF_LEVEL_NOT_FOUND) &&
++	    (ret != OPTIC_STATUS_MPD_OFFSET_NOT_FOUND)) {
++		/* the oracle's fatal arm is SILENT -- it jumps past the print block */
++		if (!ignore_error)
++			return OPTIC_STATUS_INIT_FAIL;
++	} else if (ret != OPTIC_STATUS_OK) {
++		/* tolerated: the oracle prints at a0 = 1 (WRN) and then discards the code */
++		OPTIC_DEBUG_WRN("optic_bosa_init/optic_mpd_ota_calibration: %d", ret);
++		ret = OPTIC_STATUS_OK;
++	}
+ 
+ #if (OPTIC_MPD_COARSE_FINE_RATIO_CALC == ACTIVE)
+ 	ret = optic_ll_mpd_ratio_measure ( p_ctrl );

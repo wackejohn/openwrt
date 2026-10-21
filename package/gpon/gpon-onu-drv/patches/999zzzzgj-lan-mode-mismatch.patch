@@ -1,0 +1,129 @@
+lan_port_capability_cfg_set: reject a capability set that contradicts the port config
+
+7.5.1's lan_port_capability_cfg_set is 964 B against our 632, and two of the
+missing arms are REJECTS, not diagnostics: it refuses a capability set that does
+not ADVERTISE the mode the port is actually configured for, returning
+-0x177f = -6015 (`addiu $18,$zero,-0x177f` in the `j` delay slot @0x445d8 for
+speed and @0x44630 for duplex).  We accepted those.  UNI-side, so unlike most of
+the Phase 1a findings this path actually runs on the bench.
+
+WE DID NOT EVEN DEFINE -6015.  Our LAN family stopped at
+LAN_STATUS_TRAFFIC_STUCK = -6014, so the oracle had a code past the end of our
+enum; added as LAN_STATUS_MODE_MISMATCH.
+
+THE ORACLE READS THREE FIELDS off a per-port element with a 260-byte stride
+(index scaled `sll $5,$3,0x6` @0x44554, `+ $3` @0x4455c, then `<<2` @0x44560 =
+idx*65*4): an enable gate at +0x00 (`beqz` @0x44574 skips BOTH checks), the
+duplex mode at +0x04, the speed mode at +0x0C.
+
+THERE IS NO STRUCT OF OURS TO MATCH, AND LOOKING FOR ONE WAS THE WRONG QUESTION.
+The oracle groups per-port state into one context where we keep parallel arrays —
+lan_port_cfg[4] at onu_control+0x1727c with a 40-byte stride, then lan_loop_cfg,
+lan_link_status, lan_force_link (all measured with struct_offset.py, which only
+became able to read mod_onu at all in the preceding patch 999zzzzgi).  So this
+maps by MEANING, which is what CLAUDE.md prescribes when offsets are not
+transferable.
+
+OUR OWN ENUMS CONFIRM THE DECODE INDEPENDENTLY, and that is the strongest
+evidence here.  The mapping was derived purely from which capability bit each arm
+tests — `bnez` on param->mbit_10 / mbit_100 / mbit_1000, and on full_duplex /
+half_duplex.  drv_onu_types.h then assigns exactly those numbers:
+LAN_MODE_SPEED_10 = 1, _100 = 2, _1000 = 4, and LAN_PHY_MODE_DUPLEX_FULL = 1,
+_HALF = 2.  The two speed values with no capability bit — 200 (3) and 2500 (5) —
+are precisely the ones the oracle's comparison chain skips.
+
+THE EEE ARM IS DELIBERATELY NOT PORTED.  Its print ($LC31 @0x44688) jumps into
+the epilogue WITHOUT setting -6015, so it warns rather than rejecting, and its
+condition concerns the MDIO data rate rather than a blanket refusal.  Our
+existing `eee == true -> LAN_STATUS_NO_SUPPORT` is a different behaviour; it is
+left alone rather than half-changed, and the residual is stated in TASKS #291.
+
+diff -urN a/src/drv_onu_lan.c b/src/drv_onu_lan.c
+--- a/src/drv_onu_lan.c	2026-09-06 00:24:04.507789299 +0100
++++ b/src/drv_onu_lan.c	2026-09-06 00:24:04.508143244 +0100
+@@ -3604,6 +3604,69 @@
+ 	    param->mbit_1000 == false)
+ 		return ONU751_VALUE_RANGE_ERR;
+ 
++	/* #FAITHFUL-999zzzzgj: 7.5.1 also rejects a capability set that does not
++	   ADVERTISE the mode the port is configured for. Ours accepted those.
++	   Oracle lan_port_capability_cfg_set @0x44428 (964 B against our 632):
++	     44570  lw $8,-0x1dc($7)   beqz -> skip BOTH checks   (enable gate)
++	     4457c  lw $7,-0x1d0($7)   speed mode, tested 1 / 2 / 4
++	     445f0  lw $4,-0x1d8($4)   duplex mode, tested 1 / 2
++	   each failing arm printing at level 2 and returning -0x177f (-6015).
++	   ⭐ THE ORACLE GROUPS PER-PORT STATE IN ONE 260-BYTE CONTEXT (index scaled
++	   `sll $5,$3,0x6` then `+ $3` then `<<2` = idx*65*4) where we keep several
++	   parallel arrays -- lan_port_cfg[4] stride 40, then lan_loop_cfg,
++	   lan_link_status, lan_force_link. There is no struct of ours to match, so
++	   this maps by MEANING, which is CLAUDE.md's rule for exactly this case.
++	   ⭐⭐ AND OUR OWN ENUMS CONFIRM THE DECODE INDEPENDENTLY: the mapping was
++	   derived from which capability bit each arm tests (`bnez` on mbit_10 /
++	   mbit_100 / mbit_1000 and on full_duplex / half_duplex), and
++	   drv_onu_types.h then assigns exactly those numbers --
++	   LAN_MODE_SPEED_10 = 1, _100 = 2, _1000 = 4; LAN_PHY_MODE_DUPLEX_FULL = 1,
++	   _HALF = 2. The two speed values with no capability bit, 200 (3) and
++	   2500 (5), are precisely the ones the oracle's chain skips.
++	   ⚠ The EEE arm ($LC31 @0x44688) is NOT ported here: it prints and jumps
++	   into the epilogue WITHOUT setting -6015, i.e. it warns rather than
++	   rejecting, and its condition is about the MDIO data rate rather than a
++	   blanket refusal. Our `eee == true -> LAN_STATUS_NO_SUPPORT` above is a
++	   different behaviour and is left alone rather than half-changed. */
++	if (ctrl->lan_port_cfg[param->index].uni_port_en != 0) {
++		const struct lan_port_cfg *pcfg =
++			&ctrl->lan_port_cfg[param->index];
++		bool ok = true;
++
++		switch (pcfg->speed_mode) {
++		case LAN_MODE_SPEED_10:
++			ok = (param->mbit_10 != 0);
++			break;
++		case LAN_MODE_SPEED_100:
++			ok = (param->mbit_100 != 0);
++			break;
++		case LAN_MODE_SPEED_1000:
++			ok = (param->mbit_1000 != 0);
++			break;
++		default:
++			break;		/* AUTO/200/2500: no capability bit, no check */
++		}
++		if (!ok) {
++			ONU_DEBUG_ERR("Speed Mode mismatch against config");
++			return LAN_STATUS_MODE_MISMATCH;
++		}
++
++		switch (pcfg->duplex_mode) {
++		case LAN_PHY_MODE_DUPLEX_FULL:
++			ok = (param->full_duplex != 0);
++			break;
++		case LAN_PHY_MODE_DUPLEX_HALF:
++			ok = (param->half_duplex != 0);
++			break;
++		default:
++			break;		/* AUTO: no check */
++		}
++		if (!ok) {
++			ONU_DEBUG_ERR("Duplex Mode mismatch against config");
++			return LAN_STATUS_MODE_MISMATCH;
++		}
++	}
++
+ 	if (param->eee == true)
+ 		return LAN_STATUS_NO_SUPPORT;
+ 
+diff -urN a/src/include/drv_onu_error.h b/src/include/drv_onu_error.h
+--- a/src/include/drv_onu_error.h	2026-09-06 00:24:04.507694731 +0100
++++ b/src/include/drv_onu_error.h	2026-09-06 00:24:04.507980228 +0100
+@@ -193,6 +193,12 @@
+ 	LAN_STATUS_ALREADY_INITIALIZED = -6013,
+ 	/** Traffic stuck */
+ 	LAN_STATUS_TRAFFIC_STUCK = -6014,
++	/** #FAITHFUL-999zzzzgj: the requested capability set does not advertise the
++	    mode the port is actually configured for. 7.5.1 returns this from
++	    lan_port_capability_cfg_set as `addiu $18,$zero,-0x177f` in the `j`
++	    delay slot @0x445d8 (speed) and @0x44630 (duplex). Our LAN family
++	    stopped at -6014, so the oracle had a code past the end of our enum. */
++	LAN_STATUS_MODE_MISMATCH = -6015,
+ 	/** Unspecified LAN failure */
+ 	LAN_STATUS_ERR = -6099
+ };

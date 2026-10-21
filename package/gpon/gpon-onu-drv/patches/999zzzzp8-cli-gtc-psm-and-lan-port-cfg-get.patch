@@ -1,0 +1,411 @@
+Subject: [999zzzzp8] The last two mod_onu CLI reply rows: gtcpsmg/gtcpsms ten-field PSM payload, and lanpcg reading the 52-byte 7.5.1 port config (#318)
+
+Applies AFTER 999zzzzo8 (which fixed twenty other mod_onu CLI reply formats and left this row OPEN).
+
+ORACLE, all re-derived for this patch:
+ · gtcpsmg is registered on its OWN handler, not as a second name for psmcg. onu_cli_autogen_register
+   @0x12940-0x12958 passes $LC233="gtcpsmg" / $LC234="gtc_power_saving_mode_get" and .text+0x11330 to
+   onu_cli_command_add. cli_gtc_power_saving_mode_get @0x11330 calls gtc_power_saving_mode_get @0x11364
+   (out = sp+0x38) and sprintf's $LC187 = .rodata.str1.4+0x3e04
+   "errorcode=%d gpon_power_saving_mode=%u max_sleep_interval=%u ... enable_early_wakeup=%u %s"
+   with errorcode + TEN values read from sp+0x38..sp+0x5c + $LC4 ("\n", one byte, .rodata.str1.4+0x34).
+ · gtc_power_saving_mode_get @0x3d858 (68 B) is a DIFFERENT function from psm_cfg_get @0x3f580 (136 B):
+   it does memset(out, 0, 0x28) @0x3d870 then `swl/swr $3` @0x3d884/0x3d888 of the file-static
+   `gpon_power_saving_mode` (4-B OBJECT @.bss+0x25790) into word 0. psm_cfg_get instead copies 40 real
+   bytes out of ctrl+0x2d94 + 0x13538. ⇒ SAME 40-byte payload shape, DIFFERENT source. Not an alias.
+ · gtc_power_saving_mode_set @0x3e65c reads only word 0 (`lwl/lwr $2,0x0($5)` @0x3e668/0x3e670) and stores
+   it to the same global; the other nine words are accepted and dropped. Our handler already matches.
+ · The nine trailing words ARE NAMED FIELDS, not padding: both usage blocks enumerate them
+   (.rodata+0x19ec for gtcpsms, .rodata+0x1c58 for gtcpsmg) as `- uint32_t max_sleep_interval` ..
+   `- uint32_t enable_early_wakeup`, and cli_gtc_power_saving_mode_set @0x113ec scans TEN tokens
+   ($LC177 = .rodata.str1.4+0x3928 "%u %u %u %u %u %u %u %u %u %u", ten pointers sp+0x30..sp+0x54,
+   accept test `addiu $3,$zero,0xa` / `beq $2,$3,0x114b0` @0x11488-0x1148c) into that struct.
+ · dump literal .rodata.str1.4+0x7234 "gtc_power_saving_mode_set %u %u %u %u %u %u %u %u %u %u%s".
+
+OURS BEFORE: struct gtc_op_mode carried `uint8_t reserved[36]` documented as "pure padding" (D60(d),
+ABI_DRIFT_COMPLETION.md) — the byte COUNT was right and the CHARACTERISATION was wrong, because D60 read
+the handler and never the CLI help. Consequences: gtcpsmg replied `errorcode=%d gpon_op_mode=%u ` (2 of
+11 fields, and the leading key renamed), gtcpsms accepted ONE token where stock takes ten (a stock script
+or LuCI form passing ten got the usage text instead of a set), and the dump helper printed one.
+
+WHY FAITHFUL: the layout does not move (9 * uint32_t == the 36 bytes replaced; still __PACKED__, still 40 B,
+still the ABI table's `GE(0x8028030b,…,40,…)` / `GE(0x4028030c,…,0,40,…)` rows). Our
+gtc_power_saving_mode_get already memsets the whole struct, so the nine values it prints are the same zeros
+stock prints. No handler behaviour changes at all — this is the presentation layer catching up with the
+payload. The reply's trailing "%s" is our usual ONU_CRLF concatenation, which string_diff's
+CLI-REPLY-crlf-arg family already holds byte-identical at runtime.
+CORROBORATION (ours, independent of the oracle): cli_psm_cfg_set at drv_onu_cli.c:14611 already scans the
+identical ten tokens into `struct psm_cfg`, whose nine members carry exactly these nine names.
+
+GATE (proposed 2fw, two-binary, assert the PROPERTY on the EMITTED .rodata):
+ (a) the literal "errorcode=%d gpon_power_saving_mode=%u max_sleep_interval=%u" is present in OUR mod_onu.ko
+     and the pre-patch spelling "errorcode=%d gpon_op_mode=%u " is ABSENT;
+ (b) the literal "gtc_power_saving_mode_set %u %u %u %u %u %u %u %u %u %u" is present and
+     "gtc_power_saving_mode_set %u" alone is absent;
+ (c) both usage blocks contain "- uint32_t enable_early_wakeup".
+ ⚠ Do NOT assert the sscanf format "%u %u %u …" as unique — cli_psm_cfg_set emits the same literal and GCC
+   merges them; assert (a)-(c) instead.
+BLAST RADIUS: CLI reply/usage/dump text plus nine NAMED members replacing an unnamed array of the same
+length. No wire size, no ioctl number, no MMIO, no locking, no init order ⇒ reg_effect (6t), ret_set (6u),
+caller_diff (6af), ioc_size_check (6z) and abi_wire_check unchanged. wire_layout_check (6p) rows for
+gtc_op_mode change NAME but not offset or size — check that its baseline keys on offsets, and if it keys on
+member names, re-baseline that struct by hand with the diff shown. cli_fmt_check (6y) gains nine %u rows for
+gtcpsms and nine for gtcpsmg. byte_account (6ab) sees .rodata grow. string_diff 6ao: 2 rows close.
+RISK: a caller that memset()s or assigns `struct gtc_op_mode` by value is unaffected (same size); nothing in
+the tree names `reserved` (grepped: the only users are the two handlers, the two CLI wrappers and the dump
+helper, all touched or type-agnostic here).
+
+================================================================================
+PART B — lanpcg: the CLI reads the 52-byte 7.5.1 port config and prints all fifteen fields.
+(The ONE reply row 999zzzzo8 had to drop. Same file, disjoint region — kept inside THIS patch rather
+than given a sibling name: the next two free digit suffixes in this series were already claimed by other
+wave-9 drafts, and the only remaining spelling would have appended a digit to this patch's own stem, which
+sorts DIFFERENTLY under LC_ALL=C and en_US.UTF-8 (measured on the exact pair) — the gate-4b hazard
+CLAUDE.md PROCESS 15 forbids. One patch, two parts, is the safe answer.
+⚠ AND A GUARD-6 BLIND SPOT FOUND WHILE CHECKING THAT: patch_gen --validate resolves sibling names against
+the DIRECTORY THE PATCH IS IN, so a draft sitting alone in a drafts/ folder has every sibling token
+reported UNKNOWN and NONE of them order-checked. That is the documented behaviour, not a bug — but it means
+a header that names a later-sorting sibling validates clean as a draft and only fails at rc 2 once it is
+copied into patches/. This header therefore names no sibling that sorts after it.)
+
+ORACLE: cli_lan_port_cfg_get @0x42d8. It scans one token ($LC9, into sp+0x84), calls
+`lan_port_cfg_get(dev, sp+0x84, sp+0x50)` @0x4360, and sprintf's $LC51 = .rodata.str1.4+0x1150
+"errorcode=%d pport=%u enable=%u mdio_dev_addr=%d gmux_mode=%u mode=%u duplex_mode=%u flow_control_mode=%u
+speed_mode=%u tx_clk_dly=%u rx_clk_dly=%u max_frame_size=%hu lpi_enable=%u autoneg_mode=%u invtx=%u invrx=%u %s"
+@0x43f4. The output struct occupies sp+0x50..sp+0x83 — 52 bytes — and the loads give the field widths
+directly: 13 `lw`, two `lbu` (sp+0x70 tx_clk_dly @0x4370, sp+0x71 rx_clk_dly @0x43bc) and one `lhu`
+(sp+0x72 max_frame_size @0x436c). Its usage text is at .rodata+0x1164c — reached as `lui $17,0x1` @0x42e4
+plus `addiu $5,$17,0x164c` @0x42f0, i.e. 0x1164c and NOT 0x164c, which is a different verb's help — and it
+lists `- uint32_t pport` as the input plus the same fifteen fields as output, with the 7.5.1 enum spellings
+(LAN_MODE_SGMII = 3, LAN_MODE_TBI_SERDES = 14, LAN_MODE_TBI_AUTODETECT = 15,
+LAN_PHY_MODE_DUPLEX_UNKNOWN = 3, LAN_MODE_SPEED_UNKNOWN = 6, and an `enum lan_mode_gmux gmux_mode` block).
+
+OURS BEFORE: `struct lan_port_cfg out;` + `lan_port_cfg_get()` — the 4.5.0 INTERNAL struct — and a reply of
+eleven fields with `index=`/`uni_port_en=` instead of `pport=`/`enable=`.
+
+WHY FAITHFUL, AND WHAT IT REFUTES: the in-source note on the sibling wrapper cli_lan_loop_cfg_get said this
+row could not be fixed — "the handler cannot return what the struct cannot hold ... a wire-ABI change,
+tracked under #90". That is STALE. #FAITHFUL-500 already added `struct lan_port_cfg_751` (all fifteen
+members) and `lan_port_cfg_get_751()` (drv_onu_lan.c:2835), already declared in drv_onu_lan_api.h (already
+included by drv_onu_cli.c:17), and already the ABI-wired handler for FIO_LAN_PORT_CFG_GET
+(drv_onu_abi751_tables.c:445 — `GE(0xc0340704, "FIO_LAN_PORT_CFG_GET", 4, 52, 0, 0, lan_port_cfg_get_751)`).
+It fills mdio_dev_addr from lan_wire751_mdio_shadow[] and invtx/invrx from lan_wire751_inv_shadow[][] —
+exactly the values omcid's own GET returns today. So the CLI now reports what the ioctl already reports and
+NO wire rework is involved. That stale note is rewritten in place by this patch rather than left to
+contradict the code.
+mdio_dev_addr is int32_t and the oracle prints %d, so "no PHY" reads -1 instead of 4294967295.
+Bounds: lan_port_cfg_get_751 returns early unless the inner lan_port_cfg_get accepted the index
+(`in->index >= ONU_GPE_MAX_ETH_UNI` -> -5), so its two shadow-array reads are in range; the CLI adds none.
+
+GATE (proposed 2fx, two-binary): the literal "errorcode=%d pport=%u enable=%u mdio_dev_addr=%d gmux_mode=%u"
+is present in OUR mod_onu.ko and the pre-patch spelling "errorcode=%d index=%u uni_port_en=%u mode=%u" is
+ABSENT; and the lanpcg usage carries "- uint32_t invrx". ⚠ Assert on the EMITTED .rodata, not on the source.
+BLAST RADIUS (part B): one CLI wrapper. No struct changes, no ABI, no wire, no MMIO, no ioctl numbering. The
+wrapper's callee set swaps lan_port_cfg_get -> lan_port_cfg_get_751, so caller_diff (6af) and any ko_audit
+callee row for cli_lan_port_cfg_get MOVE — the intended direction (the oracle's single lan_port_cfg_get IS
+the 52-byte one; our split into internal + _751 is the deviation the edge axis already records).
+cli_fmt_check (6y) gains %d/%u rows for four fields. string_diff 6ao: 2 more rows close.
+RISK: the reply grows from ~150 to ~210 bytes — well inside the buffer that already carries the 15-field
+lan_port_cfg_set echo and the far longer counter replies.
+
+diff -urN a/src/drv_onu_cli.c b/src/drv_onu_cli.c
+--- a/src/drv_onu_cli.c	2026-09-09 17:39:19.540475921 +0100
++++ b/src/drv_onu_cli.c	2026-09-09 17:39:19.551048263 +0100
+@@ -1908,11 +1908,20 @@
+ 		"Short Form: gtcpsms" ONU_CRLF
+ 		ONU_CRLF
+ 		"Input Parameter" ONU_CRLF
+-		"- enum gtc_power_saving_mode gpon_op_mode" ONU_CRLF
++		"- enum gtc_power_saving_mode gpon_power_saving_mode" ONU_CRLF
+ 		"   GPON_POWER_SAVING_MODE_OFF = 0" "\n"
+ 		"   GPON_POWER_SAVING_DOZE = 1" "\n"
+ 		"   GPON_POWER_SAVING_CYCLIC_SLEEP = 2" "\n"
+ 		"   GPON_POWER_SAVING_WATCHFUL_SLEEP = 4" "\n"
++		"- uint32_t max_sleep_interval" ONU_CRLF
++		"- uint32_t max_rx_off_interval" ONU_CRLF
++		"- uint32_t min_aware_interval" ONU_CRLF
++		"- uint32_t min_active_held_interval" ONU_CRLF
++		"- uint32_t max_sleep_interval_doze_ext" ONU_CRLF
++		"- uint32_t max_sleep_interval_cyclic_sleep_ext" ONU_CRLF
++		"- uint32_t enable_ack" ONU_CRLF
++		"- uint32_t enable_sleep_indication" ONU_CRLF
++		"- uint32_t enable_early_wakeup" ONU_CRLF
+ 		ONU_CRLF
+ 		"Output Parameter" ONU_CRLF
+ 		"- enum onu_errorcode errorcode" ONU_CRLF
+@@ -1925,8 +1934,25 @@
+ 	if ((ret = onu_cli_check_help(p_cmd, usage, bufsize_max, p_out)) >= 0) {
+ 		return ret;
+ 	}
+-	ret = onu_cli_sscanf(p_cmd, "%u", &param.gpon_op_mode);
+-	if (ret != 1) {
++	/* #FAITHFUL-999zzzzp8 (#318): ORACLE cli_gtc_power_saving_mode_set @0x113ec scans TEN
++	   tokens — format .rodata.str1.4+0x3928 "%u %u %u %u %u %u %u %u %u %u", ten pointers
++	   sp+0x30..sp+0x54 (@0x11430-0x11484), and the accept test is `addiu $3,$zero,0xa' /
++	   `beq $2,$3,0x114b0' @0x11488. Ours took ONE, so a stock script or LuCI call passing the
++	   nine PSM interval values got the usage text instead of a set. The handler still reads
++	   only word 0 (oracle _set@0x3e65c does the same), so accepting the other nine is exactly
++	   what stock does with them: store and ignore. */
++	ret = onu_cli_sscanf(p_cmd, "%u %u %u %u %u %u %u %u %u %u",
++			     &param.gpon_op_mode,
++			     &param.max_sleep_interval,
++			     &param.max_rx_off_interval,
++			     &param.min_aware_interval,
++			     &param.min_active_held_interval,
++			     &param.max_sleep_interval_doze_ext,
++			     &param.max_sleep_interval_cyclic_sleep_ext,
++			     &param.enable_ack,
++			     &param.enable_sleep_indication,
++			     &param.enable_early_wakeup);
++	if (ret != 10) {
+ 		return onu_cli_check_help("-h", usage, bufsize_max, p_out);
+ 	}
+ 	fct_ret = gtc_power_saving_mode_set(p_dev, &param);
+@@ -1956,11 +1982,20 @@
+ 		ONU_CRLF
+ 		"Output Parameter" ONU_CRLF
+ 		"- enum onu_errorcode errorcode" ONU_CRLF
+-		"- enum gtc_power_saving_mode gpon_op_mode" ONU_CRLF
++		"- enum gtc_power_saving_mode gpon_power_saving_mode" ONU_CRLF
+ 		"   GPON_POWER_SAVING_MODE_OFF = 0" "\n"
+ 		"   GPON_POWER_SAVING_DOZE = 1" "\n"
+ 		"   GPON_POWER_SAVING_CYCLIC_SLEEP = 2" "\n"
+ 		"   GPON_POWER_SAVING_WATCHFUL_SLEEP = 4" "\n"
++		"- uint32_t max_sleep_interval" ONU_CRLF
++		"- uint32_t max_rx_off_interval" ONU_CRLF
++		"- uint32_t min_aware_interval" ONU_CRLF
++		"- uint32_t min_active_held_interval" ONU_CRLF
++		"- uint32_t max_sleep_interval_doze_ext" ONU_CRLF
++		"- uint32_t max_sleep_interval_cyclic_sleep_ext" ONU_CRLF
++		"- uint32_t enable_ack" ONU_CRLF
++		"- uint32_t enable_sleep_indication" ONU_CRLF
++		"- uint32_t enable_early_wakeup" ONU_CRLF
+ 		ONU_CRLF;
+ #else
+ #undef usage
+@@ -1971,7 +2006,25 @@
+ 		return ret;
+ 	}
+ 	fct_ret = gtc_power_saving_mode_get(p_dev, &param);
+-	return sprintf(p_out, "errorcode=%d gpon_op_mode=%u " ONU_CRLF, (int)fct_ret, param.gpon_op_mode);
++	/* #FAITHFUL-999zzzzp8 (#318, string_diff OPEN row): ORACLE reply literal
++	   .rodata.str1.4+0x3e04, emitted by cli_gtc_power_saving_mode_get @0x11330 —
++	   sprintf(buf, $LC187, errorcode, TEN values read back from sp+0x38..sp+0x5c, $LC4).
++	   ⚠ AND THE VERB IS **NOT** AN ALIAS OF psmcg: gtcpsmg is registered on its own handler
++	   (onu_cli_autogen_register @0x12940-0x12958 passes .text+0x11330), which calls
++	   gtc_power_saving_mode_get@0x3d858 — a 68-byte function that memsets 40 bytes and copies
++	   the `gpon_power_saving_mode' global into word 0. psm_cfg_get@0x3f580 is a DIFFERENT
++	   function copying 40 real bytes out of ctrl+0x2d94. So the nine trailing values are
++	   always ZERO in stock, and printing param's zeroed fields reproduces stock exactly.
++	   The leading key is `gpon_power_saving_mode' (the oracle's name); the C member keeps
++	   its 4.5.0 spelling gpon_op_mode. */
++	return sprintf(p_out, "errorcode=%d gpon_power_saving_mode=%u max_sleep_interval=%u max_rx_off_interval=%u min_aware_interval=%u min_active_held_interval=%u max_sleep_interval_doze_ext=%u max_sleep_interval_cyclic_sleep_ext=%u enable_ack=%u enable_sleep_indication=%u enable_early_wakeup=%u " ONU_CRLF,
++		       (int)fct_ret, param.gpon_op_mode,
++		       param.max_sleep_interval, param.max_rx_off_interval,
++		       param.min_aware_interval, param.min_active_held_interval,
++		       param.max_sleep_interval_doze_ext,
++		       param.max_sleep_interval_cyclic_sleep_ext,
++		       param.enable_ack, param.enable_sleep_indication,
++		       param.enable_early_wakeup);
+ }
+ 
+ /** Handle command
+@@ -11107,7 +11160,26 @@
+ 	int ret = 0;
+ 	enum onu_errorcode fct_ret = (enum onu_errorcode) 0;
+ 	struct lan_port_index in;
+-	struct lan_port_cfg out;
++	/* #FAITHFUL-999zzzzp8 (#318, string_diff OPEN row): the ORACLE's lanpcg reads a
++	   52-BYTE struct and prints FIFTEEN fields — cli_lan_port_cfg_get @0x42d8 calls
++	   lan_port_cfg_get(dev, sp+0x84, sp+0x50) @0x4360 and then loads sp+0x50..sp+0x83:
++	   +0x00 pport, +0x04 enable, +0x08 mdio_dev_addr (printed %d), +0x0c gmux_mode,
++	   +0x10 mode, +0x14 duplex_mode, +0x18 flow_control_mode, +0x1c speed_mode,
++	   +0x20/+0x21 tx/rx_clk_dly (lbu @0x4370/0x43bc), +0x22 max_frame_size (lhu @0x436c),
++	   +0x24 lpi_enable, +0x28 autoneg_mode, +0x2c invtx, +0x30 invrx; reply literal
++	   .rodata.str1.4+0x1150 ($LC51), sprintf @0x43f4.
++	   ⚠ THE COMMENT ON cli_lan_loop_cfg_get THAT SAID THIS WAS BLOCKED IS STALE, AND IT IS
++	   CORRECTED THERE BY THIS PATCH: it argued "the handler cannot return what the struct
++	   cannot hold". It can — #FAITHFUL-500 (patch 999zzz) already added lan_port_cfg_751
++	   (all fifteen members) and lan_port_cfg_get_751(), the ABI-wired getter for
++	   FIO_LAN_PORT_CFG_GET (drv_onu_abi751_tables.c: 4 in / 52 out). It fills
++	   mdio_dev_addr from lan_wire751_mdio_shadow[] and invtx/invrx from
++	   lan_wire751_inv_shadow[][], i.e. exactly what stock reports. So the CLI simply calls
++	   the getter userland already reaches through the ioctl, and no wire rework is needed.
++	   ⚠ Bounds: lan_port_cfg_get_751 returns early unless the inner lan_port_cfg_get
++	   accepted the index (`in->index >= ONU_GPE_MAX_ETH_UNI` -> -5), so the two shadow
++	   reads that follow are in range. */
++	struct lan_port_cfg_751 out;
+ 
+ #ifndef ONU_DEBUG_DISABLE
+ 	static const char usage[] =
+@@ -11115,17 +11187,26 @@
+ 		"Short Form: lanpcg" ONU_CRLF
+ 		ONU_CRLF
+ 		"Input Parameter" ONU_CRLF
+-		"- uint32_t index" ONU_CRLF
++		"- uint32_t pport" ONU_CRLF
+ 		ONU_CRLF
+ 		"Output Parameter" ONU_CRLF
+ 		"- enum onu_errorcode errorcode" ONU_CRLF
+-		"- uint32_t index" ONU_CRLF
+-		"- uint32_t uni_port_en" ONU_CRLF
++		"- uint32_t pport" ONU_CRLF
++		"- uint32_t enable" ONU_CRLF
++		"- int32_t mdio_dev_addr" ONU_CRLF
++		"- enum lan_mode_gmux gmux_mode" ONU_CRLF
++		"   LAN_MODE_GMUX_GPHY0_GMII = 0" "\n"
++		"   LAN_MODE_GMUX_GPHY0_MII2 = 1" "\n"
++		"   LAN_MODE_GMUX_GPHY1_GMII = 2" "\n"
++		"   LAN_MODE_GMUX_GPHY1_MII2 = 3" "\n"
++		"   LAN_MODE_GMUX_SGMII = 4" "\n"
++		"   LAN_MODE_GMUX_XMII0 = 5" "\n"
++		"   LAN_MODE_GMUX_XMII1 = 6" "\n"
+ 		"- enum lan_mode_interface mode" ONU_CRLF
+ 		"   LAN_MODE_OFF = 0" "\n"
+ 		"   LAN_MODE_GPHY = 1" "\n"
+ 		"   LAN_MODE_EPHY = 2" "\n"
+-		"   LAN_MODE_SGMII_SLOW = 3" "\n"
++		"   LAN_MODE_SGMII = 3" "\n"
+ 		"   LAN_MODE_SGMII_FAST = 4" "\n"
+ 		"   LAN_MODE_RGMII_MAC = 5" "\n"
+ 		"   LAN_MODE_RMII_MAC = 6" "\n"
+@@ -11136,12 +11217,13 @@
+ 		"   LAN_MODE_MII_PHY = 11" "\n"
+ 		"   LAN_MODE_TMII_MAC = 12" "\n"
+ 		"   LAN_MODE_TMII_PHY = 13" "\n"
+-		"   LAN_MODE_TBI_MAC = 14" "\n"
+-		"   LAN_MODE_TBI_PHY = 15" "\n"
++		"   LAN_MODE_TBI_SERDES = 14" "\n"
++		"   LAN_MODE_TBI_AUTODETECT = 15" "\n"
+ 		"- enum lan_mode_duplex duplex_mode" ONU_CRLF
+ 		"   LAN_PHY_MODE_DUPLEX_AUTO = 0" "\n"
+ 		"   LAN_PHY_MODE_DUPLEX_FULL = 1" "\n"
+ 		"   LAN_PHY_MODE_DUPLEX_HALF = 2" "\n"
++		"   LAN_PHY_MODE_DUPLEX_UNKNOWN = 3" "\n"
+ 		"- enum lan_mode_flow_control flow_control_mode" ONU_CRLF
+ 		"   LAN_FLOW_CONTROL_MODE_AUTO = 0" "\n"
+ 		"   LAN_FLOW_CONTROL_MODE_RX = 1" "\n"
+@@ -11155,6 +11237,7 @@
+ 		"   LAN_MODE_SPEED_200 = 3" "\n"
+ 		"   LAN_MODE_SPEED_1000 = 4" "\n"
+ 		"   LAN_MODE_SPEED_2500 = 5" "\n"
++		"   LAN_MODE_SPEED_UNKNOWN = 6" "\n"
+ 		"- uint8_t tx_clk_dly" ONU_CRLF
+ 		"- uint8_t rx_clk_dly" ONU_CRLF
+ 		"- uint16_t max_frame_size" ONU_CRLF
+@@ -11164,6 +11247,8 @@
+ 		"   SGMII_MAC_ANEG = 1" "\n"
+ 		"   SGMII_PHY_ANEG = 2" "\n"
+ 		"   SGMII_SERDES_ANEG = 3" "\n"
++		"- uint32_t invtx" ONU_CRLF
++		"- uint32_t invrx" ONU_CRLF
+ 		ONU_CRLF;
+ #else
+ #undef usage
+@@ -11177,8 +11262,16 @@
+ 	if (ret != 1) {
+ 		return onu_cli_check_help("-h", usage, bufsize_max, p_out);
+ 	}
+-	fct_ret = lan_port_cfg_get(p_dev, &in, &out);
+-	return sprintf(p_out, "errorcode=%d index=%u uni_port_en=%u mode=%u duplex_mode=%u flow_control_mode=%u speed_mode=%u tx_clk_dly=%u rx_clk_dly=%u max_frame_size=%hu lpi_enable=%u autoneg_mode=%u " ONU_CRLF, (int)fct_ret, out.index, out.uni_port_en, out.mode, out.duplex_mode, out.flow_control_mode, out.speed_mode, out.tx_clk_dly, out.rx_clk_dly, out.max_frame_size, out.lpi_enable, out.autoneg_mode);
++	fct_ret = lan_port_cfg_get_751(p_dev, &in, &out);
++	/* #FAITHFUL-999zzzzp8: reply literal .rodata.str1.4+0x1150, argument order taken from the
++	   loads at 0x4368-0x43e4. mdio_dev_addr is int32_t and the oracle prints %d, so a -1 (no
++	   PHY) reads as -1 and not 4294967295; max_frame_size keeps %hu. */
++	return sprintf(p_out, "errorcode=%d pport=%u enable=%u mdio_dev_addr=%d gmux_mode=%u mode=%u duplex_mode=%u flow_control_mode=%u speed_mode=%u tx_clk_dly=%u rx_clk_dly=%u max_frame_size=%hu lpi_enable=%u autoneg_mode=%u invtx=%u invrx=%u " ONU_CRLF,
++		       (int)fct_ret, out.index, out.uni_port_en,
++		       (int)out.mdio_dev_addr, out.gmux_mode, out.mode,
++		       out.duplex_mode, out.flow_control_mode, out.speed_mode,
++		       out.tx_clk_dly, out.rx_clk_dly, out.max_frame_size,
++		       out.lpi_enable, out.autoneg_mode, out.invtx, out.invrx);
+ }
+ 
+ /** Handle command
+@@ -11348,13 +11441,12 @@
+ 	   struct lan_loop_cfg already carried all 8 members; only the print was short.
+ 	   The leading key is renamed index -> pport to match what stock parses (the C
+ 	   member stays `index`).
+-	   ⚠ Its sibling lan_port_cfg_get is DELIBERATELY NOT fixed here and that is not
+-	   an oversight: the oracle prints mdio_dev_addr/gmux_mode/invtx/invrx, but our
+-	   `struct lan_port_cfg` is the 4.5.0-ordered INTERNAL representation and simply
+-	   has no such members (the 52-byte 7.5.1 wire struct does). cli_lan_port_cfg_set
+-	   works around that by scanning them into LOCALS; a getter has no equivalent
+-	   dodge because the handler cannot return what the struct cannot hold. That is a
+-	   wire-ABI change, tracked under #90 — not a CLI text fix. */
++	   ⚠ THE NOTE THAT STOOD HERE SAID ITS SIBLING lan_port_cfg_get COULD NOT BE FIXED
++	   ("the handler cannot return what the struct cannot hold ... a wire-ABI change,
++	   tracked under #90"). 999zzzzp8 REFUTES IT: the 52-byte struct lan_port_cfg_751 and
++	   its getter lan_port_cfg_get_751() already exist (#FAITHFUL-500) and are already the
++	   ABI-wired handler for FIO_LAN_PORT_CFG_GET, so the CLI only had to call the same
++	   getter userland reaches through the ioctl. No wire change was needed. */
+ 	enum onu_errorcode fct_ret = (enum onu_errorcode) 0;
+ 	struct lan_port_index in;
+ 	struct lan_loop_cfg out;
+diff -urN a/src/drv_onu_cli_dump.c b/src/drv_onu_cli_dump.c
+--- a/src/drv_onu_cli_dump.c	2026-09-09 17:39:19.540682910 +0100
++++ b/src/drv_onu_cli_dump.c	2026-09-09 17:39:19.547480477 +0100
+@@ -138,7 +138,17 @@
+ 	struct gtc_op_mode *param;
+ 
+ 	param = (struct gtc_op_mode *)p_data_in;
+-	return sprintf(p_out, "gtc_power_saving_mode_set %u" ONU_CRLF, param->gpon_op_mode);
++	/* #FAITHFUL-999zzzzp8 (#318): ORACLE literal .rodata.str1.4+0x7234
++	   "gtc_power_saving_mode_set %u %u %u %u %u %u %u %u %u %u%s" — ten tokens, matching the
++	   ten-token CLI form and the 40-byte payload. */
++	return sprintf(p_out, "gtc_power_saving_mode_set %u %u %u %u %u %u %u %u %u %u" ONU_CRLF,
++		       param->gpon_op_mode,
++		       param->max_sleep_interval, param->max_rx_off_interval,
++		       param->min_aware_interval, param->min_active_held_interval,
++		       param->max_sleep_interval_doze_ext,
++		       param->max_sleep_interval_cyclic_sleep_ext,
++		       param->enable_ack, param->enable_sleep_indication,
++		       param->enable_early_wakeup);
+ }
+ 
+ int dump_gtc_power_saving_mode_get(char *p_out, const void *p_data_in)
+diff -urN a/src/include/drv_onu_gtc_interface.h b/src/include/drv_onu_gtc_interface.h
+--- a/src/include/drv_onu_gtc_interface.h	2026-09-09 17:39:19.540365483 +0100
++++ b/src/include/drv_onu_gtc_interface.h	2026-09-09 17:39:19.542905294 +0100
+@@ -447,11 +447,37 @@
+ struct gtc_op_mode {
+ 	/** GPON power saving modes.*/
+ 	enum gtc_power_saving_mode gpon_op_mode;
+-	/** 7.5.1 ABI padding (D60, ABI_DRIFT_COMPLETION.md): the oracle
+-	    gtc_power_saving_mode_get memsets 40 bytes and writes only offset 0;
+-	    the trailing 36 bytes are reserved/zero, not fields. Pads the struct to
+-	    the oracle's 40B size_out. */
+-	uint8_t reserved[36];
++	/* #FAITHFUL-999zzzzp8 (#318): THE TRAILING 36 BYTES ARE NOT PADDING — they are NINE
++	   NAMED uint32_t FIELDS, and D60(d) in ABI_DRIFT_COMPLETION.md called them "pure
++	   padding" because it read only the handler, never the CLI help. ORACLE DATA:
++	   .rodata+0x1c58 (gtcpsmg usage) and .rodata+0x19ec (gtcpsms usage) both enumerate
++	   `- uint32_t max_sleep_interval' .. `- uint32_t enable_early_wakeup' after the mode,
++	   and the SET wrapper @0x113ec scans TEN tokens (`%u %u %u %u %u %u %u %u %u %u',
++	   .rodata.str1.4+0x3928; `addiu $3,$zero,0xa' / `beq $2,$3' @0x11488-0x1148c) straight
++	   into the 40-byte struct at sp+0x30..sp+0x54. The LAYOUT is unchanged (9 * 4 == 36),
++	   so this is a naming-and-reply change, not a wire change.
++	   ⚠ 7.5.1 never POPULATES them: gtc_power_saving_mode_get@0x3d858 does memset(out,0,0x28)
++	   then stores only the `gpon_power_saving_mode' global at +0, and _set@0x3e65c reads only
++	   word 0. So stock's gtcpsmg reply prints nine zeros — and printing them is what makes our
++	   reply byte-identical. */
++	/** Maximum sleep interval. 7.5.1 accepts and zeroes it; never read by the driver. */
++	uint32_t max_sleep_interval;
++	/** Maximum receiver-off interval. */
++	uint32_t max_rx_off_interval;
++	/** Minimum aware interval. */
++	uint32_t min_aware_interval;
++	/** Minimum active-held interval. */
++	uint32_t min_active_held_interval;
++	/** Maximum sleep interval, doze extension. */
++	uint32_t max_sleep_interval_doze_ext;
++	/** Maximum sleep interval, cyclic-sleep extension. */
++	uint32_t max_sleep_interval_cyclic_sleep_ext;
++	/** Acknowledge enable. */
++	uint32_t enable_ack;
++	/** Sleep-indication enable. */
++	uint32_t enable_sleep_indication;
++	/** Early-wakeup enable. */
++	uint32_t enable_early_wakeup;
+ } __PACKED__;
+ 
+ /** PLOAM receive message structure.

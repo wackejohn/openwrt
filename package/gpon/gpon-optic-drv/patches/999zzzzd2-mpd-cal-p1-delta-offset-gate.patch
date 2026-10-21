@@ -1,0 +1,76 @@
+LIVE DEFECT FIX: `optic_mpd_mpd_calibration` gated its second measurement on the WRONG FIELD, and
+the code's own comment on the line above already named the right one.
+
+WHAT WAS WRONG. `drv_optic_mpd.c` read `p_ctrl->config.monitor.old_cal_offset_subst` where 7.5.1
+reads `calibrate.p1_delta_offset`. On a stock unit those hold OPPOSITE values — `old_cal_offset_subst`
+is 0 (a current 7.5.1 calibration leaves all four trimming flags off) while `p1_delta_offset` is
+reset-seeded to 1 — so **we skipped the TIA-OPEN second `level_find` and the two-sample average on
+every call**, where stock performs both. Behavioural, not cosmetic, and on the MPD calibration path.
+
+HOW `ctrl+0x5c8` WAS PINNED — BY ADJACENCY, NOT BY ADDING A BIAS. This matters because W63 measured
+that our `optic_control` bias is non-monotonic and even REORDERS fields (`calibrate.measurement`
++0x1fc, `config.mode` +0x1ec, `intcoeff` +0x1f2, `gain_correct_*` +0x266, `optic_device.p_ctrl`
+**-0x204**), so interpolating between anchors is wrong here, not merely imprecise.
+  · our `calibrate.p1_delta_offset` is at **0x7b4**; our `calibrate.p0_mpdxt_cal` is at **0x7b8**
+  · `p0_mpdxt_cal` is INDEPENDENTLY pinned to oracle **0x5cc** by `drv_optic_cal.c:3049`'s own
+    comment, and `drv_optic_common.c:2787` even cites `optic_calc_target`'s read site `@0x5728`
+  · `0x5cc - 4 == 0x5c8`, and the two fields are 4 bytes apart on our side too
+  · WIDTH agrees: the oracle's gate is `lw` (32-bit) and both of ours are 4 bytes
+  · SEED agrees: `optic_ctrl_reset` writes **1** to `0x5c8` (`sw $2,0x5c8($16)` @`0x1f18`, W60 §3.4
+    "both gates default OPEN") and we seed `p1_delta_offset = 1` at `drv_optic_common.c:2795`
+  ⇒ four independent agreements, one of them a value that would have been wrong under the other
+  candidate.
+
+THE ORACLE SITE, verified personally rather than taken from a spec:
+`optic_mpd_mpd_calibration` @`0xad64` (480 B), and inside its own span:
+```
+    ae10: 8e 02 05 c8    lw    $2, 0x5c8($16)
+```
+That is the only `0x5c8` access in the function.
+
+⭐ HOW IT WAS FOUND, because the mechanism is reusable. W62 (a stage-C FED reconcile for a DIFFERENT
+function, `optic_mpd_p_calibration`) reported that `ctrl+0x5c8` has **TWO CLAIMANTS in our own tree** —
+`include/drv_optic_cal_interface.h:448` says `calibrate.p1_delta_offset`, `include/drv_optic_mpd_interface.h:139`
+says `config.monitor.old_cal_offset_subst` — and flagged it AMBIGUOUS with the settling instrument
+named, adding "decide it once before it is copied into a second function." It was already copied
+once. ⇒ **Two documents in our tree claiming the same oracle offset is a defect signal, not a
+documentation nit**, and the cheap check is which of the two the code actually reads.
+
+⚠ WHY IT SURVIVED SO LONG: nothing could see it. The wrong field is a real member with a plausible
+name, the read compiles, the types match, and the gate simply evaluates false — so there is no
+crash, no warning, and no size or symbol change. `ko_audit` compares callee sets and sizes, not which
+struct member a load targets. The only instrument that catches this class is a field-by-field
+reconcile against the oracle's displacements, which is what W62 is.
+
+⬜ NOT CHANGED HERE: `config.monitor.old_cal_offset_subst` keeps its declaration and its own oracle
+mapping is left alone — this patch does not claim to know what that field IS, only that it is not the
+gate at `0x5c8`. The contradiction between the two headers should be resolved separately; both are
+prose, and prose is not what the driver executes.
+
+diff -urN a/src/drv_optic_mpd.c b/src/drv_optic_mpd.c
+--- a/src/drv_optic_mpd.c	2026-08-22 23:39:44.965500813 +0100
++++ b/src/drv_optic_mpd.c	2026-08-22 23:39:44.965870829 +0100
+@@ -1658,8 +1658,21 @@
+ 	if (st != OPTIC_STATUS_OK)
+ 		goto restore_and_program;
+ 
+-	/* measurement 2 — only when the p1_delta_offset trimming is set. */
+-	if (p_ctrl->config.monitor.old_cal_offset_subst != 0) {
++	/* measurement 2 — only when the p1_delta_offset trimming is set.
++	   #FAITHFUL-W62: this read WAS `config.monitor.old_cal_offset_subst', which is a
++	   DIFFERENT field, and the comment above it already named the right one. The oracle's
++	   gate is `lw $2,0x5c8($16)' @0xae10 inside optic_mpd_mpd_calibration @0xad64, and
++	   ctrl+0x5c8 is calibrate.p1_delta_offset -- proven by ADJACENCY, not by adding a
++	   bias: our p1_delta_offset sits at 0x7b4, exactly 4 bytes below p0_mpdxt_cal at
++	   0x7b8, and p0_mpdxt_cal is independently pinned to oracle 0x5cc by
++	   drv_optic_cal.c:3049's own comment; 0x5cc - 4 == 0x5c8. Width agrees (the oracle
++	   uses `lw', both of ours are 4 bytes) and so does the seed: optic_ctrl_reset writes
++	   1 to 0x5c8 (@0x1f18) and we seed p1_delta_offset = 1 at drv_optic_common.c:2795,
++	   so THE GATE DEFAULTS OPEN ON BOTH SIDES.
++	   🔴 THE BUG THIS FIXES IS BEHAVIOURAL, not cosmetic: old_cal_offset_subst is 0 on a
++	   stock unit while p1_delta_offset is 1, so we were SKIPPING the TIA-OPEN second
++	   measurement and the two-sample average entirely -- on every call. */
++	if (p_ctrl->calibrate.p1_delta_offset != 0) {
+ 		int16_t first = level;
+ 		int32_t sum;
+ 

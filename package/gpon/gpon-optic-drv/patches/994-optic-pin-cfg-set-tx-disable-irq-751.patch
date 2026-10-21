@@ -1,0 +1,286 @@
+# 994-optic-pin-cfg-set-tx-disable-irq-751
+# 
+# #192 — THE TX_DISABLE PIN/IRQ CLUSTER, AND A LIVE ABI GAP IT CLOSES.
+# 
+# Three functions that are ONE UNIT, plus the event-table slot that makes them reachable:
+#   optic_pin_cfg_set (332 B)  -> optic_irq_tx_disable_init (144 B) -> optic_isr_tx_disable (88 B)
+#   event_function_table slot 3: ours was `TEinline(FIO_OPTIC_PIN_CFG_SET)` — a **0/0 placeholder
+#   with NO HANDLER** where the oracle dispatches **8/0 -> optic_pin_cfg_set**. Stock userland
+#   issuing that ioctl reached a slot that accepted the call and did nothing, which at the caller is
+#   indistinguishable from success.
+# 
+# ⚠ WHY THEY SHIP TOGETHER: optic_pin_cfg_set is optic_irq_tx_disable_init's ONLY caller (2x jal),
+# and that init is optic_isr_tx_disable's only registrar. Any subset is dead code.
+# 
+# 🔴 HOW THE ABI GAP WAS FOUND — a gated tool was giving a reassuring wrong answer.
+# `optic_table_dump --diff-only` compared slots by VERB NAME only, so slot 3 (same verb, different
+# size, missing handler) printed NO ROWS and the honest reading of that output was "this table is
+# fine". Fixed the same day: a slot is now the tuple (verb, size_in, size_out, has-handler),
+# reported in three classes. The same fix surfaced mm slot 7 (#195).
+# 
+# ⚠⚠ THE WIRE FIELDS ARE uint32_t AND ONLY THEIR LOW BYTE IS USED. The oracle reads them `lwl/lwr`
+# (unaligned) then `andi ...,0xff`. On BIG-ENDIAN the low byte of the u32 at +0 is payload byte **3**
+# and of the one at +4 is byte **7** — so declaring either field `uint8_t` reads byte 0/4 and yields
+# a constant 0. Our `struct optic_pin_config` is already `{uint32_t; uint32_t} __PACKED__` and must
+# stay so. Names are `name_source = abi_string` (the oracle's own usage[] text).
+# 
+# ⚠ THREE ORDERING FACTS A TRANSCRIBER GETS WRONG (all decoded, see the spec's table):
+#   · TX_DISABLE is processed FIRST and COMPLETELY; if it fails, TX_FAULT is skipped entirely.
+#   · On REMOVE the **IRQ is freed BEFORE its GPIO**. Releasing the pin first would leave a live
+#     IRQ attached to a freed GPIO.
+#   · UNCHANGED (old == new) does **nothing at all** for tx_disable — not even a store — while
+#     tx_fault performs a redundant store. That asymmetry is the oracle's, not a slip.
+# 
+# 🔴 THE REPLACE PATH FREES NOTHING — no gpio_free(old), no free_irq(old). A resource leak, and it
+# is ORACLE_FAITHFUL: `re_callees.py` finds exactly TWO optic_gpio_free sites and BOTH are in the
+# `new == 0xFF` arms, so the structure proves it. Reproduced deliberately; "fixing" it would be a
+# BENCH_DEVIATION and is not done silently.
+# 
+# ⚠ NO VALIDATION OF ANY KIND — the oracle range-checks nothing (verified by enumerating all 8
+# `$2`-writing instructions in its span). Adding a check would reject payloads stock accepts.
+# ⚠ `optic_gpio_set`'s 2nd argument is a DIRECTION, not a level (==1 selects input).
+# ⚠ `optic_irq_tx_disable_init`'s enable test is `== 1` EXACTLY, not "non-zero"; flags is the bare
+# literal 3, `name_source = none` — port the raw value, do not tidy it into IRQF_* constants.
+# ⚠ thread_fn is NULL at all three oracle request_threaded_irq sites ⇒ primary-only; every optic
+# ISR returns literal 1 (IRQ_HANDLED), never 2. Do not add a threaded half.
+# 
+# RETURNS: 0, or optic_gpio_init's value verbatim. Reachable literals -4018 and -4020; **-4019 is
+# unreachable** because both call sites pass as_output = 0.
+# 
+# ⬜ NOT BENCH-OBSERVABLE WITHOUT AN EXPLICIT IOCTL. Both pins are OPTIC_PIN_UNUSED at boot, so the
+# handler is only exercised if userland issues FIO_OPTIC_PIN_CFG_SET — which omcid does not do on
+# our fiber-less bench. The boot proves no regression; gate 2dp is the evidence for the rest.
+# Spec: port_scoping/OPTIC_PIN_CFG_SET_ORACLE_SPEC_2026-08-12.md (877 lines) and
+#       port_scoping/OPTIC_TX_DISABLE_IRQ_ORACLE_SPEC_2026-08-12.md (761 lines).
+#
+diff -urN a/src/drv_optic_common.c b/src/drv_optic_common.c
+--- a/src/drv_optic_common.c	2026-08-12 02:17:25.808197946 +0100
++++ b/src/drv_optic_common.c	2026-08-12 02:17:25.810273986 +0100
+@@ -2467,6 +2467,93 @@
+      `tx_disable_pin=255 tx_fault_pin=255`, which reads 940's initialiser out of live ctrl.
+      ⇒ Pre-register exactly that for the bundle boot: any other pair means the reset seeding
+        did not take, and a 0/0 pair specifically means the fields were zero-initialised. */
++/**
++   Assign or release the TX_DISABLE and TX_FAULT GPIOs.
++   #FAITHFUL-PORT 7.5.1 optic_pin_cfg_set @0x12dc0 (332 B) — event_function_table slot 3,
++   FIO_OPTIC_PIN_CFG_SET, 8 bytes in / 0 out.
++   Spec: port_scoping/OPTIC_PIN_CFG_SET_ORACLE_SPEC_2026-08-12.md
++
++   ⚠⚠ THE WIRE FIELDS ARE uint32_t AND ONLY THEIR LOW BYTE IS USED. The oracle reads them with
++     `lwl/lwr` (unaligned) and then `andi ...,0xff`. On BIG-ENDIAN the low byte of a u32 at +0 is
++     payload byte **3**, and of the one at +4 is byte **7** — so declaring either field uint8_t
++     would read byte 0/4 and yield a constant 0. Our struct is already correct
++     (`uint32_t tx_disable_pin; uint32_t tx_fault_pin;` __PACKED__) and must stay that way.
++
++   ⚠ ORDER, and three parts of it are counter-intuitive (all from the spec's decoded table):
++     · TX_DISABLE is processed FIRST and COMPLETELY; if it fails, TX_FAULT is skipped entirely.
++     · On REMOVE the IRQ is freed BEFORE its GPIO (straight line 0x12e00 -> 0x12e20). Releasing
++       the pin first would leave a live IRQ on a freed GPIO.
++     · UNCHANGED (old == new) does NOTHING for tx_disable — not even a store — while tx_fault
++       performs a redundant store. That asymmetry is the oracle's, not a transcription slip.
++
++   🔴 THE REPLACE PATH FREES NOTHING — no gpio_free(old), no free_irq(old). That is a resource
++     leak and it is ORACLE_FAITHFUL: `re_callees.py` finds exactly TWO optic_gpio_free sites and
++     BOTH are in the `new == 0xFF` arms, so the structure proves it rather than an eyeball.
++     ⇒ Reproducing it is faithful; "fixing" it would be a BENCH_DEVIATION and must be labelled
++     as one. Not done here: a userland that replaces a pin without removing it first is not a
++     path stock exercises, and diverging silently is how a port stops being a reference.
++
++   ⚠ NO VALIDATION OF ANY KIND — the oracle range-checks nothing (verified by enumerating all 8
++     `$2`-writing instructions in its span). Adding a check would make us reject payloads stock
++     accepts.
++
++   ⚠ optic_gpio_set's SECOND ARGUMENT IS A DIRECTION, not a level: ==1 selects input, so the
++     oracle's `optic_gpio_set(new, 0)` on the tx_fault claim path selects OUTPUT.
++
++   RETURNS: 0, or optic_gpio_init's value verbatim. Reachable literals are -4018 and -4020;
++   -4019 is unreachable because both call sites pass as_output = 0.
++*/
++enum optic_errorcode optic_pin_cfg_set ( struct optic_device *p_dev,
++					 const struct optic_pin_config *param )
++{
++	struct optic_control *p_ctrl = p_dev->p_ctrl;
++	uint8_t newd, newf;
++	enum optic_errorcode ret;
++
++	if (param == NULL)
++		return OPTIC_STATUS_ERR;
++
++	/* low byte only — see the big-endian note above */
++	newd = (uint8_t) (param->tx_disable_pin & 0xFF);
++	newf = (uint8_t) (param->tx_fault_pin   & 0xFF);
++
++	/* ---- TX_DISABLE, first and completely ---- */
++	if (newd == OPTIC_PIN_UNUSED) {
++		if (p_ctrl->tx_disable_irq != OPTIC_PIN_UNUSED) {
++			optic_irq_tx_disable_init ( p_ctrl->tx_disable_irq, 0 );
++			p_ctrl->tx_disable_irq = OPTIC_PIN_UNUSED;
++		}
++		if (p_ctrl->tx_disable_pin != OPTIC_PIN_UNUSED)
++			optic_gpio_free ( p_ctrl->tx_disable_pin );
++		p_ctrl->tx_disable_pin = OPTIC_PIN_UNUSED;
++	} else if (newd != p_ctrl->tx_disable_pin) {
++		ret = optic_gpio_init ( newd, 0, &(p_ctrl->tx_disable_irq),
++					"tx_disable" );
++		if (ret != OPTIC_STATUS_OK)
++			return ret;
++		p_ctrl->tx_disable_pin = newd;
++		optic_irq_tx_disable_init ( p_ctrl->tx_disable_irq, 1 );
++	}
++	/* old == new: the oracle does nothing at all here, deliberately. */
++
++	/* ---- TX_FAULT ---- */
++	if (newf == OPTIC_PIN_UNUSED) {
++		if (p_ctrl->tx_fault_pin != OPTIC_PIN_UNUSED)
++			optic_gpio_free ( p_ctrl->tx_fault_pin );
++		p_ctrl->tx_fault_pin = OPTIC_PIN_UNUSED;
++	} else if (newf != p_ctrl->tx_fault_pin) {
++		ret = optic_gpio_init ( newf, 0, NULL, "tx_fault" );
++		if (ret != OPTIC_STATUS_OK)
++			return ret;
++		optic_gpio_set ( newf, 0 );
++		p_ctrl->tx_fault_pin = newf;
++	} else {
++		p_ctrl->tx_fault_pin = newf;   /* redundant store, oracle-exact */
++	}
++
++	return OPTIC_STATUS_OK;
++}
++
+ enum optic_errorcode optic_pin_cfg_get ( struct optic_device *p_dev,
+ 					 struct optic_pin_config *param )
+ {
+@@ -2501,7 +2588,8 @@
+ /*  0 */  TEinline (FIO_OPTIC_EVENT_FIFO),
+ /*  1 */  TEinline (FIO_OPTIC_EVENT_SET),
+ /*  2 */  TEinline (FIO_OPTIC_EVENT_GET),
+-/*  3 */  TEinline (FIO_OPTIC_PIN_CFG_SET),
++/*  3 */  TE1in    (FIO_OPTIC_PIN_CFG_SET, sizeof(struct optic_pin_config),
++						optic_pin_cfg_set),
+ /*  4 */  TE1out   (FIO_OPTIC_PIN_CFG_GET, sizeof(struct optic_pin_config),
+ 						optic_pin_cfg_get),
+ };
+diff -urN a/src/drv_optic_common.h b/src/drv_optic_common.h
+--- a/src/drv_optic_common.h	2026-08-12 02:17:25.808324674 +0100
++++ b/src/drv_optic_common.h	2026-08-12 02:17:25.809689007 +0100
+@@ -1367,6 +1367,11 @@
+ /** device close function */
+ enum optic_errorcode optic_device_close ( struct optic_device *p_dev );
+ void optic_irq_omu_init ( const uint8_t signal_detect_irq );
++/** Register (enable == 1) or free (any other value) the TX_DISABLE GPIO interrupt.
++    ⚠ The enable test is `== 1` EXACTLY in the oracle, not "non-zero" — see the body.
++    ⚠ `irq` is the value optic_gpio_init wrote into p_ctrl->tx_disable_irq, already truncated to
++      8 bits by that function (`gpio_to_irq(pin) & 0xff`). */
++void optic_irq_tx_disable_init ( const uint8_t irq, const int enable );
+ void optic_irq_set ( enum optic_manage_mode mode,
+ 		     enum optic_activation act );
+ void optic_udelay ( uint32_t u_sec );
+diff -urN a/src/drv_optic_linux.c b/src/drv_optic_linux.c
+--- a/src/drv_optic_linux.c	2026-08-12 02:17:25.808386791 +0100
++++ b/src/drv_optic_linux.c	2026-08-12 02:17:25.809471689 +0100
+@@ -141,6 +141,7 @@
+ STATIC irqreturn_t optic_isr_pma_200 ( int irq, void *ctrl );
+ STATIC irqreturn_t optic_isr_pma_rx ( int irq, void *ctrl );
+ STATIC irqreturn_t optic_isr_pma_tx ( int irq, void *ctrl );
++STATIC irqreturn_t optic_isr_tx_disable ( int irq, void *ctrl );
+ STATIC irqreturn_t optic_isr_gpio_sd ( int irq, void *ctrl );
+ 
+ struct optic_irq_table optic_irq_tbl_omu[] =
+@@ -1641,6 +1642,79 @@
+ 	return IRQ_HANDLED;
+ }
+ 
++/**
++   Hardirq handler for the TX_DISABLE pin.
++   #FAITHFUL-PORT 7.5.1 optic_isr_tx_disable @0x1a63c (88 B).
++
++   ⚠ `irq` IS NEVER READ — the oracle overwrites $4 with the pin byte at its first instruction
++     (0x1a648 `lbu $4,0x779($5)`), so the handler identifies its pin from dev_id, not from the
++     IRQ number. dev_id is &optic_ctrl, proven from the registration in optic_irq_tx_disable_init.
++   ⚠ EARLY-EXIT POLARITY: 0x1a650 is `beq $4,$2` against 0xFF jumping to the EPILOGUE, so
++     pin == 0xFF means DO NOTHING. It still returns IRQ_HANDLED — a shared line is not the
++     concern here, but returning IRQ_NONE would change how the kernel accounts for it.
++   ⚠ THE LEVEL IS SAMPLED BEFORE THE FIFO WRITE, IN A DELAY SLOT: 0x1a67c
++     `sw $2,0x18($sp)` sits in the `jal optic_fifo_write` delay slot, so the buffer a3 points at
++     is filled with optic_gpio_get()'s return BEFORE the call runs. Writing the FIFO first and
++     the value after would send a stale word.
++   ⚠ optic_gpio_get returns a BOOLEAN 0/1, not the raw pin state: it masks the pin to 8 bits in
++     its own delay slot and normalises with `sltu $2,$zero,$2`.
++   ⬜ NOT BENCH-OBSERVABLE until optic_pin_cfg_set is issued from userland: tx_disable_pin is
++     OPTIC_PIN_UNUSED at boot, so this handler is never registered and never runs. Its evidence
++     is gate 2dn.
++*/
++STATIC irqreturn_t optic_isr_tx_disable ( int irq, void *ctrl )
++{
++	struct optic_control *p_ctrl = (struct optic_control *) ctrl;
++	uint32_t level;
++
++	(void) irq;
++
++	if (p_ctrl->tx_disable_pin == OPTIC_PIN_UNUSED)
++		return IRQ_HANDLED;
++
++	level = (uint32_t) optic_gpio_get ( p_ctrl->tx_disable_pin );
++
++	(void) optic_fifo_write ( &(p_ctrl->event_worker),
++				  &(p_ctrl->fifo_worker),
++				  OPTIC_FIFO_TX_DISABLE,
++				  (void *) &level, sizeof(level) );
++
++	return IRQ_HANDLED;
++}
++
++/**
++   Register or free the TX_DISABLE GPIO interrupt.
++   #FAITHFUL-PORT 7.5.1 optic_irq_tx_disable_init @0x1aca0 (144 B).
++
++   ⚠⚠ THE ENABLE TEST IS `== 1` EXACTLY, NOT "non-zero": oracle 0x1aca4 `addiu $2,$zero,0x1` then
++     0x1acb0 `bne $5,$2` — any other value takes the FREE path. A `if (enable)` port would turn
++     e.g. enable==2 from a free into a request. Both call sites pass literal 0 and literal 1, so
++     the difference is latent today and would surface the moment a third caller appears.
++   ⚠ thread_fn is NULL (0x1acdc `move $6,$zero`) ⇒ PRIMARY-ONLY. All three request_threaded_irq
++     sites in the oracle pass NULL, and every optic ISR returns literal 1 (IRQ_HANDLED); none
++     returns 2 (IRQ_WAKE_THREAD). Do not add a threaded half.
++   ⚠ flags is the bare literal 3 (0x1ace4, in the jal delay slot). `name_source = none` — the
++     binary holds only the integer and there is no string or second use to pin its symbolic
++     meaning. PORT THE RAW VALUE; do not "correct" it to an IRQF_* combination that looks tidier.
++   ⚠ It returns NOTHING meaningful: the failure path is a TAIL CALL to printk and the success
++     path leaves request_threaded_irq's 0 in $2. Treat as void; a caller testing its result is
++     reading whatever the last call left behind.
++*/
++void optic_irq_tx_disable_init ( const uint8_t irq, const int enable )
++{
++	int ret;
++
++	if (enable != 1) {
++		free_irq ( irq, &optic_ctrl[0] );
++		return;
++	}
++
++	ret = request_threaded_irq ( irq, optic_isr_tx_disable, NULL, 3,
++				     "gpio_tx_disable", &optic_ctrl[0] );
++	if (ret != 0)
++		printk ( KERN_ERR "[optic] Failed to request IRQ %d\n", irq );
++}
++
+ STATIC irqreturn_t optic_isr_gpio_sd ( int irq, void *ctrl )
+ {
+ 	struct optic_control *p_ctrl = (struct optic_control *) ctrl;
+diff -urN a/src/include/drv_optic_event_interface.h b/src/include/drv_optic_event_interface.h
+--- a/src/include/drv_optic_event_interface.h	2026-08-12 02:17:25.808455630 +0100
++++ b/src/include/drv_optic_event_interface.h	2026-08-12 02:17:25.808530150 +0100
+@@ -54,6 +54,14 @@
+ #define OPTIC_FIFO_ALARM                4
+ #define OPTIC_FIFO_TIMESTAMP            5
+ #define OPTIC_FIFO_BOSA_DUALLOOP_TRUE   6
++/** TX_DISABLE pin-level notification (7.5.1; `name_source = inferred`).
++    ⚠ THE ID IS VERIFIED, THE NAME IS NOT. Sole writer is optic_isr_tx_disable @0x1a670
++      (`addiu $6,$zero,0x7`), payload = ONE u32 holding optic_gpio_get(tx_disable_pin), len 4,
++      emitted only when a TX_DISABLE pin is configured. That gating is the evidence for the name.
++    ⚠ Do not confuse it with OPTIC_FIFO_TX_FAULT (8): 7 carries the PIN LEVEL sampled in the
++      hardirq, 8 carries a TX-FAULT state change. Different pins, different events, adjacent ids —
++      exactly the shape that gets transcribed one off. */
++#define OPTIC_FIFO_TX_DISABLE           7
+ /** TX-fault state notification (7.5.1 addition; `name_source = inferred`).
+     ⚠ THE ID IS VERIFIED, THE NAME IS NOT.  The oracle writes control id **8** with a
+       single u32 payload from exactly TWO sites, and BOTH are gated on

@@ -1,0 +1,132 @@
+Subject: [999zzzzq5] the SPECTAG FAMILY mask — exception index 23 is delivered RAW to `exc`, not stripped to a LAN port (#373)
+
+DEPENDS ON 999zzzzq0 (which places the class-2 arm immediately below this test and quotes 0x68314 as its own
+entry point). Sorts after it. Same function, adjacent lines — land them together.
+
+ORACLE, re-derived personally from `port_scoping/oracle_751/ko/mod_onu.ko` (md5 3e31698d…, Type REL) with
+`llvm-objdump-18 -d -r --start-address=0x681a8 --stop-address=0x68670` (rc 0, empty stderr):
+  68308  addiu $4,$zero,0x15      ; $4 = 0x15 on ALL THREE paths into 0x6830c (also @0x682cc, @0x682e0)
+  6830c  lbu   $2,0x3($21)        ; pdu[3] = the exception-header `ctrl` byte
+  68310  andi  $3,$2,0x1d         ; <-- THE FAMILY MASK. bit 1 is DON'T CARE
+  68314  bne   $3,$4,0x683ec      ; not the family -> the class-2 arm, then the LAN classification
+  68318  andi  $2,$2,0x1f         ; DELAY SLOT, so it runs on BOTH paths: $2 = the full 5-bit index
+  6831c  lw    $4,0x50($sp) ; sltiu $4,$4,0x9 ; bnez -> 0x685bc   ; len < 9  -> raw to `exc`
+  68330  bne   $2,$3,0x685bc      ; $2 = idx&0x1f, $3 = idx&0x1d -> DIFFER IFF BIT 1 IS SET
+                                  ;   i.e. index 23 skips the loop-detection scan
+  685bc  j 0x68524 ; addiu $3,$zero,0x5   ; both exits deliver on netdev slot 5 = `exc`, UNSTRIPPED
+⇒ `(pdu[3] & 0x1d) == 0x15` admits exactly TWO 5-bit indexes: 21 and 23.
+
+WHAT BIT 1 DENOTES — and it is NOT a flag. `union u_onu_exception_pkt_hdr`'s byte 3 is documented in our own
+`src/include/drv_onu_types.h:155-166` as {bits 7:6 = exception SOURCE, bit 5 = reserved-bytes-used,
+bits 4:0 = exception INDEX}. There is no single-bit field at bit 1. 21 = ONU_GPE_EXCEPTION_OFFSET_SPECTAG and
+23 = ONU_GPE_EXCEPTION_OFFSET_IGMP_MLD (`src/include/drv_onu_resource_gpe.h:349,353`) differ in exactly that
+bit, so `andi 0x1d` / compare 0x15 is GCC's standard one-instruction merge of `idx == 21 || idx == 23`, and
+0x68330 is where the oracle SEPARATES them again. Reading 0x1d as a wire flag would have been wrong.
+
+OURS (r500 + the five staged W288 drafts): `onu_gpe_lan_exception_handle`, `src/drv_onu_gpe.c`, tested
+`ex_idx == ONU_GPE_EXCEPTION_OFFSET_SPECTAG` exactly — emitted at `andi $2,$2,0x1f` @0x201c0 +
+`bne $2,$4(=0x15)` @0x201c4 in `port_scoping/snapshots/mod_onu.r500.ko`. So a punted frame carrying exception
+index 23 fell through to the LAN classification, was LCT-VLAN filtered, had 8 (or 12) bytes stripped and was
+delivered on lct0..3 instead of raw on `exc`. `ONU_GPE_EXCEPTION_OFFSET_IGMP_MLD` was referenced NOWHERE in
+the tree before this patch.
+
+WHY THIS IS FAITHFUL: in-family behaviour is unchanged for index 21 (same scan, same raw delivery); index 23
+now takes the oracle's own exit — no scan, no strip, netdev slot 5. No new error path, no new print, no new
+return value. The class-2 arm below is unaffected: 23 fails its `ex_idx == 0` gate either way.
+
+⚠ EMISSION NOTE FOR THE GATE (do not gate on the oracle's instruction selection). Ours carries an ours-only
+`net_buf->len < 8` runt guard ahead of this test (`sltiu $2,$3,0x8` @0x201a8), so GCC folds our `len >= 9`
+into `beq $3,8` @0x201d0 where the oracle emits `sltiu $4,$4,0x9`. That difference PRE-DATES this patch and
+is correct; a clause written from the oracle's emission would fail on correct code. The property to assert is
+the MASK/COMPARE PAIR, on operand position.
+
+PROPOSED GATE 2fv, three clauses, all able to fail on correct code:
+ (a) TWO-BINARY MASK/COMPARE. On the ORACLE (positive control), inside `onu_gpe_egress_cpu_port_handle`
+     (0x681a8+1224), there is exactly one `andi $r,$r,0x1d` and it is followed within 2 instructions by a
+     `bne`/`beq` whose other operand register was last loaded with 0x15. On OURS, inside
+     `onu_gpe_lan_exception_handle`, assert the same PROPERTY: an `andi` with immediate 0x1d in operand
+     position 3 exists, and a conditional branch compares its destination against a register holding 0x15
+     (equivalently, an `xori`/`addiu`+`bne` pair carrying 0x15). Match on OPERAND POSITION, never a bare hex.
+ (b) SEPARATION CLAUSE. Ours must still contain a test of the FULL 5-bit index against 0x15 (the `andi 0x1f`
+     + compare pair) that guards the loop-detection block — i.e. `lan_ingress_port_enable` and `event_add`
+     are reachable ONLY under it. Assert on the CALL GRAPH inside the function, not on a line.
+ (c) SOURCE. `ONU_GPE_EXCEPTION_SPECTAG_FAMILY_MASK` is defined once, is `0x1du`, and both
+     ONU_GPE_EXCEPTION_OFFSET_SPECTAG and ONU_GPE_EXCEPTION_OFFSET_IGMP_MLD are named in the same file — so
+     nobody can widen the mask without the two constants it encodes being visible.
+ ⚠ Do NOT assert `sltiu …,0x9` on our side (see the emission note), and do NOT assert that the 0x1d mask is
+   applied to the RAW byte: ours applies it to `ex_idx` (= byte & 0x1f), which is identical because
+   0x1d ⊂ 0x1f.
+
+BLAST RADIUS: one static function, no struct, no ABI, no ioctl, no MMIO ⇒ `reg_effect` unchanged (this
+function performs no register access), `wire_layout_check`/`ioc_size_check`/`cli_fmt_check` unchanged.
+`arg_diff` may move on `onu_gpe_lan_exception_handle` (an added `&&` term, no call-argument change; the
+`event_add`/`lan_ingress_port_enable`/`memcmp`/`memmove` argument sets are untouched).
+`byte_account`/`ko_audit`/`static_audit` move on `onu_gpe_lan_exception_handle` only (it grows by one test
+and one mask). DOC OF RECORD: `port_scoping/PUNT_RX_DELIVERY_SPEC.md` — its §4b bullet "⬜ STILL OPEN — index
+23 (IGMP_MLD) is classified differently" becomes ✅ CLOSED by this patch, and the §3 slot table's "slot 5 =
+`exc` … SPECTAG (special-tag 0xfffa) frames go here" must be widened to "the SPECTAG FAMILY, indexes 21 and
+23". ⚠ `LAN_LOOP_DETECTION_ORACLE_SPEC_2026-08-07.md:85` states the entry test as `(pkt[3] & 0x1f) == 0x15`;
+that is the INNER test (0x68330), not the arm's entry test (0x68310), and the line should say so.
+
+⚠ REACHABILITY: index 23 is an IGMP/MLD exception, which needs multicast traffic from the OLT — the PON side
+has never run, so this cannot fire on this bench. It is landed because the oracle is unambiguous.
+diff -urN a/src/drv_onu_gpe.c b/src/drv_onu_gpe.c
+--- a/src/drv_onu_gpe.c	2026-09-09 17:54:26.562914517 +0100
++++ b/src/drv_onu_gpe.c	2026-09-09 17:54:26.566706021 +0100
+@@ -16532,6 +16532,16 @@
+ 	return ONU_STATUS_OK;
+ }
+ 
++/** #FAITHFUL-999zzzzq5 (#373): the SPECTAG *FAMILY* mask. The oracle selects this
++    arm with `andi $3,$2,0x1d` @0x68310 + `bne $3,$4` @0x68314 (`$4 = 0x15`, loaded
++    on all three paths into 0x6830c: @0x682cc, @0x682e0, @0x68308), i.e. bit 1 of
++    the 5-bit exception index is DON'T CARE. Bit 1 is NOT a flag - byte 3 of
++    `union u_onu_exception_pkt_hdr` is {bits 7:6 source, bit 5 reserved-used,
++    bits 4:0 exception index} (drv_onu_types.h:155-166) - so 0x1d/0x15 is simply
++    GCC's one-instruction merge of `idx == 21 || idx == 23`, i.e.
++    ONU_GPE_EXCEPTION_OFFSET_SPECTAG and ONU_GPE_EXCEPTION_OFFSET_IGMP_MLD. */
++#define ONU_GPE_EXCEPTION_SPECTAG_FAMILY_MASK 0x1du
++
+ /**
+    Classify a frame punted on cpu-egress port 2 (EPN 70 / VUNI2) and, for
+    data-plane exceptions, strip the exception header in place so the frame is
+@@ -16539,9 +16549,15 @@
+ 
+    7.5.1-faithful (mod_onu.ko onu_gpe_egress_cpu_port_handle, port-2 arm):
+      - exception header = union u_onu_exception_pkt_hdr (8 bytes)
+-     - SPECTAG (ex_idx == 21, the LCT / special-tag 0xfffa management
+-       exception) is delivered RAW (header intact) to the exception netdev,
+-       matching the oracle delivery index 5 (ONU_NET_NETDEV_EXC_PORT)
++     - the SPECTAG FAMILY - exception index 21 (SPECTAG, the LCT / special-tag
++       0xfffa management exception) *and* 23 (IGMP_MLD) - is delivered RAW
++       (header intact) to the exception netdev, matching the oracle delivery
++       index 5 (ONU_NET_NETDEV_EXC_PORT). Only index 21 additionally runs LOOP
++       DETECTION: the oracle re-separates the two at `bne $2,$3` @0x68330,
++       where $2 = pdu[3] & 0x1f and $3 = pdu[3] & 0x1d, which differ exactly
++       when bit 1 is set, and 23 then diverts to 0x685bc -> `j 0x68524` with
++       `$3 = 5` in the delay slot.
++     - the class-2 arm (index 0 + gpix 0xFE + pdu[4] bit 7) goes to slot 7
+      - every other exception index is a LAN data-plane punt: strip the 8-byte
+        exception header and deliver on the LAN netdev selected by lan_port_idx
+ 
+@@ -16579,9 +16595,17 @@
+ 	 * UNI's ingress queue and raising event 21.
+ 	 * Spec: port_scoping/LAN_LOOP_DETECTION_ORACLE_SPEC_2026-08-07.md
+ 	 * Oracle: onu_gpe_egress_cpu_port_handle 0x68338-0x683e8 + 0x685c4-0x68614. */
+-	if (ex_idx == ONU_GPE_EXCEPTION_OFFSET_SPECTAG) {
+-		/* oracle 0x68320: len < 9 -> straight to the exception netdev */
+-		if (net_buf->len >= 9) {
++	/* #FAITHFUL-999zzzzq5 (#373): the arm is entered by the FAMILY mask (21 or 23),
++	   and the loop-detection scan inside it is re-gated on 21 alone - the oracle's
++	   two-step 0x68310/0x68314 then 0x68330. Ours tested `ex_idx == 21` only, so
++	   index 23 (IGMP_MLD) fell through to the LAN classification and was delivered
++	   8-byte-STRIPPED on a LAN netdev instead of RAW on `exc`. */
++	if ((ex_idx & ONU_GPE_EXCEPTION_SPECTAG_FAMILY_MASK) ==
++	    ONU_GPE_EXCEPTION_OFFSET_SPECTAG) {
++		/* oracle 0x68320: len < 9 -> straight to the exception netdev;
++		   oracle 0x68330: index 23 also goes straight there (no scan) */
++		if (net_buf->len >= 9 &&
++		    ex_idx == ONU_GPE_EXCEPTION_OFFSET_SPECTAG) {
+ 			const uint8_t *pkt = net_buf->data;
+ 			uint8_t idx = (pkt[1] >> 6) & 0x3;	/* LOGICAL port, 0x68334 */
+ 			uint8_t hlen = pkt[7];			/* 0x68338 */

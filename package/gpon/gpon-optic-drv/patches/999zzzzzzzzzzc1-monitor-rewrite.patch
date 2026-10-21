@@ -1,0 +1,464 @@
+Rewrite /proc/driver/optic monitor against 7.5.1
+
+Seventeen seq_printf calls, ordered by RELOCATION OFFSET rather than by .rodata
+order (the two are not the same thing), every format string taken byte-for-byte
+from optic_proc_monitor_get @0x2e18.  Three things ours got wrong, and none of
+them is only cosmetic:
+
+1. THE COLUMN HEADER IS OURS-ONLY.  We opened with
+   "                                  ref.        -3dB        -6dB        global".
+   The oracle prints no header, and the string "-3dB" occurs ZERO times in all of
+   mod_optic.ko.  Removed.
+
+2. COLUMN 4 WAS READING SLOTS THE ORACLE NEVER USES, which is why it read as
+   zeroes on the bench.  We printed <array>[OPTIC_GAINBANK_GLOBAL].  7.5.1's
+   arrays are exactly THREE wide -- the tia gain sel loop bound is
+   `addiu $22,$16,0x693` @0x2ef0, walking 0x690..0x692 and stopping -- and its
+   fourth column lives in a separate block at ctrl+0x714..0x71e, which is our
+   `config.debug` one field for one field, in order and in width:
+     +0x714 tia_gain_selector  +0x715 cal_current  +0x716 scalefactor_mod
+     +0x718 dcal_ref_p0  +0x71a dcal_ref_p1  +0x71c dref_p0  +0x71e dref_p1
+   and at ctrl+0x532..0x546 for the calibrate-side rows, which is our
+   `calibrate.dbg_*` set.
+   BOTH SLOTS EXIST ON OUR SIDE AND THEY ARE NOT INTERCHANGEABLE: the
+   [GAINBANK_GLOBAL] element is written by cal_*_set(gainbank = 3) straight off
+   the ioctl, while config.debug.* is the calibration debug shadow that
+   drv_optic_mpd.c and drv_optic_calc.c actually compute with (:1849, :1852,
+   :4250, :4252, and drv_optic_calc.c:4633).  An in-tree comment at
+   drv_optic_calc.c:4560 already warns the two are easy to confuse.
+
+3. TWO ROWS WERE SCALED THAT STOCK PRINTS RAW.  dcal_ref and dref went through
+   optic_float2int(OPTIC_FLOAT2INTSHIFT_DREF, 10) as "%6d.%01d"; 7.5.1 prints
+   plain "%4d", and labels them "P0 MPD current ref." / "P0 MPD target ref."
+   rather than "P0 Dcal_ref:" / "P0 Dref:".
+
+THE tia gain sel (%2d.%1d) DECODE IS A DOUBLE INDIRECTION AND THE OBVIOUS
+READING IS WRONG.  From the disassembly, not inferred:
+    2efc lbu  $4,0x0($17)     ; sel = tia_gain_selector[i]
+    2f00 lhu  $2,0x63a($16)   ; the gain register  (our config.fcsi.gvs)
+    2f08 sll  $4,$4,0x2       ; sel * 4
+    2f0c srav $4,$2,$4        ; gvs >> (4*sel)
+    2f10 jal  optic_tiagain_to_cfratio
+    2f14 andi $4,$4,0xf       ; DELAY SLOT -> the `gain` argument
+    2f28 addiu $5,$zero,0xb   ; then optic_float2int shift 11
+    2f2c addiu $6,$zero,0xa   ;                     scale 10
+i.e. the STORED selector picks a NIBBLE of the gain register, and that nibble
+indexes the cfratio table.  We already have optic_tiagain_to_cfratio (it owns
+the oracle's .rodata+0x600 table), so nothing is duplicated.
+config.debug.tia_gain_selector == 0xff selects the second format, whose fourth
+column is the literal text "inval" (`beq $2,$3,0x3008` @0x2f4c).
+
+THE power level ROW: p0/p1 are power POINTS in uW at ctrl+0x76c/+0x772, which
+optic_calc_ibiasimod READS rather than writes -- they are our
+config.bosa.p0[]/p1[].  The '*' marker follows calibrate.powerlevel
+(ctrl+0x558), and when config.debug_mode (ctrl+0x77c) is set the manual column
+takes the '*' and no level is marked.
+
+Also corrected by construction: an in-tree comment claimed ratio_p0/ratio_p1
+were "DE-ARRAYED to scalars on our side" so only one column could be printed.
+They are uint16_t[3] with dbg_ratio_p0/_p1 twins -- all four columns are
+available, and the stale claim goes with the code it described.
+
+#FAITHFUL-DEVIATION(monitor cal_current index), ONE MACRO, FOUR USES.  The
+oracle indexes its 4-entry name table (" off " / " open" / "100uA" / " 1mA ")
+with the stored value and applies no bound; its setter only ever accepts 2 or 3,
+but a value arriving any other way would read past the table.  We mask to the
+table size and print the value unchanged, so in-range output is byte-identical.
+
+Display-only: no register write, no ioctl, no datapath.
+
+diff -urN a/src/drv_optic_linux.c b/src/drv_optic_linux.c
+--- a/src/drv_optic_linux.c	2026-09-05 23:16:26.275496067 +0100
++++ b/src/drv_optic_linux.c	2026-09-05 23:16:26.275838701 +0100
+@@ -1342,152 +1342,255 @@
+    \return
+    - length of the string
+ */
++/* #FAITHFUL-999zzzzzzzzzzc1: rewritten against 7.5.1's optic_proc_monitor_get
++   @0x2e18 (2308 B).  Seventeen seq_printf calls, ordered here by RELOCATION
++   OFFSET rather than by .rodata order (the two are not the same thing), every
++   format string taken byte-for-byte out of the oracle.
++
++   THREE THINGS OURS GOT WRONG, all of them substantive:
++
++   (1) THE COLUMN HEADER IS OURS-ONLY.  We opened with
++       "                                  ref.        -3dB        -6dB        global"
++       and the oracle prints no header at all -- the string "-3dB" occurs ZERO
++       times in mod_optic.ko.  Removed.
++
++   (2) COLUMN 4 WAS READING SLOTS THE ORACLE DOES NOT USE.  We printed
++       <array>[OPTIC_GAINBANK_GLOBAL]; 7.5.1 keeps the debug/manual column in a
++       SEPARATE block and its arrays are exactly three wide -- the tia gain sel
++       loop bound is `addiu $22,$16,0x693` @0x2ef0, i.e. it walks 0x690..0x692
++       and stops.  Its fourth column comes from ctrl+0x714..0x71e, which is our
++       `config.debug` block one field for one field, in order and in width:
++         +0x714 tia_gain_selector  +0x715 cal_current   +0x716 scalefactor_mod
++         +0x718 dcal_ref_p0        +0x71a dcal_ref_p1
++         +0x71c dref_p0            +0x71e dref_p1
++       and from ctrl+0x532..0x546 for the calibrate-side rows, which is our
++       `calibrate.dbg_*` set (dbg_dac_offset_tia_c/_f, dbg_dac_offset_delta_p0/
++       _p1_c/_f, dbg_coarse_fine_ratio_mpd, dbg_ratio_p0/_p1,
++       dbg_gain_correct_p0/_p1).
++       ⚠ Both slots exist on our side and they are NOT interchangeable: the
++       [GAINBANK_GLOBAL] element is written by cal_*_set(gainbank = 3) off the
++       ioctl, while config.debug.* is the calibration debug shadow that
++       drv_optic_mpd.c and drv_optic_calc.c actually compute with.  Reading the
++       wrong one is why our 4th column read 0.00 on the bench.
++
++   (3) TWO ROWS WERE SCALED THAT STOCK PRINTS RAW.  the dcal_ref and dref rows went
++       through optic_float2int(OPTIC_FLOAT2INTSHIFT_DREF, 10) as "%6d.%01d";
++       7.5.1 prints them as plain "%4d", under the labels "P0 MPD current ref."
++       and "P0 MPD target ref." rather than "P0 Dcal_ref:" / "P0 Dref:".
++
++   THE tia gain sel (%2d.%1d) DECODE, taken from the disassembly rather than
++   inferred -- it is a DOUBLE indirection and the obvious reading is wrong:
++       2efc lbu  $4,0x0($17)     ; sel = tia_gain_selector[i]
++       2f00 lhu  $2,0x63a($16)   ; gvs register  (our config.fcsi.gvs)
++       2f08 sll  $4,$4,0x2       ; sel * 4
++       2f0c srav $4,$2,$4        ; gvs >> (4*sel)
++       2f10 jal  optic_tiagain_to_cfratio
++       2f14 andi $4,$4,0xf       ; DELAY SLOT -> the `gain` argument
++       2f28 addiu $5,$zero,0xb   ; then float2int shift 11
++       2f2c addiu $6,$zero,0xa   ;                scale 10
++   i.e. the STORED selector picks a NIBBLE of the gain register, and that nibble
++   indexes the cfratio table.  We already have optic_tiagain_to_cfratio, so no
++   table is duplicated here.
++   ⚠ config.debug.tia_gain_selector == 0xff selects the second format, whose
++   fourth column is the literal text "inval" (`beq $2,$3,0x3008` @0x2f4c).
++
++   THE power level ROW: p0/p1 are power POINTS in uW, ctrl+0x76c/+0x772, which
++   optic_calc_ibiasimod READS -- they are our config.bosa.p0[]/p1[].  The '*'
++   marker follows calibrate.powerlevel (ctrl+0x558), and when config.debug_mode
++   (ctrl+0x77c) is set the manual column takes the '*' and NO level is marked.
++
++   Display-only: no register write, no ioctl, no datapath. */
+ STATIC void optic_proc_monitor_get ( struct seq_file *s )
+ {
+-	int i,j;
++	int i, j;
+ 	struct optic_control *p_ctrl;
+-	int16_t ratio_high[2],
+-		dcal_ref_p0_high[OPTIC_POWERLEVEL_MAX],
+-		dcal_ref_p1_high[OPTIC_POWERLEVEL_MAX],
+-		dref_p0_high[OPTIC_POWERLEVEL_MAX],
+-		dref_p1_high[OPTIC_POWERLEVEL_MAX];
+-	uint16_t ratio_low[2],
+-	         dcal_ref_p0_low[OPTIC_POWERLEVEL_MAX],
+-		 dcal_ref_p1_low[OPTIC_POWERLEVEL_MAX],
+-		 dref_p0_low[OPTIC_POWERLEVEL_MAX],
+-		 dref_p1_low[OPTIC_POWERLEVEL_MAX];
++	struct optic_config_monitor *mon;
++	struct optic_config_debug *dbg;
++	uint16_t cfr;
++	int16_t hi[4];
++	uint16_t lo[4];
++	char mark[OPTIC_POWERLEVEL_MAX];
++	char manual;
++	uint8_t sel;
++
++	/* 7.5.1's MPD reference current table, .rodata strings referenced from
++	   optic_proc_monitor_get itself; the setter accepts only indices 2 and 3. */
++	static const char * const cal_current_name[4] = {
++		" off ", " open", "100uA", " 1mA "
++	};
+ 
+ 	for (i = 0; i < OPTIC_INSTANCES_MAX; i++) {
+-/*
+-      seq_printf(s, "OPTIC[%d]" OPTIC_CRLF, i);
+-*/
+ 		p_ctrl = &optic_ctrl[i];
++		mon = &p_ctrl->config.monitor;
++		dbg = &p_ctrl->config.debug;
+ 
+-		seq_printf(s, "                                  ref.        -3dB        -6dB        global" OPTIC_CRLF);
+-		/*                     1              0,25        133        1234,993         */
+-		seq_printf(s, " tia gain selector (0x%04x):        %1d           %1d           %1d           %1d" OPTIC_CRLF,
+-			p_ctrl->config.fcsi.gvs,
+-		        p_ctrl->config.monitor.tia_gain_selector[OPTIC_GAINBANK_PL0],
+-		        p_ctrl->config.monitor.tia_gain_selector[OPTIC_GAINBANK_PL1],
+-		        p_ctrl->config.monitor.tia_gain_selector[OPTIC_GAINBANK_PL2],
+-		        p_ctrl->config.monitor.tia_gain_selector[OPTIC_GAINBANK_GLOBAL]);
+-		seq_printf(s, " MPD calibration selector:          %1d           %1d           %1d           %1d" OPTIC_CRLF,
+-		        p_ctrl->config.monitor.cal_current[OPTIC_GAINBANK_PL0],
+-		        p_ctrl->config.monitor.cal_current[OPTIC_GAINBANK_PL1],
+-		        p_ctrl->config.monitor.cal_current[OPTIC_GAINBANK_PL2],
+-		        p_ctrl->config.monitor.cal_current[OPTIC_GAINBANK_GLOBAL]);
+-		seq_printf(s, " tia offset coarse:               %3d         %3d         %3d         %3d" OPTIC_CRLF,
+-			p_ctrl->calibrate.dac_offset_tia_c[OPTIC_GAINBANK_PL0],
+-			p_ctrl->calibrate.dac_offset_tia_c[OPTIC_GAINBANK_PL1],
+-			p_ctrl->calibrate.dac_offset_tia_c[OPTIC_GAINBANK_PL2],
+-			p_ctrl->calibrate.dac_offset_tia_c[OPTIC_GAINBANK_GLOBAL]);
+-		seq_printf(s, " tia offset fine:                 %3d         %3d         %3d         %3d" OPTIC_CRLF,
+-			p_ctrl->calibrate.dac_offset_tia_f[OPTIC_GAINBANK_PL0],
+-			p_ctrl->calibrate.dac_offset_tia_f[OPTIC_GAINBANK_PL1],
+-			p_ctrl->calibrate.dac_offset_tia_f[OPTIC_GAINBANK_PL2],
+-			p_ctrl->calibrate.dac_offset_tia_f[OPTIC_GAINBANK_GLOBAL]);
+-		seq_printf(s, " P1 offset coarse:                %3d         %3d         %3d         %3d" OPTIC_CRLF,
+-			p_ctrl->calibrate.dac_offset_delta_p1_c[OPTIC_GAINBANK_PL0],
+-			p_ctrl->calibrate.dac_offset_delta_p1_c[OPTIC_GAINBANK_PL1],
+-			p_ctrl->calibrate.dac_offset_delta_p1_c[OPTIC_GAINBANK_PL2],
+-			p_ctrl->calibrate.dac_offset_delta_p1_c[OPTIC_GAINBANK_GLOBAL]);
+-		seq_printf(s, " P1 offset fine:                  %3d         %3d         %3d         %3d" OPTIC_CRLF,
+-			p_ctrl->calibrate.dac_offset_delta_p1_f[OPTIC_GAINBANK_PL0],
+-			p_ctrl->calibrate.dac_offset_delta_p1_f[OPTIC_GAINBANK_PL1],
+-			p_ctrl->calibrate.dac_offset_delta_p1_f[OPTIC_GAINBANK_PL2],
+-			p_ctrl->calibrate.dac_offset_delta_p1_f[OPTIC_GAINBANK_GLOBAL]);
+-
+-		/* 999h / #198 — SHIFT 9 AND SCALE 100, NOT 11 AND 1000.  The oracle's
+-		   optic_proc_monitor_get loop @0x3528-0x3554 is unambiguous:
+-		       3528  lhu   $4,0x51a($2)      ; ratio_p0[i]
+-		       3548  addiu $5,$zero,0x9      ; a1 = SHIFT = 9
+-		       354c  jal   optic_float2int
+-		       3550  addiu $6,$zero,0x64     ; DELAY SLOT: a2 = SCALE = 100
+-		       3554  bne   $17,$22,0x3528    ; i != 6, step 2 => 3 iterations
+-		   and its format strings confirm the precision: " P0 coarse/fine ratio:
+-		   %3d.%02d ..." -- TWO decimals, i.e. scale 100.
+-		   ⭐ SO THESE TWO FIELDS ARE NOT IN COARSEFINERATIO (11) FIXED POINT AT ALL;
+-		     they are shift-9, which is consistent with the seed being built as
+-		     optic_shift_u32(20, 9) = 20 << 9 = 10240 rather than 20 << 11.  Using the
+-		     11 constant here divided the reading by 4 and printed 5.000 where stock
+-		     prints 20.00.
+-		   ⭐⭐ CONFIRMED ON HARDWARE, not just in the disassembly: stock on this very
+-		     spare reports " P0 coarse/fine ratio: 19.78  20.00  20.00  0.00" and
+-		     " P1 ...: 19.13  20.00  20.00  0.00".  Columns 2-3 are the untouched SEED
+-		     (=10240 at shift 9 = 20.00) and column 4 is the never-seeded GLOBAL slot,
+-		     which is exactly what a 3-iteration seeding loop predicts.
+-		   ⚠ TWO DIVERGENCES ARE KNOWINGLY LEFT: (a) stock prints FOUR columns from an
+-		     ARRAY (plus a separate field at ctrl+0x540 for the 4th, `lhu $4,0x540($16)`
+-		     @0x355c) while ours prints ONE, because ratio_p0/ratio_p1 are DE-ARRAYED to
+-		     scalars on our side -- re-arraying them is a struct change, not a print fix;
+-		     (b) the label stays "gain c/f-ratio" rather than stock's "coarse/fine ratio"
+-		     precisely BECAUSE the column count differs -- a line that looks like stock's
+-		     but carries one value instead of four would make a future diff harder to
+-		     read, not easier.  Only the NUMBER is made comparable here. */
+-		optic_float2int ( p_ctrl->calibrate.ratio_p0[p_ctrl->calibrate.powerlevel], 9,
+-		                  100, &(ratio_high[0]), &(ratio_low[0]) );
+-
+-		optic_float2int ( p_ctrl->calibrate.ratio_p1[p_ctrl->calibrate.powerlevel], 9,
+-		                  100, &(ratio_high[1]), &(ratio_low[1]) );
+-
+-		seq_printf(s, " P0 gain c/f-ratio:                                                   %2d.%02d " OPTIC_CRLF,
+-			ratio_high[0], ratio_low[0]);
+-		seq_printf(s, " P1 gain c/f-ratio:                                                   %2d.%02d " OPTIC_CRLF,
+-			ratio_high[1], ratio_low[1]);
+-
+-		for (j=0; j<OPTIC_POWERLEVEL_MAX; j++) {
+-			optic_float2int ( p_ctrl->config.monitor.dcal_ref_p0[j],
+-		                	  OPTIC_FLOAT2INTSHIFT_DREF,
+-		                	  10, &(dcal_ref_p0_high[j]),
+-		                	  &(dcal_ref_p0_low[j]) );
+-
+-			optic_float2int ( p_ctrl->config.monitor.dcal_ref_p1[j],
+-		                	  OPTIC_FLOAT2INTSHIFT_DREF,
+-		                	  10, &(dcal_ref_p1_high[j]),
+-		                	  &(dcal_ref_p1_low[j])  );
++		manual = (p_ctrl->config.debug_mode != 0) ? '*' : ' ';
++		for (j = 0; j < OPTIC_POWERLEVEL_MAX; j++)
++			mark[j] = (manual == ' ' &&
++				   (int) p_ctrl->calibrate.powerlevel == j) ?
++				  '*' : ' ';
++
++		seq_printf(s, " power level:          %4d/%4duW %c %4d/%4duW %c %4d/%4duW %c    manual %c%s",
++			p_ctrl->config.bosa.p0[0], p_ctrl->config.bosa.p1[0], mark[0],
++			p_ctrl->config.bosa.p0[1], p_ctrl->config.bosa.p1[1], mark[1],
++			p_ctrl->config.bosa.p0[2], p_ctrl->config.bosa.p1[2], mark[2],
++			manual, OPTIC_CRLF);
++
++		/* the three per-level columns, then the debug shadow */
++		for (j = 0; j < OPTIC_POWERLEVEL_MAX; j++) {
++			sel = mon->tia_gain_selector[j];
++			cfr = 0;
++			(void) optic_tiagain_to_cfratio (
++				(uint8_t) ((p_ctrl->config.fcsi.gvs >> (4 * sel)) & 0xf),
++				&cfr );
++			optic_float2int ( cfr, 11, 10, &(hi[j]), &(lo[j]) );
+ 		}
+-
+-		seq_printf(s, " P0 Dcal_ref:                  %6d.%01d    %6d.%01d    %6d.%01d" OPTIC_CRLF,
+-			dcal_ref_p0_high[OPTIC_POWERLEVEL_0],
+-			dcal_ref_p0_low[OPTIC_POWERLEVEL_0],
+-			dcal_ref_p0_high[OPTIC_POWERLEVEL_1],
+-			dcal_ref_p0_low[OPTIC_POWERLEVEL_1],
+-			dcal_ref_p0_high[OPTIC_POWERLEVEL_2],
+-			dcal_ref_p0_low[OPTIC_POWERLEVEL_2]);
+-		seq_printf(s, " P1 Dcal_ref:                  %6d.%01d    %6d.%01d    %6d.%01d" OPTIC_CRLF,
+-			dcal_ref_p1_high[OPTIC_POWERLEVEL_0],
+-			dcal_ref_p1_low[OPTIC_POWERLEVEL_0],
+-			dcal_ref_p1_high[OPTIC_POWERLEVEL_1],
+-			dcal_ref_p1_low[OPTIC_POWERLEVEL_1],
+-			dcal_ref_p1_high[OPTIC_POWERLEVEL_2],
+-			dcal_ref_p1_low[OPTIC_POWERLEVEL_2]);
+-
+-		for (j=0; j<OPTIC_POWERLEVEL_MAX; j++) {
+-			optic_float2int ( p_ctrl->config.monitor.dref_p0[j],
+-		                	  OPTIC_FLOAT2INTSHIFT_DREF,
+-		                	  10, &(dref_p0_high[j]),
+-		                	  &(dref_p0_low[j]) );
+-
+-			optic_float2int ( p_ctrl->config.monitor.dref_p1[j],
+-		                	  OPTIC_FLOAT2INTSHIFT_DREF,
+-		                	  10, &(dref_p1_high[j]),
+-		                	  &(dref_p1_low[j]) );
++		if (dbg->tia_gain_selector == 0xff) {
++			seq_printf(s, " tia gain sel (0x%04X):   %1d (%2d.%1d)      %1d (%2d.%1d)      %1d (%2d.%1d)        inval%s",
++				p_ctrl->config.fcsi.gvs,
++				mon->tia_gain_selector[0], hi[0], lo[0],
++				mon->tia_gain_selector[1], hi[1], lo[1],
++				mon->tia_gain_selector[2], hi[2], lo[2],
++				OPTIC_CRLF);
++		} else {
++			sel = dbg->tia_gain_selector;
++			cfr = 0;
++			(void) optic_tiagain_to_cfratio (
++				(uint8_t) ((p_ctrl->config.fcsi.gvs >> (4 * sel)) & 0xf),
++				&cfr );
++			optic_float2int ( cfr, 11, 10, &(hi[3]), &(lo[3]) );
++			seq_printf(s, " tia gain sel (0x%04X):   %1d (%2d.%1d)      %1d (%2d.%1d)      %1d (%2d.%1d)      %1d (%2d.%1d)%s",
++				p_ctrl->config.fcsi.gvs,
++				mon->tia_gain_selector[0], hi[0], lo[0],
++				mon->tia_gain_selector[1], hi[1], lo[1],
++				mon->tia_gain_selector[2], hi[2], lo[2],
++				dbg->tia_gain_selector, hi[3], lo[3],
++				OPTIC_CRLF);
+ 		}
+ 
+-		seq_printf(s, " P0 Dref:                      %6d.%01d    %6d.%01d    %6d.%01d" OPTIC_CRLF,
+-			dref_p0_high[OPTIC_POWERLEVEL_0],
+-			dref_p0_low[OPTIC_POWERLEVEL_0],
+-			dref_p0_high[OPTIC_POWERLEVEL_1],
+-			dref_p0_low[OPTIC_POWERLEVEL_1],
+-			dref_p0_high[OPTIC_POWERLEVEL_2],
+-			dref_p0_low[OPTIC_POWERLEVEL_2]);
+-		seq_printf(s, " P1 Dref:                      %6d.%01d    %6d.%01d    %6d.%01d" OPTIC_CRLF,
+-			dref_p1_high[OPTIC_POWERLEVEL_0],
+-			dref_p1_low[OPTIC_POWERLEVEL_0],
+-			dref_p1_high[OPTIC_POWERLEVEL_1],
+-			dref_p1_low[OPTIC_POWERLEVEL_1],
+-			dref_p1_high[OPTIC_POWERLEVEL_2],
+-			dref_p1_low[OPTIC_POWERLEVEL_2]);
++		/* #FAITHFUL-DEVIATION(monitor cal_current index), FOUR SITES.  The
++		   oracle indexes its 4-entry name table with the stored value and
++		   applies no bound; the setter only ever accepts 2 or 3, but a value
++		   arriving any other way would read past the table.  We clamp to the
++		   table and print the value unchanged, so in-range output is
++		   byte-identical. */
++#define CAL_CUR_NAME(v) (cal_current_name[(unsigned)(v) & 3])
++		seq_printf(s, " MPD reference current:  %s (%1d)     %s (%1d)     %s (%1d)     %s (%1d)%s",
++			CAL_CUR_NAME(mon->cal_current[0]), mon->cal_current[0],
++			CAL_CUR_NAME(mon->cal_current[1]), mon->cal_current[1],
++			CAL_CUR_NAME(mon->cal_current[2]), mon->cal_current[2],
++			CAL_CUR_NAME(dbg->cal_current), dbg->cal_current,
++			OPTIC_CRLF);
++#undef CAL_CUR_NAME
++
++		/* ⚠ gain_correct_p0/_p1 are [OPTIC_POWERLEVEL_MAX] and indexed by
++		   POWERLEVEL, never by gainbank -- OPTIC_GAINBANK_GLOBAL is 3 and
++		   there is no slot 3.  Their 4th column is the dbg_ shadow, which is
++		   also what the oracle does (ctrl+0x544/0x546, apart from its
++		   ctrl+0x526 array). */
++		for (j = 0; j < OPTIC_POWERLEVEL_MAX; j++)
++			optic_float2int ( p_ctrl->calibrate.gain_correct_p0[j],
++					  OPTIC_FLOAT2INTSHIFT_CORRFACTOR,
++					  1000, &(hi[j]), &(lo[j]) );
++		optic_float2int ( p_ctrl->calibrate.dbg_gain_correct_p0,
++				  OPTIC_FLOAT2INTSHIFT_CORRFACTOR,
++				  1000, &(hi[3]), &(lo[3]) );
++		seq_printf(s, " gain correct factor P0:   %1d.%03d         %1d.%03d         %1d.%03d         %1d.%03d%s",
++			hi[0], lo[0], hi[1], lo[1], hi[2], lo[2], hi[3], lo[3],
++			OPTIC_CRLF);
++
++		for (j = 0; j < OPTIC_POWERLEVEL_MAX; j++)
++			optic_float2int ( p_ctrl->calibrate.gain_correct_p1[j],
++					  OPTIC_FLOAT2INTSHIFT_CORRFACTOR,
++					  1000, &(hi[j]), &(lo[j]) );
++		optic_float2int ( p_ctrl->calibrate.dbg_gain_correct_p1,
++				  OPTIC_FLOAT2INTSHIFT_CORRFACTOR,
++				  1000, &(hi[3]), &(lo[3]) );
++		seq_printf(s, " gain correct factor P1:   %1d.%03d         %1d.%03d         %1d.%03d         %1d.%03d%s",
++			hi[0], lo[0], hi[1], lo[1], hi[2], lo[2], hi[3], lo[3],
++			OPTIC_CRLF);
++
++		for (j = 0; j < OPTIC_POWERLEVEL_MAX; j++)
++			optic_float2int ( mon->scalefactor_mod[j],
++					  OPTIC_FLOAT2INTSHIFT_CORRFACTOR,
++					  1000, &(hi[j]), &(lo[j]) );
++		optic_float2int ( dbg->scalefactor_mod,
++				  OPTIC_FLOAT2INTSHIFT_CORRFACTOR,
++				  1000, &(hi[3]), &(lo[3]) );
++		seq_printf(s, " scale factor Imod:        %1d.%03d         %1d.%03d         %1d.%03d         %1d.%03d%s",
++			hi[0], lo[0], hi[1], lo[1], hi[2], lo[2], hi[3], lo[3],
++			OPTIC_CRLF);
++
++		seq_printf(s, " P0 MPD current ref.:       %4d          %4d          %4d          %4d%s",
++			mon->dcal_ref_p0[0], mon->dcal_ref_p0[1],
++			mon->dcal_ref_p0[2], dbg->dcal_ref_p0, OPTIC_CRLF);
++		seq_printf(s, " P1 MPD current ref.:       %4d          %4d          %4d          %4d%s",
++			mon->dcal_ref_p1[0], mon->dcal_ref_p1[1],
++			mon->dcal_ref_p1[2], dbg->dcal_ref_p1, OPTIC_CRLF);
++		seq_printf(s, " P0 MPD target ref.:        %4d          %4d          %4d          %4d%s",
++			mon->dref_p0[0], mon->dref_p0[1],
++			mon->dref_p0[2], dbg->dref_p0, OPTIC_CRLF);
++		seq_printf(s, " P1 MPD target ref.:        %4d          %4d          %4d          %4d%s",
++			mon->dref_p1[0], mon->dref_p1[1],
++			mon->dref_p1[2], dbg->dref_p1, OPTIC_CRLF);
++
++		seq_printf(s, " MPD offset c/f:           %3d/%-4d      %3d/%-4d      %3d/%-4d      %3d/%-4d%s",
++			p_ctrl->calibrate.dac_offset_tia_c[0],
++			p_ctrl->calibrate.dac_offset_tia_f[0],
++			p_ctrl->calibrate.dac_offset_tia_c[1],
++			p_ctrl->calibrate.dac_offset_tia_f[1],
++			p_ctrl->calibrate.dac_offset_tia_c[2],
++			p_ctrl->calibrate.dac_offset_tia_f[2],
++			p_ctrl->calibrate.dbg_dac_offset_tia_c,
++			p_ctrl->calibrate.dbg_dac_offset_tia_f, OPTIC_CRLF);
++		seq_printf(s, " P0 delta offset c/f:      %3d/%-4d      %3d/%-4d      %3d/%-4d      %3d/%-4d%s",
++			p_ctrl->calibrate.dac_offset_delta_p0_c[0],
++			p_ctrl->calibrate.dac_offset_delta_p0_f[0],
++			p_ctrl->calibrate.dac_offset_delta_p0_c[1],
++			p_ctrl->calibrate.dac_offset_delta_p0_f[1],
++			p_ctrl->calibrate.dac_offset_delta_p0_c[2],
++			p_ctrl->calibrate.dac_offset_delta_p0_f[2],
++			p_ctrl->calibrate.dbg_dac_offset_delta_p0_c,
++			p_ctrl->calibrate.dbg_dac_offset_delta_p0_f, OPTIC_CRLF);
++		seq_printf(s, " P1 delta offset c/f:      %3d/%-4d      %3d/%-4d      %3d/%-4d      %3d/%-4d%s",
++			p_ctrl->calibrate.dac_offset_delta_p1_c[0],
++			p_ctrl->calibrate.dac_offset_delta_p1_f[0],
++			p_ctrl->calibrate.dac_offset_delta_p1_c[1],
++			p_ctrl->calibrate.dac_offset_delta_p1_f[1],
++			p_ctrl->calibrate.dac_offset_delta_p1_c[2],
++			p_ctrl->calibrate.dac_offset_delta_p1_f[2],
++			p_ctrl->calibrate.dbg_dac_offset_delta_p1_c,
++			p_ctrl->calibrate.dbg_dac_offset_delta_p1_f, OPTIC_CRLF);
++
++		/* ⚠ shift 9 / scale 100 on all three ratio rows, NOT CORRFACTOR(11) /
++		   1000 -- the oracle's loop @0x3528-0x3554 sets a1 = 9 and a2 = 100 in
++		   the jal delay slot, and its own format carries TWO decimals. */
++		for (j = 0; j < OPTIC_POWERLEVEL_MAX; j++)
++			optic_float2int ( p_ctrl->coarse_fine_ratio_mpd[j], 9,
++					  100, &(hi[j]), &(lo[j]) );
++		optic_float2int ( p_ctrl->dbg_coarse_fine_ratio_mpd, 9,
++				  100, &(hi[3]), &(lo[3]) );
++		seq_printf(s, " MPD coarse/fine ratio:    %3d.%02d        %3d.%02d        %3d.%02d        %3d.%02d%s",
++			hi[0], lo[0], hi[1], lo[1], hi[2], lo[2], hi[3], lo[3],
++			OPTIC_CRLF);
++
++		for (j = 0; j < OPTIC_POWERLEVEL_MAX; j++)
++			optic_float2int ( p_ctrl->calibrate.ratio_p0[j], 9,
++					  100, &(hi[j]), &(lo[j]) );
++		optic_float2int ( p_ctrl->calibrate.dbg_ratio_p0, 9,
++				  100, &(hi[3]), &(lo[3]) );
++		seq_printf(s, " P0 coarse/fine ratio:     %3d.%02d        %3d.%02d        %3d.%02d        %3d.%02d%s",
++			hi[0], lo[0], hi[1], lo[1], hi[2], lo[2], hi[3], lo[3],
++			OPTIC_CRLF);
++
++		for (j = 0; j < OPTIC_POWERLEVEL_MAX; j++)
++			optic_float2int ( p_ctrl->calibrate.ratio_p1[j], 9,
++					  100, &(hi[j]), &(lo[j]) );
++		optic_float2int ( p_ctrl->calibrate.dbg_ratio_p1, 9,
++				  100, &(hi[3]), &(lo[3]) );
++		seq_printf(s, " P1 coarse/fine ratio:     %3d.%02d        %3d.%02d        %3d.%02d        %3d.%02d%s",
++			hi[0], lo[0], hi[1], lo[1], hi[2], lo[2], hi[3], lo[3],
++			OPTIC_CRLF);
+ 	}
+ 
+ }

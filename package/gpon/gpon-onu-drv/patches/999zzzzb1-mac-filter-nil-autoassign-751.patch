@@ -1,0 +1,52 @@
+MAC filter auto-add targeted row 0 instead of allocating a row.
+
+gpe_mac_filter_add's auto-assign sentinel (0xffffffff) was mapped to index 0 with
+entry.nil left at 0, which tells the COP "write row 0" rather than "assign a free
+row".  The oracle's shared worker anon@0x33afc sets entry+0xC (our `nil`) to
+(index == -1) at 0x33bb8, computed by sltiu at 0x33b94.
+
+Entry layout confirmed from our own DWARF (id +0, instance +4, index +8, nil +0xC,
+data +0x10, hashdata +0x30, result +0x50; 84 B = 0x54, matching the oracle's memset
+length across 24 sites).
+
+Set in mac_filter_use, not mac_filter_pack: the pack helper is shared with
+gpe_mac_filter_delete, whose path is a COP_GET and must keep nil = 0.
+
+Not fixed, deliberately: the same oracle worker reads 0x24($sp) uninitialised and
+ins-es only bits [15:0]/[30]/[31], leaving bits 16..29 of the row as stack garbage.
+Our mac_filter_pack memsets first, so we are already deterministic there.  Do not
+restore that behaviour.
+diff -urN a/src/drv_onu_gpe.c b/src/drv_onu_gpe.c
+--- a/src/drv_onu_gpe.c	2026-09-01 14:11:06.259581600 +0100
++++ b/src/drv_onu_gpe.c	2026-09-01 14:11:06.261223949 +0100
+@@ -2136,6 +2136,30 @@
+ 	uint32_t index;
+ 
+ 	mac_filter_pack(&entry, (idx_or_auto == 0xffffffff) ? 0 : idx_or_auto, mac);
++	/* #FAITHFUL-PORT(999zzzzb1): SIGNAL "INDEX UNKNOWN" SO THE COP ALLOCATES A ROW.
++	   We mapped the auto-assign sentinel 0xffffffff to index 0 and left `nil` at the 0 the
++	   memset put there — which tells the COP "write row 0", not "give me a free row". A MAC
++	   filter added without an explicit index therefore targeted row 0 every time instead of
++	   allocating, overwriting whatever was there.
++	   ORACLE, the shared MAC-filter add worker `anon@0x33afc` (344 B, reached by the LIVE
++	   gpe_mac_filter_add and by the dead mac_filter_prepare — a stub/body split):
++	     0x33b90  nor  $5,$zero,$17 / movz $17,$zero,$5   ; index == -1  ->  index = 0
++	     0x33b94  sltiu $7,$7,0x1                         ; $7 = (index == -1)
++	     0x33bb8  sw   $7, 0x1c($sp)                      ; entry+0xC = that flag
++	   The entry is built at sp+0x10, so sp+0x1C is entry+0xC, which our DWARF names `nil`
++	   (struct gpe_table_entry: id +0, instance +4, index +8, nil +0xC, data +0x10, hashdata
++	   +0x30, result +0x50; byte_size 84 = 0x54, matching the oracle's own memset length across
++	   24 sites).
++	   ⚠ SET HERE, NOT IN mac_filter_pack: the pack helper is shared with
++	   gpe_mac_filter_delete, whose oracle path is a COP_GET through gpe_table_entry_intresp and
++	   which must keep nil = 0.
++	   ⭐ NOT the same thing as the oracle's OTHER bug in that worker, which we already avoid:
++	   it does `lw $2,0x24($sp)` @0x33b48 on a never-written stack word and then `ins`-es only
++	   bits [15:0], [30] and [31], so bits 16..29 of the row are STACK GARBAGE in stock. Our
++	   mac_filter_pack memsets the whole entry first, so those bits are deterministically 0.
++	   ⛔ Do NOT "restore faithfulness" there — that would reintroduce an uninitialised read
++	   into a hardware forwarding row, the same class as the four sanctioned bound deviations. */
++	entry.nil = (idx_or_auto == 0xffffffff) ? 1u : 0u;
+ 	ret = gpe_table_entry_intcmd(p_dev->ctrl, &entry, ONU_GPE_COP_ADD);
+ 	if (ret != ONU_STATUS_OK && ret != GPE_STATUS_COP_ENTRY_EXISTS)	/* -0xfa4 = success-like */
+ 		return ret;

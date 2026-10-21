@@ -1,0 +1,206 @@
+optic_bosa_init indexed the first laser codeword from the MEASURED temperature; 7.5.1 uses the CONFIGURED one
+
+WHAT THE ORACLE DOES (DATA, re-verified personally with `llvm-objdump-18 -d -r' over
+port_scoping/oracle_751/ko/mod_optic.ko; W241 §0.3/§2.2 reached the same result independently).
+`optic_bosa_init' @.text+0xf648 opens with, in this order:
+
+    f660  lhu   $19, 0x5e2($4)     ; config.temp_ref -- WHOLE KELVIN
+    f674  sll   $19, $19, 0x4      ; << 4  (a PLAIN sll: no checked helper on this path)
+    f67c  andi  $19, $19, 0xffff
+    f690  addiu $4, $16, 0x610     ; a0 = &ctrl->config.range
+    f694  move  $5, $19            ; a1 = temp_ref << 4     <-- THE TEMPERATURE
+    f698  addiu $6, $sp, 0x24      ; a2 = &row_index
+    f6a0  jal   optic_rangecheck_etemp_nom          (return DISCARDED at f6b0/f6b8)
+
+and ~600 bytes later that saved index becomes the first laser codeword:
+
+    f8f0  lhu  $2, 0x24($sp)   f8fc  sll $2,$2,0x5   ; 32-byte row
+    f908  lhu  $17, 0xc($18)   ; BIAS codeword       f910  lhu $18, 0x12($18)  ; MOD codeword
+
+⇒ THE BRING-UP CODEWORD ROW IS INDEXED BY `config.temp_ref', NOT BY the measured
+`calibrate.temperature_ext' (ctrl+0x578). The measured field enters the codeword path at exactly
+ONE place in the whole module -- `optic_mpd_loopmode' @0xce80 -- and only behind `ctrl->0x78c == 9'
+(FSM state RUN), which is unreachable during init: goi_init_ctrl sets 8 at its TAIL @0x8420, AFTER
+optic_bosa_init @0x83f4, and 9 comes only from optic_mm_ctrl's state-8 arm @0x993c.
+
+WHAT OURS DID. `optic_bosa_init' passed `p_ctrl->calibrate.temperature_ext' straight into
+optic_rangecheck_etemp_nom. Our sibling site is already correct: `optic_mpd_loopmode'
+(drv_optic_mpd.c) selects `cal->temperature_ext' only when `state.current_state == OPTIC_STATE_RUN'
+and otherwise shifts `config.temp_ref' -- the oracle's own @0xce6c-0xcea0 split. So this was ONE
+site out of two, and it is the one that fires first.
+
+WHY THIS IS FAITHFUL AND WHY IT IS A NO-OP TODAY (both matter, and the second is what makes it
+safe to land on the laser path). goi_init_ctrl seeds
+`calibrate.temperature_ext = config.temp_ref << OPTIC_FLOAT2INTSHIFT_TEMPERATURE'
+(drv_optic_goi.c) BEFORE it calls optic_bosa_init, and OPTIC_FLOAT2INTSHIFT_TEMPERATURE is 4
+(src/include/drv_optic_interface.h:132) = the oracle's `sll ...,0x4'. So the old and new
+expressions are the SAME NUMBER at bring-up, bit for bit, and no codeword can move. Nothing can
+race it either: our measure thread gates its whole measurement block on
+`state.current_state == OPTIC_STATE_RUN' (drv_optic_common.c, optic_thread_measure) and
+goi_init_ctrl stops timer 0 before anything else -- the same argument W241 §2.4 makes for the
+oracle. ⇒ For a temp_ref of 300 K this patch is PROVABLY a no-op; what it changes is the
+DEPENDENCY, not the value.
+
+WHAT IT UNBLOCKS. A BFS of our own built module (`re_callees.py --ko <ours> ...' from
+goi_init_ctrl, 172 functions) finds exactly TWO readers of `calibrate.temperature_ext' reachable at
+bring-up: `optic_bosa_init' and `optic_mpd_loopmode'. The second already ignores it pre-RUN. So
+after this patch the goi_init_ctrl seed has ZERO bring-up consumers and becomes removable --
+which is task #322 / DEVIATIONS B14. ⛔ THE SEED IS NOT TOUCHED HERE, ON PURPOSE: deleting it is
+what bricked r194->r198 (state_history stuck at "4 3 2 4 3 2 4 3 2 1", every meas_* field 0,
+bias_current 653 vs 2263), gate 2dy/C1+C2 asserts it, and removing it must be its own patch behind
+a bench boot. See the companion draft `...d9-temperature-ext-lifecycle' and W246 §3.
+
+TWO COMMENT CLAIMS IN THE SAME BLOCK ARE REWRITTEN, NOT APPENDED TO (PROCESS 8), because both are
+REFUTED and both are load-bearing for the next reader:
+  (a) "optic_rangecheck_etemp_nom writes *temp_index ONLY when the temperature is in range" --
+      false of the oracle (it CLAMPS: `sh $zero,0x0($18)' @0x489c under-range, `sh $2,0x0($18)'
+      with $2 = max_raw-min_raw @0x4930 over-range) and false of OURS since 999zzzb. The
+      consequence of believing it: an over-range temperature was thought to select row 0 when both
+      binaries select the LAST row.
+  (b) "`config.temp_ref' is a 4.5.0-only field ... NOTHING can ever write it and it is permanently
+      0" -- the ABI half is true (goi_cfg_set has 15 wire inputs and temp_ref is not one) and the
+      conclusion is false: `optic_ctrl_reset' @0x1f38/@0x1f3c writes 300 internally, and OURS does
+      too (patch 850). An absent WIRE field is not an absent field. This claim is the reason the
+      site was written to read the measured field in the first place.
+
+PROPOSED GATE CLAUSE (two-binary, so it cannot enshrine my reading -- prefer this shape over any
+literal I type). Compute BOTH sides at gate time:
+  · ORACLE: disassemble `optic_bosa_init' from port_scoping/oracle_751/ko/mod_optic.ko and require
+    the set of `lhu $r, 0xNNN($4|$16)' displacements in its first 0x60 bytes to CONTAIN 0x5e2 and
+    NOT contain 0x578, and require an `sll $r, $r, 0x4' between that load and the
+    `R_MIPS_26 optic_rangecheck_etemp_nom' relocation.
+  · OURS: resolve `optic_control.config.temp_ref' and `optic_control.calibrate.temperature_ext'
+    from OUR DWARF with `./struct_offset.py --ko $FRESHOPTIC --path ...' (⛔ never a hardcoded
+    displacement -- that is the 2dy expiry lesson), disassemble `optic_bosa_init' from
+    $FRESHOPTIC, and require the SAME property with those two offsets substituted.
+  · BROKEN-CLAUSE arm: if either disassembly is empty, or either struct_offset lookup fails, FAIL
+    with "could not measure" -- distinct from the property failing.
+  · NEGATIVE CONTROL for the clause: `optic_mpd_loopmode' must contain BOTH offsets (it is the
+    state-selecting site), so a clause that merely greps for "no 0x578 anywhere" is refused.
+
+BLAST RADIUS
+  · gate 2dy/C1+C2 read `goi_init_ctrl' only and this patch does not touch it -- they MUST keep
+    passing. If 2dy fails after this patch, the patch is not the cause; re-run clean.
+  · `ko_audit' mod_optic: `optic_bosa_init' carries one baseline row, OURS-EXTRA-CALLEE
+    (ko_audit_baseline_optic.txt:74). The CALLEE SET is unchanged (same single
+    optic_rangecheck_etemp_nom call), so that row does not move. The function grows ~8 bytes
+    (one `lhu' becomes `lhu'+`sll'+`andi'); it is already oversize (ours 1620 B vs the oracle's
+    972 B) and carries no SIZE row, so no new row is expected. If one appears, it is the 8 bytes.
+  · `ret_set': no return code added, removed or changed -- the rangecheck's status is discarded on
+    both sides. `string_diff': no literal added or removed. `reg_effect': no MMIO touched.
+  · `ctx_access.py 0x5e2 --optic' gains one accessor and `... temperature_ext' loses one. Three
+    comments in this tree quote the OLD accessor counts; only the two in this file are corrected
+    here, because the others are in drv_optic_common.c and belong to whoever edits it next.
+  · No lock, no sleep, no IRQ, no init ORDER change: the read is added inside a function that
+    already ran at exactly this point.
+
+RISKS, STATED
+  · This is the LASER codeword path and a wrong row index at bring-up is worse than a documented
+    divergence. The mitigation is not judgement, it is arithmetic: with temp_ref = 300 the new
+    expression equals the old one exactly, because the seed IS that expression. If a future patch
+    changes the seed's shift or removes patch 850's `temp_ref = 300', THIS SITE CHANGES BEHAVIOUR
+    -- which is the correct coupling (it now depends on temp_ref, like stock) but must be known.
+  · If `config.temp_ref' were ever 0 here, the rangecheck clamps to row 0 and optic_bosa_init
+    continues -- the oracle's own behaviour, and no longer the r194 refusal, because our ours-only
+    refusal `optic_calc_codeword' has had ZERO callers since the codeword path was rewritten
+    (verified: `./already_done.py optic_calc_codeword' -> "CALLED (relocations): 0 caller row(s)",
+    and no call site in any live .c).
+
+diff -urN a/src/drv_optic_bosa.c b/src/drv_optic_bosa.c
+--- a/src/drv_optic_bosa.c	2026-09-08 10:08:22.032893653 +0100
++++ b/src/drv_optic_bosa.c	2026-09-08 10:08:22.034639708 +0100
+@@ -1101,23 +1101,39 @@
+ 	       f698  addiu $6, $sp, 0x24            ; &out
+ 	       f6a0  jal   optic_rangecheck_etemp_nom
+ 	       f6a8  move  $4, $zero                ; <- RETURN VALUE DISCARDED, never tested
+-	   optic_rangecheck_etemp_nom writes *temp_index ONLY when the temperature is in
+-	   range, so an out-of-range reading leaves the pre-zeroed local at 0 = the first
+-	   table row. In bounds, always. That is how stock survives a temperature it has
+-	   not measured yet, and it is the whole mechanism.
++	   ⭐ THE INDEX IS BOUNDED ON EVERY PATH, and that is what makes the discarded return
++	   safe: optic_rangecheck_etemp_nom CLAMPS *temp_index on BOTH rejection arms — 0 at the
++	   bottom (oracle `sh $zero,0x0($18)' @0x489c) and max_raw-min_raw, the LAST valid row, at
++	   the top (@0x4930) — and ours has done the same since 999zzzb. In bounds, always.
++	   🔴 THIS PARAGRAPH USED TO SAY THE OPPOSITE (#FAITHFUL-999zzzzzzzzzzd8, W241 §2.5): it
++	   read "writes *temp_index ONLY when the temperature is in range, so an out-of-range
++	   reading leaves the pre-zeroed local at 0". That described OUR pre-999zzzb code, not the
++	   oracle, and it is why an over-range temperature was believed to select row 0 when both
++	   binaries select the LAST row. The `= 0' initialiser stays for the narrower reason given
++	   in optic_rangecheck_etemp_corr: the oracle leaves *out untouched on its two early
++	   optic_shift_u32 error exits (@0x4844/@0x487c).
+ 	   ⛔ DO NOT "FIX" THE IGNORED RETURN. Checking it and bailing would be a
+ 	   DIVERGENCE: the oracle deliberately proceeds with row 0. The `(void)` cast and
+ 	   this comment exist so the next reader does not helpfully add error handling.
+ 
+ 	   🔴 WHAT IT REPLACES, and why that was fatal. The 4.5.0 line was
+ 	       uint16_t temp_index = config.temp_ref - range.tabletemp_extnom_min;
+-	   `config.temp_ref` is a 4.5.0-only field: the 7.5.1 `goi_cfg_set` ABI has FIFTEEN
+-	   input parameters and temp_ref is not one of them (oracle usage[]; stock `optic
+-	   goicg` agrees), so NOTHING can ever write it and it is permanently 0. On this
+-	   unit tabletemp_extnom_min is 200, so temp_index = 0 - 200 = 65336 (uint16) and
+-	   `table_temperature_corr[65336]` is ~2.6 MB past a 40-byte-stride table:
++	   i.e. it used `config.temp_ref' as a ROW NUMBER instead of as a TEMPERATURE, with no
++	   range check. On this unit tabletemp_extnom_min is 200, so with temp_ref still 0 it
++	   gave temp_index = 0 - 200 = 65336 (uint16), and `table_temperature_corr[65336]' is
++	   ~2.6 MB past a 40-byte-stride table:
+ 	       r131 panic, BadVA c064a0d4, epc optic_bosa_init+0x444, `lhu $19, 0x14($2)`
+ 	       (row+0x14 = ibiasimod.ibias[pl]).
++	   🔴 AND THE REASON THIS PARAGRAPH GAVE FOR temp_ref BEING 0 WAS FALSE
++	   (#FAITHFUL-999zzzzzzzzzzd8, W241 §2.6). It read: "`config.temp_ref' is a 4.5.0-only
++	   field: the 7.5.1 goi_cfg_set ABI has FIFTEEN input parameters and temp_ref is not one
++	   of them (oracle usage[]; stock `optic goicg' agrees), so NOTHING can ever write it and
++	   it is permanently 0." The ABI half is true and the conclusion does not follow:
++	   temp_ref has no WIRE writer and it DOES have an INTERNAL one — `optic_ctrl_reset'
++	   @0x1f38/@0x1f3c `addiu $2,$zero,0x12c' / `sh $2,0x5e2($16)', i.e. 300 K, under the
++	   first_start gate @0x1f30. Ours does the same (drv_optic_common.c, optic_ctrl_reset,
++	   patch 850) — so temp_ref was 0 at r131 only because patch 850 had not landed yet.
++	   An absent WIRE field is not an absent field.
+ 	   This path had never executed before patch 710 opened the optic FSM's TABLE_INIT
+ 	   gate, so the bug is as old as the port and was simply unreachable.
+ 	   ⚠ Measured completeness: of the EIGHT readers of calibrate.temperature_ext /
+@@ -1125,6 +1141,8 @@
+ 	   that did not are exactly the two sites that panicked — this one, and
+ 	   optic_mpd_codeword_calc (guarded by patch 720). There is no third. */
+ 	uint16_t temp_index = 0;
++	/* #FAITHFUL-999zzzzzzzzzzd8: the oracle's bring-up row temperature — see the call. */
++	uint16_t temp_bringup;
+ 	enum optic_powerlevel pl = p_ctrl->calibrate.powerlevel;
+ 	uint16_t ibias, imod;
+ 	bool ignore_error;
+@@ -1132,10 +1150,35 @@
+ 	ignore_error = (p_ctrl->config.run_mode &
+ 	                (1<<OPTIC_RUNMODE_ERROR_IGNORE)) ? true : false;
+ 
++	/* #FAITHFUL-999zzzzzzzzzzd8 (W241 §0.3, §2.2): THE BRING-UP CODEWORD ROW IS INDEXED BY
++	   THE **CONFIGURED** REFERENCE TEMPERATURE, NOT BY THE MEASURED ONE. Ours passed
++	   `calibrate.temperature_ext'. Oracle `optic_bosa_init', its very first data action:
++	       f660  lhu   $19, 0x5e2($4)     ; config.temp_ref, WHOLE KELVIN  (not 0x578)
++	       f674  sll   $19, $19, 0x4      ; << 4  — a PLAIN sll, no checked helper here
++	       f67c  andi  $19, $19, 0xffff
++	       f694  move  $5, $19            ; a1 of optic_rangecheck_etemp_nom @0xf6a0
++	   and the index it produces is what @0xf8f0 later turns into the first laser codeword
++	   (`sll $2,$2,0x5' = the 32-byte row, `lhu 0xc' bias / `lhu 0x12' mod).
++	   ⚠ USE THE BARE SHIFT, NOT optic_shift_u32. Its sibling site `optic_mpd_loopmode'
++	   @0xce8c DOES route the same expression through the checked helper; this one does not
++	   (the only two `jal's between @0xf660 and @0xf6a0 are memset and the rangecheck). The
++	   asymmetry is the oracle's — do not "tidy" the two sites into agreement.
++	   ⭐ WHY THIS IS A NO-OP TODAY AND STILL WORTH LANDING: goi_init_ctrl seeds
++	   `calibrate.temperature_ext = config.temp_ref << OPTIC_FLOAT2INTSHIFT_TEMPERATURE'
++	   BEFORE it calls us, so the two expressions are numerically identical at bring-up and
++	   the measure thread cannot intervene (it gates its whole block on state == RUN, and
++	   goi_init_ctrl stops timer 0 first). What changes is that the value no longer depends
++	   on that seed — which is the ONLY remaining bring-up consumer of it, so the seed
++	   becomes removable. ⛔ REMOVING IT IS A SEPARATE, BENCH-GATED PATCH: the r194->r198
++	   brick is what the seed was restored for, gate 2dy asserts it, and this patch on its
++	   own must not move a single laser codeword. */
++	temp_bringup = (uint16_t) (p_ctrl->config.temp_ref <<
++				   OPTIC_FLOAT2INTSHIFT_TEMPERATURE);
++
+ 	/* #FAITHFUL-730: oracle @0xf6a0, immediately before optic_ll_pll_laser_set(0)
+ 	   @0xf6ac. Return DELIBERATELY discarded — see the temp_index comment above. */
+ 	(void) optic_rangecheck_etemp_nom ( &(p_ctrl->config.range),
+-					    p_ctrl->calibrate.temperature_ext,
++					    temp_bringup,
+ 					    &temp_index );
+ 
+ 	ret = optic_ll_pll_laser_set ( OPTIC_DISABLE );

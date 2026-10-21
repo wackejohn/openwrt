@@ -1,0 +1,234 @@
+MC activity probe: the (9,10) composite key, and two reply defects (task #312)
+
+Retires TWO of #312's three ⚠STILL-OPEN markers — the `a3' slot in
+gpe_short_fwd_ipv4_mc_port_activity_get and in gpe_long_fwd_ipv6_mc_port_activity_get.
+
+WHAT THE ORACLE DOES.  anon@0x36640 (384 B, 0x36640..0x367bf) builds a 64-bit COP key for
+the (9,10) SHORT_FWD pair out of FOUR inputs, not one:
+
+    36680..366b4  data[0] := the 4 key bytes, MSB-first          (arg5)
+    366a4  ins $2,$17,0x1c,0x4   data[1] bits 31..28 := key_code    (a1)
+    366b8  ins $2,$19,0x18,0x3   data[1] bits 26..24 := bridge_index(a2)
+    366e0  sb  $18,0x2d($sp)     data[1] bits 23..16 := fid         (a3)
+                                 <- DELAY SLOT of `jal 0x359e4' @0x366dc
+    366d4  sw  $17(=0xa),0x18($sp)   entry.id = 10
+
+Re-derived independently from anon@0x36518 @0x365a4-0x365b8, which packs the SAME key for
+the filter_add path (`lbu $2,0x14($16)' / `sb $21,0x15($16)' / `ins $2,$20,0x4,0x4' /
+`ins $2,$19,0x0,0x3' / `sb $2,0x14($16)').  Both agree, and both agree with what our own
+sub36c24_full already does for the same table pair.
+
+The two callers supply a2 and a3 from:
+  a2 = sub367c0_lookup's out[1] = bridge_index  (`lw $6,0x1c($sp)' @0x369b8 short,
+       `lw $6,0x70($sp)' @0x36bb4 long — the word anon@0x367c0 wrote at 0x368c8)
+  a3 = param_in+0x4 = fid  (`lwl/lwr $7,0x4..0x7($16)' @0x369b4/@0x369c0 short,
+       @0x36bb0/@0x36bbc long).  `uint32_t fid' is the second field of both verbs'
+       20/32-byte input per the oracle's own CLI help text (W242 §3.1).
+
+WHAT OURS DID.  mc_activity_probe took only `mode', threw it away with `(void)mode' and
+left key8[4..7] zero — i.e. it probed for key_code 0 (MAC-MC), bridge_index 0, fid 0.
+Neither caller ever creates such a row, so both activity_get verbs missed on every call.
+Two further divergences at the same call sites, each read off the epilogues:
+
+  · THE LONG VERB PUBLISHED `activity' AT THE WRONG OFFSET.  Oracle:
+    `lbu $3,0x7a($sp)' @0x36bf4 then `swl $3,0x1c($19)' @0x36bfc / `swr $3,0x1f($19)'
+    @0x36c00 — out+0x1c, the last word of the 32-byte reply.  Ours wrote out+0x8, which
+    is the reply's `lport'.  The source comment admitted the guess ("NOT pinned by either
+    input document ... flagged").  The short twin's out+0x10 (`swl $3,0x10($17)' @0x36a00)
+    was already right.
+  · BOTH VERBS SWALLOWED THE PROBE'S RETURN CODE.  `move $18,$2' @0x369e4 and
+    `move $17,$2' @0x36be0 sit in the lock-release jal's DELAY SLOT, so $2 is still the
+    probe's rc, and `move $2,$18' @0x369fc / `move $2,$17' @0x36bf8 return it.  Ours
+    returned sub367c0_lookup's OK and dropped -3012 (igmp mismatch) and
+    COP_ENTRY_NOT_FOUND on the floor.  The activity store itself is UNCONDITIONAL on both
+    sides (no branch over it; the out byte is pre-cleared at 0x36984 / 0x36a5c), so a
+    failed probe publishes 0 — ours left the memmove'd input word in place.
+
+WHY THIS IS FAITHFUL.  Every value is an instruction quoted above; the 8-bit `fid' store
+into a 6-bit field is REPRODUCED, not corrected (fid > 63 also writes data[1] bits 23..22,
+exactly as `sb $18,0x2d($sp)' does).
+
+PROPOSED GATE CLAUSE (two-binary where it can be, property-asserted where it cannot):
+  (a) `re_callees.py --ko <ours> mc_activity_probe' must still list sub359e4_probe, and
+      `re_callees.py --ko <ours> gpe_short_fwd_ipv4_mc_port_activity_get_nolock' and its
+      long twin must EACH list mc_activity_probe AND sub367c0_lookup — enumerating
+      .part/.isra/.constprop clones, because this function is currently emitted as
+      `mc_activity_probe.constprop.0' and the extra arguments may change or remove that
+      clone.  BROKEN, not MISSING, if the symbol cannot be resolved.
+  (b) source-property: the built module's disassembly of the probe must contain a store of
+      an 8-bit value into key8[5] and a `key_code<<4 | bridge_index' compose — asserted as
+      "the probe reads all four of its inputs" by requiring 4 distinct argument registers
+      live at the sub359e4_probe call, NOT by matching an encoding.
+  (c) a grep-level clause that `out + 0x1c' appears in the long verb and `out + 0x8' does
+      NOT — the one place a two-binary check is impossible, since the oracle's store is a
+      `swl/swr' pair with a displacement and ours is a compiler-chosen `sw'.
+
+BLAST RADIUS.  mod_onu only.  Three symbol-keyed axes can move because the probe's
+signature changes: `mc_activity_probe.constprop.0' (248 B, LOCAL) may be re-named or
+un-cloned by GCC — ko_audit / byte_account / coverage_ledger key on names, and this
+function has NO oracle FUNC counterpart (it is anon@0x36640), so any row it produces is an
+ours-only row, not a divergence.  No MMIO changes (reg_effect unaffected).  No lock changes
+(lock_audit unaffected).  No new call edges beyond mc_be32_at, which is already inlined
+into both callers.
+
+RISK.  The only exercise path is an OMCI multicast join followed by a
+`gpesfi4mpag'/`gpelfi6mpag' CLI read; the bench has no OLT, so this CANNOT be confirmed on
+hardware before fibre.  The change is strictly more faithful in all four respects and each
+is quoted to an address, but a wrong `bridge_index' would make the probe miss exactly as it
+does today — i.e. the failure mode of a mistake here is the CURRENT behaviour, not a worse
+one.  ⚠ The `activity' bit is READ-AND-CLEAR (cop_write_masked, mask 0x200): once the probe
+starts hitting, it will start CLEARING a bit that has never been cleared on our port.  That
+is the oracle's behaviour and it is what multicast membership aging needs (W134), but it is
+a live-table write that begins working the moment this lands.
+
+diff -urN a/src/drv_onu_gpe.c b/src/drv_onu_gpe.c
+--- a/src/drv_onu_gpe.c	2026-09-08 10:01:55.543343497 +0100
++++ b/src/drv_onu_gpe.c	2026-09-08 10:01:55.564574267 +0100
+@@ -2950,15 +2950,26 @@
+  * modify already address via that struct — a materially higher-confidence
+  * choice than guessing a raw bit position for a brand-new table.
+  *
+- * Confidence: MEDIUM. The (9,10) resolution + .activity extraction is a
+- * reasonable, structurally-grounded reconstruction; the exact 4-byte key
+- * packing (which of {mode, port, key material} maps to which byte) and the
+- * "own buffer" internals past the sub_359e4 call ("[open: whether a 6th arg
+- * some callers pass is read]" per the map) are NOT resolved — this porter's
+- * best effort, flagged.
+- */
++ * ⭐ RESOLVED 2026-09-08 (task #312, W242 §3.3 + my own re-derivation of
++ * anon@0x36518 @0x36518-0x365b8, which packs the IDENTICAL key). The "exact
++ * 4-byte key packing" this block called unresolved is the LOW half only: the
++ * (9,10) pair's key is 64 bits and the oracle fills BOTH words —
++ *   data[0] = the 4 key bytes, MSB-first  (@0x36680-0x366b4)
++ *   data[1] bits 31..28 = key_code   `ins $2,$17,0x1c,0x4` @0x366a4
++ *   data[1] bits 26..24 = bridge_index `ins $2,$19,0x18,0x3` @0x366b8
++ *   data[1] bits 23..16 = fid          `sb  $18,0x2d($sp)`   @0x366e0
++ *   data[1] bits 15..0  = 0
++ * i.e. EXACTLY the packing sub36c24_full already does for the same pair with
++ * hi16 == 0. Leaving key8[4..7] zero (what this function did until now) probes
++ * for key_code 0 (MAC-MC), bridge 0, fid 0 — a row neither caller ever
++ * created, so every activity_get returned COP_ENTRY_NOT_FOUND.
++ * ⚠ The fid store is an 8-BIT store into a 6-bit field (fid is bits 21..16 per
++ * the oracle's own proc decoder, W210 §1.4), so fid > 63 also writes bits
++ * 23..22. REPRODUCE IT — do not mask to 6 bits. */
+ static enum onu_errorcode mc_activity_probe(struct onu_device *p_dev,
+-					    uint32_t mode /* 4 or 6 */,
++					    uint32_t key_code /* 4 or 6, oracle a1 */,
++					    uint32_t bridge_index /* 3 bits, oracle a2 */,
++					    uint32_t fid /* 8-bit store, oracle a3 */,
+ 					    const uint8_t key4[4],
+ 					    uint32_t *out_activity)
+ {
+@@ -2966,14 +2977,15 @@
+ 	uint8_t key8[8];
+ 	enum onu_errorcode ret;
+ 
++	/* #FAITHFUL-999zzzzi2 mc_probe_key_pack — ORACLE anon@0x36640 @0x36680-0x366e0.
++	   The composite (9,10) key is 64 bits: data[0] = the 4 key bytes MSB-first,
++	   data[1] = key_code<<28 | bridge_index<<24 | fid<<16. Byte-for-byte the same
++	   packing sub36c24_full uses (with hi16 == 0), and the same one anon@0x36518
++	   builds at 0x365a4-0x365b8 for the filter_add path. */
+ 	memset(key8, 0, sizeof(key8));
+-	memcpy(key8, key4, 4);		/* low 4 bytes of the (9,10) pair's 64-bit key;
+-					   upper 4 bytes left zero (flagged, unverified) */
+-	(void)mode;			/* mode is carried by the caller's own gating
+-					   (sub367c0_lookup et al.), not by this probe's
+-					   own key packing — flagged, matches the map's
+-					   "own buffer" ambiguity note above */
+-
++	memcpy(key8, key4, 4);					/* data[0] */
++	key8[4] = (uint8_t)(((key_code & 0xfu) << 4) | (bridge_index & 0x7u));
++	key8[5] = (uint8_t)(fid & 0xffu);			/* 8-bit store, see header */
+ 	ret = sub359e4_probe(p_dev, MC_SHORT_FWD_HASH_ID, MC_SHORT_FWD_LIST_ID, key8, 64, &row);
+ 	if (ret != ONU_STATUS_OK)
+ 		return ret;
+@@ -3863,14 +3875,12 @@
+  * mc_activity_probe's own 4-byte "key" pointer (its stack-arg5) is
+  * &in[0x10] (oracle 0x36990: `lwl/lwr` @in+0x10, saved to a local, whose
+  * ADDRESS becomes stack-arg5 at 0x369c4), not &in[0x0] as the previous
+- * revision passed. mc_activity_probe's OWN internal consumption of its a2/
+- * a3 registers (oracle passes in[0x4] as a3 and the lock's own `flags`
+- * output as a2 — the latter almost certainly a dead/unused register, same
+- * "compiler leftover" pattern seen elsewhere in this file) is NOT re-verified
+- * this pass and STAYS ⚠STILL-OPEN — mc_activity_probe's signature has no
+- * slot for that a3 value and extending it is a deeper change than this
+- * caller-side fix; flagged rather than guessed.
+- */
++ * a3 registers. ⭐ RESOLVED 2026-09-08 (#312, patch 999zzzzi2): a2 is NOT the
++ * lock's `flags` leftover — it is sub367c0_lookup's OWN out[1], the
++ * bridge_index (oracle `lw $6,0x1c($sp)` @0x369b8, reading the out buffer
++ * anon@0x367c0 filled at 0x368c8), and a3 is in[0x4] = fid (oracle
++ * `lwl/lwr $7,0x4..0x7($16)` @0x369b4/@0x369c0). mc_activity_probe now has a
++ * slot for both and packs them into the (9,10) composite key. */
+ extern enum onu_errorcode gpe_short_fwd_ipv4_mc_port_activity_get(struct onu_device *p_dev, const void *in, void *out);
+ 
+ STATIC enum onu_errorcode gpe_short_fwd_ipv4_mc_port_activity_get_nolock(struct onu_device *p_dev,
+@@ -3906,10 +3916,20 @@
+ 		return ret;			/* RESOLVED: oracle skips the rest on lookup failure */
+ 
+ 	memmove(out, in, 0x14);
+-	if (mc_activity_probe(p_dev, 4, &i[0x10], &activity) == ONU_STATUS_OK)	/* RESOLVED: &i[0x10] */
+-		*(uint32_t *)((uint8_t *)out + 0x10) = activity;
+-	return ret;
+-}
++	/* #FAITHFUL-999zzzzi2: a2 = gate[1] (bridge_index), a3 = in[0x4] (fid).
++	   TWO further oracle facts this call site had wrong:
++	   (a) the store is UNCONDITIONAL — `swl/swr $3,0x10..0x13($17)` @0x36a00
++	       sits after the memmove with no branch over it, and its source byte
++	       `lbu $3,0x26($sp)` @0x369f8 was pre-cleared at 0x36984, so a failed
++	       probe publishes 0 instead of leaving in[0x10] in place;
++	   (b) the RETURN VALUE is the PROBE's, not the lookup's — `move $18,$2`
++	       @0x369e4 (the lock-release jal's delay slot, so $2 is still the
++	       probe's rc) then `move $2,$18` @0x369fc. We were swallowing the
++	       probe's -3012 / COP_ENTRY_NOT_FOUND and reporting success. */
++	ret = mc_activity_probe(p_dev, 4, gate[1], mc_be32_at(&i[0x4]),
++				&i[0x10], &activity);		/* RESOLVED: &i[0x10] */
++	*(uint32_t *)((uint8_t *)out + 0x10) = activity;
++	return ret;}
+ 
+ /* ---- 2.4 gpe_long_fwd_ipv6_mc_port_activity_get — oracle @0x36a24,
+  * sz 0x200. READY (ioctl size_in=32,size_out=32).
+@@ -3930,10 +3950,10 @@
+  * 0x36b98/0x36bac/0x36bc0 — read from the SAME local the (26,27) probe just
+  * populated), not &in[0x0]. This mirrors sub_36c24's OWN "index-as-
+  * synthetic-key" pattern from item 1(a) — consistent, corroborating
+- * evidence for that finding. Fixed. mc_activity_probe's OWN a2/a3
+- * consumption (in[0x4] as a3) is, same as 2.3, NOT re-verified and
+- * ⚠STILL-OPEN.
+- */
++ * evidence for that finding. Fixed. ⭐ mc_activity_probe's OWN a2/a3
++ * consumption is RESOLVED 2026-09-08 (#312, patch 999zzzzi2): a2 = the
++ * sub367c0_lookup out[1] bridge_index (oracle `lw $6,0x70($sp)` @0x36bb4),
++ * a3 = in[0x4] = fid (oracle `lwl/lwr $7,0x4..0x7($16)` @0x36bb0/@0x36bbc). */
+ extern enum onu_errorcode gpe_long_fwd_ipv6_mc_port_activity_get(struct onu_device *p_dev, const void *in, void *out);
+ 
+ STATIC enum onu_errorcode gpe_long_fwd_ipv6_mc_port_activity_get_nolock(struct onu_device *p_dev,
+@@ -3983,15 +4003,20 @@
+ 	   OBJECT as ctrl->gpe_fwd_lock, which this function's wrapper already holds --
+ 	   see the note at the mc_engine_lock declaration. */
+ 	memmove(out, in, 0x20);
+-	/* Output word position for the activity result is NOT pinned by
+-	 * either input document for the long/IPv6 variant (only the short/
+-	 * IPv4 sibling's "out+0x10" is given) — placed at out+0x8 (right
+-	 * after the port field) as the closest analogue; flagged. */
+-	if (mc_activity_probe(p_dev, 6, (const uint8_t *)&ipv6_row.index, &activity) == ONU_STATUS_OK)	/* RESOLVED: key */
+-		*(uint32_t *)((uint8_t *)out + 0x8) = activity;
++	/* #FAITHFUL-999zzzzi2 the activity word lands at out+0x1c, NOT out+0x8.
++	   ORACLE: `lbu $3,0x7a($sp)` @0x36bf4 then `swl $3,0x1c($19)` @0x36bfc /
++	   `swr $3,0x1f($19)` @0x36c00 — the LAST word of the 32-byte reply, which
++	   is where the CLI formatter reads `activity` from. out+0x8 was this
++	   file's own flagged guess ("NOT pinned by either input document"); it
++	   overwrote the reply's `lport` field instead.
++	   Unconditional and rc-propagating for the same two reasons as the short
++	   twin: the out byte at sp+0x7a is pre-cleared at 0x36a5c, and `move
++	   $17,$2` @0x36be0 / `move $2,$17` @0x36bf8 return the PROBE's rc. */
++	ret = mc_activity_probe(p_dev, 6, gate[1], mc_be32_at(&i[0x4]),
++				(const uint8_t *)&ipv6_row.index, &activity);
++	*(uint32_t *)((uint8_t *)out + 0x1c) = activity;
+ 
+-	return ret;
+-}
++	return ret;}
+ 
+ /* ---- 2.5 gpe_long_fwd_ipv6_mc_port_delete — oracle @0x387b0, sz 0x88
+  * (thin). READY — PORT_SPEC.md: "This stub is now fully resolvable with zero

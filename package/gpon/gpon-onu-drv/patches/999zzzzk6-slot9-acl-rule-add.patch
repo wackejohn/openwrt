@@ -1,0 +1,140 @@
+Lock CALL-GRAPH parity 7/8: gpe_acl_rule_add takes slot 9 (task #348)
+
+ORACLE gpe_acl_rule_add @0x3908c: get @0x39174 -- after the lport bound (@0x39108/@0x3911c/
+@0x39150) and after the acl_max==0 gate (@0x39164 -> @0x393e0, which therefore never passes
+through a release) -- and ONE release @0x393d0, a3 "gpe_acl_rule_add" (.rodata+0x1a788).
+⚠ ONE release for EIGHT source-level exits: GCC merged the epilogues.  Ours releases before each
+`return' in the region, which is the same PROPERTY and a different COUNT.  This is exactly why the
+gate below asserts membership, not counts.  The "Outer lock elided (BENCH_DEVIATION)" line in the
+function's header comment is REWRITTEN, not appended to.
+
+ORACLE, and it is the same fact behind every patch in this series (W238 §2.1, re-read here against
+port_scoping/oracle_751/ko/mod_onu.ko): onu_spin_lock_get @0x4cc7c takes (lock, MODE, flags) and at
+MODE 1 the `beq $5,$2,0x4cca8' @0x4cc8c jumps STRAIGHT PAST `jal local_bh_disable' to `mfc0 $3,$9'
++ `sw $3,0x8($16)' + return 0.  It acquires nothing, disables nothing and calls nothing.  199 of
+the oracle's 201 spin sites are mode 1; the two that are not are cop_message (mode 4), which we
+already have.  Since 999zzzzi0 our primitive dispatches on the same mode and 999zzzzi9 made the
+object the oracle's 24-byte profiler slot, so an oracle lock call is now transcribable VERBATIM.
+
+HAZARD REVIEW (every added site): mode = ONU_LOCK_MODE_NONE at every one, zero at ONU_LOCK_MODE_BH.
+No exclusion is created, so no lock-order and no sleep-under-lock question arises; `lock_audit'
+cannot change verdict because there is no critical section to walk.  The one region with a real
+history (gpe_egress_queue_cfg_set, #69) is handled in its own later patch, with its own note.
+
+GATE / BLAST RADIUS: as 999zzzzk2.  string_diff gains the oracle-only literal "gpe_acl_rule_add".
+
+diff -urN a/src/drv_onu_gpe.c b/src/drv_onu_gpe.c
+--- a/src/drv_onu_gpe.c	2026-09-08 21:09:37.984984661 +0100
++++ b/src/drv_onu_gpe.c	2026-09-08 21:09:38.024459800 +0100
+@@ -598,8 +598,15 @@
+    each at index=start-1, grow the window start down by 1, count++. The 4 lane packers below are
+    the oracle builders (0x2c3e8/0x2c0bc/0x2bfb0/0x2bea4) translated verbatim; they operate on the
+    raw 32-byte COP row as bytes (BE target ⇒ byte layout == data.message.data[8] words).
+-   Reuses gpe_acl_backing_tbl/end_idx (task #62/#64) + gpe_table_entry_get/set/write. Outer lock
+-   elided (BENCH_DEVIATION — same choice as gpe_acl_init; table helpers self-lock). ------------ */
++   Reuses gpe_acl_backing_tbl/end_idx (task #62/#64) + gpe_table_entry_get/set/write.
++   #FAITHFUL-999zzzzk6 (task #348): THE "OUTER LOCK ELIDED (BENCH_DEVIATION)" NOTE THAT USED TO END THIS
++   PARAGRAPH IS RETIRED — the lock is taken now.  ORACLE gpe_acl_rule_add @0x3908c takes
++   global_onu_locks+0xd8 at @0x39174, after the lport bound (@0x39108/@0x3911c/@0x39150) and the
++   acl_max==0 gate (@0x39164 -> @0x393e0, which therefore does NOT pass through a release), and
++   releases at @0x393d0 with a3 "gpe_acl_rule_add" (.rodata+0x1a788).
++   ⚠ ONE release in the oracle for EIGHT source-level exits: GCC merged the epilogues (all eight
++   converge on the same `jr $ra').  Ours releases before each `return' inside the region, which is
++   the same PROPERTY and will not emit the same COUNT — see the gate note in W259 §3. ---------- */
+ static inline void acl_row_st32(uint8_t *d, unsigned off, uint32_t v)
+ {
+ 	d[off] = (uint8_t)(v >> 24); d[off + 1] = (uint8_t)(v >> 16);
+@@ -717,6 +724,7 @@
+ 	enum onu_errorcode ret;
+ 	int lane, found;
+ 	bool first_rule;
++	unsigned long acl_lock_flags = 0;
+ 
+ 	if (lport >= 4) {						/* .ko@39108/3911c/39150 */
+ 		ONU_DEBUG_ERR("gpe_acl_rule_add: invalid LAN port %u", lport);
+@@ -726,22 +734,33 @@
+ 	if (acl_max == 0)					/* .ko@39164 -> @393e0 */
+ 		return GPE_STATUS_NOT_AVAILABLE;		/* -0xbc3 */
+ 
++	onu_spin_lock_get(&gpe_cfg_lock, ONU_LOCK_MODE_NONE, &acl_lock_flags);	/* .ko@39174 */
++
+ 	/* read the LAN_PORT window (start = data[6][22:16], end = data[6][30:24]) */
+ 	memset(&in, 0, sizeof(in));
+ 	in.id = ONU_GPE_LAN_PORT_TABLE_ID;			/* 0x43 */
+ 	in.instance = ONU_GPE_ALL_PE_MASK;			/* 0x3f */
+ 	in.index = lport;
+ 	ret = gpe_table_entry_get(p_dev, &in, &lan_port);	/* .ko@391a0 */
+-	if (ret != ONU_STATUS_OK)
++	if (ret != ONU_STATUS_OK) {
++		(onu_spin_lock_release)(&gpe_cfg_lock, ONU_LOCK_MODE_NONE, acl_lock_flags,
++					"gpe_acl_rule_add");
+ 		return ret;
++	}
+ 	start = (lan_port.data.message.data[6] >> 16) & 0x7f;	/* .ko@391b4 */
+ 	end   = (lan_port.data.message.data[6] >> 24) & 0x7f;	/* .ko@391b8 */
+-	if (end < start)					/* .ko@391bc */
++	if (end < start) {					/* .ko@391bc */
++		(onu_spin_lock_release)(&gpe_cfg_lock, ONU_LOCK_MODE_NONE, acl_lock_flags,
++					"gpe_acl_rule_add");
+ 		return GPE_STATUS_CONFIG_MISMATCH;		/* -0xbc4 */
++	}
+ 
+ 	delta = end - start;
+-	if (delta >= acl_max - 1 && !(gpe_acl_rule_count[lport] < acl_max))	/* .ko@391e4-39218 */
++	if (delta >= acl_max - 1 && !(gpe_acl_rule_count[lport] < acl_max)) {	/* .ko@391e4-39218 */
++		(onu_spin_lock_release)(&gpe_cfg_lock, ONU_LOCK_MODE_NONE, acl_lock_flags,
++					"gpe_acl_rule_add");
+ 		return GPE_STATUS_NOT_AVAILABLE;		/* -0xbc3 */
++	}
+ 
+ 	index = start - 1;					/* same index, all lanes, search + write */
+ 	first_rule = (gpe_acl_rule_count[lport] == 0);		/* .ko@3921c: also skips the search */
+@@ -757,11 +776,17 @@
+ 			ret = gpe_table_entry_get(p_dev, &in, &entry);	/* cmd 5 GET; LIST search */
+ 			if (ret == ONU_STATUS_OK)
+ 				found++;
+-			else if (ret != GPE_STATUS_COP_ENTRY_NOT_FOUND)	/* -0x1020 = not found */
++			else if (ret != GPE_STATUS_COP_ENTRY_NOT_FOUND) {	/* -0x1020 = not found */
++				(onu_spin_lock_release)(&gpe_cfg_lock, ONU_LOCK_MODE_NONE, acl_lock_flags,
++							"gpe_acl_rule_add");
+ 				return ret;
++			}
+ 		}
+-		if (found == 4)					/* all 4 lanes already present */
++		if (found == 4) {				/* all 4 lanes already present */
++			(onu_spin_lock_release)(&gpe_cfg_lock, ONU_LOCK_MODE_NONE, acl_lock_flags,
++						"gpe_acl_rule_add");
+ 			return GPE_STATUS_COP_ENTRY_EXISTS;	/* -0xfa4 */
++		}
+ 	}
+ 
+ 	for (lane = 0; lane < 4; lane++) {			/* WRITE pass */
+@@ -774,18 +799,26 @@
+ 		if (first_rule)
+ 			entry.data.message.data[7] |= 1u << 30;	/* first-rule marker (.ko@39340) */
+ 		ret = gpe_table_entry_write(p_dev, &entry);	/* cmd 4 WRITE */
+-		if (ret != ONU_STATUS_OK)
++		if (ret != ONU_STATUS_OK) {
++			(onu_spin_lock_release)(&gpe_cfg_lock, ONU_LOCK_MODE_NONE, acl_lock_flags,
++						"gpe_acl_rule_add");
+ 			return ret;
++		}
+ 	}
+ 
+ 	/* grow the window: new start = index (= old start - 1); end untouched (.ko@39388) */
+ 	lan_port.data.message.data[6] =
+ 		(lan_port.data.message.data[6] & ~(0x7fu << 16)) | ((index & 0x7f) << 16);
+ 	ret = gpe_table_entry_set(p_dev, &lan_port);		/* cmd 0 SET */
+-	if (ret != ONU_STATUS_OK)
++	if (ret != ONU_STATUS_OK) {
++		(onu_spin_lock_release)(&gpe_cfg_lock, ONU_LOCK_MODE_NONE, acl_lock_flags,
++					"gpe_acl_rule_add");
+ 		return ret;
++	}
+ 
+ 	gpe_acl_rule_count[lport]++;				/* .ko@393b4 */
++	(onu_spin_lock_release)(&gpe_cfg_lock, ONU_LOCK_MODE_NONE, acl_lock_flags,
++				"gpe_acl_rule_add");
+ 	return ONU_STATUS_OK;
+ }
+ 

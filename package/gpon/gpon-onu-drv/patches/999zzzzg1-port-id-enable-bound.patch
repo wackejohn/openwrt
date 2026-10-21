@@ -1,0 +1,99 @@
+diff -urN a/src/drv_onu_ll_gtc.c b/src/drv_onu_ll_gtc.c
+--- a/src/drv_onu_ll_gtc.c	2026-09-05 01:17:26.389562172 +0100
++++ b/src/drv_onu_ll_gtc.c	2026-09-05 01:17:26.390974137 +0100
+@@ -1332,6 +1332,28 @@
+ 	   re-write group; spin on GTC+0x030 & 0x2 again. Returns 0 in the branch DELAY
+ 	   SLOT @0x56268; literal -1 @0x561c8 after ONU_DEBUG_ERR level 2 with
+ 	   'invalid Port-ID=0x%x' ($LC24 = .rodata.str1.4+0x15e84). No lock taken. */
++/** Bounded wait for GTC_DSTEST_2's ready bit — the helper both
++    #FAITHFUL-DEVIATION(port_id_enable bound) sites use. Returns 0 ready, -1 timeout.
++    ⚠ The limit is the ORACLE'S OWN busy-wait constant for this register (0x186A1 =
++    100001, gtc_ll_init @0x568c8/@0x568fc), deliberately reused so this file introduces
++    no new magic number. See the block comment in gtc_port_id_enable for the evidence. */
++#define GTC_DSTEST2_WAIT_MAX 100001U
++
++STATIC int gtc_dstest2_wait_ready(void)
++{
++	uint32_t n = 0;
++
++	while ((gtc_r32(downstr_gtc_dstest_2) &
++		GTC_DSTEST_2_SW_RAM_Q_VALID_RDY) == 0) {
++		if (++n >= GTC_DSTEST2_WAIT_MAX) {
++			ONU_DEBUG_ERR("GTC_DSTEST_2 ready bit stuck after %u reads "
++				      "- Port-ID RAM access ABANDONED", n);
++			return -1;
++		}
++	}
++	return 0;
++}
++
+ int gtc_port_id_enable(const uint16_t port_id, const uint32_t act)
+ {
+ 	uint32_t gtc_rxpid_rd;
+@@ -1344,9 +1366,50 @@
+ 	}
+ 
+ 	gtc_w32(group, downstr_gtc_rxpid_addr);
+-	while ((gtc_r32(downstr_gtc_dstest_2) &
+-		GTC_DSTEST_2_SW_RAM_Q_VALID_RDY) == 0) {
+-	}
++	/* 🔴 #FAITHFUL-DEVIATION(port_id_enable bound) — TWO SITES in this function, and
++	   they close an UNPRIVILEGED-IOCTL HANG THAT TAKES THE WHOLE DEVICE WITH IT.
++	   Same family as the gtc_ploam_rd_flush bound below in this file: a wedged
++	   hardware bit must not spin a kernel context forever.
++
++	   W209 (oracle RE, 2026-09-05) established all of this from the binary:
++	   · The poll is `*gtc+0x30` (GTC_DSTEST_2) bit 1, exit only when SET. The oracle's
++	     gtc_port_id_enable @0x56184 has exactly TWO back edges — these two polls — and
++	     no counter, no `jalr`, no other exit. Register name from the oracle's own
++	     strings (the GTC_DSTEST_2_SW_RAM_BUSY_BUSY timeout message and gtc_dump's
++	     header); ⚠ BIT 1 HAS NO NAME ANYWHERE IN THE MODULE, so our
++	     GTC_DSTEST_2_SW_RAM_Q_VALID_RDY is OUR name, not 7.5.1's.
++	   · SIX oracle call sites in FOUR contexts, and NO upstream guard at any of them:
++	     the unprivileged ioctls FIO_GPE_GEM_PORT_{SET,ADD,DELETE} (under a SLEEPING
++	     semaphore, `down`), the gtc_ds IRQ thread via ploam_o5_handlers[14]
++	     ("Configure Port-ID" — i.e. ONE downstream PLOAM message from the OLT),
++	     the shared timer kthread, and the PSM FSM kthread (up to 256 calls = 512
++	     polls in one pass). Nothing runs in softirq.
++	   · ⭐ THE ARGUMENT THAT SETTLES IT: the hardware does NOT require the poll. Four
++	     sibling functions drive the IDENTICAL +0x54/+0x58/+0x5c RAM transaction with
++	     ZERO polls — gtc_port_id_get, _is_active and _type_set have no backward
++	     transfer at all, and gtc_port_id_type_set is byte-for-byte this same sequence
++	     with the polls simply absent. So a bound cannot break a protocol requirement
++	     that stock itself does not honour elsewhere.
++	   · And GTC_DSTEST_2 is NEVER WRITTEN by the driver (all 286 `gtc` LO16 sites
++	     scanned; positive control on imm 0x2c does find gtc_ll_init's two writes), so
++	     nothing in software can un-wedge it.
++
++	   ⚠ IMPACT IF UNBOUNDED, which is why this is worth a deviation: the ioctl path
++	   spins while HOLDING the ONU device semaphore, so every other ONU ioctl blocks
++	   behind it forever — one wedged bit takes the management plane down, not just
++	   this call.
++
++	   THE BOUND: 100001, which is the oracle's OWN constant for a busy-wait on this
++	   very register (gtc_ll_init `lui $16,0x1` @0x568c8 + `ori $16,$16,0x86a1`
++	   @0x568fc = 0x186A1), chosen so we introduce no new magic number.
++	   ⚠ W209 REFUTED the tempting claim that gtc_ll_init polls the SAME thing: it is
++	   the same register but BIT 0, OPPOSITE POLARITY, with its own arming write. We
++	   borrow its LIMIT, not its semantics.
++	   ⛔ Do NOT "restore faithfulness" by deleting these. On working hardware the bit
++	   is ready within a few reads and the bound is behaviourally invisible; the only
++	   difference is that a wedged GTC returns an error instead of hanging. */
++	if (gtc_dstest2_wait_ready() != 0)
++		return -1;
+ 
+ 	gtc_rxpid_rd = gtc_r32(downstr_gtc_rxpid_rd);
+ 	if (act == true)
+@@ -1357,9 +1420,9 @@
+ 	gtc_w32(gtc_rxpid_rd, downstr_gtc_rxpid_wr);
+ 	gtc_w32(group | GTC_RXPID_ADDR_WRITE_WR, downstr_gtc_rxpid_addr);
+ 	gtc_w32(group, downstr_gtc_rxpid_addr);
+-	while ((gtc_r32(downstr_gtc_dstest_2) &
+-		GTC_DSTEST_2_SW_RAM_Q_VALID_RDY) == 0) {
+-	}
++	/* second of the two #FAITHFUL-DEVIATION(port_id_enable bound) sites — see above */
++	if (gtc_dstest2_wait_ready() != 0)
++		return -1;
+ 
+ 	return 0;
+ }

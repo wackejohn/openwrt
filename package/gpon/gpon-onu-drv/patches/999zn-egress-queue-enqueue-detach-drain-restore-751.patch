@@ -1,0 +1,244 @@
+#173 EGRESS QUEUE CFG SET: the missing ENQUEUE DETACH / DRAIN / RESTORE bracket
+==============================================================================
+Oracle `gpe_egress_queue_cfg_set` @0x2a848 is 1364 B; ours was 728 B (53%). The half we had is
+the RECONFIGURE block, and it already matched the oracle field-for-field. The half we did not
+have is the bracket that makes it safe: STOP enqueueing, DRAIN the FIFO, reconfigure, RESUME.
+Without it we retune thresholds/WRED/weight on a LIVE queue with packets in flight.
+
+⭐ BENCH EVIDENCE THAT THIS RUNS AT ALL (the REGISTERED bucket needs it — #166):
+`gpe_egress_queue_cfg_set` is reachable only via a stored fn-ptr (FIO_GPE_EGRESS_QUEUE_CFG_SET
+id 0x80400409), so reachability analysis cannot say whether it executes. Measured on the running
+r110 clone instead — three DISTINCT live profiles, so it is definitely driven at boot:
+  q0/1/8/16/32/128/129 enable=1 weight=1   wred=1 avg_w=3  resv=40
+  q176/177 (punt/PON)  enable=1 weight=512 wred=0 avg_w=10 resv=0
+  q64/200/255          enable=0 weight=65535(0xFFFF) = the NOT-CONFIGURED sentinel
+Full capture: port_scoping/stock_bench_baseline/r110_egress_queue_cfg_before_999zn.txt
+
+WHAT LANDS
+  - NEW `gpe_enqueue_row_write()`   oracle @0x3b3a0, 80 B — genuinely absent from our source
+    (row_read was authored long ago; its write twin never was, which is exactly why the bracket
+    could not be built). id 0x44 / instance 0x3f / index=row / data[0]=value.
+  - the 4-loop bracket inside gpe_egress_queue_cfg_set (loops 1-3 + flush before the existing
+    reconfigure, loop 4 after it).
+
+⭐ data[N] DERIVED, NOT ASSUMED, and the HEADER WIDTH PROVEN IN PLACE
+  N = (field_sp − id_sp − 0x10)/4 = (0x20 − 0x10 − 0x10)/4 = 0 ⇒ data[0].
+  The oracle writes id@sp+0x10, instance@+0x14, index@+0x18, leaves +0x1c (reserved) UNWRITTEN,
+  and puts the first payload word at +0x20 — exactly the 4-word header. `gpe_enqueue_row_read`
+  reads its result back from sp+0x20. Two independent sites, same offsets.
+  ⚠ id 0x44 ≥ 0x40 ⇒ gpe_table_entry_intcmd routes to the SCE PE-table path @0x317d4, NOT the COP
+    engine @0x33024. A table id < 0x40 through this helper changes the callee set completely.
+
+🔴🔴 THE LOOP-2 ORACLE QUIRK — REPRODUCED DELIBERATELY, VERIFIED AT INSTRUCTION LEVEL
+The oracle passes `param->index` — a LOOP INVARIANT — to tmu_qemt_read inside the 256-iteration
+loop, not the loop counter:
+    2aab4  lwl $4, 0x0($16)      $16 = param, set once @0x2a870, NOT rewritten until 0x2acd4
+    2aac0  lwr $4, 0x3($16)      (i.e. after this loop ends — every write to $16 was enumerated)
+    2aacc  bne $4, $3            compares sp+0x98 vs sp+0x94: two reads of the SAME QEMT entry
+The counter is $17 and is destroyed mid-body (`sllv $17,$19,$17` @0x2aae8), so it cannot be the
+argument. NET EFFECT: all 256 bits clear ⇒ enqueue stops for EVERY queue, then loop 4 restores.
+Almost certainly a vendor bug — the neighbouring loop in gpe_scheduler_queues_weight_refresh
+(oracle anon@0x23398) DOES pass its counter — but stock runs this way on live traffic and
+CLAUDE.md binds us to work like stock. ORACLE_FAITHFUL. The "fix" is filed, not applied.
+
+⚠⚠ BENCH_DEVIATION: WE OMIT THE ORACLE'S LOCK, AND OMITTING IT IS THE FAITHFUL CHOICE
+The oracle wraps the bracket in `onu_spin_lock_get(global_onu_locks+0x120, mode 1)`. Mode 1 in
+the 7.5.1 primitive @0x4cc7c DISABLES NOTHING — it falls through to a CP0-Count timestamp; only
+mode 4 calls local_bh_disable. Release @0x4cd18 records elapsed/caller-tag/count. The object is
+hold-time INSTRUMENTATION, not mutual exclusion.
+🔴 OUR `onu_spin_lock_get` is a hard di/ehb IRQ disable that IGNORES the mode argument. A literal
+transcription would hold hard IRQs off across ≥257 unbounded MMIO polls (one tmu_qemt_read per
+loop-2 iteration), 256 more inside the weight refresh, and an unbounded FIFO drain — on a board
+whose GPON RX is IRQ-driven. That is strictly WORSE than stock, which disables nothing.
+⇒ Omitting reproduces stock's EFFECTIVE behaviour. parity_risk = context_sensitive.
+   Re-eval trigger: evidence of a concurrent writer to the enqueue table, or our primitive ever
+   honouring its mode argument.
+⚠ Nothing in the region sleeps: the one candidate (IFXOS_MSecSleep via ssb_egress_data_read) is
+  unreachable with a1==0 — the branch @0x5f7e0 skips it. So lock_audit/irq_context_audit stay
+  green either way; the exposure was LATENCY, not might_sleep.
+
+ARITY: the oracle reads exactly TWO arg registers ($4=p_dev @0x2a874, $5=param @0x2a870); $6 is
+first touched @0x2a96c and $7 @0x2a9c4, both as DESTINATIONS. Ours already matches at 2.
+⚠ ko_audit had reported "oracle reads 3" here — that was BLIND SPOT 8 in the tool itself (the
+  arity classifier scored `sltiu $6,$5,0x901` as a READ of $6). Fixed in the same session; 19
+  false-positive ARITY-DRIFT rows retired across both modules. See CLAUDE.md §ko_audit.
+
+NOT BENCH-PROVEN BY A CLEAN BOOT. The bracket only changes behaviour when a queue is
+reconfigured while traffic is in flight. A boot proves it does not regress; the evidence that it
+is RIGHT is the oracle decode plus gate 2bq.
+--- a/src/drv_onu_gpe.c
++++ b/src/drv_onu_gpe.c
+@@ -1941,6 +1941,52 @@
+ 	return ONU_STATUS_OK;
+ }
+ 
++/* #FAITHFUL-999zn (#173): oracle gpe_enqueue_row_write @0x3b3a0, 80 B — the write twin of
++   gpe_enqueue_row_read above. Absent from our tree until now (row_read was authored, row_write
++   never was), which is why gpe_egress_queue_cfg_set could not stop enqueueing before it
++   reconfigured a live queue.
++     3b3a0  ext $2,$5,0x5,0xb        row = (index >> 5) & 0x7ff
++     3b3a8  beqz -> 3b3e8 / 3b3ec    row >= 8  =>  return -5   (in the jr $ra delay slot)
++     3b3ac  move $7,$6               DELAY SLOT, UNCONDITIONAL: stash the value
++     3b3cc  sw $3,0x10($sp)          id       = 0x44
++     3b3d0  sw $2,0x14($sp)          instance = 0x3f
++     3b3b8  sw $2,0x18($sp)          index    = row
++     3b3d8  sw $7,0x20($sp)          DELAY SLOT of the jal, UNCONDITIONAL: data[0] = value
++     3b3d4  jal gpe_table_entry_intcmd(ctrl, &entry, 0)
++   ⭐ data[N] derived by the header formula, NOT assumed: id_sp=0x10, field_sp=0x20 =>
++      N = (0x20 - 0x10 - 0x10)/4 = 0  =>  data[0].
++   ⭐ HEADER WIDTH PROVEN IN PLACE: the oracle writes +0x10/+0x14/+0x18, leaves +0x1c untouched,
++      and puts the first payload word at +0x20 — exactly id@0/instance@4/index@8/reserved@0xC/
++      data[0]@0x10. gpe_enqueue_row_read uses the identical layout and reads its result back
++      from sp+0x20. Two independent sites, same offsets.
++   ⚠ The oracle leaves the reserved word UNINITIALISED (stack garbage). We memset the entry, which
++      is strictly safer and not observable at the table interface.
++   ⚠ id 0x44 >= 0x40, so gpe_table_entry_intcmd routes to the SCE PE-table path (@0x317d4), NOT
++      the COP engine (@0x33024). Do not pass a table id < 0x40 through here — the callee set
++      changes completely. */
++static enum onu_errorcode gpe_enqueue_row_write(struct onu_device *p_dev, uint32_t qid,
++						uint32_t value)
++{
++	struct gpe_table tbl;
++	struct gpe_table_entry entry;
++	uint32_t row = (qid >> 5) & 0x7ff;
++
++	if (row >= 8)
++		return ONU751_VALUE_RANGE_ERR;		/* oracle @0x3b3ec: literal -5 */
++
++	memset(&tbl, 0, sizeof(tbl));
++	memset(&entry, 0, sizeof(entry));
++	tbl.id = 0x44;
++	tbl.instance = ONU_GPE_ALL_PE_MASK;		/* 0x3f */
++	tbl.index = row;
++	entry.id = tbl.id;
++	entry.instance = tbl.instance;
++	entry.index = tbl.index;
++	entry.data.message.data[0] = value;		/* semantic word 0, formula-derived */
++
++	return gpe_table_entry_set(p_dev, &entry);
++}
++
+ enum onu_errorcode gpe_enqueue_enable_get(struct onu_device *p_dev, const void *in, void *out)
+ {
+ 	uint32_t qid = *(const uint32_t *)in;
+@@ -7654,6 +7700,11 @@
+ 	struct tmu_equeue_drop_params thx;
+ 	struct tmu_equeue_link equeue_link;
+ 	uint32_t scheduler_index;
++	/* #FAITHFUL-999zn (#173): the enqueue detach/restore shadow. Function scope because loop 1
++	   fills it before the reconfigure and loop 4 consumes it after. */
++	uint32_t eq_working[8], eq_shadow[8];
++	int eq_i;
++	enum onu_errorcode ret;
+ 
+ 	/* 7.5.1 oracle (D43): thresholds are in 512-byte segment units
+ 	   (0..2304), and drop_probability is a raw 12-bit value (0..0xFFF),
+@@ -7675,6 +7726,85 @@
+ 	    param->drop_probability_yellow > 0xFFF)
+ 		return ONU751_VALUE_RANGE_ERR;
+ 
++	/* ===== #FAITHFUL-999zn (#173): the ENQUEUE DETACH / DRAIN / RESTORE bracket =====
++	   Oracle gpe_egress_queue_cfg_set @0x2a848 (1364 B) brackets the reconfigure below with a
++	   stop-drain-restore sequence that we did not have at all. Without it we retune thresholds,
++	   WRED and scheduler weight on a LIVE queue with packets in flight.
++
++	   loop 1 @0x2aa7c : read the 8 enqueue-enable rows (256 bits) -> working[]
++	   loop 2 @0x2aab4 : clear the bits -> shadow[]        (see THE ORACLE QUIRK below)
++	   loop 3 @0x2ab34 : write shadow  = STOP enqueueing
++	   flush  @0x2ab70 : drain the SSB egress FIFO for this queue's egress port
++	   ...reconfigure (the block that follows — already ours and already oracle-matching)...
++	   loop 4 @0x2ad20 : write working = RESUME enqueueing
++
++	   🔴🔴 THE ORACLE QUIRK, DELIBERATELY REPRODUCED — READ BEFORE "FIXING" IT.
++	   In loop 2 the oracle passes `param->index` — a LOOP INVARIANT — to tmu_qemt_read, not the
++	   loop counter. VERIFIED at instruction level, not inferred:
++	       2aab4  lwl $4, 0x0($16)     $16 = param, set once @0x2a870 and not rewritten
++	       2aac0  lwr $4, 0x3($16)     until 0x2acd4, i.e. AFTER this loop ends
++	       2aacc  bne $4, $3           compares sp+0x98 against sp+0x94 — two reads of the SAME
++	                                   QEMT entry, so the branch is never taken
++	   The loop counter is $17 and is destroyed mid-body (`sllv $17,$19,$17` @0x2aae8), so it
++	   cannot be the argument. NET EFFECT: every one of the 256 bits is cleared, i.e. enqueue is
++	   stopped for ALL queues, not just those sharing this queue's egress mapping — then fully
++	   restored by loop 4. Almost certainly a vendor bug (the neighbouring loop in
++	   gpe_scheduler_queues_weight_refresh DOES pass its counter), but stock demonstrably runs
++	   this way on live traffic, and CLAUDE.md's binding rule is that a faithful driver must work
++	   like stock. ORACLE_FAITHFUL; the "fix" (pass i) is filed separately, not applied here.
++
++	   ⚠⚠ BENCH_DEVIATION — WE DO NOT TAKE THE ORACLE'S LOCK, AND OMITTING IT IS THE FAITHFUL
++	   CHOICE. The oracle wraps all of this in onu_spin_lock_get(global_onu_locks+0x120, MODE 1).
++	   Mode 1 in the 7.5.1 primitive @0x4cc7c DISABLES NOTHING — it falls straight through to a
++	   CP0-Count timestamp; only mode 4 calls local_bh_disable. The object is a hold-time/caller
++	   instrumentation record, not mutual exclusion. OUR onu_spin_lock_get is a hard di/ehb IRQ
++	   disable that IGNORES the mode argument, so transcribing the call literally would hold hard
++	   IRQs off across >=257 unbounded MMIO polls (tmu_qemt_read per loop-2 iteration), 256 more
++	   inside the weight refresh, and an unbounded FIFO drain — on a box whose GPON RX is
++	   IRQ-driven. That is strictly WORSE than stock, which disables nothing at all.
++	   ⇒ Omitting the lock reproduces stock's EFFECTIVE behaviour. parity_risk =
++	   context_sensitive. Re-eval trigger: any evidence of a concurrent writer to the enqueue
++	   table, or if our onu_spin_lock_get ever honours its mode argument.
++	   ⚠ Nothing in the region sleeps (the one candidate, IFXOS_MSecSleep via
++	   ssb_egress_data_read, is unreachable with its 2nd arg 0 — the a1==0 branch @0x5f7e0 skips
++	   it), so lock_audit/irq_context_audit stay green either way. The exposure was LATENCY. */
++	{
++		uint32_t qemt0;
++
++		tmu_qemt_read(param->index, &qemt0);		/* oracle @0x2aa68 */
++
++		for (eq_i = 0; eq_i < 8; eq_i++) {		/* loop 1 */
++			ret = gpe_enqueue_row_read(p_dev, (uint32_t)eq_i * 32,
++						   &eq_working[eq_i], NULL);
++			if (ret != ONU_STATUS_OK)
++				return ret;			/* oracle @0x2aa8c */
++			eq_shadow[eq_i] = eq_working[eq_i];
++		}
++
++		/* loop 2 — the invariant-argument quirk above: the compare always succeeds, so this
++		   clears all 256 bits. Written as the oracle emits it, not as it reads. */
++		for (eq_i = 0; eq_i < 256; eq_i++) {
++			uint32_t qemt_i;
++
++			tmu_qemt_read(param->index, &qemt_i);	/* oracle @0x2aabc: param->index */
++			if (qemt_i == qemt0)
++				eq_shadow[eq_i >> 5] &= ~(1u << (eq_i & 31));
++		}
++
++		for (eq_i = 0; eq_i < 8; eq_i++)		/* loop 3 — STOP enqueue */
++			if (eq_shadow[eq_i] != eq_working[eq_i]) {
++				ret = gpe_enqueue_row_write(p_dev, (uint32_t)eq_i * 32,
++							    eq_shadow[eq_i]);
++				if (ret != ONU_STATUS_OK)
++					return ret;		/* oracle @0x2ab3c */
++			}
++
++		/* oracle @0x2ab70: flush id = the LOW 16 BITS of the QEMT word (lhu 0x96($sp)) */
++		gpe_enqueue_flush(ctrl, (uint16_t)(qemt0 & 0xffff));
++
++		/* the reconfigure below runs with enqueue stopped; loop 4 restores it at the tail */
++	}
++
+ 	tmu_equeue_drop_params_get(param->index, &thx);
+ 
+ 	thx.mith0 = param->drop_threshold_green_min;
+@@ -7710,6 +7840,22 @@
+ 							    scheduler_index);
+ 	}
+ 
++	/* #FAITHFUL-999zn (#173) loop 4 — oracle @0x2ad18/0x2ad20: RESUME enqueueing by writing the
++	   ORIGINAL rows back. Guarded by `shadow != working` exactly as the oracle guards it, so a
++	   row that never changed is not rewritten. An error here propagates ($18 @0x2ad4c), which is
++	   why it returns ret rather than swallowing it.
++	   ⚠ THIS MUST NOT BE MADE CONDITIONAL ON SUCCESS OF THE RECONFIGURE. The oracle restores on
++	   its error paths too (both `goto unlock_ret` sites release and return AFTER loops 3/4 have
++	   run their course); leaving enqueue stopped after a failed reconfigure would silently wedge
++	   every egress queue. Our early returns above all happen BEFORE loop 3 stops anything. */
++	for (eq_i = 0; eq_i < 8; eq_i++)
++		if (eq_shadow[eq_i] != eq_working[eq_i]) {
++			ret = gpe_enqueue_row_write(p_dev, (uint32_t)eq_i * 32,
++						    eq_working[eq_i]);
++			if (ret != ONU_STATUS_OK)
++				return ret;
++		}
++
+ 	return ONU_STATUS_OK;
+ }
+ 

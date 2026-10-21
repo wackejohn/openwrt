@@ -11,8 +11,30 @@
 #include <linux/phylink.h>
 #include <linux/platform_device.h>
 #include <linux/reset.h>
+#include <linux/rtnetlink.h>
 #include <linux/if_bridge.h>
 #include <linux/if_vlan.h>
+#include <linux/etherdevice.h>
+#include <linux/slab.h>
+#include <linux/workqueue.h>
+#include <linux/soc/qcom/qca_edma.h>
+#include <linux/soc/qcom/qca_ppe.h>
+#include <linux/version.h>
+#include <linux/iopoll.h>
+#include <linux/of_address.h>
+
+#define CMN_BLK_ADDR                0x0009B780
+#define CMN_BLK_SIZE                0x100
+#define FREQUENCY_MASK              0xfffffdf0
+#define EXTERNAL_50MHZ_CLOCK        0x208
+
+/* UNIPHY 寄存器偏移 (用于动态切换 1G/2.5G/10G SerDes 频率) */
+#define HPPE_UNIPHY_MODE_CTRL                0x408
+#define HPPE_UNIPHY_MODE_XPCS_ENABLE         BIT(13)
+#define HPPE_UNIPHY_MODE_SGPLUS_ENABLE       BIT(14)
+#define HPPE_UNIPHY_MODE_SG_ENABLE           BIT(15)
+#define HPPE_UNIPHY_OFFSET_CALIB_4           0x1ac
+#define HPPE_UNIPHY_CALIBRATION_DONE         BIT(6)
 
 #include "qca_ppe.h"
 
@@ -22,13 +44,71 @@
  */
 #define PPE_MIB_FOLD_INTERVAL	(30 * HZ)
 
+/*
+ * The single PPE switch instance on this SoC. Recorded at probe so callers
+ * that key off a bridge netdev or a bare MAC (the NSS bridge manager) can
+ * reach the switch without a DSA user port to resolve through. qca-ppe stays
+ * the single writer of the PPE tables; these callers only request actions.
+ */
+static struct qca_ppe_priv *qca_ppe_instance;
+
+/*
+ * Workqueue for deferred FDB deletes requested from the atomic bridge
+ * FDB-update notifier. Drained in remove() before the PPE clocks are
+ * disabled so a pending delete never touches freed/clock-gated state.
+ */
+static struct workqueue_struct *qca_ppe_wq;
+static void ppe_port_xgmac_loopback_pulse(struct qca_ppe_priv *priv, int port);
+static void ppe_pcs_set_mux_hppe(struct qca_ppe_priv *priv, int port, unsigned int mode, phy_interface_t interface);
+static void ppe_pcs_set_mux_cppe(struct qca_ppe_priv *priv, int port, unsigned int mode, phy_interface_t interface);
+static void qca_ppe_sfp_sysfs_create(struct dsa_switch *ds, int port);
+
+static char current_sfp_mode[8][16] = {0};
+
+static void ppe_cmnblk_init(struct device *dev)
+{
+	struct device_node *np = dev->of_node;
+	const char *cmnblk_mode;
+	void __iomem *gcc_pll_base;
+	u32 reg_val;
+
+	if (of_property_read_string(np, "cmnblk_clk", &cmnblk_mode))
+		return;
+
+	if (strcmp(cmnblk_mode, "external_50MHz") != 0)
+		return;
+
+	gcc_pll_base = ioremap(CMN_BLK_ADDR, CMN_BLK_SIZE);
+	if (!gcc_pll_base) {
+		dev_err(dev, "Failed to map gcc pll address for cmnblk!\n");
+		return;
+	}
+
+	reg_val = readl(gcc_pll_base + 0x4);
+	reg_val = (reg_val & FREQUENCY_MASK) | EXTERNAL_50MHZ_CLOCK;
+	writel(reg_val, gcc_pll_base + 0x4);
+
+	reg_val = readl(gcc_pll_base);
+	reg_val &= ~BIT(6);
+	writel(reg_val, gcc_pll_base);
+	usleep_range(1000, 2000);
+
+	reg_val |= BIT(6);
+	writel(reg_val, gcc_pll_base);
+	usleep_range(1000, 2000);
+
+	iounmap(gcc_pll_base);
+
+	dev_info(dev, "cmnblk external 50MHz clock initialized.\n");
+}
+
 static void ppe_port_gmac_set(struct qca_ppe_priv *priv, int port,
-			      bool tx_en, bool rx_en)
+			     bool tx_en, bool rx_en)
 {
 	int gmac = port - 1;
 	u32 val = 0;
 
-	if (port < 1)
+	if (port < 1 || port >= priv->data->num_ports)
 		return;
 
 	if (tx_en)
@@ -45,7 +125,7 @@ static void ppe_port_xgmac_set(struct qca_ppe_priv *priv, int port,
 {
 	int xgmac = port - 5;
 
-	if (port < 5)
+	if (port < 5 || port >= priv->data->num_ports)
 		return;
 
 	regmap_update_bits(priv->regmap, PPE_XGMAC_TX_CONF(xgmac),
@@ -70,6 +150,14 @@ static void ppe_port_bridge_txmac_set(struct qca_ppe_priv *priv, int port,
 	regmap_update_bits(priv->regmap, PPE_PORT_BRIDGE_CTRL(port),
 			   PPE_PORT_BRIDGE_CTRL_TXMAC_EN,
 			   enable ? PPE_PORT_BRIDGE_CTRL_TXMAC_EN : 0);
+}
+
+static struct net_device *ppe_port_conduit(struct dsa_port *dp)
+{
+	if (!dp || !dsa_port_is_user(dp))
+		return NULL;
+
+	return dsa_port_to_conduit(dp);
 }
 
 static void ppe_gmac_link_up(struct qca_ppe_priv *priv, int port,
@@ -147,10 +235,10 @@ static void ppe_xgmac_link_up(struct qca_ppe_priv *priv, int port,
 			   PPE_XGMAC_USXGMII_SELECT, val);
 
 	regmap_write_bits(priv->regmap, PPE_XGMAC_RX_CONF(xgmac),
-			  PPE_XGMAC_AUTO_CRC_STRIP |
-			  PPE_XGMAC_CRC_STRIP_TYPE,
-			  PPE_XGMAC_AUTO_CRC_STRIP |
-			  PPE_XGMAC_CRC_STRIP_TYPE);
+			   PPE_XGMAC_AUTO_CRC_STRIP |
+			   PPE_XGMAC_CRC_STRIP_TYPE,
+			   PPE_XGMAC_AUTO_CRC_STRIP |
+			   PPE_XGMAC_CRC_STRIP_TYPE);
 
 	regmap_write_bits(priv->regmap, PPE_XGMAC_TX_FLOW_CTRL(xgmac),
 			  PPE_XGMAC_TX_FLOW_ENABLE,
@@ -231,7 +319,7 @@ void ppe_vsi_free(struct qca_ppe_priv *priv, u32 vsi)
 }
 
 void ppe_vsi_member_set(struct qca_ppe_priv *priv, u32 vsi,
-			u32 portmask)
+			       u32 portmask)
 {
 	u32 val;
 
@@ -241,7 +329,7 @@ void ppe_vsi_member_set(struct qca_ppe_priv *priv, u32 vsi,
 	      FIELD_PREP(PPE_VSI_TBL_BC, portmask);
 	regmap_write(priv->regmap, PPE_VSI_TBL(vsi), val);
 	regmap_write(priv->regmap, PPE_VSI_TBL(vsi) + 4,
-		     PPE_VSI_TBL_NEW_ADDR_LRN_EN | PPE_VSI_TBL_STA_MOVE_LRN_EN);
+		PPE_VSI_TBL_NEW_ADDR_LRN_EN | PPE_VSI_TBL_STA_MOVE_LRN_EN);
 }
 
 /* The entry latches on the write to its last word: rewriting word 1 alone is
@@ -412,8 +500,8 @@ static int ppe_fdb_flush(struct qca_ppe_priv *priv)
 
 	cmd_id = ppe_fdb_next_cmd_id(&priv->fdb_cmd_id);
 	regmap_write(priv->regmap, PPE_FDB_OP,
-		     FIELD_PREP(PPE_FDB_OP_CMD_ID, cmd_id) |
-		     FIELD_PREP(PPE_FDB_OP_TYPE, PPE_FDB_OP_FLUSH));
+		FIELD_PREP(PPE_FDB_OP_CMD_ID, cmd_id) |
+		FIELD_PREP(PPE_FDB_OP_TYPE, PPE_FDB_OP_FLUSH));
 
 	ret = ppe_fdb_op_wait(priv, PPE_FDB_OP_RSLT, cmd_id, NULL);
 
@@ -510,7 +598,7 @@ static int ppe_fdb_mcast_op(struct qca_ppe_priv *priv,
 
 static enum dsa_tag_protocol
 qca_ppe_get_tag_protocol(struct dsa_switch *ds, int port,
-			 enum dsa_tag_protocol mprot)
+			     enum dsa_tag_protocol mprot)
 {
 	return DSA_TAG_PROTO_OOB;
 }
@@ -524,11 +612,29 @@ static int qca_ppe_setup(struct dsa_switch *ds)
 	u32 val;
 	int i;
 
+	for (i = 0; i < ds->num_ports; i++) {
+		struct dsa_port *dp = dsa_to_port(ds, i);
+		const char *default_mode;
+
+		if (!dp || !dp->dn)
+			continue;
+
+		if (of_property_read_bool(dp->dn, "qca,sfp-port")) {
+			if (of_property_read_string(dp->dn, "phy-mode", &default_mode)) {
+				default_mode = "10gbase-r";
+			}
+			strncpy(current_sfp_mode[i], default_mode, 15);
+			qca_ppe_sfp_sysfs_create(ds, i);
+		}
+	}
+
 	port_mask = BIT(num_ports) - 1;
 	frame_size = PPE_DEFAULT_MTU + 2 * VLAN_HLEN;
 
-	for (i = 0; i < num_ports; i++)
+	for (i = 0; i < num_ports; i++) {
 		priv->port_vsi[i] = PPE_VSI_INVALID;
+		priv->port_fw_vsi[i] = PPE_VSI_INVALID;
+	}
 
 	regmap_write(priv->regmap, PPE_FDB_OP, 0);
 
@@ -563,10 +669,12 @@ static int qca_ppe_setup(struct dsa_switch *ds)
 	      FIELD_PREP(PPE_VSI_TBL_BC, BIT(QCA_PPE_CPU_PORT));
 	regmap_write(priv->regmap, PPE_VSI_TBL(0), val);
 	regmap_write(priv->regmap, PPE_VSI_TBL(0) + 4,
-		     PPE_VSI_TBL_NEW_ADDR_LRN_EN | PPE_VSI_TBL_STA_MOVE_LRN_EN);
+		PPE_VSI_TBL_NEW_ADDR_LRN_EN | PPE_VSI_TBL_STA_MOVE_LRN_EN);
 
-	for (i = 1; i < num_ports; i++)
+	for (i = 1; i < num_ports; i++) {
 		ppe_port_vsi_set(priv, i, 0);
+		priv->port_vsi[i] = 0;
+	}
 
 	ppe_fdb_flush(priv);
 
@@ -612,7 +720,7 @@ static int qca_ppe_port_max_mtu(struct dsa_switch *ds, int port)
 }
 
 static int qca_ppe_port_enable(struct dsa_switch *ds, int port,
-			       struct phy_device *phy)
+				   struct phy_device *phy)
 {
 	struct qca_ppe_priv *priv = ds_to_priv(ds);
 
@@ -630,6 +738,9 @@ static int qca_ppe_port_enable(struct dsa_switch *ds, int port,
 static void qca_ppe_port_disable(struct dsa_switch *ds, int port)
 {
 	struct qca_ppe_priv *priv = ds_to_priv(ds);
+	struct dsa_port *dp = dsa_to_port(ds, port);
+
+	qca_edma_port_transition_begin(ppe_port_conduit(dp), port);
 
 	ppe_port_bridge_txmac_set(priv, port, false);
 }
@@ -678,6 +789,7 @@ static void bridge_vsi_put(struct qca_ppe_priv *priv,
 
 	ppe_vsi_free(priv, bvsi->vsi);
 	bvsi->br_dev = NULL;
+	bvsi->vsi = 0;
 }
 
 static void bridge_vsi_members_update(struct qca_ppe_priv *priv,
@@ -687,7 +799,8 @@ static void bridge_vsi_members_update(struct qca_ppe_priv *priv,
 	int i;
 
 	for (i = 0; i < priv->ds.num_ports; i++)
-		if (priv->port_vsi[i] == bvsi->vsi)
+		if (priv->port_vsi[i] != PPE_VSI_INVALID &&
+		    priv->port_vsi[i] == bvsi->vsi)
 			portmask |= BIT(i);
 
 	portmask |= BIT(QCA_PPE_CPU_PORT);
@@ -696,9 +809,9 @@ static void bridge_vsi_members_update(struct qca_ppe_priv *priv,
 }
 
 static int qca_ppe_port_bridge_join(struct dsa_switch *ds, int port,
-				    struct dsa_bridge bridge,
-				    bool *tx_fwd_offload,
-				    struct netlink_ext_ack *extack)
+					struct dsa_bridge bridge,
+					bool *tx_fwd_offload,
+					struct netlink_ext_ack *extack)
 {
 	struct qca_ppe_priv *priv = ds_to_priv(ds);
 	struct qca_ppe_bridge_vsi *bvsi;
@@ -723,7 +836,7 @@ static int qca_ppe_port_bridge_join(struct dsa_switch *ds, int port,
 }
 
 static void qca_ppe_port_bridge_leave(struct dsa_switch *ds, int port,
-				      struct dsa_bridge bridge)
+					  struct dsa_bridge bridge)
 {
 	struct qca_ppe_priv *priv = ds_to_priv(ds);
 	struct qca_ppe_bridge_vsi *bvsi;
@@ -734,9 +847,10 @@ static void qca_ppe_port_bridge_leave(struct dsa_switch *ds, int port,
 	if (!bvsi)
 		return;
 
-	priv->port_vsi[port] = PPE_VSI_INVALID;
+	/* Back to the probe-time default VSI, like any standalone port */
+	priv->port_vsi[port] = 0;
 	priv->port_br_dev[port] = NULL;
-	ppe_port_vsi_set(priv, port, PPE_VSI_INVALID);
+	ppe_port_vsi_set(priv, port, 0);
 	bridge_vsi_members_update(priv, bvsi);
 	bridge_vsi_put(priv, bvsi);
 }
@@ -779,8 +893,8 @@ static u16 ppe_fdb_vid(struct qca_ppe_priv *priv, u32 vsi)
 }
 
 static int qca_ppe_port_fdb_add(struct dsa_switch *ds, int port,
-				const unsigned char *addr, u16 vid,
-				struct dsa_db db)
+				    const unsigned char *addr, u16 vid,
+				    struct dsa_db db)
 {
 	struct qca_ppe_priv *priv = ds_to_priv(ds);
 	u32 vsi;
@@ -795,8 +909,8 @@ static int qca_ppe_port_fdb_add(struct dsa_switch *ds, int port,
 }
 
 static int qca_ppe_port_fdb_del(struct dsa_switch *ds, int port,
-				const unsigned char *addr, u16 vid,
-				struct dsa_db db)
+				    const unsigned char *addr, u16 vid,
+				    struct dsa_db db)
 {
 	struct qca_ppe_priv *priv = ds_to_priv(ds);
 	u32 vsi;
@@ -811,7 +925,7 @@ static int qca_ppe_port_fdb_del(struct dsa_switch *ds, int port,
 }
 
 static int qca_ppe_port_fdb_dump(struct dsa_switch *ds, int port,
-				 dsa_fdb_dump_cb_t *cb, void *data)
+				     dsa_fdb_dump_cb_t *cb, void *data)
 {
 	struct qca_ppe_priv *priv = ds_to_priv(ds);
 	unsigned char addr[ETH_ALEN];
@@ -839,8 +953,8 @@ static int qca_ppe_port_fdb_dump(struct dsa_switch *ds, int port,
 }
 
 static int qca_ppe_port_mdb_add(struct dsa_switch *ds, int port,
-				const struct switchdev_obj_port_mdb *mdb,
-				struct dsa_db db)
+				    const struct switchdev_obj_port_mdb *mdb,
+				    struct dsa_db db)
 {
 	struct qca_ppe_priv *priv = ds_to_priv(ds);
 	u32 portmap, vsi;
@@ -863,8 +977,8 @@ static int qca_ppe_port_mdb_add(struct dsa_switch *ds, int port,
 }
 
 static int qca_ppe_port_mdb_del(struct dsa_switch *ds, int port,
-				const struct switchdev_obj_port_mdb *mdb,
-				struct dsa_db db)
+				    const struct switchdev_obj_port_mdb *mdb,
+				    struct dsa_db db)
 {
 	struct qca_ppe_priv *priv = ds_to_priv(ds);
 	u32 portmap, vsi;
@@ -904,22 +1018,26 @@ static int qca_ppe_port_mdb_del(struct dsa_switch *ds, int port,
 
 static int qca_ppe_fill_available_pcs(struct phylink_config *config,
 				      struct phylink_pcs **available_pcs,
-				      unsigned int num_possible_pcs)
+				      unsigned int num_available_pcs)
 {
 	struct dsa_port *dp = dsa_phylink_to_port(config);
 
 	return fwnode_phylink_pcs_parse(of_fwnode_handle(dp->dn), available_pcs,
-					num_possible_pcs);
+					&num_available_pcs);
 }
 
 static void qca_ppe_phylink_get_caps(struct dsa_switch *ds, int port,
 				     struct phylink_config *config)
 {
 	struct dsa_port *dp = dsa_to_port(ds, port);
-	phy_interface_t mode;
+	int ret;
 
 	if (port != 0) {
-		config->num_possible_pcs = fwnode_phylink_pcs_count(of_fwnode_handle(dp->dn));
+		ret = fwnode_phylink_pcs_parse(of_fwnode_handle(dp->dn), NULL,
+					       &config->num_available_pcs);
+		if (ret)
+			return;
+
 		config->fill_available_pcs = qca_ppe_fill_available_pcs;
 	}
 
@@ -933,7 +1051,7 @@ static void qca_ppe_phylink_get_caps(struct dsa_switch *ds, int port,
 		break;
 	case 1 ... 4:
 		config->mac_capabilities =
-			MAC_1000FD | MAC_100 | MAC_10 |
+			MAC_1000FD | MAC_100FD | MAC_10FD |
 			MAC_SYM_PAUSE | MAC_ASYM_PAUSE;
 
 		__set_bit(PHY_INTERFACE_MODE_QSGMII,
@@ -946,7 +1064,7 @@ static void qca_ppe_phylink_get_caps(struct dsa_switch *ds, int port,
 	case 5 ... 6:
 		config->mac_capabilities =
 			MAC_10000FD | MAC_5000FD | MAC_2500FD |
-			MAC_1000FD | MAC_100 | MAC_10 |
+			MAC_1000FD | MAC_100FD | MAC_10FD |
 			MAC_SYM_PAUSE | MAC_ASYM_PAUSE;
 
 		__set_bit(PHY_INTERFACE_MODE_PSGMII,
@@ -967,30 +1085,6 @@ static void qca_ppe_phylink_get_caps(struct dsa_switch *ds, int port,
 	if (port != 0)
 		phy_interface_copy(config->pcs_interfaces,
 				   config->supported_interfaces);
-
-	if (port != 0) {
-		__set_bit(PHY_INTERFACE_MODE_QSGMII, config->lpi_interfaces);
-		__set_bit(PHY_INTERFACE_MODE_PSGMII, config->lpi_interfaces);
-		__set_bit(PHY_INTERFACE_MODE_SGMII, config->lpi_interfaces);
-		if (port >= 5)
-			__set_bit(PHY_INTERFACE_MODE_2500BASEX,
-				  config->lpi_interfaces);
-
-		/* phylink sets the PHY EEE advertisement from lpi_capabilities
-		 * alone, and the XPCS behind USXGMII and 10GBASE-R reports no
-		 * EEE ability, so EEE is offered only on a port whose phy-mode
-		 * has MAC LPI.
-		 */
-		if (of_get_phy_mode(dp->dn, &mode) ||
-		    !test_bit(mode, config->lpi_interfaces))
-			return;
-
-		config->lpi_capabilities = MAC_100FD | MAC_1000FD;
-		if (port >= 5)
-			config->lpi_capabilities |= MAC_2500FD;
-		config->lpi_timer_default = 256;
-		config->eee_enabled_default = true;
-	}
 }
 
 static void ppe_pcs_set_mux_hppe(struct qca_ppe_priv *priv, int port,
@@ -1110,6 +1204,203 @@ static void ppe_pcs_set_mux_cppe(struct qca_ppe_priv *priv, int port,
 	regmap_update_bits(priv->regmap, PPE_PORT_MUX_CTRL, mask, val);
 }
 
+static int qca_ppe_uniphy_rate_switch(struct qca_ppe_priv *priv, int port, phy_interface_t intf)
+{
+	struct device_node *uniphy_np;
+	void __iomem *uniphy_base;
+	struct dsa_port *dp = dsa_to_port(&priv->ds, port);
+	u32 val;
+	int ret = 0;
+
+	uniphy_np = of_parse_phandle(dp->dn, "phys", 0);
+	if (!uniphy_np)
+		return -ENODEV;
+
+	uniphy_base = of_iomap(uniphy_np, 0);
+	of_node_put(uniphy_np);
+	if (!uniphy_base)
+		return -ENOMEM;
+
+	val = readl(uniphy_base + HPPE_UNIPHY_MODE_CTRL);
+	val &= ~(HPPE_UNIPHY_MODE_XPCS_ENABLE | HPPE_UNIPHY_MODE_SGPLUS_ENABLE | HPPE_UNIPHY_MODE_SG_ENABLE);
+
+	if (intf == PHY_INTERFACE_MODE_10GBASER || intf == PHY_INTERFACE_MODE_USXGMII) {
+		val |= HPPE_UNIPHY_MODE_XPCS_ENABLE;
+	} else if (intf == PHY_INTERFACE_MODE_2500BASEX) {
+		val |= HPPE_UNIPHY_MODE_SG_ENABLE | HPPE_UNIPHY_MODE_SGPLUS_ENABLE;
+	} else if (intf == PHY_INTERFACE_MODE_SGMII || intf == PHY_INTERFACE_MODE_QSGMII) {
+		val |= HPPE_UNIPHY_MODE_SG_ENABLE;
+	}
+	writel(val, uniphy_base + HPPE_UNIPHY_MODE_CTRL);
+
+	ret = readl_poll_timeout(uniphy_base + HPPE_UNIPHY_OFFSET_CALIB_4, val,
+				 val & HPPE_UNIPHY_CALIBRATION_DONE, 1000, 100000);
+	if (ret)
+		dev_warn(priv->ds.dev, "UNIPHY calibration timeout on port %d!\n", port);
+
+	iounmap(uniphy_base);
+	return ret;
+}
+
+static void qca_ppe_ssdk_rate_switch(struct qca_ppe_priv *priv, int port, const char *mode)
+{
+	struct dsa_port *dp = dsa_to_port(&priv->ds, port);
+	phy_interface_t intf;
+	int speed;
+	unsigned long rate;
+
+	if (strnstr(mode, "10gbase", 7)) {
+		intf = PHY_INTERFACE_MODE_10GBASER;
+		speed = SPEED_10000;
+		rate = 312500000;
+	} else if (strnstr(mode, "2500base", 8)) {
+		intf = PHY_INTERFACE_MODE_2500BASEX;
+		speed = SPEED_2500;
+		rate = 78125000;
+	} else if (strnstr(mode, "1000base", 8)) {
+		intf = PHY_INTERFACE_MODE_SGMII;
+		speed = SPEED_1000;
+		rate = 125000000;
+	} else {
+		return;
+	}
+
+	/* 1. MUX 路由切换 */
+	if (priv->data->type == PPE_TYPE_IPQ8074)
+		ppe_pcs_set_mux_hppe(priv, port, MLO_AN_INBAND, intf);
+	else
+		ppe_pcs_set_mux_cppe(priv, port, MLO_AN_INBAND, intf);
+
+	/* 2. 停时钟以安全修改配置 */
+	if (priv->port_rx_clk[port]) clk_disable_unprepare(priv->port_rx_clk[port]);
+	if (priv->port_tx_clk[port]) clk_disable_unprepare(priv->port_tx_clk[port]);
+
+	/* 3. 修改 UNIPHY SerDes 模式并校准 */
+	qca_ppe_uniphy_rate_switch(priv, port, intf);
+
+	/* 4. 更新时钟并重启 */
+	if (priv->port_rx_clk[port]) clk_set_rate(priv->port_rx_clk[port], rate);
+	if (priv->port_tx_clk[port]) clk_set_rate(priv->port_tx_clk[port], rate);
+	if (priv->port_rx_clk[port]) clk_prepare_enable(priv->port_rx_clk[port]);
+	if (priv->port_tx_clk[port]) clk_prepare_enable(priv->port_tx_clk[port]);
+
+	/* 5. 脉冲清空 XGMAC 缓冲并执行 MAC 复位，防止切换引发队列死锁 */
+	if (port >= 5)
+		ppe_port_xgmac_loopback_pulse(priv, port);
+
+	if (priv->port_rst[port]) {
+		reset_control_assert(priv->port_rst[port]);
+		msleep(150);
+		reset_control_deassert(priv->port_rst[port]);
+	}
+
+	/* 6. 利用导出的独立 API，强制覆盖 Phylink 状态机 */
+	if (dp && dp->pl) {
+		phylink_force_dynamic_mode(dp->pl, intf, speed);
+	}
+
+	if (dp && dp->user) {
+		netdev_info(dp->user, "qca-ppe: dynamically switched to %s\n", mode);
+	} else {
+		dev_info(priv->ds.dev, "qca-ppe: Port %d dynamically switched to %s\n", port, mode);
+	}
+}
+
+static ssize_t qca_ppe_sfp_mode_show(struct device *dev,
+									 struct device_attribute *attr,
+									 char *buf, int port)
+{
+	return sprintf(buf, "%s\n", current_sfp_mode[port][0] ? current_sfp_mode[port] : "uninitialized");
+}
+
+static ssize_t qca_ppe_sfp_mode_store(struct device *dev,
+									  struct device_attribute *attr,
+									  const char *buf, size_t count, int port)
+{
+	struct qca_ppe_priv *priv = dev_get_drvdata(dev);
+	struct dsa_port *dp = dsa_to_port(&priv->ds, port);
+	struct net_device *ndev = (dp && dp->user) ? dp->user : NULL;
+	char clean_mode[16] = {0};
+	bool was_running = false;
+	int err;
+
+	if (sscanf(buf, "%15s", clean_mode) != 1)
+		return -EINVAL;
+	if (strncmp(current_sfp_mode[port], clean_mode, 15) == 0)
+		return count;
+
+	/* 必须持有 RTNL 锁才能安全地改变网络接口的 UP/DOWN 状态 */
+	rtnl_lock();
+
+	/* 1. 自动 ifdown：如果网卡是 UP 状态，先关闭它 */
+	if (ndev && netif_running(ndev)) {
+		was_running = true;
+		dev_close(ndev);
+	}
+
+	/* 2. 执行底层硬件速率与 UNIPHY 切换 */
+	qca_ppe_ssdk_rate_switch(priv, port, clean_mode);
+	strncpy(current_sfp_mode[port], clean_mode, 15);
+
+	/* 3. 自动 ifup：如果网卡之前是 UP 状态，重新拉起它 */
+	if (was_running) {
+		err = dev_open(ndev, NULL);
+		if (err) {
+			netdev_err(ndev, "qca-ppe: Failed to auto-bringup interface: %d\n", err);
+		}
+	}
+
+	rtnl_unlock();
+
+	if (ndev) {
+		netdev_info(ndev, "automatically bounced and switched to %s\n", clean_mode);
+	} else {
+		dev_info(dev, "Port %d automatically bounced and switched to %s\n", port, clean_mode);
+	}
+
+	return count;
+}
+
+#define PPE_SFP_MODE_ATTR(_port) \
+static ssize_t port##_port##_sfp_mode_show(struct device *dev, \
+struct device_attribute *attr, \
+char *buf) \
+{ \
+	return qca_ppe_sfp_mode_show(dev, attr, buf, _port); \
+} \
+static ssize_t port##_port##_sfp_mode_store(struct device *dev, \
+struct device_attribute *attr, \
+const char *buf, size_t count) \
+{ \
+	return qca_ppe_sfp_mode_store(dev, attr, buf, count, _port); \
+} \
+static DEVICE_ATTR_RW(port##_port##_sfp_mode)
+
+PPE_SFP_MODE_ATTR(0);
+PPE_SFP_MODE_ATTR(1);
+PPE_SFP_MODE_ATTR(2);
+PPE_SFP_MODE_ATTR(3);
+PPE_SFP_MODE_ATTR(4);
+PPE_SFP_MODE_ATTR(5);
+PPE_SFP_MODE_ATTR(6);
+PPE_SFP_MODE_ATTR(7);
+
+static struct attribute *qca_ppe_sfp_attrs[] = {
+	&dev_attr_port0_sfp_mode.attr, &dev_attr_port1_sfp_mode.attr,
+	&dev_attr_port2_sfp_mode.attr, &dev_attr_port3_sfp_mode.attr,
+	&dev_attr_port4_sfp_mode.attr, &dev_attr_port5_sfp_mode.attr,
+	&dev_attr_port6_sfp_mode.attr, &dev_attr_port7_sfp_mode.attr,
+};
+
+static void qca_ppe_sfp_sysfs_create(struct dsa_switch *ds, int port)
+{
+	if (port < ARRAY_SIZE(qca_ppe_sfp_attrs)) {
+		if (sysfs_create_file(&ds->dev->kobj, qca_ppe_sfp_attrs[port])) {
+			dev_warn(ds->dev, "qca-ppe: failed to create sysfs for port %d\n", port);
+		}
+	}
+}
+
 static int qca_ppe_mac_prepare(struct phylink_config *config, unsigned int mode,
 			       phy_interface_t interface)
 {
@@ -1122,6 +1413,21 @@ static int qca_ppe_mac_prepare(struct phylink_config *config, unsigned int mode,
 		ppe_pcs_set_mux_hppe(priv, port, mode, interface);
 	else
 		ppe_pcs_set_mux_cppe(priv, port, mode, interface);
+
+	if (port >= 5 && priv->uniphy_xpcs_rst[port]) {
+
+		reset_control_assert(priv->uniphy_xpcs_rst[port]);
+
+		qca_ppe_uniphy_rate_switch(priv, port, interface);
+
+		if (priv->uniphy_sys_rst[port]) {
+			reset_control_assert(priv->uniphy_sys_rst[port]);
+			msleep(10);
+			reset_control_deassert(priv->uniphy_sys_rst[port]);
+		}
+
+		dev_info(priv->ds.dev, "Port %d Uniphy hardware PLL switched for interface %d\n", port, interface);
+	}
 
 	return 0;
 }
@@ -1164,12 +1470,14 @@ static void qca_ppe_xgmac_config(struct qca_ppe_priv *priv, int port)
 static void ppe_mib_fold(struct qca_ppe_priv *priv, int port);
 
 static void qca_ppe_mac_config(struct phylink_config *config,
-			       unsigned int mode,
-			       const struct phylink_link_state *state)
+				    unsigned int mode,
+				    const struct phylink_link_state *state)
 {
 	struct dsa_port *dp = dsa_phylink_to_port(config);
 	struct qca_ppe_priv *priv = ds_to_priv(dp->ds);
 	int port = dp->index;
+
+	qca_edma_port_transition_begin(ppe_port_conduit(dp), port);
 
 	if ((state->interface == PHY_INTERFACE_MODE_2500BASEX &&
 	     phylink_autoneg_inband(mode)) ||
@@ -1213,7 +1521,7 @@ static void ppe_port_xgmac_loopback_pulse(struct qca_ppe_priv *priv, int port)
 {
 	int xgmac = port - 5;
 
-	if (port < 5)
+	if (port < 5 || port >= priv->data->num_ports)
 		return;
 
 	regmap_update_bits(priv->regmap, PPE_XGMAC_RX_CONF(xgmac),
@@ -1238,6 +1546,8 @@ static void qca_ppe_mac_link_down(struct phylink_config *config,
 	 */
 	if (dsa_is_cpu_port(dp->ds, port))
 		return;
+
+	qca_edma_port_transition_begin(ppe_port_conduit(dp), port);
 
 	/* Gate the fabric before the MAC is torn down; qca_ppe_mac_link_up()
 	 * turns it back on once the MAC is up. Left on across a flap, the
@@ -1275,6 +1585,8 @@ static void qca_ppe_mac_link_down(struct phylink_config *config,
 	default:
 		return;
 	}
+
+	return;
 }
 
 static bool qca_ppe_port_uses_xgmac(unsigned int mode, phy_interface_t interface)
@@ -1291,11 +1603,11 @@ static bool qca_ppe_port_uses_xgmac(unsigned int mode, phy_interface_t interface
 }
 
 static void qca_ppe_mac_link_up(struct phylink_config *config,
-				struct phy_device *phydev,
-				unsigned int mode,
-				phy_interface_t interface,
-				int speed, int duplex,
-				bool tx_pause, bool rx_pause)
+				     struct phy_device *phydev,
+				     unsigned int mode,
+				     phy_interface_t interface,
+				     int speed, int duplex,
+				     bool tx_pause, bool rx_pause)
 {
 	struct dsa_port *dp = dsa_phylink_to_port(config);
 	struct qca_ppe_priv *priv = ds_to_priv(dp->ds);
@@ -1311,7 +1623,7 @@ static void qca_ppe_mac_link_up(struct phylink_config *config,
 	     interface == PHY_INTERFACE_MODE_USXGMII ||
 	     interface == PHY_INTERFACE_MODE_10GBASER) &&
 	     port < 5)
-		return;
+		goto out;
 
 	/* Bank what the MAC the port is leaving has counted, then baseline
 	 * the one it arrives on: a rebase left to the periodic fold would
@@ -1323,6 +1635,22 @@ static void qca_ppe_mac_link_up(struct phylink_config *config,
 	priv->port_xgmac[port] = qca_ppe_port_uses_xgmac(mode, interface);
 	ppe_mib_fold(priv, port);
 	spin_unlock_bh(&priv->mib_lock);
+
+	if (priv->port_rst[port])
+		reset_control_assert(priv->port_rst[port]);
+
+	if (priv->port_rx_clk[port])
+		clk_set_rate(priv->port_rx_clk[port], rate);
+	if (priv->port_tx_clk[port])
+		clk_set_rate(priv->port_tx_clk[port], rate);
+
+	if (port >= 5 && priv->uniphy_xpcs_rst[port])
+		reset_control_deassert(priv->uniphy_xpcs_rst[port]);
+
+	if (priv->port_rst[port]) {
+		msleep(10);
+		reset_control_deassert(priv->port_rst[port]);
+	}
 
 	switch (interface) {
 	case PHY_INTERFACE_MODE_SGMII:
@@ -1346,7 +1674,7 @@ static void qca_ppe_mac_link_up(struct phylink_config *config,
 				  tx_pause, rx_pause);
 		break;
 	default:
-		return;
+		goto out;
 	}
 
 	switch (interface) {
@@ -1397,8 +1725,10 @@ static void qca_ppe_mac_link_up(struct phylink_config *config,
 		break;
 	}
 
-	clk_set_rate(priv->port_rx_clk[port], rate);
-	clk_set_rate(priv->port_tx_clk[port], rate);
+	if (priv->port_rx_clk[port])
+		clk_set_rate(priv->port_rx_clk[port], rate);
+	if (priv->port_tx_clk[port])
+		clk_set_rate(priv->port_tx_clk[port], rate);
 
 	switch (interface) {
 	case PHY_INTERFACE_MODE_SGMII:
@@ -1418,63 +1748,50 @@ static void qca_ppe_mac_link_up(struct phylink_config *config,
 		ppe_port_xgmac_set(priv, port, true, true);
 		break;
 	default:
-		return;
+		goto out;
 	}
 
-	/* MAC is up, so the fabric may feed the port again. The early returns
-	 * above bring no MAC up, so they leave the gate closed on purpose.
+	/* MAC is up, so the fabric may feed the port again. The early exits
+	 * above bring no MAC up, so they skip this and leave the gate closed
+	 * on purpose.
 	 */
 	ppe_port_bridge_txmac_set(priv, port, true);
+
+	/* The transition mac_config opened must close on every exit path,
+	 * gate or no gate: while it is open the conduit drops all host TX for
+	 * the port.
+	 */
+out:
+	qca_edma_port_transition_end(ppe_port_conduit(dp), port);
 }
 
-/* Tw_sys for 100BASE-TX is 30 us, the longest of the speeds offered. */
-#define PPE_LPI_WAKE_US		32
-/* nss_ppe_clk runs at 300 MHz, as qca-ssdk's ADPT_HPPE_FREQUENCY has it. */
-#define PPE_LPI_CLK_MHZ		300
-
+/* qca_ppe implements no LPI. The stubs exist only to make
+ * phylink_mac_implements_lpi() true with lpi_capabilities left at 0 -
+ * phylink's "EEE always disabled" case, where phylink_bringup_phy() calls
+ * phy_disable_eee(). Without that the PHYs negotiate 802.3az and egress into
+ * a MAC waking from LPI wedges the port. Never called; the ops are 6.14+.
+ */
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 14, 0)
 static int qca_ppe_mac_enable_tx_lpi(struct phylink_config *config, u32 timer,
 				     bool tx_clk_stop)
 {
-	struct dsa_port *dp = dsa_phylink_to_port(config);
-	struct qca_ppe_priv *priv = ds_to_priv(dp->ds);
-
-	regmap_write(priv->regmap, PPE_LPI_1US_CNT, PPE_LPI_CLK_MHZ);
-	regmap_write(priv->regmap, PPE_LPI_PORT_TIMER(dp->index),
-		     FIELD_PREP(PPE_LPI_WAKEUP_TIMER, PPE_LPI_WAKE_US) |
-		     FIELD_PREP(PPE_LPI_SLEEP_TIMER,
-				min_t(u32, timer,
-				      FIELD_MAX(PPE_LPI_SLEEP_TIMER))));
-	regmap_set_bits(priv->regmap, PPE_LPI_ENABLE, BIT(dp->index - 1));
-
 	return 0;
 }
 
 static void qca_ppe_mac_disable_tx_lpi(struct phylink_config *config)
 {
-	struct dsa_port *dp = dsa_phylink_to_port(config);
-	struct qca_ppe_priv *priv = ds_to_priv(dp->ds);
-
-	regmap_clear_bits(priv->regmap, PPE_LPI_ENABLE, BIT(dp->index - 1));
 }
-
-/* USXGMII runs on the XGMAC, which has no half duplex. */
-static unsigned long qca_ppe_mac_get_caps(struct phylink_config *config,
-					  phy_interface_t interface)
-{
-	if (interface == PHY_INTERFACE_MODE_USXGMII)
-		return config->mac_capabilities & ~(MAC_10HD | MAC_100HD);
-
-	return config->mac_capabilities;
-}
+#endif
 
 static const struct phylink_mac_ops qca_ppe_phylink_mac_ops = {
-	.mac_get_caps	= qca_ppe_mac_get_caps,
 	.mac_prepare	= qca_ppe_mac_prepare,
 	.mac_config	= qca_ppe_mac_config,
 	.mac_link_down	= qca_ppe_mac_link_down,
 	.mac_link_up	= qca_ppe_mac_link_up,
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 14, 0)
 	.mac_enable_tx_lpi	= qca_ppe_mac_enable_tx_lpi,
 	.mac_disable_tx_lpi	= qca_ppe_mac_disable_tx_lpi,
+#endif
 };
 
 struct qca_ppe_mib_desc {
@@ -1638,7 +1955,7 @@ static void ppe_mib_work(struct work_struct *work)
 }
 
 static void qca_ppe_get_strings(struct dsa_switch *ds, int port,
-				u32 stringset, uint8_t *data)
+				    u32 stringset, uint8_t *data)
 {
 	int i;
 
@@ -1650,7 +1967,7 @@ static void qca_ppe_get_strings(struct dsa_switch *ds, int port,
 }
 
 static int qca_ppe_get_sset_count(struct dsa_switch *ds, int port,
-				  int sset)
+				      int sset)
 {
 	if (sset != ETH_SS_STATS)
 		return 0;
@@ -1659,13 +1976,13 @@ static int qca_ppe_get_sset_count(struct dsa_switch *ds, int port,
 }
 
 static void qca_ppe_get_ethtool_stats(struct dsa_switch *ds, int port,
-				      uint64_t *data)
+					  uint64_t *data)
 {
 	struct qca_ppe_priv *priv = ds_to_priv(ds);
 	struct qca_ppe_mib_stats *stats;
 	int i;
 
-	if (port < 1) {
+	if (port < 1 || port >= ds->num_ports) {
 		memset(data, 0, sizeof(u64) * ARRAY_SIZE(qca_ppe_mib));
 		return;
 	}
@@ -1692,7 +2009,7 @@ static void qca_ppe_get_stats64(struct dsa_switch *ds, int port,
 	struct qca_ppe_priv *priv = ds_to_priv(ds);
 	struct qca_ppe_mib_stats *stats;
 
-	if (port < 1)
+	if (port < 1 || port >= ds->num_ports)
 		return;
 
 	stats = ppe_port_mib(priv, port);
@@ -1721,6 +2038,11 @@ static void qca_ppe_get_stats64(struct dsa_switch *ds, int port,
 	s->collisions = MIB(TXCOLLISIONS);
 
 	spin_unlock_bh(&priv->mib_lock);
+
+	/* The MIB cannot see a frame dropped on its way to the MAC, and under
+	 * the NSS data plane those are the only record of a refused transmit.
+	 */
+	s->tx_dropped = dsa_to_port(ds, port)->user->stats.tx_dropped;
 }
 
 #undef MIB
@@ -1733,7 +2055,7 @@ static void qca_ppe_teardown(struct dsa_switch *ds)
 }
 
 static void qca_ppe_port_stp_state_set(struct dsa_switch *ds, int port,
-				       u8 state)
+					   u8 state)
 {
 	struct qca_ppe_priv *priv = ds_to_priv(ds);
 	u32 stp_state;
@@ -1777,7 +2099,6 @@ static const struct dsa_switch_ops qca_ppe_ops = {
 	.port_mdb_add		= qca_ppe_port_mdb_add,
 	.port_mdb_del		= qca_ppe_port_mdb_del,
 	.phylink_get_caps	= qca_ppe_phylink_get_caps,
-	.support_eee		= dsa_supports_eee,
 	.port_vlan_filtering	= qca_ppe_port_vlan_filtering,
 	.port_vlan_add		= qca_ppe_port_vlan_add,
 	.port_vlan_del		= qca_ppe_port_vlan_del,
@@ -1786,6 +2107,217 @@ static const struct dsa_switch_ops qca_ppe_ops = {
 	.get_ethtool_stats	= qca_ppe_get_ethtool_stats,
 	.get_stats64		= qca_ppe_get_stats64,
 };
+
+/*
+ * qca_ppe_port_fw_vsi_get - per-port private VSI for the NSS firmware
+ * @netdev: DSA user netdev on a qca-ppe switch
+ *
+ * The NSS firmware's physical-interface model predates this driver's
+ * shared bridge VSIs: the firmware accepts exactly one port per VSI
+ * (the old qca-ssdk stack gave every port a unique default VSI;
+ * bridge VSI sharing went through the firmware's own bridge interface
+ * instead, which is nss-bridge-mgr territory). Allocate a dedicated
+ * VSI for the port on first use, with VSI 0 semantics: the port and
+ * the CPU port as members, all flooding to the CPU port only, so the
+ * Linux bridge remains the forwarding authority and inter-port
+ * traffic takes the firmware slow path.
+ *
+ * The VSI stays allocated for the switch lifetime (one per user port,
+ * out of 32). Callers hold rtnl. Returns the VSI or -errno.
+ */
+struct qca_ppe_priv *qca_ppe_user_port_resolve(struct net_device *netdev,
+					       int *port)
+{
+	struct dsa_port *dp;
+
+	ASSERT_RTNL();
+
+	if (!netdev || !dsa_user_dev_check(netdev))
+		return NULL;
+
+	dp = dsa_port_from_netdev(netdev);
+	if (IS_ERR(dp) || dp->ds->ops != &qca_ppe_ops)
+		return NULL;
+
+	*port = dp->index;
+	return ds_to_priv(dp->ds);
+}
+
+/*
+ * The private VSI carries the port and the CPU port, but floods only
+ * toward the CPU port copy of each direction: source-port pruning
+ * makes a wire-ingress flood reach the CPU port only and a firmware
+ * (CPU-sourced) flood reach the wire only, so the Linux bridge stays
+ * the forwarding authority with no duplicate delivery.
+ */
+static void fw_vsi_tbl_write(struct qca_ppe_priv *priv, int port, u32 vsi)
+{
+	regmap_write(priv->regmap, PPE_VSI_TBL(vsi),
+		     FIELD_PREP(PPE_VSI_TBL_MEMBER,
+				BIT(port) | BIT(QCA_PPE_CPU_PORT)) |
+		     FIELD_PREP(PPE_VSI_TBL_UUC,
+				BIT(port) | BIT(QCA_PPE_CPU_PORT)) |
+		     FIELD_PREP(PPE_VSI_TBL_UMC,
+				BIT(port) | BIT(QCA_PPE_CPU_PORT)) |
+		     FIELD_PREP(PPE_VSI_TBL_BC,
+				BIT(port) | BIT(QCA_PPE_CPU_PORT)));
+	regmap_write(priv->regmap, PPE_VSI_TBL(vsi) + 4,
+		     PPE_VSI_TBL_NEW_ADDR_LRN_EN | PPE_VSI_TBL_STA_MOVE_LRN_EN);
+}
+
+int qca_ppe_port_fw_vsi_get(struct net_device *netdev)
+{
+	struct qca_ppe_priv *priv;
+	int port, vsi;
+
+	priv = qca_ppe_user_port_resolve(netdev, &port);
+	if (!priv)
+		return -ENODEV;
+
+	if (priv->port_fw_vsi[port] != PPE_VSI_INVALID)
+		return priv->port_fw_vsi[port];
+
+	vsi = ppe_vsi_alloc(priv);
+	if (vsi < 0)
+		return vsi;
+
+	fw_vsi_tbl_write(priv, port, vsi);
+	priv->port_fw_vsi[port] = vsi;
+
+	return vsi;
+}
+EXPORT_SYMBOL_GPL(qca_ppe_port_fw_vsi_get);
+
+/*
+ * qca_ppe_port_fw_vsi_refresh - re-assert a private VSI's table entry
+ * @netdev: DSA user netdev whose private VSI was assigned to the fw
+ *
+ * The firmware rewrites the VSI table entry of a VSI it is assigned
+ * (measured: members and flood masks read back zeroed), which kills
+ * its own broadcast egress - the firmware floods H2N broadcasts per
+ * the VSI flood masks, so an emptied mask means host-originated ARP
+ * requests never reach the wire while unicast (FDB hit) still flows.
+ * Call after every firmware vsi_assign to re-assert the masks.
+ */
+int qca_ppe_port_fw_vsi_refresh(struct net_device *netdev)
+{
+	struct qca_ppe_priv *priv;
+	int port;
+
+	priv = qca_ppe_user_port_resolve(netdev, &port);
+	if (!priv)
+		return -ENODEV;
+
+	if (priv->port_fw_vsi[port] == PPE_VSI_INVALID)
+		return -ENOENT;
+
+	fw_vsi_tbl_write(priv, port, priv->port_fw_vsi[port]);
+	return 0;
+}
+EXPORT_SYMBOL_GPL(qca_ppe_port_fw_vsi_refresh);
+
+/*
+ * qca_ppe_bridge_vsi_get - VSI of the shared bridge a Linux bridge maps to
+ * @br_dev: a Linux bridge netdev
+ *
+ * qca-ppe already allocates one shared VSI per Linux bridge when its DSA user
+ * ports join (port_bridge_join), with the member/flood masks programmed. The
+ * NSS bridge manager reuses that VSI for the firmware bridge interface instead
+ * of allocating its own, so qca-ppe stays the single PPE-table writer. Returns
+ * the VSI, or -ENODEV if the bridge has no qca-ppe ports (nothing to offload).
+ */
+int qca_ppe_bridge_vsi_get(struct net_device *br_dev)
+{
+	struct qca_ppe_priv *priv = qca_ppe_instance;
+	struct qca_ppe_bridge_vsi *bvsi;
+
+	ASSERT_RTNL();	/* reads priv->bridges[]/port_vsi[], mutated under rtnl */
+
+	if (!priv || !br_dev)
+		return -ENODEV;
+
+	bvsi = bridge_vsi_find(priv, br_dev);
+	if (!bvsi)
+		return -ENODEV;
+
+	return bvsi->vsi;
+}
+EXPORT_SYMBOL_GPL(qca_ppe_bridge_vsi_get);
+
+/*
+ * qca_ppe_bridge_vsi_refresh - re-assert a bridge VSI's member/flood masks
+ * @br_dev: a Linux bridge netdev
+ *
+ * The firmware zeroes a VSI's member and flood masks when it is assigned to a
+ * bridge interface (same hazard as the per-port VSI). Re-apply the masks
+ * qca-ppe computed from the bridged ports. Call after every firmware
+ * vsi_assign and after each member join. Returns 0, or -ENODEV.
+ */
+int qca_ppe_bridge_vsi_refresh(struct net_device *br_dev)
+{
+	struct qca_ppe_priv *priv = qca_ppe_instance;
+	struct qca_ppe_bridge_vsi *bvsi;
+
+	ASSERT_RTNL();	/* reads priv->bridges[]/port_vsi[], mutated under rtnl */
+
+	if (!priv || !br_dev)
+		return -ENODEV;
+
+	bvsi = bridge_vsi_find(priv, br_dev);
+	if (!bvsi)
+		return -ENODEV;
+
+	bridge_vsi_members_update(priv, bvsi);
+	return 0;
+}
+EXPORT_SYMBOL_GPL(qca_ppe_bridge_vsi_refresh);
+
+/*
+ * qca_ppe_fdb_del - flush a learned FDB entry by MAC + bridge VSI
+ *
+ * Called from the bridge FDB-update notifier when a MAC roams off a physical
+ * port, so the PPE stops forwarding to the stale port before it ages out.
+ * That notifier runs in atomic context (br->hash_lock held) while the PPE
+ * regmap takes a mutex, so the actual delete is deferred to a workqueue.
+ */
+struct qca_ppe_fdb_del_work {
+	struct work_struct work;
+	struct qca_ppe_priv *priv;
+	unsigned char addr[ETH_ALEN];
+	u32 vsi;
+};
+
+static void qca_ppe_fdb_del_worker(struct work_struct *work)
+{
+	struct qca_ppe_fdb_del_work *w =
+		container_of(work, struct qca_ppe_fdb_del_work, work);
+
+	ppe_fdb_op(w->priv, w->addr, 0, w->vsi, PPE_FDB_OP_DEL);
+	kfree(w);
+}
+
+int qca_ppe_fdb_del(const unsigned char *addr, u32 vsi)
+{
+	struct qca_ppe_priv *priv = qca_ppe_instance;
+	struct qca_ppe_fdb_del_work *w;
+
+	if (!priv || !qca_ppe_wq || !addr)
+		return -ENODEV;
+
+	w = kzalloc(sizeof(*w), GFP_ATOMIC);
+	if (!w)
+		return -ENOMEM;
+
+	INIT_WORK(&w->work, qca_ppe_fdb_del_worker);
+	w->priv = priv;
+	ether_addr_copy(w->addr, addr);
+	w->vsi = vsi;
+	/* Dedicated wq so remove() can drain it while the PPE is still live. */
+	queue_work(qca_ppe_wq, &w->work);
+
+	return 0;
+}
+EXPORT_SYMBOL_GPL(qca_ppe_fdb_del);
 
 static void ppe_mac_hw_init(struct qca_ppe_priv *priv)
 {
@@ -1812,7 +2344,7 @@ static void ppe_mac_hw_init(struct qca_ppe_priv *priv)
 			   PPE_LPBK_PPS_THRESHOLD,
 			   FIELD_PREP(PPE_LPBK_PPS_THRESHOLD, 21));
 	regmap_write(priv->regmap, PPE_LPBK_ENABLE(lpbk_gmac),
-		     PPE_LPBK_EN | PPE_LPBK_CRC_STRIP_EN);
+		PPE_LPBK_EN | PPE_LPBK_CRC_STRIP_EN);
 	msleep(100);
 	ppe_port_bridge_txmac_set(priv, d->loopback_port, true);
 }
@@ -1829,18 +2361,9 @@ static void ppe_ctrlpkt_init(struct qca_ppe_priv *priv)
 	regmap_write(priv->regmap, PPE_RFDB_TBL(31), 0xc2000000);
 	regmap_write(priv->regmap, PPE_RFDB_TBL(31) + 4, 0x00010180);
 
-	/* RFDB_TBL[30]: Slow Protocols MAC 01:80:c2:00:00:02 (LACP, marker).
-	 * Without this entry the PPE keeps LACPDUs away from the CPU port and a
-	 * bond over these ports never sees its partner.
-	 */
-	regmap_write(priv->regmap, PPE_RFDB_TBL(30), 0xc2000002);
-	regmap_write(priv->regmap, PPE_RFDB_TBL(30) + 4, 0x00010180);
-
-	/* APP_CTRL[0]: match RFDB profiles 30 and 31 (bits 32 and 33 of the
-	 * RFDB index bitmap), bypass STP, redirect to CPU
-	 */
+	/* APP_CTRL[0]: match RFDB profile 31, bypass STP, redirect to CPU */
 	regmap_write(priv->regmap, PPE_APP_CTRL(0), 0x00000003);
-	regmap_write(priv->regmap, PPE_APP_CTRL(0) + 4, 0x00000003);
+	regmap_write(priv->regmap, PPE_APP_CTRL(0) + 4, 0x00000002);
 	regmap_write(priv->regmap, PPE_APP_CTRL(0) + 8,
 		     PPE_APP_CTRL_PORT_BITMAP_EN |
 		     FIELD_PREP(PPE_APP_CTRL_PORT_BITMAP, ports) |
@@ -1848,7 +2371,7 @@ static void ppe_ctrlpkt_init(struct qca_ppe_priv *priv)
 		     FIELD_PREP(PPE_APP_CTRL_CMD, PPE_APP_CTRL_REDIRECT_CPU));
 }
 
-static void ppe_ipq6018_mux_setup(struct qca_ppe_priv *priv)
+static int ppe_ipq6018_mux_setup(struct qca_ppe_priv *priv)
 {
 	struct device_node *ports_np, *port_np;
 	struct of_phandle_args pcs_args;
@@ -1857,6 +2380,8 @@ static void ppe_ipq6018_mux_setup(struct qca_ppe_priv *priv)
 	int ret;
 
 	ports_np = of_get_child_by_name(priv->ds.dev->of_node, "ports");
+	if (!ports_np)
+		return -ENODEV;
 
 	for_each_available_child_of_node(ports_np, port_np) {
 		ret = of_property_read_u32(port_np, "reg", &port);
@@ -1884,6 +2409,8 @@ static void ppe_ipq6018_mux_setup(struct qca_ppe_priv *priv)
 				   FIELD_PREP(CPPE_PORT3_PCS_SEL,
 					      CPPE_PORT3_PCS0_CH4) |
 				   CPPE_PCS0_CH4_SEL);
+
+	return 0;
 }
 
 static const struct regmap_config ppe_regmap_cfg = {
@@ -1940,6 +2467,8 @@ static int qca_ppe_probe(struct platform_device *pdev)
 	reset_control_deassert(rst);
 	msleep(100);
 
+	ppe_cmnblk_init(&pdev->dev);
+
 	spin_lock_init(&priv->fdb_lock);
 	spin_lock_init(&priv->mib_lock);
 	mutex_init(&priv->vlan_lock);
@@ -1955,6 +2484,7 @@ static int qca_ppe_probe(struct platform_device *pdev)
 	ds->dev = &pdev->dev;
 	ds->num_ports = data->num_ports;
 	ds->ops = &qca_ppe_ops;
+	ds->priv = priv;
 	ds->phylink_mac_ops = &qca_ppe_phylink_mac_ops;
 
 	for (i = 1; i < data->num_ports; i++) {
@@ -1975,6 +2505,12 @@ static int qca_ppe_probe(struct platform_device *pdev)
 						&pdev->dev, name);
 		if (IS_ERR(priv->port_rst[i]))
 			return PTR_ERR(priv->port_rst[i]);
+
+		snprintf(name, sizeof(name), "uniphy%d_xpcs_rst", i);
+		priv->uniphy_xpcs_rst[i] = devm_reset_control_get_optional_exclusive(&pdev->dev, name);
+
+		snprintf(name, sizeof(name), "uniphy%d_sys_rst", i);
+		priv->uniphy_sys_rst[i] = devm_reset_control_get_optional_exclusive(&pdev->dev, name);
 	}
 
 	ppe_scheduler_init(priv);
@@ -1982,14 +2518,21 @@ static int qca_ppe_probe(struct platform_device *pdev)
 	ppe_mac_hw_init(priv);
 	ppe_ctrlpkt_init(priv);
 
-	if (data->type == PPE_TYPE_IPQ6018)
-		ppe_ipq6018_mux_setup(priv);
+
+	if (data->type == PPE_TYPE_IPQ6018) {
+		ret = ppe_ipq6018_mux_setup(priv);
+		if (ret)
+			return ret;
+	}
 
 	ret = dsa_register_switch(ds);
 	if (ret)
 		return ret;
 
 	platform_set_drvdata(pdev, priv);
+	/* Best-effort: a failed wq just disables deferred FDB flush. */
+	qca_ppe_wq = alloc_workqueue("qca_ppe_fdb", 0, 0);
+	qca_ppe_instance = priv;
 
 	return 0;
 }
@@ -1998,6 +2541,11 @@ static void qca_ppe_remove(struct platform_device *pdev)
 {
 	struct qca_ppe_priv *priv = platform_get_drvdata(pdev);
 
+	qca_ppe_instance = NULL;	/* no new lookups / queued FDB work after this */
+	if (qca_ppe_wq) {
+		destroy_workqueue(qca_ppe_wq);	/* drain pending FDB deletes while live */
+		qca_ppe_wq = NULL;
+	}
 	dsa_unregister_switch(&priv->ds);
 }
 

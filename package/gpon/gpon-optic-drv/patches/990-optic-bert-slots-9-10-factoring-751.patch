@@ -1,0 +1,330 @@
+#192 / patch 990 — bert slots 9 and 10, and the FACTORING that had been deferred behind them.
+
+⭐ THIS CLOSES A DEFERRAL PATCH 970 OPENED ON PURPOSE. 970 landed bert slot 7 (MODE_GET) and
+  stopped at 9 slots, with the reason written down: slots 9/10 are 8-byte tail calls into
+  `bert_start`/`bert_stop`, and BOTH leaves were genuinely absent — our `bert_enable` /
+  `bert_disable` did that work INLINE. So landing them meant FACTORING working code, not
+  writing new code. That is what this patch does.
+
+WHAT LANDS
+  · `bert_start` @0xe22c, 144 B — factored out of bert_enable, arity 1 (ctrl), body unchanged
+  · `bert_stop`  @0xe310, 100 B — factored out of bert_disable, same
+  · `bert_enable_wo_calib`  @0xe308, 8 B — slot 9, pure tail call, 0/0 payload
+  · `bert_disable_wo_calib` @0xe3c0, 8 B — slot 10, pure tail call, 0/0 payload
+  · `bert_function_table` 9 -> 11 slots · `OPTIC_BERT_MAX` 9 -> 11 · two `_IO` ids named
+    `FIO_BERT_ENABLE_WITHOUT_CALIBRATION` / `FIO_BERT_DISABLE_WITHOUT_CALIBRATION` —
+    ⭐ THE ORACLE'S OWN VERB STRINGS, not my first spelling. `./optic_table_dump.py --table bert
+    --diff-only` flagged slots 9/10 as holding a different VERB while both sides read 0/0, which
+    is exactly the axis that tool exists for: the sizes agreed and the NAME did not. The verb
+    string is the `+4` pointer in the 28-byte `optic_entry`, so it is part of the table stock
+    reads — a size-only check (6c) cannot see it.
+  · bert_start made ORACLE-FAITHFUL: two live A1X branches removed (see below)
+  · `bert_enable`/`bert_disable` become the thin wrappers the oracle has
+
+🔴🔴 AND THE FACTORING EXPOSED A DEFECT IN SLOT 2 THAT THIS PATCH DELIBERATELY DOES NOT FIX.
+  The oracle's `bert_enable` @0xe2bc has EXACTLY TWO callees — I verified this myself with
+  `./re_callees.py --ko mod_optic bert_enable` rather than trusting the spec's prose:
+      bert_start(ctrl);
+      if (ctrl->config.mode == OPTIC_BOSA)      <- oracle ctrl+0x5fc == 2
+              return optic_mpd_ota_calibration(...);   <- TAIL CALL
+  `optic_mpd_ota_calibration` (224 B) is **ABSENT from our module**, so the calibration step
+  cannot be written yet.
+  ⇒ **OUR FIO_BERT_ENABLE HAS BEEN IMPLEMENTING `bert_enable_wo_calib` SEMANTICS ALL ALONG**
+  — a real divergence, not a naming quirk, and the reason slots 2 and 9 have identical bodies
+  in our tree today. It is called out in a comment ON slot 2 so the identity cannot be
+  mistaken for completion, and #192 carries it.
+  ⚠ Do NOT later "simplify" slot 2 into slot 9 on the strength of them matching: they are
+  different verbs in stock and only one of them calibrates. Slot 3/10 ARE legitimately
+  identical (the oracle's disable has no calibration step to omit) — so the asymmetry between
+  the enable pair and the disable pair is itself the evidence.
+
+⭐⭐ THE ctrl OFFSETS WERE CHECKED AGAINST OUR ENUM, NOT ASSUMED — and they line up exactly:
+      oracle ctrl+0x5e8  = config.bias_polarity_regular   (tested `== 0`, i.e. the inversion)
+      oracle ctrl+0x5ec  = config.mod_polarity_regular
+      oracle ctrl+0x5fc  = config.mode, tested `== 1` in bert_start and `== 2` in bert_enable
+  and our `enum optic_manage_mode` is `{ OPTIC_NOMODE=0, OPTIC_OMU=1, OPTIC_BOSA=2,
+  OPTIC_BOSA_2=3 }`. So the oracle's two literal comparisons are OPTIC_OMU and OPTIC_BOSA,
+  which is what our existing source already tests by name. Nothing had to be renumbered.
+
+🔴🔴 A CLAIM OF MINE THAT THE DISASSEMBLY KILLED, KEPT HERE BECAUSE THE WRONG VERSION IS THE
+  TEMPTING ONE. I first wrote that bert_start's two `is_falcon_chip_a1x()` branches were dead
+  code folded away by the build config, and used that to justify leaving them in. Then I looked
+  at the emitted code: BOTH `optic_ll_tx_biaspath_data_set` call sites are present, one with
+  `a0 = 0xf` @0xc7bc and one with `a0 = 0` @0xc820, reached through a live `bnez`.
+  CAUSE: `drv_optic_common.h` defines **BOTH** CONFIG_WITH_FALCON_A1X (:1277) and
+  CONFIG_WITH_FALCON_A2X (:1278), which selects the RUNTIME `chip_version` flavour of
+  `is_falcon_chip_a1x()` — not the `{ return false; }` one. My reasoning read line 1278 and
+  stopped; the branch was live all along.
+  ⇒ 990 now REMOVES both arms, and the evidence is measured on the oracle directly, not read
+  off a spec:
+      ./re_callees.py --ko mod_optic bert_start  =>  optic_ll_tx_biaspath_data_set x1
+      that single site is @0xe25c with `addiu $4,$zero,0xf` in the delay slot @0xe260
+      step 2's a1 is an unconditional `sltiu $5,$5,0x1` @0xe258 on ctrl+0x5e8
+  And the oracle is ALSO a dual-chip build — `chip_version` is a live OBJECT in it too — so
+  its unconditional write is a 7.5.1 DECISION, not an artefact of build flags. 7.5.1 dropped
+  the A12 BIASPATH-bit-3 workaround from this path.
+  ⚠ This is a BEHAVIOUR CHANGE on the laser bias path, taken deliberately: §REFUTED is explicit
+  that faithful means working like stock and a mismatch is a missed faithful step, never a
+  licence to keep our own version. An ours-extra branch that fires only on A12 silicon is
+  exactly the kind of divergence that is invisible until it is not.
+  ⭐ AND IT GENERALISES: this is the same shape as 999zu's 137 dead chip-version branches,
+  with the opposite answer. There the branches were provably dead and folding them made
+  pre-existing divergences measurable; here they were LIVE, so the same "tidy-up" reasoning
+  would have shipped a real divergence. **Check whether a chip-version branch is dead before
+  arguing from it — the two CONFIG defines are three lines apart and only one of them decides.**
+
+⚠ TWO FAITHFUL OMISSIONS, both of which look like bugs and are not:
+  · `bert_stop` DISCARDS `optic_ll_tx_path_init`'s return code. The oracle's `bnez $2` @0xe350
+    tests the ANALYZER_SET call at 0xe348, and nothing spills tx_path_init's $2 before it is
+    overwritten — I re-checked that specifically because an un-tested rc is the shape of a
+    porting slip. Adding a check would be the divergence.
+  · `bert_start` does not test `optic_ll_tx_path_activate`'s or
+    `optic_ll_tx_biaspath_data_set`'s return codes either (oracle steps 2 and 3). Every error
+    exit in both functions returns the CALLEE's own value — there is not one literal error
+    code anywhere in `bert_start` or `bert_stop`.
+
+⚠ SLOT CONTIGUITY IS WHY BOTH LAND TOGETHER: `optic_ioctl` asserts `_IOC_NR(id) == index`, so
+  appending slot 10 without slot 9 makes every bert ioctl from 9 upward return -EINVAL. The
+  same constraint decided the size of patches 930/940/950.
+
+SPEC: `port_scoping/BERT_MM_EVENT_ORACLE_SPEC_2026-08-11.md` — the four sections at
+  @0xe308 / @0xe3c0 / @0xe22c / @0xe310, including step 4 of `bert_start` whose polarity is
+  the trap (the `lw $5,0x5ec` at 0xe270 sits AFTER the `bne` at 0xe26c, so it runs on BOTH
+  paths while the `sltiu` at 0xe274 is fall-through only — reading it as "always inverted"
+  gets the modulation polarity backwards).
+diff -urN a/src/drv_optic_api.h b/src/drv_optic_api.h
+--- a/src/drv_optic_api.h	2026-08-11 21:02:54.947968410 +0100
++++ b/src/drv_optic_api.h	2026-08-11 21:02:54.948983570 +0100
+@@ -210,6 +210,14 @@
+ enum optic_errorcode bert_mode_set ( struct optic_device *p_dev,
+                                      const struct optic_bert_mode *param );
+ enum optic_errorcode bert_counter_reset ( struct optic_device *p_dev );
++/* 990 — oracle slots 9/10 (`_wo_calib`) plus the two ctrl-level primitives they tail-call.
++   bert_start/bert_stop take `struct optic_control *`, NOT `struct optic_device *`: the oracle's
++   slot-9/10 wrappers do `lw $4, 0x1460($4)` in the delay slot to dereference p_dev->p_ctrl
++   before jumping, so the ctrl-level functions are one level below the ABI handlers. */
++enum optic_errorcode bert_start ( struct optic_control *p_ctrl );
++enum optic_errorcode bert_stop ( struct optic_control *p_ctrl );
++enum optic_errorcode bert_enable_wo_calib ( struct optic_device *p_dev );
++enum optic_errorcode bert_disable_wo_calib ( struct optic_device *p_dev );
+ 
+ /* OMU block -> drv_optic_omu_interface.h, drv_optic_omu.c */
+ enum optic_errorcode omu_init ( struct optic_control *p_ctrl );
+diff -urN a/src/drv_optic_bert.c b/src/drv_optic_bert.c
+--- a/src/drv_optic_bert.c	2026-08-11 21:02:54.947881023 +0100
++++ b/src/drv_optic_bert.c	2026-08-11 21:02:54.949387762 +0100
+@@ -297,31 +297,52 @@
+    BERT unit within the GOI module.
+ 
+ */
+-enum optic_errorcode bert_enable ( struct optic_device *p_dev )
++enum optic_errorcode bert_start ( struct optic_control *p_ctrl )
+ {
+-	struct optic_control *p_ctrl = p_dev->p_ctrl;
+ 	enum optic_errorcode ret = OPTIC_STATUS_OK;
+ 	bool invert;
+ 
++	/* ORACLE_FAITHFUL — oracle `bert_start` @0xe22c, 144 B, arity 1 (ctrl).
++	   Factored out of bert_enable by patch 990 so that oracle slots 9 and 10
++	   (`bert_enable_wo_calib` / `bert_disable_wo_calib`) have the leaf they tail-call.
++	   The body is UNCHANGED from what bert_enable already did — this is a pure
++	   re-parameterisation from p_dev to p_ctrl, deliberately not a rewrite.
++
++	   ⭐ THE ORACLE'S ctrl OFFSETS MAP EXACTLY ONTO OUR FIELD NAMES, checked rather than
++	   assumed: ctrl+0x5e8 = config.bias_polarity_regular (oracle tests `== 0`, i.e. the
++	   inversion) · ctrl+0x5ec = config.mod_polarity_regular · ctrl+0x5fc = config.mode,
++	   tested `== 1` where our `enum optic_manage_mode` has OPTIC_OMU == 1, and `== 2` in
++	   bert_enable where OPTIC_BOSA == 2.
++
++	   🔴🔴 AND THE TWO A1X CHIP-VERSION BRANCHES ARE REMOVED HERE, ON EVIDENCE. I first wrote
++	   that they were dead code folded away by the build config — THAT WAS WRONG, and the
++	   disassembly said so: BOTH `optic_ll_tx_biaspath_data_set` call sites were emitted, one
++	   with `a0 = 0xf` and one with `a0 = 0`. Cause: `drv_optic_common.h` defines BOTH
++	   CONFIG_WITH_FALCON_A1X (:1277) AND CONFIG_WITH_FALCON_A2X (:1278), which selects the
++	   RUNTIME `chip_version` flavour of is_falcon_chip_a1x() — so the branch is live.
++	   The oracle has NO such branch, measured directly rather than read off the spec:
++	     · `./re_callees.py --ko mod_optic bert_start` = optic_ll_tx_biaspath_data_set **x1**
++	     · that one site is @0xe25c with `addiu $4,$zero,0xf` in the delay slot @0xe260
++	     · and step 2's a1 is an unconditional `sltiu $5,$5,0x1` @0xe258 on ctrl+0x5e8
++	   The oracle is ALSO a dual-chip build (`chip_version` is a live OBJECT in it too), so
++	   its unconditional write is a 7.5.1 decision, not an artefact of our build flags.
++	   ⇒ 7.5.1 dropped the A12 BIASPATH-bit-3 workaround from this path. Keeping it would be
++	   an ours-extra branch on the laser bias path, which §REFUTED settles: faithful means
++	   working like stock, and a mismatch is a missed faithful step, never a licence. */
+ 	ret = optic_ll_bert_counter_config (OPTIC_BERTCNT_RESET);
+ 	if (ret != OPTIC_STATUS_OK)
+ 		return ret;
+ 
+-	if (is_falcon_chip_a1x())
+-		invert = true;
+-	else
+-		invert = !(p_ctrl->config.bias_polarity_regular);
++	/* oracle step 2, @0xe258: a1 = `sltiu $5,$5,0x1` on ctrl+0x5e8, UNCONDITIONAL.
++	   The `is_falcon_chip_a1x() ? true : ...` arm this replaces was live (both chip
++	   CONFIGs are defined ⇒ runtime chip_version) and the oracle has no counterpart. */
++	invert = !(p_ctrl->config.bias_polarity_regular);
+ 	
+ 	/* bias path: flip, invert, burst, power forced */
+ 	optic_ll_tx_path_activate (OPTIC_BIAS, invert);
+-	if (p_ctrl->config.mode == OPTIC_BOSA &&
+-		is_falcon_chip_a1x() &&
+-		p_ctrl->config.bias_polarity_regular == 0)
+-		/* BIASPATH bit 3 is not working in A12, 
+-		   therefore data_prg = 0 */
+-		optic_ll_tx_biaspath_data_set (0);
+-	else
+-		optic_ll_tx_biaspath_data_set (0xF);
++	/* oracle step 3, @0xe25c: ONE call site, `a0 = 0xf` in the delay slot @0xe260.
++	   The A12 `data_prg = 0` arm removed here was LIVE, not folded — see the note above. */
++	optic_ll_tx_biaspath_data_set (0xF);
+ 	/* invert modulation polarity is mode dependend */
+ 	if (p_ctrl->config.mode == OPTIC_OMU)
+ 		invert = !p_ctrl->config.mod_polarity_regular;
+@@ -341,23 +362,59 @@
+ 	if (ret != OPTIC_STATUS_OK)
+ 		return ret;
+ 
+-	ret = optic_ll_bert_counter_config (OPTIC_BERTCNT_RUN);
+-	if (ret != OPTIC_STATUS_OK)
+-		return ret;
++	/* oracle @0xe2a8: this last call is a TAIL CALL (`j`), a0 = 2 set before the jump */
++	return optic_ll_bert_counter_config (OPTIC_BERTCNT_RUN);
++}
+ 
+-	return ret;
++/**
++   Enable the BERT unit (ABI slot 2, FIO_BERT_ENABLE).
++
++   🔴🔴 THIS HANDLER IS STILL INCOMPLETE AND 990 DOES NOT CLOSE IT — SAY SO RATHER THAN LET
++   THE FACTORING LOOK LIKE A FIX. The oracle's `bert_enable` @0xe2bc has EXACTLY two callees,
++   verified with `./re_callees.py --ko mod_optic bert_enable` (2 distinct: `bert_start`, and
++   `optic_mpd_ota_calibration` as a TAIL CALL):
++
++       bert_start(ctrl);
++       if (ctrl->config.mode == OPTIC_BOSA)        <- oracle: ctrl+0x5fc == 2
++               return optic_mpd_ota_calibration(...);
++
++   `optic_mpd_ota_calibration` (oracle 224 B) is ABSENT from our module, so the calibration
++   step cannot be written yet. ⇒ **Our FIO_BERT_ENABLE currently implements
++   `bert_enable_wo_calib` semantics**, which is precisely why slots 2 and 9 have identical
++   bodies here. That is honest, not finished — tracked under #192.
++   ⚠ Do not "simplify" slot 2 to call slot 9's handler on the strength of them matching
++   today: they are DIFFERENT verbs in stock and only one of them is supposed to calibrate.
++*/
++enum optic_errorcode bert_enable ( struct optic_device *p_dev )
++{
++	return bert_start ( p_dev->p_ctrl );
+ }
+ 
+ /**
+-   The bert_disable function is used to disable the
+-   BERT unit within the GOI module.
+-   It restores the invert bit settings
++   Enable the BERT unit without the OTA calibration (ABI slot 9).
++
++   ORACLE_FAITHFUL — oracle `bert_enable_wo_calib` @0xe308, 8 B: a single `j bert_start`
++   with `lw $4, 0x1460($4)` in the delay slot, i.e. the ONLY thing it does is dereference
++   p_dev->p_ctrl. Return value is bert_start's, verbatim.
+ */
+-enum optic_errorcode bert_disable ( struct optic_device *p_dev )
++enum optic_errorcode bert_enable_wo_calib ( struct optic_device *p_dev )
++{
++	return bert_start ( p_dev->p_ctrl );
++}
++
++/**
++   The bert_stop function tears down the BERT unit and restores the invert bit settings.
++*/
++enum optic_errorcode bert_stop ( struct optic_control *p_ctrl )
+ {
+-	struct optic_control *p_ctrl = p_dev->p_ctrl;
+ 	enum optic_errorcode ret = OPTIC_STATUS_OK;
+ 
++	/* ORACLE_FAITHFUL — oracle `bert_stop` @0xe310, 100 B, arity 1 (ctrl). Factored out of
++	   bert_disable, body unchanged.
++	   ⚠ optic_ll_tx_path_init's return value is DISCARDED, and that is faithful, not sloppy:
++	   the oracle's `bnez $2` @0xe350 tests the value returned by the analyzer_set call at
++	   0xe348, and nothing spills tx_path_init's $2 before it is overwritten. Adding an error
++	   check here would be a divergence. */
+ 	ret = optic_ll_bert_counter_config ( OPTIC_BERTCNT_FREEZE );
+ 	if (ret != OPTIC_STATUS_OK)
+ 		return ret;
+@@ -371,12 +428,31 @@
+ 	if (ret != OPTIC_STATUS_OK)
+ 		return ret;
+ 
+-	/* activate data/bias path for bert */
+-	ret = optic_ll_tx_path_bert_set (OPTIC_DISABLE);
+-	if (ret != OPTIC_STATUS_OK)
+-		return ret;
++	/* oracle @0xe360: TAIL CALL (`j`), a0 = 0 set at 0xe35c */
++	return optic_ll_tx_path_bert_set (OPTIC_DISABLE);
++}
+ 
+-	return ret;
++/**
++   Disable the BERT unit (ABI slot 3, FIO_BERT_DISABLE).
++
++   ⚠ Unlike its enable counterpart this one is COMPLETE: the oracle's `bert_disable` has no
++   calibration step to omit, so slots 3 and 10 are legitimately the same two instructions in
++   stock too.
++*/
++enum optic_errorcode bert_disable ( struct optic_device *p_dev )
++{
++	return bert_stop ( p_dev->p_ctrl );
++}
++
++/**
++   Disable the BERT unit (ABI slot 10).
++
++   ORACLE_FAITHFUL — oracle `bert_disable_wo_calib` @0xe3c0, 8 B, pure tail call into
++   `bert_stop` with p_dev->p_ctrl loaded in the delay slot.
++*/
++enum optic_errorcode bert_disable_wo_calib ( struct optic_device *p_dev )
++{
++	return bert_stop ( p_dev->p_ctrl );
+ }
+ 
+ /**
+@@ -579,6 +655,11 @@
+ /*  7 */  TE1out (FIO_BERT_MODE_GET,    sizeof(struct optic_bert_mode),
+ 					bert_mode_get),
+ /*  8 */  TE0    (FIO_BERT_CNT_RESET,   bert_counter_reset),
++/* 990 — slots 9 and 10. ⚠ optic_ioctl asserts _IOC_NR(id) == index, so these MUST be
++   contiguous with slot 8: appending 10 without 9 would make every bert ioctl from 9 up
++   return -EINVAL. Both are 0/0 payload in the oracle (TE0). */
++/*  9 */  TE0    (FIO_BERT_ENABLE_WITHOUT_CALIBRATION,  bert_enable_wo_calib),
++/* 10 */  TE0    (FIO_BERT_DISABLE_WITHOUT_CALIBRATION, bert_disable_wo_calib),
+ };
+ 
+ /*! @} */
+diff -urN a/src/include/drv_optic_bert_interface.h b/src/include/drv_optic_bert_interface.h
+--- a/src/include/drv_optic_bert_interface.h	2026-08-11 21:02:54.948037592 +0100
++++ b/src/include/drv_optic_bert_interface.h	2026-08-11 21:02:54.948897826 +0100
+@@ -336,8 +336,25 @@
+    shift fixed in patch 950, and as #143. */
+ #define FIO_BERT_CNT_RESET _IO(OPTIC_BERT_MAGIC, 8)
+ 
++/**
++   Enable the BERT unit WITHOUT running the OTA calibration first.
++
++   Oracle slot 9, `bert_enable_wo_calib` @0xe308 — an 8-byte pure TAIL CALL into `bert_start`
++   with `a0 = p_dev->p_ctrl` set in the delay slot. size_in/size_out are both 0.
++   The difference from \ref FIO_BERT_ENABLE is exactly one conditional call: FIO_BERT_ENABLE
++   runs `optic_mpd_ota_calibration` when `config.mode == OPTIC_BOSA`, this one never does.
++*/
++#define FIO_BERT_ENABLE_WITHOUT_CALIBRATION _IO(OPTIC_BERT_MAGIC, 9)
++
++/**
++   Disable the BERT unit, counterpart of \ref FIO_BERT_ENABLE_WITHOUT_CALIBRATION.
++
++   Oracle slot 10, `bert_disable_wo_calib` @0xe3c0 — 8 bytes, pure tail call into `bert_stop`.
++*/
++#define FIO_BERT_DISABLE_WITHOUT_CALIBRATION _IO(OPTIC_BERT_MAGIC, 10)
++
+ /** Number of BERT FIO functions. */
+-#define OPTIC_BERT_MAX                              9
++#define OPTIC_BERT_MAX                              11
+ 
+ 
+ /*! @} */

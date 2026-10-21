@@ -1,0 +1,218 @@
+mod_onu: tear down the PSM and ToD threads on unload — and the ToD half is a MISSING FAITHFUL STEP
+
+This was filed as "an ours-only addition, because stock has no teardown". Half of that is
+refuted: the ORACLE'S OWN onu_exit TEARS THE ToD THREAD DOWN. `.rel.exit.text` (88 entries)
+names IFXOS_ThreadDelete twice and IFXOS_EventDelete once, and the disassembly at
+.exit.text+0x240..+0x268 is a bValid test, ThreadDelete(&tod_thread_ctx, 2000) and an
+UNCONDITIONAL EventDelete(&tod_event) outside that test. We had every neighbouring callee and
+not this pair — it has been sitting unadjudicated as a MISSING-CALLEE row on onu_exit.
+
+PSM genuinely has no oracle teardown (psm_exit is 8 bytes with zero relocations, and no
+.exit.text displacement lands in the PSM block), so psm_thread_stop() is OURS-ONLY.
+
+⛔ FLAG, WAKE, JOIN — in that order, both threads. Wake-first reproduces the exact deadlock
+onu_timer_threads_stop() already documents: the thread wakes, EventWait clears the condition
+flag, one body runs, the loop test still sees bShutDown FALSE, it re-enters the wait, and
+IFXOS_ThreadDelete then blocks in an UNINTERRUPTIBLE wait_for_completion. Flag-first exits at
+the next loop test because EventWakeUp LATCHES the flag.
+
+⛔ AND FOR PSM THE WAKE IS THE TERMINATION ARGUMENT, NOT A LATENCY TWEAK. psm_wait_timeout_ms is
+re-read every iteration from psm_fsm_cfg_store[0], which the LIVE psm_fsm_cfg_set ioctl bounds
+only from BELOW. A lawful 3,000,000 makes one wait 3000 s, and waitTime_ms does NOT bound
+ThreadDelete — it only sizes the 10 ms poll loop.
+
+⛔ ORDERING: psm_thread_stop() must run BEFORE onu_timer_threads_stop(), because the FSM handlers
+reach psm_timer_arm -> onu_timer_start -> add_timer and a live FSM after the last del_timer
+re-arms ONU_TIMER_PSM into freed text. tod_thread_stop() goes at the oracle's own position,
+between callees 26 and 29.
+
+Events: tod_event IS deleted (the oracle does, and the bne proves it sits outside the bValid
+gate); psm_event is NOT (the oracle does not, and on Linux EventDelete only clears two flags).
+⚠ This does not contradict gpe_tod_init's refusal to EventDelete on its ERROR path — that is
+.rel.text, this is .rel.exit.text, and the oracle answers the two paths differently.
+
+No thread body is changed: both loop tests stay the oracle's two-condition test, and we drive
+the bShutDown they already read.
+
+diff -urN a/src/drv_onu_gpe_api.h b/src/drv_onu_gpe_api.h
+--- a/src/drv_onu_gpe_api.h	2026-09-01 21:33:58.050915890 +0100
++++ b/src/drv_onu_gpe_api.h	2026-09-01 21:33:58.054308632 +0100
+@@ -566,6 +566,22 @@
+     mode for entry 7 — so nothing it reaches may sleep.
+     Returns -1 on a reason code >= 4 (oracle @0x3fe08 `sltiu $2,$6,0x4`), else 0. */
+ enum onu_errorcode psm_on_timer(struct onu_control *ctrl);
++
++/** Stop the PSM FSM thread: raise bShutDown, wake the event, join. OURS-ONLY — the oracle's
++    `psm_exit` @0x41764 is an 8-byte no-op with ZERO relocations, and its `onu_exit` tears down
++    only the worker and ToD threads.
++    ⛔ MUST be called BEFORE `onu_timer_threads_stop()`: the FSM handlers reach `psm_timer_arm`
++    -> `onu_timer_start` -> `add_timer`, so a live FSM after that function's `del_timer` can
++    leave a timer armed into freed text. Idempotent, and safe when `psm_init` never ran. */
++void psm_thread_stop(void);
++
++/** Stop the ToD/NMEA thread and delete its event. #FAITHFUL-PORT of the oracle's OWN teardown,
++    inlined in its `onu_exit` @.exit.text+0x240..+0x268; a function here only because the `tod_*`
++    objects are file-statics in drv_onu_gpe.c.
++    ⛔ CALL IT FROM THE ORACLE'S OWN POSITION — immediately after the per-instance
++    `ploam_context_free` loop, i.e. between oracle callees 26 and 29. Init/exit ORDER is
++    FINISH_PLAN §0 row 6. Idempotent, and safe when `gpe_tod_init` was never called. */
++void tod_thread_stop(void);
+ /* #228: no longer file-static — gtc_init (drv_onu_gtc.c) calls it, as the oracle does. */
+ void onu_los_pin_update(const uint32_t val);
+ 
+diff -urN a/src/drv_onu_gpe.c b/src/drv_onu_gpe.c
+--- a/src/drv_onu_gpe.c	2026-09-01 21:33:58.050486595 +0100
++++ b/src/drv_onu_gpe.c	2026-09-01 21:33:58.054113636 +0100
+@@ -12630,7 +12630,59 @@
+    UNINTERRUPTIBLE `wait_for_completion`, so a body that ignores `bShutDown` hangs unload
+    forever. Our loop below tests both `bRunning` and `bShutDown` every iteration — which is
+    what makes a future teardown possible — but with a wait timeout of up to 1000 ms it would
+-   also need an `IFXOS_EventWakeUp` first to be prompt. Filed as its own task. */
++   also need an `IFXOS_EventWakeUp` first to be prompt.
++   ⇒ WHAT REPLACES IT IS `psm_thread_stop()` BELOW, AND IT IS DELIBERATELY NOT CALLED
++   `psm_exit`. The oracle DEFINES that name as an 8-byte no-op, so re-using it would make
++   `coverage_ledger` score a ~120-byte ours-only function as "the oracle's psm_exit, ported"
++   and make `ko_audit` file a SIZE-OVERSIZE row against 8 B. A real function under a stub's
++   name is the inverse of the shape that hid `gpe_fwd_tables_cleanup` until r308.
++   ⛔ THE ORACLE HAS NO PSM TEARDOWN AT ALL, verified three ways: `psm_exit` has zero
++   relocations; `.rel.exit.text` (88 entries) names `IFXOS_ThreadDelete` TWICE and
++   `IFXOS_EventDelete` ONCE, and all three arguments are `onu_control+0xE95C` (worker_ctx),
++   `+0x12F14` (tod_thread_ctx) and `+0x12F54` (tod_event); and no displacement anywhere in
++   `.exit.text` lands in the PSM block at `ctrl+0x13534..+0x135B8`.
++   ⚠ CONTRAST THE ToD HALF, which is the OPPOSITE case and was the surprise of this work: the
++   oracle DOES tear that thread down and we had simply never ported it. See tod_thread_stop. */
++
++/** Stop the PSM FSM thread. OURS-ONLY; the oracle has no counterpart (see above).
++
++    ⛔ CALL IT BEFORE `onu_timer_threads_stop()`, NOT at the oracle's ToD position. The FSM
++    handlers reach `psm_timer_arm` -> `onu_timer_start(ONU_TIMER_PSM, ..)` -> `add_timer()`, so
++    an FSM iteration running after that function's `del_timer` re-arms a slot nobody deletes
++    again and the timer then fires into freed module text.
++
++    ⛔ FLAG, WAKE, JOIN — AND THE ORDER IS THE POINT. This is `onu_timer_threads_stop()`'s
++    lesson (drv_onu_linux.c) one layer up: with the WAKE first, the thread wakes,
++    `IFXOS_EventWait` clears `bConditionFlag`, one body runs, the loop test still sees
++    `bShutDown` FALSE and it re-enters the wait — and `IFXOS_ThreadDelete` then blocks in an
++    UNINTERRUPTIBLE `wait_for_completion` for a whole timeout period. With the FLAG first the
++    thread exits at its very next loop test on both paths, because `IFXOS_EventWakeUp` LATCHES
++    `bConditionFlag`, so a wake delivered mid-body is not lost.
++
++    ⛔ AND HERE THE WAKE IS THE TERMINATION ARGUMENT, NOT A LATENCY TWEAK. `psm_wait_timeout_ms`
++    is re-read every iteration and `psm_fsm_s6_watch` copies `psm_fsm_cfg_store[0]` into it;
++    `psm_fsm_cfg_set` is a LIVE ioctl (psm_func_tbl[8]) that bounds that value only from BELOW.
++    At CONFIG_HZ=250 a lawful watch_poll_time of 3,000,000 makes one wait 3000 s, and without
++    the wake `rmmod` sits in `wait_for_completion` for all of it, uninterruptibly.
++
++    ⚠ `psm_event` is deliberately NOT deleted: the oracle does not, and on Linux
++    `IFXOS_EventDelete` only clears two flags (`remove_wait_queue` is commented out), so a
++    post-join `psm_event_set` from softirq is harmless either way and the delete would be a
++    pure OURS-EXTRA callee.
++    ⚠ `bValid` is read BY MEMBER, never by offset — W113 measured that its displacement follows
++    `sizeof(spinlock_t)` and moves between UP and SMP. */
++void psm_thread_stop(void)
++{
++	if (psm_thread_ctx.bValid != IFX_TRUE)
++		return;			/* psm_init never ran, or already stopped */
++
++	psm_thread_ctx.thrParams.bShutDown = IFX_TRUE;	/* 1. RAISE */
++	(void)IFXOS_EventWakeUp(&psm_event);		/* 2. WAKE (self-validating) */
++	/* 3. JOIN. 2000 matches the oracle's two ThreadDelete sites (a1 = 0x7d0). ⚠ It does NOT
++	   bound this call: waitTime_ms only sizes the 10 ms poll loop and the
++	   `wait_for_completion` is reached unconditionally. Steps 1-2 make it terminate. */
++	(void)IFXOS_ThreadDelete(&psm_thread_ctx, 2000);
++}
+ 
+ /* ------------------------------------------------------------------------
+    #FAITHFUL-PORT (task #69): counter-engine GET totals (TOTALS_COUNTER_MAP.md). Read twins of the reset
+@@ -14148,6 +14200,55 @@
+ 	return ONU_STATUS_OK;
+ }
+ 
++/** Stop the ToD/NMEA thread and release its event.
++
++    #FAITHFUL-PORT: THIS IS THE ORACLE'S OWN TEARDOWN, inlined in its `onu_exit` at
++    `.exit.text+0x240..+0x268`, and we had simply never ported it — it has been sitting
++    unadjudicated as a `MISSING-CALLEE onu_exit` baseline row. Lifted into a function only
++    because our `tod_*` objects are file-statics in this TU while `onu_exit` lives in
++    drv_onu_linux.c: same divergence, same justification, as `onu_tod_pin_latch_probe` and
++    `psm_on_timer`.
++      240  lw    $3, 0x2f50($17)   ; $17 = onu_control+0x10000 => tod_thread_ctx.bValid
++      248  bne   $3, $2, 0x260     ; bValid != 1 -> skip the ThreadDelete ONLY
++      254  addiu $4, $4, 0x2f14    ; a0 = &tod_thread_ctx
++      258  jal   IFXOS_ThreadDelete
++      25c  addiu $5, $zero, 0x7d0  ;   DELAY SLOT: a1 = 2000
++      260  lui   $4, 0x1           ; <- the bne's TARGET
++      264  jal   IFXOS_EventDelete
++      268  addiu $4, $4, 0x2f54    ;   DELAY SLOT: a0 = &tod_event
++    ⛔ THE EventDelete IS OUTSIDE THE bValid TEST. The `bne` @0x248 targets 0x260, which is the
++    EventDelete's own argument setup, so it runs on BOTH arms. Do not "tidy" it inside the
++    `if`: the case it exists for is real — `IFXOS_EventInit` succeeded and `IFXOS_ThreadInit`
++    then failed, leaving `tod_event.bValid == 1` with `tod_thread_ctx.bValid == 0`, and only an
++    unconditional delete reaches it.
++    ⚠ THIS DOES NOT CONTRADICT the note in `gpe_tod_init` refusing an EventDelete on its ERROR
++    path. That verdict is about `.rel.text` — the INIT path, where the oracle leaves the event
++    alive because a retry re-enters through the bValid gate. This is `.rel.exit.text`, where
++    the oracle deletes it. Two different paths, two different oracle answers.
++
++    OURS-ONLY, three items, each with its reason:
++      · `tod_thread_live = 0` FIRST. The flag has always been commented "gates the wake + the
++        teardown"; this is the teardown half. `tod_thread_wakeup()` calls the EXPORTed,
++        foreign-installed `tod_ptp_event_cb` before its wake, and clearing the flag first stops
++        the ToD ISR entering that callback while we tear down.
++      · the explicit `bShutDown` store + `IFXOS_EventWakeUp`. The oracle has neither and relies
++        on the 2000 ms EventWait timeout expiring. That terminates, so it is NOT a correctness
++        fix here — it is consistency with psm_thread_stop, where the same wake IS the
++        termination argument, and it takes unload from ~2 s to prompt.
++      · nothing else. No thread body changes. */
++void tod_thread_stop(void)
++{
++	tod_thread_live = 0;		/* OURS: close the ISR's path to tod_ptp_event_cb first */
++
++	if (tod_thread_ctx.bValid == IFX_TRUE) {		/* oracle @0x240-0x248 */
++		tod_thread_ctx.thrParams.bShutDown = IFX_TRUE;	/* OURS: flag before wake */
++		(void)IFXOS_EventWakeUp(&tod_event);		/* OURS */
++		(void)IFXOS_ThreadDelete(&tod_thread_ctx, 2000);	/* oracle @0x258 */
++	}
++
++	(void)IFXOS_EventDelete(&tod_event);	/* oracle @0x264, UNCONDITIONAL on purpose */
++}
++
+ /** The gpe_tod_sync_set function is used to update the Time of Day hardware
+     clock synchronously.
+ */
+diff -urN a/src/drv_onu_linux.c b/src/drv_onu_linux.c
+--- a/src/drv_onu_linux.c	2026-09-01 21:33:58.050974600 +0100
++++ b/src/drv_onu_linux.c	2026-09-01 21:33:58.054625576 +0100
+@@ -2619,6 +2619,15 @@
+ 
+ 	onu_irq_mask_set(0);
+ 
++	/* #999zzzzb5: stop the PSM FSM thread HERE, not next to tod_thread_stop() below.
++	   OURS-ONLY (the oracle never stops it), and the POSITION IS FORCED rather than chosen:
++	   the FSM handlers reach psm_timer_arm -> onu_timer_start -> add_timer, so the thread must
++	   be joined BEFORE onu_timer_threads_stop()'s del_timer, or an FSM iteration can re-arm
++	   ONU_TIMER_PSM after the last del_timer and the timer fires into freed text.
++	   ⚠ Every interrupt-side producer of psm_event_set is already gone by here:
++	   onu_irq_mask_set(0) above force-frees every entry of onu_irq_tbl. */
++	psm_thread_stop();
++
+ 	for (i = 0; i < MAX_ONU_INSTANCES; i++)
+ 		device_destroy(gpon_class, MKDEV(major_number, i));
+ 
+@@ -2665,6 +2674,16 @@
+ 		IFXOS_MutexDelete(&onu_control[i].omci_lock);
+ 		ploam_context_free(&onu_control[i]);
+ 	}
++	/* #FAITHFUL-PORT(999zzzzb5): THE ORACLE'S onu_exit TEARS THE ToD THREAD DOWN HERE, and we
++	   had every one of its neighbours but this pair. Its ordered callee list runs
++	   `... IFXOS_MutexDelete, ploam_context_free, IFXOS_ThreadDelete(ctrl+0x12F14, 2000),
++	   IFXOS_EventDelete(ctrl+0x12F54), onu_device_exit, ...` — so this sits between callees 26
++	   and 29. Init/exit ORDER is FINISH_PLAN §0 row 6, the axis a callee-SET diff is
++	   structurally blind to, so the position is asserted, not chosen.
++	   ⚠ Safe this late: the only waker is tod_isr_handle(), and onu_irq_mask_set(0) above has
++	   already free_irq()'d "tod", so the thread can only be timing out by now; its body's
++	   event_add() touches ctrl->nfc_fifo, which is static and not freed. */
++	tod_thread_stop();
+ 	for (i = 0; i < MAX_ONU_INSTANCES; i++) {
+ 		/* cnt_lock is a semaphore now (#124) — nothing to destroy.
+ 		   #FAITHFUL D-wave8d: mdio_lock and lan_lock[] are semaphores too. */

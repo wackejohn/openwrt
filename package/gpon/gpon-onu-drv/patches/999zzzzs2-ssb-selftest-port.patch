@@ -1,0 +1,602 @@
+Subject: [999zzzzs2] PORT the SBS0RAM segment march self-test — FIO_ONU_SSB_CHECK / onusc, its status table, counters and four /proc reporters (#376, W310)
+
+The oracle's onu_ssb_check @0x1f544 is a LIVE ABI row (0xc0440115, nr 21, size_in 8, size_out 68)
+with a real handler; ours returned 68 zero bytes. Under the no-divergence ruling that is an
+observable difference on an unprivileged ioctl and on the CLI verb `onusc`. Ported here, from
+W310's decode re-read span by span against the oracle on 2026-09-11 (every address cited in the
+code comments was re-dumped with --start-address=/--stop-address=):
+
+  ssb_segm_test_range     @0x6090c  808 B   the per-segment loop, six-pattern sweep, RAR retest
+  ssb_segm_test (anon)    @0x5eaf4  412 B   the march: 5 write passes x 5 read passes, 5..205 ms sleeps
+  ssb_segm_stat_update    @0x5ec90   76 B   two u8 counters + the status word's failed-word bitmap
+  ssb_segm_rar_retire     @0x6084c  192 B   free-slot count, first-free placement, ssb_rar_set
+  get_slices_addresses    @0x6076c  224 B   one RAR word per nonzero nibble (W119 §Q3)
+  ssb_segm_tst_rslt_print @0x6015c  192 B   19 ERR lines per failed segment
+  onu_ssb_check           @0x1f544  344 B   the 68-byte reply, single literal-0 return
+  ssb_statistics/checked/errors/rar dumps  .data+0x648..0x684 (388/400/212/152 B): the four /proc
+  reporters, appended as the LAST four proc rows exactly where the oracle's table has them.
+
+STORAGE: 0x4800 x 4 B = 73,728 B of .bss (the oracle's onu_control+0x13650 table) plus six of its seven
+counters, all FILE-STATIC (PROCESS 17), at the oracle's own widths so the u8 wraps match.
+
+TWO DEVIATIONS, both registered in DEVIATIONS.md §A, both preventing memory corruption in states
+the oracle can reach or read: #FAITHFUL-DEVIATION(ssb status bound) clamps the status-table index to
+0x4800 (the oracle has no bound at three write sites; two of sixteen chip configurations plus a
+userland tail > 0x4800 put the write past onu_control — W310 §2.5); #FAITHFUL-DEVIATION(ssb rar
+scan bound) adds `i < 9` to a scan that is provably in-bounds whenever it runs. In-range behaviour
+is otherwise identical: the 0xff narrowing of seg_num and seg_count, the single 0 return, the
+i % ring reply ring, masks-in-arg3/addresses-in-arg4, the six patterns in order, stop-at-first-
+failure, the 5/55/105/155/205 ms ladder, first-signature-per-word, never-free-on-failure, the
+literal 2 from the RAR helper, the sltiu-9 store guard, and the print levels (W310 §5.4) are all
+kept verbatim. No lock is taken (the oracle holds none and the path sleeps ~525 ms per segment).
+
+Kernel-API note (FINISH_PLAN §0 row 7): the oracle writes the segment through a hardcoded KSEG1
+constant 0xBF200000 (three `lui 0xbf20` sites); ONU_SBS0RAM_BASE is that constant and KSEG1 is
+architectural on MIPS32, so the 6.12 build does exactly what 3.10 did — no ioremap.
+
+REACHABILITY (TASKS #376, 2026-09-11): no shipped userland ELF issues the ioctl (no literal word,
+no lui/ori pair, no `ssb` strings in omcid/ocal/onu/optic); the vendor's ssb_check.sh is neither
+shipped nor enabled. The verb is reached only when someone types `onu onusc <n> <pattern>`.
+
+EXPECTED: coverage_ledger's three DELIBERATE-SSB-SELFTEST rows retire (functions now present);
+string_diff's SSB-cluster ledger rows become shared strings; byte_account's DELIBERATE bucket
+shrinks by the cluster; gate 2gl (new) pins the six patterns, the sleep ladder, the single sleep
+site, the two status-table sites' bound, the ABI row and the return set two-binary.
+diff -urN a/src/drv_onu_abi751_stubs.c b/src/drv_onu_abi751_stubs.c
+--- a/src/drv_onu_abi751_stubs.c	2026-09-10 14:29:58.234225591 +0100
++++ b/src/drv_onu_abi751_stubs.c	2026-09-10 14:29:58.234853520 +0100
+@@ -377,46 +377,9 @@
+ #endif /* 0 — superseded by drv_onu_gpe.c's faithful port (999zzzv7) */
+ /* lan_port_mac_cfg_get: FAITHFUL-PORT in drv_onu_gpe.c (task #66) — stub removed. */
+ /* lan_total_counter_get: FAITHFUL-PORT in drv_onu_gpe.c (task #69) — stub removed. */
+-/* onu_ssb_check: HOLD (task #70). SBS0RAM march self-test, oracle @0x1f544 (+ ssb_segm_test_range
+- * @0x6090c and 5 helpers). Diagnostic-only, inert unless `onu ssbcheck` is explicitly run. NOT ported:
+- * it WRITES real SBS0 SRAM and a per-segment status table @ctrl+(seg+0x4d94)*4 whose BOUND the RE could
+- * NOT verify against the oracle (flagged OOB-write risk), and the self-repair/pattern CFG in
+- * STUBS_PORT_DRAFT.c was re-derived twice after a first-pass error (author recommends a 3rd pass). Not
+- * worth a potential memory-corruption bug for zero bench value. Recipe banked in STUBS_PORT_DRAFT.md. */
+-/* ⛔ DE-FANGED (task #70, PORT_SPEC_70_MISC_ABI.md §1.3). This function used to funnel into
+- * onu_abi751_stub_p2, which memsets ONU_IO_BUF_SIZE = 8192 bytes of `out`. That is correct when
+- * `out` IS p_dev->io_buf, but the ORACLE'S OWN CLI wrapper (unnamed static @.text 0x1BE38,
+- * registered as `onusc`) builds its output on a 192-BYTE STACK FRAME and passes `$sp+0x58` as
+- * `out`, after memset(sp+0x58, 0, 0x44). Wiring a CLI wrapper to the old funnel would therefore
+- * have written 8192 bytes into a 68-byte stack slot — an 8124-byte kernel-stack overrun, the
+- * exact class of bug that made patch 580 panic (epc=0, ra=0).
+- * ⚠ #FAITHFUL-999zzzzr8 (#326, W301 §5.4): this line used to say "the ONLY thing preventing that
+- * today is that we do not register `onusc` at all". We DO register it (drv_onu_cli_misc.c, misc
+- * row 29 as in the oracle), safely, because the same fix bounded the stub to 68 bytes for both
+- * callers; stock's own ssb_check.sh (START=68, not shipped since 2023.03.01) called
+- * `onu onu_ssb_check 8 0` in a loop. Registering the verb before the bound would have detonated it. This is now byte-bounded for BOTH callers: 68 <= 8192 for the
+- * ioctl path, and 68 == the oracle's own memset length for any future CLI wrapper.
+- * Input is read BEFORE the output is zeroed, matching the oracle (first `out` store @0x1f618 is
+- * after both input loads @0x1f56c/0x1f5d0/0x1f5d4), so `in == out` aliasing stays safe.
+- * STILL NOT A REAL PORT: the genuine SBS0RAM march self-test (oracle @0x1f544 + ssb_segm_test_range
+- * @0x6090c + 5 helpers) writes real SBS0 SRAM and a per-segment status table; recipe banked in
+- * STUBS_PORT_DRAFT.md. Diagnostic-only, zero bench value, so it stays unported. */
+-enum onu_errorcode onu_ssb_check(struct onu_device *p_dev, const void *in, void *out)
+-{
+-	uint32_t seg_start, seg_count;
+-
+-	(void)p_dev;
+-	if (!in || !out)
+-		return ONU_STATUS_ERR;
+-
+-	/* read the inputs FIRST — oracle order, and what makes in==out aliasing safe */
+-	seg_start = ((const uint32_t *)in)[0];
+-	seg_count = ((const uint32_t *)in)[1];
+-	(void)seg_start;
+-	(void)seg_count;
+-
+-	/* exactly 68 bytes: the declared out size of FIO_ONU_SSB_CHECK and the oracle's own length */
+-	memset(out, 0, 68);
+-	return ONU_STATUS_OK;
+-}
++/* onu_ssb_check: FAITHFUL-PORT in drv_onu_ll_ssb.c (#FAITHFUL-999zzzzs2, task #376, W310) — the
++ * SBS0RAM march self-test with its per-segment status table, seven counters and four /proc
++ * reporters. The 68-byte reply contract this stub used to honour (192-byte CLI frame, `out` a
++ * 68-byte stack slot, inputs read before the first output store — W310 §5.3 confirmed all three)
++ * is kept by the real handler. Stub removed. */
+ /* psm_counter_get: FAITHFUL-PORT in drv_onu_gpe.c (task #67/#69) — stub removed. */
+diff -urN a/src/drv_onu_cli_misc.c b/src/drv_onu_cli_misc.c
+--- a/src/drv_onu_cli_misc.c	2026-09-10 14:29:58.234366145 +0100
++++ b/src/drv_onu_cli_misc.c	2026-09-10 14:29:58.235320047 +0100
+@@ -1330,16 +1330,13 @@
+ 		return onu_cli_check_help("-h", usage, bufsize_max, p_out);
+ 	}
+ 	memset(out, 0, sizeof(out));
+-	/* ⚠ onu_ssb_check is a BOUNDED 68-byte STUB in our tree (drv_onu_abi751_stubs.c): it reads
+-	   both inputs, memsets exactly 68 bytes and returns OK. Registering the verb is faithful —
+-	   stock registers it and ssb_check.sh calls it every second — and it is stack-safe because
+-	   `out` above is exactly the 68 bytes the stub writes and the ABI row declares.
+-	   🔴 BUT ITS ZEROS ARE NOT A MEASUREMENT. `damaged_cnt=0` here means "the SBS0RAM march
+-	   self-test is not ported" (oracle @0x1f544 + ssb_segm_test_range @0x6090c + 5 helpers),
+-	   NOT "the SRAM is healthy". Never read this verb as evidence about memory health.
+-	   ⚠ It also matters that the stub reports CLEAN: ssb_check.sh's damaged branch runs
+-	   `fw_setenv ssb_error_found 1` and `fw_setenv rar ...`, i.e. an mtd1 WRITE. Porting the
+-	   real check arms that path — see #37 (fw_setenv shim) before doing so. */
++	/* onu_ssb_check is the REAL SBS0RAM march self-test since 999zzzzs2 (#376, W310): it pops
++	   free segments, tests them (~525 ms each, sleeping, lockless) and never returns a failing
++	   segment to the pool. `out` is exactly the 68 bytes the handler writes and the ABI row
++	   declares (the oracle's own onusc wrapper uses a 68-byte stack slot too). damaged_cnt is now a
++	   measurement; 0xFFFFFFFF means the free pool was empty. ⚠ The vendor's ssb_check.sh is
++	   neither shipped nor enabled here; if anyone re-enables it, its damaged branch runs
++	   fw_setenv (an mtd1 write) — see TASKS #374. */
+ 	fct_ret = onu_ssb_check(p_dev, in, out);
+ 	return sprintf(p_out, "errorcode=%d damaged_cnt=%u patterns=\"0x%08X 0x%08X 0x%08X 0x%08X 0x%08X 0x%08X 0x%08X 0x%08X\" dmgd_cell_addr=\"0x%08X 0x%08X 0x%08X 0x%08X 0x%08X 0x%08X 0x%08X 0x%08X\" " ONU_CRLF,
+ 		(int)fct_ret, out[0],
+diff -urN a/src/drv_onu_linux.c b/src/drv_onu_linux.c
+--- a/src/drv_onu_linux.c	2026-09-10 14:29:58.234284892 +0100
++++ b/src/drv_onu_linux.c	2026-09-10 14:29:58.235134228 +0100
+@@ -1327,7 +1327,13 @@
+ 	{"gpe_status",		gpe_table_status, NULL, NULL},
+ 	{"gpe_ethfilter",	gpe_table_ethertype_filter, NULL, NULL},
+ 	{"gtc",			gtc_dump, NULL, NULL},
+-	{"gpe_enqueue",		gpe_table_enqueue, NULL, NULL}
++	{"gpe_enqueue",		gpe_table_enqueue, NULL, NULL},
++	/* the SSB self-test's four reporters — the LAST four rows of the oracle's dump table too
++	   (.data+0x648..+0x684, right after gpe_enqueue @+0x624); #FAITHFUL-999zzzzs2 (#376) */
++	{"ssb_statistics",	ssb_statistics_dump, NULL, NULL},
++	{"ssb_checked",		ssb_checked_dump, NULL, NULL},
++	{"ssb_errors",		ssb_errors_dump, NULL, NULL},
++	{"ssb_rar",		ssb_rar_dump, NULL, NULL}
+ };
+ 
+ STATIC void onu_proc_entry_create(struct proc_dir_entry *parent_node,
+diff -urN a/src/drv_onu_ll_ssb.c b/src/drv_onu_ll_ssb.c
+--- a/src/drv_onu_ll_ssb.c	2026-09-10 14:29:58.234069397 +0100
++++ b/src/drv_onu_ll_ssb.c	2026-09-10 14:29:58.234565930 +0100
+@@ -1097,8 +1097,414 @@
+ }
+ #endif
+ 
++/* ════════════════════════════════════════════════════════════════════════════════════════════
++   THE SBS0RAM SEGMENT MARCH SELF-TEST — #FAITHFUL-999zzzzs2 (task #376; decode W310, W109, W119;
++   every span re-read from the oracle 2026-09-11). Two roots reach it, both explicit and on demand:
++   ioctl FIO_ONU_SSB_CHECK (0xc0440115, table row 21) and the CLI verb `onusc`/`onu_ssb_check`.
++   Nothing runs it at boot: the vendor's ssb_check.sh is neither shipped nor enabled (W310 §6.3) and
++   no shipped userland binary carries the ioctl number (TASKS #376, 2026-09-11 scan).
++
++   WHAT IT DOES (oracle ssb_segm_test_range @0x6090c, march anon@0x5eaf4, W310 §4/§6): pops a
++   segment from the FSQM free pool, writes each of six patterns (or the caller's one) into its
++   16 words FIVE times with sleeps of 5/55/105/155/205 ms, reads back five times per write, records
++   the first mismatch signature per word and a 16-bit failed-word bitmap. A PASSING segment goes
++   back to the pool; a FAILING one is NEVER returned (deliberate — "not released"): the failed words'
++   nibbles become RAR (redundancy) entries via get_slices_addresses + ssb_rar_set, and the segment
++   is re-tested until it passes (bit 17 "repaired using RAR") or the nine RAR slots run out
++   (bit 16 "hold"). The march does NOT save/restore the segment: it came from the free pool, so no
++   live queue data is touched (W310 §4.1, every load/store of the 412-byte span enumerated).
++   COST: 525 ms of IFXOS_MSecSleep per segment, LOCKLESS (0 onu_spin_lock_* relocations across the
++   12 spans, W310 §1.2) — so it must stay in a sleepable context and must never take our lock.
++   ⛔ seg_num is narrowed to 8 bits (`andi 0xff` @0x1f5ec AND @0x60934): a request for 300 tests 44.
++
++   STORAGE (W310 §2.2/§3): the oracle keeps a per-segment status word at onu_control+0x13650,
++   0x4800 = 18432 entries x 4 B = 73,728 B, and seven counters at onu_control+0x25650..0x2565c.
++   Divergent onu_control offsets become FILE-STATIC (CLAUDE.md PROCESS 17); the widths are the
++   oracle's so the wraps match (three u8 counters wrap silently, as stock's do).
++
++   ⛔ #FAITHFUL-DEVIATION(ssb status bound) — the ONE place this port is not byte-faithful, and it
++   prevents memory corruption. The oracle indexes the status table with the FSQM segment number and
++   NO bound (W310 §2.1: no sltiu in the write sites @0x60a00/@0x60b48/@0x5eca8). The table has
++   0x4800 entries; the allocator's ceiling is min(cfg_tail, 0x4C00 - reserved_segs) - 1, which is
++   0x47FF under the default configuration but up to 0x4BFF for two of the sixteen possible
++   reserved-segment values (W310 §2.4/§2.5) — 4 KB past the table, over every counter and 0xFF0 B
++   past onu_control. We clamp: a segment index >= 0x4800 skips the STATUS-TABLE update only; the
++   test itself, the counters, the pool handling and the reply are unchanged, so in-range behaviour
++   is byte-identical. Registered in DEVIATIONS.md §A.
++
++   ⛔ #FAITHFUL-DEVIATION(ssb rar scan bound) — the RAR placement scan (anon@0x6084c, @0x608ac-
++   0x608c0) walks rar[i] until it finds a zero slot with only `andi 0xff` on i, i.e. it can READ
++   up to 0x3DC B past the 36-byte rar[] on its 0x50-byte frame. It is UNREACHABLE: the scan runs
++   only after `free_slots >= count` (@0x60894-0x60898), and every zero slot it consumes is inside
++   rar[0..8], so i never reaches 9 before `count` slots are placed. We add `i < 9`, which changes
++   nothing in any reachable state and keeps the oracle's own `sltiu 0x9` store guard.
++   ════════════════════════════════════════════════════════════════════════════════════════════ */
++
++#include "drv_onu_abi751.h"	/* onu_ssb_check prototype (ABI row 21) */
++#include "ifxos_time.h"	/* IFXOS_MSecSleep — the march sleeps 5..205 ms between passes */
++#include "drv_onu_reg_base.h"	/* ONU_SBS0RAM_BASE, ONU_SBS0CTRL_BASE */
++
++/** oracle onu_control+0x13650, 0x4800 words (W310 §2.2, four derivations). Layout of one word,
++    big-endian in the oracle and identical as a host u32 here (W310 §3.1):
++    [31:18] 14-bit check counter · [17] repaired using RAR and released · [16] hold ·
++    [15:0] failed-word bitmap (bit i = word i of the 16-word segment mismatched) */
++static uint32_t ssb_seg_status[ONU_GPE_LLT_MAX];
++/** the seven tail counters, oracle onu_control+0x25650.. (W310 §3.2) — SAME WIDTHS as stock */
++/* +0x25650, the "test running" byte, is NOT carried: the oracle STORES it at three sites (@0x1f568,
++   @0x1f67c, @0x609a4) and LOADS it nowhere (0 loads of 0x5650(...) module-wide, measured 2026-09-11),
++   so it is write-only state with no observable behaviour; a file-static copy would be eliminated by
++   GCC and flagged by static_audit as inert. User ruling 2026-09-08: no porting of behaviour-free bugs. */
++static uint8_t  ssb_failed_segments;	/* +0x25651: "failed segments found" (wraps at 256 like stock) */
++static uint8_t  ssb_failed_words;	/* +0x25652: "failed words found" */
++static uint8_t  ssb_fixed_rar;		/* +0x25656: "segments fixed - RAR" */
++static uint16_t ssb_fixed_hold;		/* +0x25658: "segments fixed - hold" */
++static uint16_t ssb_checked_once;	/* +0x2565a: segments whose counter ever reached 1 */
++static uint16_t ssb_last_segment;	/* +0x2565c: the /proc listing's window anchor */
++
++/** the 70-byte test record, oracle sp+0x10..0x55 (memset 0x46). Packed because the oracle reads
++    and writes psa and the signatures with lwl/lwr/swl/swr; the mask is a big-endian byte pair. */
++struct ssb_test_record {
++	uint32_t psa;		/* +0x00 segment address in SBS0RAM (KSEG1) */
++	uint32_t sig[16];	/* +0x04 first mismatch signature per word: pattern ^ readback */
++	uint8_t mask_hi;	/* +0x44 failed-word bitmap, high byte */
++	uint8_t mask_lo;	/* +0x45 failed-word bitmap, low byte */
++} __attribute__((packed));
++
++static inline uint16_t ssb_rec_mask(const struct ssb_test_record *rec)
++{
++	return (uint16_t)((rec->mask_hi << 8) | rec->mask_lo);
++}
++
++/** psa = 0xBF200000 + (sbs0ctrl[8] & 0x00078000) + seg * 64 — the oracle's KSEG1 constant
++    (`lui 0xbf20`, three sites: march @0x5eb48, ssb_checked @0x4b5e0, ssb_statistics @0x4b768) is
++    ONU_SBS0RAM_BASE here; KSEG1 is architectural, so no ioremap is involved on 6.12 either. */
++static uint32_t ssb_segment_psa(const uint32_t seg)
++{
++	uint32_t base = onu_register_read((void *)(ONU_SBS0CTRL_BASE + 0x8));
++
++	return ONU_SBS0RAM_BASE + (seg << 6) + (base & 0x00078000);
++}
++
++/** the march kernel, oracle anon@0x5eaf4 (412 B, W310 §4.1).
++    \return -1 for the empty-pool sentinel, else the number of words that got a NEW signature */
++static int ssb_segm_test(const uint32_t seg, const uint32_t pattern,
++			 struct ssb_test_record *rec)
++{
++	volatile uint32_t *psa, *p;
++	uint32_t sleep_ms = 5, new_sig = 0, w, v, mask;
++	unsigned int pass;
++
++	if (seg == ONU_GPE_LLT_NIL)	/* the ONLY input test @0x5eb24 */
++		return -1;
++	psa = (volatile uint32_t *)ssb_segment_psa(seg);
++	rec->psa = (uint32_t)psa;
++	ONU_DEBUG_MSG("SSB test buffer #%d psa=%p", seg, psa);
++	for (;;) {
++		/* 16 words := pattern (@0x5eb9c-0x5eba4: three instructions, `sw` only — no save) */
++		for (p = psa; p != psa + 16; p++)
++			*p = pattern;
++		IFXOS_MSecSleep(sleep_ms);
++		/* five read passes per write pass (@0x5ebb8 $8 = 5, 16-bit decrement @0x5ec24) */
++		for (pass = 5; pass != 0; pass = (pass - 1) & 0xffff) {
++			for (w = 0; w < 16; w++) {
++				v = psa[w];
++				if (pattern == v)
++					continue;
++				mask = (uint32_t)(ssb_rec_mask(rec) | (1u << w)) & 0xffff;
++				rec->mask_hi = (uint8_t)(mask >> 8);
++				rec->mask_lo = (uint8_t)mask;
++				if (rec->sig[w] != 0)	/* first signature per word only @0x5ebf8 */
++					continue;
++				new_sig++;
++				rec->sig[w] = pattern ^ psa[w];	/* a SECOND read @0x5ec08 */
++			}
++		}
++		sleep_ms += 0x32;	/* 5, 55, 105, 155, 205 — then 255 terminates: 5 write passes */
++		if (sleep_ms == 0xff)
++			break;
++	}
++	return (int)new_sig;
++}
++
++/** the statistics updater, oracle anon@0x5ec90 (76 B, W310 §3): two u8 counters + the status
++    word's LOW halfword := the failed-word bitmap */
++static void ssb_segm_stat_update(const struct ssb_test_record *rec, const uint8_t n_failed,
++				 const uint32_t seg)
++{
++	ssb_failed_words = (uint8_t)(ssb_failed_words + n_failed);
++	ssb_failed_segments++;
++	if (seg < ONU_GPE_LLT_MAX)	/* ssb status bound — see the deviation note above */
++		ssb_seg_status[seg] = (ssb_seg_status[seg] & 0xffff0000u) | ssb_rec_mask(rec);
++}
++
++/** oracle ssb_segm_tst_rslt_print @0x6015c (192 B): 19 lines at ERR per failed segment */
++void ssb_segm_tst_rslt_print(const struct ssb_test_record *rec)
++{
++	uint32_t w;
++
++	ONU_DEBUG_ERR("SSB test - failed segment found");
++	ONU_DEBUG_ERR("    segment address:  0x%08X", rec->psa);
++	ONU_DEBUG_ERR("    failed words positions:  0x%04x", ssb_rec_mask(rec));
++	for (w = 0; w < 16; w++)
++		ONU_DEBUG_ERR("    word at address 0x%08X: 0x%08X", rec->psa + 4 * w, rec->sig[w]);
++}
++
++/** oracle get_slices_addresses @0x6076c (224 B, W119 §Q3 re-confirmed): one RAR word per nonzero
++    nibble of the failed-word bitmap, out[n] = 0x00020000 | ((nibble_index + (psa >> 4)) & 0x1FFFF).
++    \param count receives the number of words written (u8, at most 4) */
++void get_slices_addresses(const struct ssb_test_record *rec, uint32_t *out, uint8_t *count)
++{
++	uint32_t i, mask = ssb_rec_mask(rec);
++	uint8_t n = 0;
++
++	for (i = 0; i < 4; i++) {
++		if (((mask >> (4 * i)) & 0xf) == 0)
++			continue;
++		out[n] = 0x00020000u | ((i + (rec->psa >> 4)) & 0x1ffff);
++		ONU_DEBUG_ERR("calculated RAR value: 0x%08x", out[n]);
++		n = (uint8_t)(n + 1);
++	}
++	*count = n;
++}
++
++/** the RAR retirement helper, oracle anon@0x6084c (192 B; get_free_rars_count and
++    prepare_rar_to_write inlined verbatim, W310 §1.2). Reads the 9 RAR registers back, counts the
++    free (zero) slots, and places the segment's slices into the first free slots — only slots whose
++    current value is zero are ever written (@0x608c0), so existing RAR entries are preserved.
++    \return 0 = RAR programmed (re-test the segment) · 2 = not enough free RAR slots (hold) */
++static int ssb_segm_rar_retire(const struct ssb_test_record *rec)
++{
++	uint32_t rar[9], slices[4];
++	uint32_t k, i = 0;
++	uint8_t count, free_slots = 9, placed;
++
++	get_slices_addresses(rec, slices, &count);
++	ssb_rar_get(rar);
++	for (k = 0; k < 9; k++)
++		if (rar[k] != 0)
++			free_slots = (uint8_t)(free_slots - 1);
++	if (free_slots < count)
++		return 2;
++	for (placed = 0; placed != count; placed = (uint8_t)(placed + 1)) {
++		/* ssb rar scan bound: `i < 9` is ours; unreachable difference, see the note above */
++		while (i < 9 && rar[i] != 0)
++			i = (i + 1) & 0xff;
++		if (i < 9)	/* the oracle's own store guard, `sltiu $4,$2,0x9` @0x608c8 */
++			rar[i] = slices[placed];
++	}
++	ssb_rar_set(rar);
++	return 0;
++}
++
++/** oracle ssb_segm_test_range @0x6090c (808 B, W310 §6.1 step table).
++    \param seg_count  segments to test (narrowed to 8 bits, `andi 0xff` @0x60934)
++    \param pattern    0 = sweep the six patterns, stopping at the first that fails; else this one
++    \param masks      ring of `ring` failed-word bitmaps  (the CLI calls these "patterns")
++    \param addrs      ring of `ring` segment addresses   (the CLI's "dmgd_cell_addr")
++    \param ring       ring length; both roots pass 8. Never zero-checked, as in the oracle.
++    \return the failed-segment count, or -1 when the free pool is empty */
++int ssb_segm_test_range(uint32_t seg_count, const uint32_t pattern, uint32_t *masks,
++			uint32_t *addrs, const uint32_t ring)
++{
++	/* the six patterns in the oracle's order, built on the stack @0x60910-0x6096c */
++	uint32_t patterns[6] = { 0xFFFFFFFF, 0x00000000, 0x55555555, 0xAAAAAAAA,
++				 0x33333333, 0xCCCCCCCC };
++	struct ssb_test_record rec;
++	uint32_t failed = 0, i = 0, seg = 0;
++	unsigned int p;
++	int r, rr;
++
++	seg_count &= 0xff;
++	rec.psa = 0;	/* the oracle prints an uninitialised sp+0x10 when seg_count == 0 (MSG level, silent) */
++	/* @0x609a4 stores the never-read "test running" byte — see the storage note above */
++	ONU_DEBUG_MSG("SSB test for %d segments START", seg_count);
++	while (i != seg_count) {
++		seg = fsqm_segment_alloc();
++		if (seg == ONU_GPE_LLT_NIL) {
++			ONU_DEBUG_ERR("SSB test - no free segment");
++			return -1;
++		}
++		memset(&rec, 0, sizeof(rec));	/* @0x60a10 — ABOVE the re-test target */
++retest:
++		ONU_DEBUG_MSG("SSB segment #%d under test", seg);
++		if (pattern != 0) {
++			r = ssb_segm_test(seg, pattern, &rec);
++		} else {
++			r = 0;
++			for (p = 0; p < 6; p++) {
++				r = ssb_segm_test(seg, patterns[p], &rec);
++				if (r != 0)	/* stop at the first failing pattern @0x60ab0 */
++					break;
++			}
++		}
++		if (r != 0) {
++			failed++;
++			if ((r & 0xff) != 0)
++				ssb_segm_stat_update(&rec, (uint8_t)(r & 0xff), seg);
++			ssb_segm_tst_rslt_print(&rec);
++		}
++		/* the 14-bit check counter (+1, `andi 0x3fff`) in the HIGH halfword only @0x60ac4-0x60adc;
++		   the "checked at least once" counter moves when it transitions to 1 @0x60ae4 */
++		if (seg < ONU_GPE_LLT_MAX) {	/* ssb status bound — see the deviation note above */
++			uint32_t w = ssb_seg_status[seg];
++			uint32_t cnt = ((w >> 18) + 1) & 0x3fff;
++
++			w = (w & ~(0x3fffu << 18)) | (cnt << 18);
++			ssb_seg_status[seg] = w;
++			if (cnt == 1)
++				ssb_checked_once++;
++		}
++		ssb_last_segment = (uint16_t)seg;	/* delay slot @0x60afc: BOTH paths */
++		if (r == 0) {
++			fsqm_segment_free(seg, seg, 1, 0);	/* PASS: back to the pool @0x60b0c */
++		} else {
++			rr = ssb_segm_rar_retire(&rec);
++			if (rr != 0) {
++				ONU_DEBUG_ERR("   -faulty segment #%d not released", seg);
++				if (seg < ONU_GPE_LLT_MAX)
++					ssb_seg_status[seg] |= 1u << 16;	/* hold */
++				ssb_fixed_hold++;
++			} else {
++				ONU_DEBUG_ERR("SSB segment #%d under repeated check", seg);
++				if (seg < ONU_GPE_LLT_MAX)
++					ssb_seg_status[seg] |= 1u << 17;	/* repaired using RAR */
++				ssb_fixed_rar++;
++				/* `j 0x60a1c` @0x60b98: re-test the SAME segment, record NOT cleared, so the
++				   signatures and the bitmap accumulate. Terminates because each round consumes
++				   RAR slots and the helper returns 2 once free_slots < count (W310 §4.4). */
++				goto retest;
++			}
++		}
++		addrs[i % ring] = rec.psa;		/* @0x60bd4 */
++		masks[i % ring] = ssb_rec_mask(&rec);	/* @0x60bd8 */
++		i++;
++	}
++	/* three conversions, two loaded: the oracle's third vararg is the record itself, i.e. psa
++	   again (W310 §5.4) — passed explicitly here so the line reads the same */
++	ONU_DEBUG_MSG("Last checked segment #%d (0x%08X): %p", seg, rec.psa, (void *)rec.psa);
++	return (int)failed;
++}
++
++/** ABI row 21 / CLI onusc — oracle onu_ssb_check @0x1f544 (344 B, W310 §5.1). SINGLE literal-0
++    return: a pool-empty -1 travels as DATA in out[0] (0xFFFFFFFF), never as a status. Inputs are
++    read BEFORE the first output store, so in == out aliasing stays safe (@0x1f56c/0x1f5d0/0x1f5d4
++    precede @0x1f618). Reply, 68 B: [0] failed-segment count · [1..8] the failed-word bitmaps ·
++    [9..16] the segment addresses (W310 §5.2 — the CLI help's "patterns"/"dmgd_cell_addr" labels). */
++enum onu_errorcode onu_ssb_check(struct onu_device *p_dev, const void *in, void *out)
++{
++	const uint32_t *param_in = (const uint32_t *)in;
++	uint32_t *param_out = (uint32_t *)out;
++	uint32_t masks[8] = { 0 }, addrs[8] = { 0 };
++	uint32_t seg_num, pattern;
++	unsigned int k;
++	int r;
++
++	(void)p_dev;
++	/* @0x1f568 / @0x1f67c store and clear the never-read "test running" byte — see the storage note */
++	ONU_DEBUG_MSG("SSB check start for %d segments", param_in[0]);
++	seg_num = param_in[0];
++	pattern = param_in[1];
++	r = ssb_segm_test_range(seg_num & 0xff, pattern, masks, addrs, 8);
++	if (r != 0)
++		ONU_DEBUG_WRN("SSB check found %d memory errors", r);
++	else
++		ONU_DEBUG_MSG("SSB check found no errors");
++	param_out[0] = (uint32_t)r;
++	for (k = 0; k < 8; k++) {
++		param_out[1 + k] = masks[k];
++		param_out[9 + k] = addrs[k];
++	}
++	return (enum onu_errorcode)0;
++}
++
+ #if defined(INCLUDE_DUMP)
+ 
++/* ── the four /proc reporters of the self-test, oracle .data dump table rows +0x648..+0x684
++   (W310 §3.3), file-static readers of the table above; they are the LAST four rows of the table
++   on both sides. ssb_checked and ssb_statistics chain into ssb_errors then ssb_rar as the oracle
++   does (jal 0x4b0b0 then tail j 0x4b018). */
++
++/** /proc/driver/onu/ssb_rar — anon@0x4b018 (152 B) */
++void ssb_rar_dump(struct seq_file *s)
++{
++	uint32_t rar[9];
++
++	ssb_rar_get(rar);
++	seq_printf(s, "\nRAR overview\n\n");
++	seq_printf(s, "         0        1        2        3        4        5        6        7        8\n");
++	seq_printf(s, "RAR: %08X %08X %08X %08X %08X %08X %08X %08X %08X\n\n",
++		   rar[0], rar[1], rar[2], rar[3], rar[4], rar[5], rar[6], rar[7], rar[8]);
++}
++
++/** /proc/driver/onu/ssb_errors — anon@0x4b0b0 (212 B): the five counters; the percentage is
++    (not_checked * 100) / 18432, the oracle's mulhi 0x38e38e39 >> 12 */
++void ssb_errors_dump(struct seq_file *s)
++{
++	int not_checked = ONU_GPE_LLT_MAX - ssb_checked_once;
++
++	seq_printf(s, "\nSSB CHECK ERRORS\n\n");
++	seq_printf(s, "    segments not yet checked:   %d (%d%%)\n", not_checked,
++		   (not_checked * 100) / ONU_GPE_LLT_MAX);
++	seq_printf(s, "    failed segments found:      %d\n", ssb_failed_segments);
++	seq_printf(s, "    failed words found:         %d\n", ssb_failed_words);
++	seq_printf(s, "    segments fixed - RAR:       %d\n", ssb_fixed_rar);
++	seq_printf(s, "    segments fixed - hold:      %d\n", ssb_fixed_hold);
++}
++
++/** /proc/driver/onu/ssb_checked — anon@0x4b510 (400 B): the 1024-segment window around the last
++    segment touched, only the entries whose check counter is nonzero */
++void ssb_checked_dump(struct seq_file *s)
++{
++	uint16_t seg = (uint16_t)((ssb_last_segment >> 10) << 10);
++	uint16_t end = (uint16_t)(((ssb_last_segment >> 10) + 1) << 10);
++
++	seq_printf(s, "\nONLY CHECKED SSB SEGMENTS INFORMATION\n\n");
++	if (end > ONU_GPE_LLT_MAX)	/* `sltiu $2,$19,0x4801` @0x4b568 */
++		end = ONU_GPE_LLT_MAX;
++	for (; seg < end; seg++) {
++		uint32_t w = ssb_seg_status[seg];
++		uint32_t cnt = w >> 18;
++		uint32_t psa;
++		const char *err, *st;
++
++		if (cnt == 0)
++			continue;
++		psa = ssb_segment_psa(seg);
++		err = (w & 0xffff) ? "-> with ERROR" : "";
++		st = (w & (1u << 16)) ? " - hold" :
++		     (w & (1u << 17)) ? " - repaired using RAR and released" : "";
++		seq_printf(s, "seg. #%05d (0x%08X): checked %5dx: %s  %s\n", seg, psa, cnt, err, st);
++	}
++	ssb_errors_dump(s);
++	ssb_rar_dump(s);
++}
++
++/** /proc/driver/onu/ssb_statistics — anon@0x4b6b0 (388 B): all 0x4800 entries, 16 per row */
++void ssb_statistics_dump(struct seq_file *s)
++{
++	uint32_t seg;
++
++	seq_printf(s, "\nALL SSB SEGMENTS CHECK INFORMATION\n\n");
++	seq_printf(s, "            +000 +040 +080 +0C0 +100 +140 +180 +1C0 +200 +240 +280 +2C0 +300 +340 +380 +3C0 ");
++	for (seg = 0; seg < ONU_GPE_LLT_MAX; seg++) {
++		uint32_t w = ssb_seg_status[seg];
++
++		if ((seg & 0xf) == 0) {
++			seq_printf(s, "\n");
++			seq_printf(s, "0x%08X  ", ssb_segment_psa(seg));
++		}
++		if (w & (1u << 16))
++			seq_printf(s, "hold ");
++		else if (w & (1u << 17))
++			seq_printf(s, " RAR ");
++		else
++			seq_printf(s, "%4d ", w >> 18);
++	}
++	seq_printf(s, "\n");
++	ssb_errors_dump(s);
++	ssb_rar_dump(s);
++}
++
+ extern int g_p;
+ 
+ void ssb_dump(struct seq_file *s)
+diff -urN a/src/drv_onu_ll_ssb.h b/src/drv_onu_ll_ssb.h
+--- a/src/drv_onu_ll_ssb.h	2026-09-10 14:29:58.234171329 +0100
++++ b/src/drv_onu_ll_ssb.h	2026-09-10 14:29:58.234652994 +0100
+@@ -180,6 +180,23 @@
+ */
+ int ssb_rar_set(const uint32_t *in);
+ 
++/* ── the SBS0RAM segment march self-test (FIO_ONU_SSB_CHECK / CLI onusc), #FAITHFUL-999zzzzs2 (#376) */
++struct ssb_test_record;
++
++/**
++   Test `seg_count' (8-bit) free segments with `pattern' (0 = the six-pattern sweep); the last
++   `ring' results land in masks[]/addrs[]. Sleeps ~525 ms per segment, holds no lock.
++   \return failed-segment count, or -1 when the free pool is empty
++*/
++int ssb_segm_test_range(uint32_t seg_count, const uint32_t pattern, uint32_t *masks,
++			uint32_t *addrs, const uint32_t ring);
++
++/** Print the 19 ERR-level lines describing one failed segment. */
++void ssb_segm_tst_rslt_print(const struct ssb_test_record *rec);
++
++/** One RAR word per nonzero nibble of the failed-word bitmap; `count' receives how many (<= 4). */
++void get_slices_addresses(const struct ssb_test_record *rec, uint32_t *out, uint8_t *count);
++
+ #if defined(INCLUDE_DUMP)
+ 
+ /**
+@@ -187,6 +204,12 @@
+ */
+ void ssb_dump(struct seq_file *s);
+ 
++/** the self-test's four /proc reporters (oracle dump-table rows +0x648..+0x684) */
++void ssb_statistics_dump(struct seq_file *s);
++void ssb_checked_dump(struct seq_file *s);
++void ssb_errors_dump(struct seq_file *s);
++void ssb_rar_dump(struct seq_file *s);
++
+ #endif
+ 
+ /*! @} */

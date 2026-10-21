@@ -1,0 +1,267 @@
+TASKS #407 (#90's deferral) — the 16-byte 7.5.1 FIO_LAN_CFG_SET/GET wire (spec a4_specs/W326_LAN_CFG_751_WIRE.md, Opus decode
+2026-09-16; the assert text and both CLI format strings re-checked against mod_onu.ko .rodata).
+
+  The 7.5.1 wire is {fw_mode, mdio_data_rate, mdio_short_preamble_en, mdio_en} (16 B; every access in lan_cfg_set @0x42b18
+  and lan_cfg_get @0x42de0 is lwl/lwr or swl/swr). Ours dispatched the 4.5.0 20-byte struct lan_cfg {mux_mode,
+  mdio_dev_addr[4], mdio_data_rate, mdio_short_preamble_en, mdio_en} on that wire: every word of the GET reply was wrong and a
+  direct SET was mis-parsed the same way. abi_wire_check.py had carried both rows as DEFERRED since 2026-07-28.
+
+  Port = the lan_port_cfg_*_751 marshal pattern: struct lan_cfg_751 (+ the ioctl macros), lan_cfg_set_751 / lan_cfg_get_751
+  translating onto the internal struct with the SGMII host mux and ONU_LAN_MDIO_ADDR_NULL dev_addrs the CLI has forced since
+  #14/#35, fw_mode kept in a file-static (oracle ctrl+0xFDE8: one writer @0x42c48, readers @0x42e78 and the anonymous FE-PHY
+  port handler @0x47ec8 that refuses with -6006 unless fw_mode == 1), the live ABI rows re-pointed, and the CLI pair speaking
+  the oracle's four-token form and its reply format "errorcode=%d fw_mode=%u mdio_data_rate=%u mdio_short_preamble_en=%u
+  mdio_en=%u %s". The oracle stores fw_mode after the -5 range test and before the -1 MDIO-rate failure, so the store follows
+  the inner call on every rc but -5. lan_cfg_set also gains the oracle's ERR line on its -5 arm (@0x42b5c).
+  ⚠ fw_mode is NOT lan_mux_mode (W326 §6.4) and no second LAN-valid byte is added (lan_mux_mode == LAN_MUX_UNDEFINED is the
+  oracle byte's value-matching twin at 12 sites). REFUTED and rewritten: the "oracle hard-codes four mdio_dev_addr to -1
+  @0x42d84/0x42d8c" note -- those are the failure print's %d and the -1 return; the -1 stores @0x42c9c go to the xMII-index shadow.
+  NOT here (W326 §6.5.7, own patch): the SET call order (clkdis -> activate -> sleep -> rate_set, unconditional) and
+  lan_cfg_get's phy_addr_get call.
+
+Generator: port_scoping/patch_scripts/gen_999zzzzu2_lan_cfg_751_wire.py (patch_gen.py; anchors from build_dir with 999zzzzu0
+applied; dry-run --fuzz=0 clean, 11 hunks in 5 files).
+
+diff -urN a/src/drv_onu_abi751_tables.c b/src/drv_onu_abi751_tables.c
+--- a/src/drv_onu_abi751_tables.c	2026-09-16 11:30:31.550503867 +0100
++++ b/src/drv_onu_abi751_tables.c	2026-09-16 11:30:31.553678120 +0100
+@@ -428,8 +428,10 @@
+    so a NEW one fails the build while these stay put. */
+ const struct onu_entry lan_function_table[] = {
+ 	GE(0x20000700, "FIO_LAN_INIT", 0, 0, lan_init, 0, 0),  /* nr 0 */
+-	GE(0x80100701, "FIO_LAN_CFG_SET", 16, 0, 0, lan_cfg_set, 0),  /* nr 1 */
+-	GE(0x40100702, "FIO_LAN_CFG_GET", 0, 16, 0, lan_cfg_get, 0),  /* nr 2 */
++	/* #FAITHFUL-999zzzzu2 (W326): the 16-B wire is struct lan_cfg_751, marshalled by the _751 pair -- the 4.5.0
++	   20-B struct lan_cfg was being copied 16 B at a time with every word in the wrong place. */
++	GE(0x80100701, "FIO_LAN_CFG_SET", 16, 0, 0, lan_cfg_set_751, 0),  /* nr 1 */
++	GE(0x40100702, "FIO_LAN_CFG_GET", 0, 16, 0, lan_cfg_get_751, 0),  /* nr 2 */
+ 	/* #FAITHFUL-500b (task #43): THIS is the LIVE dispatch table -- onu_ioctl()
+ 	   in drv_onu_linux.c walks lan_function_table; the TE*() table over in
+ 	   drv_onu_lan.c is lan_function_table_dead450 and is NEVER dispatched.
+diff -urN a/src/drv_onu_cli.c b/src/drv_onu_cli.c
+--- a/src/drv_onu_cli.c	2026-09-16 11:30:31.550561054 +0100
++++ b/src/drv_onu_cli.c	2026-09-16 11:30:31.559494400 +0100
+@@ -10894,7 +10894,7 @@
+ {
+ 	int ret = 0;
+ 	enum onu_errorcode fct_ret = (enum onu_errorcode) 0;
+-	struct lan_cfg param;
++	struct lan_cfg_751 param;		/* #FAITHFUL-999zzzzu2: the 7.5.1 wire */
+ 
+ #ifndef ONU_DEBUG_DISABLE
+ 	static const char usage[] =
+@@ -10927,32 +10927,17 @@
+ 
+ 	/* task #35: 7.5.1 lan_cfg_set / lancs = 4 tokens
+ 	 *   fw_mode  mdio_data_rate  mdio_short_preamble_en  mdio_en
+-	 * 7.5.1 DROPPED the leading mux_mode enum and the int8 mdio_dev_addr[4]
+-	 * array (per-port MDIO addr moved to lanpcs/lannics). This board's host
+-	 * lane IS SGMII, so we reproduce the PROVEN 4.5.0 SGMII end-state
+-	 * (task #14): drive the 4.5.0 lan_cfg with mux_mode =
+-	 * LAN_MUX_GPHY2_GMII_SGMII(4) and mdio_dev_addr[] = ONU_LAN_MDIO_ADDR_NULL,
+-	 * carrying mdio_data_rate/short_preamble/en straight from the args.
+-	 * fw_mode (GPHY firmware selection) has no 4.5.0 lan_cfg field and no
+-	 * effect on the SGMII host lane here, so it is parsed and dropped. */
+-	{
+-		enum lan_phy_firmware_mode fw_mode = LAN_PHY_FIRMWARE_MODE_NONE;
+-
+-		if ((ret = onu_cli_check_help(p_cmd, usage, bufsize_max, p_out)) >= 0) {
+-			return ret;
+-		}
+-		ret = onu_cli_sscanf(p_cmd, "%u %u %u %u", &fw_mode, &param.mdio_data_rate, &param.mdio_short_preamble_en, &param.mdio_en);
+-		if (ret != 4) {
+-			return onu_cli_check_help("-h", usage, bufsize_max, p_out);
+-		}
+-		(void)fw_mode;
+-		param.mux_mode = LAN_MUX_GPHY2_GMII_SGMII; /* proven SGMII host mux */
+-		param.mdio_dev_addr[0] = ONU_LAN_MDIO_ADDR_NULL;
+-		param.mdio_dev_addr[1] = ONU_LAN_MDIO_ADDR_NULL;
+-		param.mdio_dev_addr[2] = ONU_LAN_MDIO_ADDR_NULL;
+-		param.mdio_dev_addr[3] = ONU_LAN_MDIO_ADDR_NULL;
++	 * = struct lan_cfg_751, the 7.5.1 wire (#FAITHFUL-999zzzzu2, W326). The SGMII host mux and the
++	 * ONU_LAN_MDIO_ADDR_NULL dev_addrs that #14/#35 forced here now live in lan_cfg_set_751,
++	 * and fw_mode is STORED (oracle ctrl+0xFDE8) instead of parsed and dropped. */
++	if ((ret = onu_cli_check_help(p_cmd, usage, bufsize_max, p_out)) >= 0) {
++		return ret;
++	}
++	ret = onu_cli_sscanf(p_cmd, "%u %u %u %u", &param.fw_mode, &param.mdio_data_rate, &param.mdio_short_preamble_en, &param.mdio_en);
++	if (ret != 4) {
++		return onu_cli_check_help("-h", usage, bufsize_max, p_out);
+ 	}
+-	fct_ret = lan_cfg_set(p_dev, &param);
++	fct_ret = lan_cfg_set_751(p_dev, &param);
+ 	return sprintf(p_out, "errorcode=%d " ONU_CRLF, (int)fct_ret);
+ }
+ 
+@@ -10970,7 +10955,7 @@
+ {
+ 	int ret = 0;
+ 	enum onu_errorcode fct_ret = (enum onu_errorcode) 0;
+-	struct lan_cfg param;
++	struct lan_cfg_751 param;		/* #FAITHFUL-999zzzzu2: the 7.5.1 wire */
+ 
+ #ifndef ONU_DEBUG_DISABLE
+ 	static const char usage[] =
+@@ -11007,8 +10992,9 @@
+ 	if ((ret = onu_cli_check_help(p_cmd, usage, bufsize_max, p_out)) >= 0) {
+ 		return ret;
+ 	}
+-	fct_ret = lan_cfg_get(p_dev, &param);
+-	return sprintf(p_out, "errorcode=%d mux_mode=%u mdio_dev_addr=\"%d %d %d %d\" mdio_data_rate=%u mdio_short_preamble_en=%u mdio_en=%u " ONU_CRLF, (int)fct_ret, param.mux_mode, param.mdio_dev_addr[0], param.mdio_dev_addr[1], param.mdio_dev_addr[2], param.mdio_dev_addr[3], param.mdio_data_rate, param.mdio_short_preamble_en, param.mdio_en);
++	fct_ret = lan_cfg_get_751(p_dev, &param);
++	/* #FAITHFUL-999zzzzu2: the oracle's own reply format (.rodata: errorcode, then wire words 0..3, then a trailing %s). */
++	return sprintf(p_out, "errorcode=%d fw_mode=%u mdio_data_rate=%u mdio_short_preamble_en=%u mdio_en=%u %s", (int)fct_ret, param.fw_mode, param.mdio_data_rate, param.mdio_short_preamble_en, param.mdio_en, ONU_CRLF);
+ }
+ 
+ /** Handle command
+diff -urN a/src/drv_onu_lan_api.h b/src/drv_onu_lan_api.h
+--- a/src/drv_onu_lan_api.h	2026-09-16 11:30:31.550451318 +0100
++++ b/src/drv_onu_lan_api.h	2026-09-16 11:30:31.553517528 +0100
+@@ -53,6 +53,11 @@
+ 					const struct lan_port_index *in,
+ 					struct lan_port_cfg_751 *out);
+ 
++/* #FAITHFUL-999zzzzu2: the 16-B 7.5.1 wire marshal pair for the magic-7 nr 1/2 ioctls (TASKS #407). */
++enum onu_errorcode lan_cfg_set_751(struct onu_device *p_dev,
++				   const struct lan_cfg_751 *in);
++enum onu_errorcode lan_cfg_get_751(struct onu_device *p_dev, struct lan_cfg_751 *out);
++
+ enum onu_errorcode lan_port_enable(struct onu_device *p_dev,
+ 				   const struct lan_port_index *param);
+ 
+diff -urN a/src/drv_onu_lan.c b/src/drv_onu_lan.c
+--- a/src/drv_onu_lan.c	2026-09-16 11:30:31.550322455 +0100
++++ b/src/drv_onu_lan.c	2026-09-16 11:30:31.553254042 +0100
+@@ -487,16 +487,21 @@
+ 	   this is exactly the oracle's `sltiu $2,$2,6` cited above; before the renumber the
+ 	   same two names spanned only 0..3 and silently rejected 10M and 20M. */
+ 	if (param->mdio_data_rate < MDIO_MODE_SPEED_DEFAULT ||
+-	    param->mdio_data_rate > MDIO_MODE_SPEED_20M)
++	    param->mdio_data_rate > MDIO_MODE_SPEED_20M) {
++		/* #FAITHFUL-999zzzzu2 (W326 §2.1 @0x42b5c-0x42b80): the oracle prints the assertion text at level 2
++		   before the -5 in the `j` delay slot @0x42b88; ours returned -5 silently. */
++		ONU_DEBUG_ERR("param->mdio_data_rate < MDIO_MODE_SPEED_DEFAULT || param->mdio_data_rate > MDIO_MODE_SPEED_20M");
+ 		return ONU751_VALUE_RANGE_ERR;
++	}
+ 
+-	/* ⚠ NO ORACLE TWIN, and the field itself left the 7.5.1 wire: the 7.5.1
+-	   payload is {fw_mode, mdio_data_rate, mdio_short_preamble_en, mdio_en}
+-	   (16 B) with NO mdio_dev_addr[] — the oracle HARD-CODES all four slots
+-	   to -1 (0x42d84/0x42d8c). Both checks below are therefore inert on any
+-	   7.5.1-shaped input (int8_t -1 is neither > 31 nor != ADDR_NULL). Kept
+-	   as-is, value made 7.5.1-shaped, pending the lan_cfg_set wire rework
+-	   that abi_wire_check already carries as DEFERRED. */
++	/* ⚠ NO ORACLE TWIN, and the field itself left the 7.5.1 wire: the 7.5.1 payload is
++	   {fw_mode, mdio_data_rate, mdio_short_preamble_en, mdio_en} (16 B, struct lan_cfg_751,
++	   #FAITHFUL-999zzzzu2) with NO mdio_dev_addr[]. The marshal lan_cfg_set_751 below fills all four
++	   with ONU_LAN_MDIO_ADDR_NULL, so both checks below are inert on the ioctl path and live
++	   only for in-driver callers of this internal struct. ⚠ W326 §2.6 REFUTED the old note here
++	   that "the oracle hard-codes all four slots to -1 @0x42d84/0x42d8c": 0x42d84 is the %d of
++	   the MDIO-speed failure print and 0x42d8c its -1 return; the oracle's -1 stores @0x42c9c go
++	   to the per-port xMII-index shadow (ctrl+0xFDD5+i, our lan_xmii_idx[]), not to a dev_addr. */
+ 	for (i = 0; i < ONU_GPE_MAX_ETH_UNI; i++) {
+ 		if (param->mdio_dev_addr[i] > 31)
+ 			return ONU751_VALUE_RANGE_ERR;
+@@ -2907,6 +2912,58 @@
+ 	return ONU_STATUS_OK;
+ }
+ 
++/* #FAITHFUL-999zzzzu2 (W326, TASKS #407 / #90): the 16-B FIO_LAN_CFG_SET/GET wire, marshalled onto the internal
++   struct lan_cfg the way lan_port_cfg_*_751 marshals the 52-B port wire.
++   ORACLE ctrl+0xFDE8 = fw_mode: ONE writer (lan_cfg_set @0x42c48, wire word 0, stored after the -5 range
++   test @0x42b50 and before the MDIO clock work that can fail with -1 @0x42d8c) and TWO readers
++   (lan_cfg_get @0x42e78 -> wire word 0; the anonymous FE-PHY port handler @0x47ec8, which refuses
++   with -6006 unless fw_mode == 1). Held here as a file-static like the other wire shadows.
++   ⚠ fw_mode is NOT lan_mux_mode (W326 §6.4): both discriminate on the value 1 in the GPHY firmware
++   selection, but the enums diverge from 2 up and 7.5.1 never derives a GMAC mux from fw_mode --
++   the host lane keeps the SGMII mux constant the CLI has supplied since #14. The LAN-init gate is
++   `lan_mux_mode == LAN_MUX_UNDEFINED` at 12 sites (the value-matching twin of the oracle's
++   ctrl+0xFDEC byte, recorded above) -- no second valid flag is added. */
++static uint32_t lan_wire751_fw_mode;
++
++enum onu_errorcode lan_cfg_set_751(struct onu_device *p_dev,
++				   const struct lan_cfg_751 *in)
++{
++	struct lan_cfg cfg;
++	enum onu_errorcode ret;
++
++	memset(&cfg, 0, sizeof(cfg));
++	cfg.mux_mode = LAN_MUX_GPHY2_GMII_SGMII;		/* no mux on the 7.5.1 wire; the proven SGMII host mux */
++	cfg.mdio_dev_addr[0] = ONU_LAN_MDIO_ADDR_NULL;	/* left the wire in 7.5.1 (lan_port_cfg carries them) */
++	cfg.mdio_dev_addr[1] = ONU_LAN_MDIO_ADDR_NULL;
++	cfg.mdio_dev_addr[2] = ONU_LAN_MDIO_ADDR_NULL;
++	cfg.mdio_dev_addr[3] = ONU_LAN_MDIO_ADDR_NULL;
++	cfg.mdio_data_rate = (enum mdio_mode_speed)in->mdio_data_rate;
++	cfg.mdio_short_preamble_en = in->mdio_short_preamble_en;
++	cfg.mdio_en = in->mdio_en;
++
++	ret = lan_cfg_set(p_dev, &cfg);
++	if (ret != ONU751_VALUE_RANGE_ERR)			/* @0x42c48: stored on the 0 and -1 paths, not after the -5 */
++		lan_wire751_fw_mode = in->fw_mode;
++	return ret;
++}
++
++enum onu_errorcode lan_cfg_get_751(struct onu_device *p_dev, struct lan_cfg_751 *out)
++{
++	struct lan_cfg cfg;
++	enum onu_errorcode ret;
++
++	memset(&cfg, 0, sizeof(cfg));
++	ret = lan_cfg_get(p_dev, &cfg);				/* keeps the -6012 not-initialised gate */
++	if (ret != ONU_STATUS_OK)
++		return ret;
++
++	out->fw_mode = lan_wire751_fw_mode;			/* @0x42e78 */
++	out->mdio_data_rate = (uint32_t)cfg.mdio_data_rate;	/* @0x42e54 eim_mdio_clock_rate_get */
++	out->mdio_short_preamble_en = cfg.mdio_short_preamble_en;	/* @0x42e1c-0x42e4c, OR over the ports */
++	out->mdio_en = cfg.mdio_en;				/* @0x42e60 sys_eth_mdio_is_active */
++	return ONU_STATUS_OK;
++}
++
+ /** The lan_port_enable function is used to enable a single UNI port.
+ */
+ 
+diff -urN a/src/include/drv_onu_lan_interface.h b/src/include/drv_onu_lan_interface.h
+--- a/src/include/drv_onu_lan_interface.h	2026-09-16 11:30:31.550201668 +0100
++++ b/src/include/drv_onu_lan_interface.h	2026-09-16 11:30:31.551946471 +0100
+@@ -170,6 +170,21 @@
+ 	uint32_t mdio_en;
+ } __PACKED__;
+ 
++/** #FAITHFUL-999zzzzu2 (W326 §3.1, TASKS #407): the 7.5.1 FIO_LAN_CFG_SET / FIO_LAN_CFG_GET wire -- 16 B, every
++    access in the oracle handlers is lwl/lwr or swl/swr (lan_cfg_set @0x42b18, lan_cfg_get @0x42de0).
++    7.5.1 dropped mux_mode and the int8_t mdio_dev_addr[4] (per-port MDIO moved to lan_port_cfg) and put
++    fw_mode -- the GPHY firmware selector -- in word 0. Field names are the oracle's own CLI help text. */
++struct lan_cfg_751 {
++	/** GPHY firmware selection: LAN_PHY_FIRMWARE_MODE_NONE = 0, _22F = 1, _11G = 2. */
++	uint32_t fw_mode;
++	/** MDIO data rate (enum mdio_mode_speed); SET rejects values >= 6 with -5. */
++	uint32_t mdio_data_rate;
++	/** MDIO preamble mode; GET returns the OR over the four ports. */
++	uint32_t mdio_short_preamble_en;
++	/** MDIO interface enable; never read by SET, GET reports sys_eth_mdio_is_active(). */
++	uint32_t mdio_en;
++} __PACKED__;
++
+ /** Structure to identify LAN port.*/
+ struct lan_port_index {
+ 	/** Port Selection.
+@@ -715,7 +730,8 @@
+   - An error code in case of error.
+ 
+ */
+-#define FIO_LAN_CFG_SET _IOW(LAN_MAGIC, 0x01, struct lan_cfg)
++/* #FAITHFUL-999zzzzu2: wire type = the 16-B 7.5.1 layout (cmd 0x80100701 / 0x40100702), see struct lan_cfg_751. */
++#define FIO_LAN_CFG_SET _IOW(LAN_MAGIC, 0x01, struct lan_cfg_751)
+ 
+ /**
+   Read the Ethernet interface hardware configuration.
+@@ -730,7 +746,7 @@
+   - An error code in case of error.
+ 
+ */
+-#define FIO_LAN_CFG_GET _IOR(LAN_MAGIC, 0x02, struct lan_cfg)
++#define FIO_LAN_CFG_GET _IOR(LAN_MAGIC, 0x02, struct lan_cfg_751)
+ 
+ /**
+   Configure the Ethernet per-port interface hardware.

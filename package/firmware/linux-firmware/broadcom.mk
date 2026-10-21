@@ -167,9 +167,6 @@ define Package/brcmfmac-nvram-4356-sdio/install
 	$(INSTALL_DATA) \
 		$(PKG_BUILD_DIR)/brcm/brcmfmac4356-sdio.AP6356S.txt \
 		$(1)/lib/firmware/brcm/
-	$(LN) \
-		brcmfmac4356-sdio.AP6356S.txt \
-		$(1)/lib/firmware/brcm/brcmfmac4356-sdio.friendlyarm,nanopc-t4.txt
 endef
 $(eval $(call BuildPackage,brcmfmac-nvram-4356-sdio))
 

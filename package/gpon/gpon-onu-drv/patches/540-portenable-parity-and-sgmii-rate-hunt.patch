@@ -1,0 +1,185 @@
+--- a/src/drv_onu_lan.c
++++ b/src/drv_onu_lan.c
+@@ -448,8 +448,12 @@
+ 		} else
+ 			eim_phy_autopoll_enable_set(i, false);
+ 
+-		/* control preamble setting, common for all ports */
+-		eim_short_preamble_enable_set(i, param->mdio_short_preamble_en);
++		/* control preamble setting, common for all ports.
++		   #FAITHFUL-540: oracle lan_cfg_set @0x42cb4 passes the PHYSICAL lane
++		   (`subu $4,$22(=3),$18`), not the logical index. */
++		eim_short_preamble_enable_set(
++			(uint8_t)(ONU_GPE_MAX_ETH_UNI - 1 - i),
++			param->mdio_short_preamble_en);
+ 	}
+ 
+ 	/* store MDIO addresses internally */
+@@ -1167,6 +1171,26 @@
+ 			     const bool enable);
+ static uint8_t sgmii_sync_miss[4];	/* oracle poll miss-counter: autoneg_enable(1) on 0xff->0x00 wrap */
+ static uint8_t sgmii_sync_ok[4];	/* oracle poll sync-counter: autoneg_enable(0) + latch at 5 */
++/* #FAITHFUL-540 (task #86/#91): the oracle's SGMII rate machinery, which our port had
++   no equivalent of. CL37/1000BASE-X carries NO speed field, so the oracle never decodes
++   a speed from the aneg word: the resolved speed handed to the link-up commit is ALWAYS
++   the global rate cache at ctrl+0x1032C (single read @0x4705c -> stat[2] @0x47068).
++   That cache is
++     * SEEDED on a FRESH port activate with `speed_mode ? speed_mode : 4`
++       (sub_42FA8 @0x42fd0-0x42fe8, reached only as sgmii_hw_enable's tail-call @0x47350,
++        and skipped when the port-active flag B+0x00 is already set @0x473a0), and
++     * HUNTED: after 9 consecutive TBI-sync misses the oracle TOGGLES it 4<->5
++       ("SERDES: switch speed to 1000" @0x4312c / "...2500" @0x43148) and re-brings the
++       lane up, every ~4.5 s until sync. THAT is how stock reaches whatever rate the far
++       end needs — 1000 into a 1G-forced router cage, 2500 into the 2.5G bench converter
++       — from the SAME configured speed_mode=5.
++   Ours derived sts.speed from the configured `mode` (mode 15 != SGMII_FAST => 1000), so
++   every link-up commit programmed 1G and the 2.5G bench lane went dead. The oracle's
++   default is .bss 0 and data_rate_set(0) writes nothing, so a literal 4 can only come
++   from the seed or the hunt, never from "no information". */
++static enum lan_mode_speed sgmii_rate_sel = LAN_MODE_SPEED_AUTO;
++static uint32_t sgmii_autoneg_cache;
++static uint8_t sgmii_active[ONU_GPE_MAX_ETH_UNI];
+ /* #FAITHFUL-520: defined with the patch-500 wire shadows further down. */
+ int32_t lan_wire751_mdio_get(const uint8_t port);
+ 
+@@ -1291,9 +1315,8 @@
+ 	if (ctrl->lan_port_cfg[port_num].uni_port_en) {
+ 		/* TBISTAT.SSTAT: 8b/10b sync with the host */
+ 		sts.up = (tbi_r32(0x24) & 0x8) ? true : false;
+-		sts.speed = ctrl->lan_port_cfg[port_num].mode ==
+-			    LAN_MODE_SGMII_FAST ? LAN_MODE_SPEED_2500 :
+-						  LAN_MODE_SPEED_1000;
++		/* #FAITHFUL-540: oracle @0x47068 — stat[2] IS the rate cache. */
++		sts.speed = sgmii_rate_sel;
+ 		/* #FAITHFUL-AUDIT A-poll (RE-RE-CORRECTED 2026-07-23, personally disasm-verified
+ 		   @0x46f40-0x46fa8 + SGMII_CARRIER_ORACLE_CHAIN.md — the previous "no re-init"
+ 		   reading of this block MISREAD the branch structure and CAUSED carrier=0):
+@@ -1328,13 +1351,26 @@
+ 				   (arg = the cached resolved speed) -> zero the sync-ok
+ 				   latch (sb $zero,0x331 @0x4318c) -> eim_sgmii_init.
+ 				   (Attempt-1 omitted the deactivate + latch-zero.) */
++				/* #FAITHFUL-540: TOGGLE the rate cache first. Oracle
++				   sub_42FA8 @0x430dc-0x43148 runs the hunt only when
++				   speed_mode == 5 (@0x430e4), mode == 15 (@0x430f8) and the
++				   cached autoneg_mode == 3 (@0x43110); then 4->5 (@0x43148)
++				   or 5->4 (@0x4312c). Without it the re-kick retried the SAME
++				   rate forever, so a lane whose peer needs the other rate
++				   never came up. */
++				if (ctrl->lan_port_cfg[port_num].speed_mode ==
++						LAN_MODE_SPEED_2500 &&
++				    ctrl->lan_port_cfg[port_num].mode ==
++						LAN_MODE_TBI_PHY &&
++				    sgmii_autoneg_cache == 3) {
++					if (sgmii_rate_sel == LAN_MODE_SPEED_1000)
++						sgmii_rate_sel = LAN_MODE_SPEED_2500;
++					else if (sgmii_rate_sel == LAN_MODE_SPEED_2500)
++						sgmii_rate_sel = LAN_MODE_SPEED_1000;
++				}
+ 				sys_eth_hw_deactivate(SYS_ETH_DEACT_SGMII);
+ 				sys_eth_hw_activate(SYS_ETH_ACT_SGMII);
+-				sys_eth_sgmii_data_rate_set(
+-					ctrl->lan_port_cfg[port_num].mode ==
+-						LAN_MODE_SGMII_SLOW ?
+-						LAN_MODE_SPEED_1000 :
+-						LAN_MODE_SPEED_2500);
++				sys_eth_sgmii_data_rate_set(sgmii_rate_sel);
+ 				sgmii_sync_ok[port_num] = 0;
+ 				sgmii_serdes_init(ctrl, port_num);
+ 				sgmii_sync_miss[port_num] = 0;
+@@ -1424,7 +1460,44 @@
+ STATIC int sgmii_port_enable(struct onu_control *ctrl,
+ 			     const uint8_t port_num, const bool enable)
+ {
+-	(void)ctrl;
++	/* #FAITHFUL-540 (LAN_PORT_CFG_SET_ORACLE_SPEC.md §3): three per-port steps the
++	   oracle drives from its activate fptr (sub_48720) that we omitted entirely, all
++	   on the PHYSICAL lane (3 - port):
++	     (a) fptr A = phy_pwr_down_set(ctrl, mdio, !enable) @0x48c94 / @0x48cd0. On
++	         this board mdio is ONU_LAN_MDIO_ADDR_NULL for the SGMII lane and
++	         lan_mdio_access() no-ops on that, so it is inert but kept for parity.
++	     (b) iqm_iqueue_enable_set(3-port, enable) @0x48d04 / @0x48d24 — the lane's
++	         GPE ingress queue. We never touched it.
++	     (c) eim_phy_autopoll_enable_set(3-port, enable) when mdio == -1 @0x48b20 /
++	         @0x48b38.
++	   Plus the rate-cache SEED (see sgmii_rate_sel above). Our existing 3300 us
++	   settle on the disable side matches the oracle's onu_udelay(0xce4). */
++	{
++		const uint8_t lane = (uint8_t)(ONU_GPE_MAX_ETH_UNI - 1 - port_num);
++		const int32_t mdio = lan_wire751_mdio_get(port_num);
++
++		phy_pwr_down_set(ctrl, (int8_t)mdio, !enable);
++		iqm_iqueue_enable_set(lane, enable);
++		if (mdio == ONU_LAN_MDIO_ADDR_NULL && !enable)
++			eim_phy_autopoll_enable_set(lane, false);
++
++		/* SEED on a FRESH activate only — the oracle's seeder is skipped when
++		   B+0x00 is already set (@0x473a0), which is what stops a re-enable
++		   from undoing a completed rate hunt. sgmii_active[] stands in for that
++		   flag (the oracle sets B+0x00 only AFTER the fptr returns, so a fresh
++		   activate always seeds). */
++		if (enable && !sgmii_active[port_num]) {
++			const enum lan_mode_speed cfg_speed =
++				ctrl->lan_port_cfg[port_num].speed_mode;
++
++			sgmii_rate_sel = cfg_speed ? cfg_speed :
++						     LAN_MODE_SPEED_1000;
++			sgmii_autoneg_cache =
++				ctrl->lan_port_cfg[port_num].autoneg_mode;
++			sys_eth_sgmii_data_rate_set(sgmii_rate_sel);
++		}
++		sgmii_active[port_num] = enable ? 1 : 0;
++	}
+ 
+ 	/* #FAITHFUL-520: re-arm the lane-sync state machine on EVERY enable/disable.
+ 	   Without this the latch/commit sequence is a once-per-session event and a
+@@ -1463,6 +1536,11 @@
+ 		/* SPEC §5.6: open the TMU egress-port drain gate for this lane
+ 		   (self-contained; without it TX is dropped) */
+ 		lan_egress_port_enable(ctrl, port_num, true);
++		/* #FAITHFUL-540(c): oracle @0x48b20, after the lane work. */
++		if (lan_wire751_mdio_get(port_num) == ONU_LAN_MDIO_ADDR_NULL)
++			eim_phy_autopoll_enable_set(
++				(uint8_t)(ONU_GPE_MAX_ETH_UNI - 1 - port_num),
++				true);
+ 	} else {
+ 		lan_egress_port_enable(ctrl, port_num, false);
+ 		/* need at least 1.64 ms for clearing sync fifo
+--- a/src/drv_onu_ll_iqm.c
++++ b/src/drv_onu_ll_iqm.c
+@@ -397,7 +397,13 @@
+ }
+ #endif /* #ifdef INCLUDE_UNUSED_LL_FUNCTIONS*/
+ 
+-#ifdef INCLUDE_UNUSED_LL_FUNCTIONS
++/* #FAITHFUL-540: NOT unused. The oracle's per-port activate fptr (sub_48720 at
++   ctrl+0xFE08+p*0x124) toggles the lane's GPE INGRESS QUEUE on EVERY port
++   enable/disable: iqm_iqueue_enable_set(3-port, enable) = bit31 (QE) of
++   iqm + 0x20*((3-port)+1). Call sites 0x48d04 (enable, $5=1) / 0x48d24 (disable,
++   $5=0); queue id from .rodata+0x1C580 = {3,2,1,0}. Ours was compiled out and had
++   no caller at all, so the queue was armed once at bring-up by
++   gpe_low_level_modules_enable and never followed the port state. */
+ void iqm_iqueue_enable_set(const uint32_t qid, bool ena)
+ {
+ 	/*
+@@ -405,7 +411,6 @@
+ 	*/
+ 	iqm_w32_mask(IQM_IQT00_QE_EN, ena ? IQM_IQT00_QE_EN : 0, iqt[qid].iqt0);
+ }
+-#endif /* #ifdef INCLUDE_UNUSED_LL_FUNCTIONS*/
+ 
+ #ifdef INCLUDE_UNUSED_LL_FUNCTIONS
+ void iqm_iqueue_enable_get(const uint32_t qid, bool *ena)
+--- a/src/drv_onu_ll_iqm.h
++++ b/src/drv_onu_ll_iqm.h
+@@ -407,8 +407,10 @@
+    \param ena enable = true, disable = false
+ 
+ */
+-void iqm_iqueue_enable_set(const uint32_t qid, bool ena);
+ #endif /* #ifdef INCLUDE_UNUSED_LL_FUNCTIONS*/
++/* #FAITHFUL-540: unconditionally available — the LAN port enable/disable path
++   needs it (oracle sub_48720). */
++void iqm_iqueue_enable_set(const uint32_t qid, bool ena);
+ 
+ #ifdef INCLUDE_UNUSED_LL_FUNCTIONS
+ /**

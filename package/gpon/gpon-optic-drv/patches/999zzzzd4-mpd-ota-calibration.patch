@@ -1,0 +1,189 @@
+Faithful 7.5.1: port `optic_mpd_ota_calibration` (@0xb5b4, 224 B) and add the `ctrl+0x576` member it
+writes. Third link of the chain; depends on 999zzzzd3 (`optic_mpd_p_calibration`, its last absent
+callee).
+
+⭐ THIS PATCH ALSO DISCHARGES A BLOCKER FILED AGAINST TWO OTHER FUNCTIONS. `RECONCILE_BOSA_2026-08-12.md`
+§1.4 filed `ctrl+0x576` as a hard BLOCKER for `bosa_dualloop_ctrl` and `bosa_singleloop_ctrl`: a
+distinct `uint16_t` sitting BETWEEN `temperature_int` (0x574) and `temperature_ext` (0x578), with no
+counterpart in our `struct optic_calibrate` (ours had those two ADJACENT). Its measured writers are
+`optic_ctrl_reset` and `optic_mm_init` (both zeroing) plus **`optic_mpd_ota_calibration`**, and its only
+readers are the two bosa functions (@0xff40, @0x1024c).
+⇒ **Two specs decoded by different agents from OPPOSITE ENDS describe the two ends of one field**:
+RECONCILE_BOSA found the readers and called it a blocker; W59 §3.2 ends this function with exactly the
+store that fills it (`lhu 0x574` @0xb668 -> `sh 0x576` @0xb670). Adding it here is therefore not a
+side-effect — it is the point at which that blocker stops existing.
+⚠ Verified before editing: NO `sizeof` assert covers `optic_calibrate`. This tree asserts only WIRE
+structs — exactly two instances (`optic_ranges == 8`, `optic_fcsi_tia_gain == 2`). And the insertion
+shifts `temperature_ext`, which gate 2dy asserts — that gate now resolves its offsets from DWARF at
+gate time (fixed earlier today after it cried "the seed is gone" on correct code), so the shift is
+absorbed instead of reported as a brick.
+
+⛔⛔ THE LOCK SCOPE IS THE HEADLINE, AND IT IS A PROPERTY OF THESE 224 BYTES.
+`optic_ll_set_calibration_mode` TAKES `IFXOS_MutexGet(ctrl+0x108)` and never releases it;
+`optic_ll_reset_calibration_mode` TAIL-CALLS `IFXOS_MutexRelease` on the same mutex. W59 walked the
+47-node transitive closure and found EXACTLY ONE `MutexGet`, ONE `MutexRelease` and ONE `optic_udelay`
+in it. So this function wraps FOUR multi-minute calibrations in a single critical section — and W60
+independently proved the same path is reachable from a **1000 ms timer softirq** (`optic_timer_handler`
+data == 2, armed by `optic_bosa_powerlevel_set`). ⇒ sleepable lock only, never merged with
+`ctrl+0x0`/`0x118`. This is recorded at the function and in the header prototype because it is the
+kind of constraint that gets discovered at the wrong moment.
+
+⚠ THE FIVE DELAY-SLOT CAPTURES ARE WHY THIS FUNCTION READS WRONG. Every `$17/$18/$19/$20` assignment
+sits in a `jal`'s delay slot, so each captures the PREVIOUS call's `$2`:
+  `0xb618` -> cfr_calibration's · `0xb62c` -> mpd_calibration's · `0xb640` -> p_calibration(0)'s ·
+  `0xb64c` -> p_calibration(1)'s
+⇒ both `bfd_calibration_set` returns and both `reset_calibration_mode` returns are **never captured**.
+Reading `0xb64c` as "capture the call I am making" would attribute `bfd_calibration_set`'s value to the
+error reduction and **lose p_calibration(1)'s status entirely** — and since `bfd_calibration_set` is
+`void` (44 B, never writes `$2`; our declaration is `void` too, so this matches), the misreading would
+feed a stale register into the reduction.
+
+⚠ NO EARLY EXIT: all four calibrations ALWAYS run whatever the earlier ones returned. Only the final
+reduction inspects the statuses, priority cfr > mpd > P0 > P1, and the P0/P1 fold is emitted as an
+UNCONDITIONAL `movz` at `0xb65c`.
+
+⚠ THE ABORT PATH IS INCOHERENT IN THE ORACLE — REPRODUCED, NOT FIXED. On a `set_calibration_mode`
+failure the callee returns having saved nothing and NOT owning the mutex (its branch jumps past the
+five saves), and this function then calls `reset_calibration_mode` unconditionally, which restores five
+PMA words from never-written slots and releases a mutex it does not hold. W59 is explicit that the
+mitigation belongs upstream (a non-failing acquire), not in a guard here — and that `-1` is **fatal at
+`optic_bosa_init`**, which tolerates only {0, +4313, -4314, -4315}. ⚠ On that path
+`temperature_int_ota` is deliberately NOT written (`0xb668`/`0xb670` are unreachable from `0xb5f0`).
+⚠ Only `-1` is reachable from this call site: `-4001` cannot occur because the mode argument is the
+literal 2 (`0xb5b8`), which W59 sharpened from the prior spec's "either -1 or -4001".
+
+⬜ STILL NO CALL SITE. The oracle has TWELVE callers; wiring them is separate work, and one of the
+twelve (`optic_timer_handler`) was filed as dead by W59 §8.3 and then REFUTED by W60 — see the
+correction prepended to W59.
+
+diff -urN a/src/drv_optic_common.h b/src/drv_optic_common.h
+--- a/src/drv_optic_common.h	2026-08-23 08:30:12.231113369 +0100
++++ b/src/drv_optic_common.h	2026-08-23 08:30:12.231573954 +0100
+@@ -675,6 +675,17 @@
+ 
+ 	/** measured internal temperature << OPTIC_FLOAT2INTSHIFT_TEMPERATURE */
+ 	uint16_t temperature_int;
++	/** #FAITHFUL-W59/RECONCILE_BOSA — the die-temperature SNAPSHOT taken at the end of an
++	    OTA calibration.  Oracle `ctrl+0x576`, and its POSITION is the oracle's: it sits
++	    BETWEEN temperature_int (0x574) and temperature_ext (0x578), which were adjacent
++	    here until now.  ⭐ Two specs decoded from OPPOSITE ENDS agree on this one field:
++	    RECONCILE_BOSA_2026-08-12.md §1.4 filed it as the hard blocker for
++	    bosa_dualloop_ctrl/bosa_singleloop_ctrl (its only readers, @0xff40 and @0x1024c),
++	    while W59 §3.2 ends optic_mpd_ota_calibration with exactly the store that fills it
++	    (`lhu 0x574` -> `sh 0x576`).  Its other two writers are optic_ctrl_reset and
++	    optic_mm_init, both zeroing.
++	    ⚠ NOT written on the early-abort path of optic_mpd_ota_calibration — see there. */
++	uint16_t temperature_int_ota;
+ 	/** corrected external temperature << OPTIC_FLOAT2INTSHIFT_TEMPERATURE */
+ 	uint16_t temperature_ext;
+ 	/** NOMINAL external temperature, the EMA accumulator.
+diff -urN a/src/drv_optic_mpd.c b/src/drv_optic_mpd.c
+--- a/src/drv_optic_mpd.c	2026-08-23 08:30:12.231227544 +0100
++++ b/src/drv_optic_mpd.c	2026-08-23 08:30:12.231914634 +0100
+@@ -2237,6 +2237,89 @@
+ 	goto store_p1;
+ }
+ 
++/**
++	Run the full OTA (over-the-air) calibration sequence.
++
++	#FAITHFUL-PORT 7.5.1 `optic_mpd_ota_calibration` @0xb5b4 (224 B).  Decode:
++	`port_scoping/a4_specs/W59_MPD_OTA_CALIBRATION.md` §3.2 — a verify pass which found the
++	prior decode (`OPTIC_MPD_CALIBRATION_ORACLE_SPEC_2026-08-11.md` §3) correct in every
++	particular, the rare spec needing no correction.
++
++	⛔⛔ THE LOCK SCOPE IS A PROPERTY OF THIS FUNCTION, and it is why the warning above is so
++	strong.  `optic_ll_set_calibration_mode` TAKES `IFXOS_MutexGet(ctrl+0x108)` and never
++	releases it; `optic_ll_reset_calibration_mode` TAIL-CALLS `IFXOS_MutexRelease` on the same
++	mutex.  W59 walked the 47-node transitive closure and found EXACTLY ONE MutexGet, ONE
++	MutexRelease and ONE `optic_udelay` in it.  So these 224 bytes wrap four multi-minute
++	calibrations in a single critical section — sleepable lock only, never merged with
++	`ctrl+0x0`/`0x118`.
++
++	⚠ THE FIVE DELAY-SLOT CAPTURES ARE THE THING THAT MAKES THIS FUNCTION LOOK SIMPLE AND
++	READ WRONG.  In the oracle every `$17/$18/$19/$20` assignment sits in a `jal`'s delay
++	slot, so each captures the PREVIOUS call's `$2`, not the call being made:
++	  0xb618 -> cfr_calibration's return   · 0xb62c -> mpd_calibration's
++	  0xb640 -> p_calibration(0)'s         · 0xb64c -> p_calibration(1)'s
++	⇒ both `optic_ll_mpd_bfd_calibration_set` returns and both
++	`optic_ll_reset_calibration_mode` returns are NEVER CAPTURED — discarded.  Reading 0xb64c
++	as "capture the call I am making" would attribute bfd_calibration_set's value to the
++	reduction and lose p_calibration(1)'s status entirely; and since bfd_calibration_set is
++	`void` (44 B, never writes `$2` — measured), that misreading would feed a stale register
++	into the error reduction.
++
++	⚠ NO EARLY EXIT.  All four calibrations ALWAYS run, whatever the earlier ones returned;
++	only the final reduction looks at the statuses, with priority cfr > mpd > P0 > P1.
++
++	⚠ THE ABORT PATH IS INCOHERENT IN THE ORACLE — REPRODUCED, NOT FIXED.  On a
++	set_calibration_mode failure the callee returns without having saved anything and without
++	owning the mutex (its branch jumps past the five saves), and this function then calls
++	reset_calibration_mode UNCONDITIONALLY, which restores five PMA words from never-written
++	slots and releases a mutex it does not hold.  W59 is explicit that the mitigation belongs
++	upstream (a non-failing acquire), not in a guard here.  ⚠ On that path
++	`temperature_int_ota` is deliberately NOT updated (0xb668/0xb670 are unreachable from
++	0xb5f0).  Only `-1` is reachable from this call site — `-4001` cannot occur because the
++	mode argument is the literal 2 (0xb5b8).
++
++	\param p_ctrl Pointer to the optic control structure
++	\return 0, or the first non-zero status in the order cfr > mpd > P0 > P1, or -1
++*/
++enum optic_errorcode optic_mpd_ota_calibration ( struct optic_control *p_ctrl )
++{
++	struct optic_calibrate *cal = &(p_ctrl->calibrate);
++	enum optic_errorcode r;
++	uint32_t mode_out = 0;
++	int32_t s_cfr, s_mpd, s_p0, s_p1;
++
++	r = optic_ll_set_calibration_mode ( p_ctrl, 2, &mode_out );
++	if (r != OPTIC_STATUS_OK) {
++		(void) optic_ll_reset_calibration_mode ( p_ctrl );
++		return r;
++	}
++
++	optic_ll_mpd_bfd_calibration_set ( 1 );
++
++	s_cfr = (int32_t) optic_mpd_cfr_calibration ( p_ctrl, mode_out );
++	s_mpd = (int32_t) optic_mpd_mpd_calibration ( p_ctrl, mode_out );
++	s_p0  = (int32_t) optic_mpd_p_calibration ( p_ctrl, 0, mode_out );
++	s_p1  = (int32_t) optic_mpd_p_calibration ( p_ctrl, 1, mode_out );
++
++	optic_ll_mpd_bfd_calibration_set ( 0 );
++	(void) optic_ll_reset_calibration_mode ( p_ctrl );
++
++	/* first-non-zero reduction, priority cfr > mpd > P0 > P1.  The oracle emits this as
++	   two `movz' plus one `bnez', and the P0/P1 fold at 0xb65c runs UNCONDITIONALLY. */
++	if (s_p0 == 0)
++		s_p0 = s_p1;
++	if (s_cfr == 0) {
++		s_cfr = s_mpd;
++		if (s_mpd == 0)
++			s_cfr = s_p0;
++	}
++
++	/* the die-temperature snapshot — oracle `lhu 0x574` @0xb668 / `sh 0x576` @0xb670 */
++	cal->temperature_int_ota = cal->temperature_int;
++
++	return (enum optic_errorcode) s_cfr;
++}
++
+ enum optic_errorcode optic_mpd_codeword_set ( struct optic_control *p_ctrl,
+                                               bool p0 )
+ {
+diff -urN a/src/drv_optic_mpd.h b/src/drv_optic_mpd.h
+--- a/src/drv_optic_mpd.h	2026-08-23 08:30:12.231324305 +0100
++++ b/src/drv_optic_mpd.h	2026-08-23 08:30:12.231675615 +0100
+@@ -96,6 +96,13 @@
+                                                const int8_t idx,
+                                                const uint32_t offs );
+ 
++/** #FAITHFUL-PORT 7.5.1 optic_mpd_ota_calibration @0xb5b4 (224 B) — the OTA calibration
++    orchestrator: brackets the whole cfr/mpd/P0/P1 sequence in ONE calibration-mode window.
++    ⛔⛔ NEVER from atomic context, and this is the strongest such warning in the driver: the
++    bracket holds an IFXOS mutex across FOUR multi-minute calibrations, and W60 proves this
++    path is also reachable from a 1000 ms timer softirq.  The lock must be sleepable. */
++enum optic_errorcode optic_mpd_ota_calibration ( struct optic_control *p_ctrl );
++
+ /** 999p — measure the actual P0/P1 MPD levels, restoring the DACs afterwards.
+     ⛔ NEVER from atomic context: holds an IFXOS mutex across two multi-second level searches.
+     ⚠ A FAILED SEARCH RETURNS 0 and signals only through a SENTINEL written to all three of that

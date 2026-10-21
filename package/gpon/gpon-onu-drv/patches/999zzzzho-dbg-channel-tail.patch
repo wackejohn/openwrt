@@ -1,0 +1,139 @@
+ANI debug channel: the oracle's last two steps, its announce, and its return (task #306)
+
+Three separate gaps in one tail, and the third is a wrong claim in our own comment.
+
+THE BODY is the 288-byte ANON at oracle 0x22488..0x225a8. ⚠ BOUND IT YOURSELF:
+`sce_run_mask' is 36 B and ENDS at 0x22488, so llvm-objdump's `sce_run_mask+0x24'
+annotation names the wrong owner -- the same nearest-preceding-symbol trap that
+mislabels the two COP dispatchers.
+
+    224b8  sh    $4,0x3000($2)      port_id := 0xFFFF   (before the gate, both paths)
+    224c0  sltiu $2,$2,0x2          olt_type-1 < 2  => {1,2}, else LEVEL-0 print, return 0
+    224f4  jal   gpe_exception_profile_setup   ($5=6, $6=1, $7=0)
+    22514  jal   gpe_ani_exception_cfg_get     (sp+0x78 := 0xfe in the delay slot)
+    22530  jal   gpe_ani_exception_cfg_set     (sp+0x70 := 6)
+    22558  jal   gpe_table_entry_intresp       id 0x19, index 254, cmd 5   <-- MISSING
+    22574  ins   $2,$19,0x0,0x3                bits[2:0] := 6              <-- MISSING
+    22578  ins   $2,$3,0x1f,0x1                bit 31    := 1              <-- MISSING
+    22584  jal   gpe_table_entry_intcmd        cmd 0                       <-- MISSING
+
+WHAT WE HAD: the 0xFFFF reset, the olt_type gate and the profile-6 setup were already
+ported (999h), and the ANI cfg is a direct SET where the oracle does get-modify-set
+(justified in place: GEM 254 is fresh at init, so the preserve is a no-op). The
+READ-MODIFY-WRITE of the DS GEM port entry was absent entirely.
+
+⚠ entry+0x1c IS DATA WORD 3, and both sides agree on the layout: our
+struct gpe_table_entry is id/instance/index/nil at 0x0/0x4/0x8/0xc with data at 0x10
+(read from OUR DWARF with struct_offset.py), and the oracle's own callers put
+id/instance/index at +0x0/+0x4/+0x8 off an entry base of sp+0x18.
+⚠ DELIBERATELY A RAW WORD OP. gpe_ds_gem_port_table is 16 B of bitfields and the struct
+IS the wire format (#304), so naming bits [2:0] and 31 would stake this on my own bit
+accounting. The oracle operates on the raw word; mirroring it is byte-faithful and
+cannot be wrong about a layout. ONU_GPE_COP_GET is 5 and ONU_GPE_COP_SET is 0 in our
+headers -- the oracle's own cmd values, not a translation.
+
+🔴 AND THE CALLER: OUR COMMENT WAS WRONG ABOUT THE ORACLE. It read "the oracle ignores
+the return here too (@0x2b9d8 is the tail call; its result is the caller's), so a failure
+inside the debug-channel setup does not abort gpe_init". 0x2b9d8 is a plain `jal':
+
+    2b9d8  jal   0x22488
+    2b9e0  beqz  $2,0x2ba18       rc == 0 -> skip
+    2b9e4    move $17,$2          delay slot: $17 = rc
+    2b9ec  addiu $4,$zero,0x2     LEVEL 2 -- PRINTS on stock (onu_debug_lvl = 2)
+    2b9f4  jal   onu_debug_print  $LC165 'ANI debug channel init failed, err=%d'
+    2b9fc  j     0x2ba18
+    2ba00    move $16,$17         DELAY SLOT: $16 = rc   <- becomes the return value
+    2ba1c  move  $2,$16
+diff -urN a/src/drv_onu_gpe.c b/src/drv_onu_gpe.c
+--- a/src/drv_onu_gpe.c	2026-09-07 12:38:22.947786134 +0100
++++ b/src/drv_onu_gpe.c	2026-09-07 12:38:22.955025102 +0100
+@@ -7531,11 +7531,54 @@
+ 	   direct set because GEM 254 is fresh at init, so the preserve is a no-op here. */
+ 	{
+ 		struct gpe_ani_exception_cfg acfg;
++		enum onu_errorcode err;
++		struct gpe_table_entry entry;
+ 
+ 		memset(&acfg, 0, sizeof(acfg));
+ 		acfg.gem_port_index = 254;
+ 		acfg.ds_exception_profile = 6;
+-		return gpe_ani_exception_cfg_set(p_dev, &acfg);
++		err = gpe_ani_exception_cfg_set(p_dev, &acfg);
++		if (err != ONU_STATUS_OK)
++			return err;
++
++		/* #FAITHFUL-999zzzzho THE ORACLE'S LAST TWO STEPS WERE MISSING ENTIRELY. The
++		   debug-channel body is the 288-byte ANON at oracle 0x22488..0x225a8 (bound it
++		   yourself: `sce_run_mask' is 36 B and ENDS at 0x22488, so llvm-objdump's
++		   `sce_run_mask+0x24' annotation names the wrong owner). After the profile
++		   setup and the ANI cfg it does a READ-MODIFY-WRITE of the DS GEM port entry:
++		     22540  addiu $2,$zero,0x19      entry.id    = DS_GEM_PORT (0x19)
++		     2255c  sw    $zero,0x1c($sp)    entry.instance = 0   (delay slot)
++		     22554  sw    $18,0x20($sp)      entry.index = 0xfe = 254
++		     2254c  addiu $6,$zero,0x5       cmd 5 = ONU_GPE_COP_GET
++		     22558  jal   gpe_table_entry_intresp
++		     22568  lw    $2,0x34($sp)       the data word at entry+0x1c
++		     22574  ins   $2,$19,0x0,0x3     bits[2:0] := 6
++		     22578  ins   $2,$3,0x1f,0x1     bit 31    := 1
++		     22580  move  $6,$zero           cmd 0 = ONU_GPE_COP_SET
++		     22584  jal   gpe_table_entry_intcmd
++		   entry+0x1c is DATA WORD 3: our struct gpe_table_entry is
++		   id/instance/index/nil at 0x0/0x4/0x8/0xc with data at 0x10 (read from OUR
++		   DWARF via struct_offset.py, and the oracle's own callers agree -- its entry
++		   base is sp+0x18 with id/instance/index at +0x0/+0x4/+0x8).
++		   ⚠ DELIBERATELY A RAW WORD OP, NOT NAMED FIELDS. gpe_ds_gem_port_table is
++		   16 B of bitfields and the struct IS the wire format (#304), so naming bits
++		   [2:0] and 31 would stake this on my own bit accounting being right. The
++		   oracle operates on the raw word; mirroring that is byte-faithful and cannot
++		   be wrong about a layout. */
++		memset(&entry, 0, sizeof(entry));
++		entry.id       = ONU_GPE_DS_GEM_PORT_TABLE_ID;
++		entry.instance = 0;	/* COP table: the COP arm overwrites this with cop_id */
++		entry.index    = 254;
++
++		err = gpe_table_entry_intresp(p_dev->ctrl, &entry, ONU_GPE_COP_GET);
++		if (err != ONU_STATUS_OK)
++			return err;
++
++		entry.data.message.data[3] =
++			(entry.data.message.data[3] & ~0x7u) | 6u;	/* ins bits[2:0] = 6 */
++		entry.data.message.data[3] |= 0x80000000u;		/* ins bit 31    = 1 */
++
++		return gpe_table_entry_intcmd(p_dev->ctrl, &entry, ONU_GPE_COP_SET);
+ 	}
+ }
+ 
+@@ -7760,12 +7803,27 @@
+ 		if (err != ONU_STATUS_OK)
+ 			return err;
+ 
+-		/* #FAITHFUL-PORT (patch 999h): ORACLE `jal 0x22488` @0x2b9d8, the last step of gpe_init.
+-		   The body -- and, crucially, the olt_type gate our inlined copy had dropped -- now lives
+-		   in gpe_dbg_channel_init above, 1:1 with the oracle's own function boundary.
+-		   ⚠ The oracle ignores the return here too (@0x2b9d8 is the tail call; its result is the
+-		   caller's), so a failure inside the debug-channel setup does not abort gpe_init. */
+-		(void)gpe_dbg_channel_init(p_dev);
++		/* #FAITHFUL-999zzzzho ORACLE `jal 0x22488' @0x2b9d8, the last step of gpe_init.
++		   🔴 THE COMMENT THAT USED TO SIT HERE WAS WRONG ABOUT THE ORACLE. It said "the
++		   oracle ignores the return here too (@0x2b9d8 is the tail call; its result is
++		   the caller's), so a failure inside the debug-channel setup does not abort
++		   gpe_init" -- and 0x2b9d8 is a plain `jal', not a tail call. The oracle both
++		   ANNOUNCES and PROPAGATES:
++		     2b9d8  jal   0x22488
++		     2b9e0  beqz  $2,0x2ba18        rc == 0 -> skip
++		     2b9e4    move $17,$2           delay slot: $17 = rc
++		     2b9ec  addiu $4,$zero,0x2      LEVEL 2 -- so this PRINTS on stock
++		     2b9f4  jal   onu_debug_print   $LC165, a2 = rc
++		     2b9fc  j     0x2ba18
++		     2ba00    move $16,$17          DELAY SLOT: $16 = rc  <- the return value
++		     2ba1c  move  $2,$16            ... returned here
++		   We discarded it with `(void)', so a debug-channel failure was silent AND
++		   swallowed. A design comment is an INTENT, not a measurement. */
++		err = gpe_dbg_channel_init(p_dev);
++		if (err != ONU_STATUS_OK) {
++			ONU_DEBUG_ERR("ANI debug channel init failed, err=%d", err);
++			return err;
++		}
+ 	}
+ 
+ 	((struct onu_control*)p_dev->ctrl)->gpe_init = true;

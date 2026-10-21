@@ -1,0 +1,206 @@
+diff -urN a/src/drv_onu_api.h b/src/drv_onu_api.h
+--- a/src/drv_onu_api.h	2026-09-02 13:39:34.133609728 +0100
++++ b/src/drv_onu_api.h	2026-09-02 13:39:34.136095681 +0100
+@@ -1046,6 +1046,10 @@
+ 					       const bool fec_tick,
+ 					       void *data);
+ 
++/* 999zzzzc2 / W172 GAP 5 — the PSM interval counters' updater. Driven from
++   `onu_interval_counter_update`'s 0xFFFF arm (the periodic path) and from the two PSM ioctls. */
++void psm_counter_update(struct onu_control *ctrl, uint32_t word0, bool fresh, void *outptr);
++
+ int onu_counter_value_update(uint64_t *const dest, const uint64_t threshold,
+ 			     uint64_t *const tca, uint64_t *const shadow,
+ 			     const uint64_t cnt);
+diff -urN a/src/drv_onu_cli_core.c b/src/drv_onu_cli_core.c
+--- a/src/drv_onu_cli_core.c	2026-09-02 13:39:34.133668769 +0100
++++ b/src/drv_onu_cli_core.c	2026-09-02 13:39:34.141671673 +0100
+@@ -59,10 +59,27 @@
+    depend on, so this adds no new import risk. Found by a4_specs/W140. */
+ long long onu_strtoll(const char *cp, char **endp, unsigned int base)
+ {
+-	if (cp && cp[0] != 0 && cp[1] != 0 && cp[0] == '0' && cp[1] == 'x')
+-		base = 16;
++	/* 🔴 #FAITHFUL-PORT(999zzzzc2 / W144 §15): STRIP THE SIGN **BEFORE** THE 0x SNIFF, AND GO
++	   THROUGH OUR OWN `onu_strtoull` — the oracle's structure, and the fix for a real radix bug.
++	   The old body sniffed `cp[0] == '0' && cp[1] == 'x'` at the START of the string, so a
++	   LEADING MINUS defeated it: for `"-0x1F"` at base 10 the sniff failed, base stayed 10, and
++	   the kernel's `simple_strtoll` recursed on `"0x1F"` at base 10 where
++	   `_parse_integer_fixup_radix` does NOT strip "0x" — returning **0** with `*endp` parked at
++	   `"x1F"`. The oracle @0x4e0d0 does
++	       if (*str != '-') tail onu_strtoull(str, endp, base);
++	       else             negate onu_strtoull(str + 1, endp, base);
++	   i.e. its inner callee is its OWN `onu_strtoull`, which RE-APPLIES the 0x auto-radix to the
++	   post-minus string. So stock yields **-31** where we yielded 0.
++	   ⚠ REACHABLE: `onu_cli_sscanf` hardcodes base 10 for `%lld`, so any signed hex CLI argument
++	     hit this. ⚠ And the three W140-filed defects on this wrapper are STALE — 999zzzy1
++	     already replaced `kstrtoll` with `simple_strtoll`, so endp is written and nothing
++	     uninitialised is returned; only the radix half was still wrong.
++	   ⚠ The siblings `onu_strtoul`/`onu_strtoull` keep their own sniff and are UNCHANGED: they
++	     are unsigned, so no sign can precede the prefix. */
++	if (cp && cp[0] == '-')
++		return -(long long)onu_strtoull(cp + 1, endp, base);
+ 
+-	return simple_strtoll(cp, endp, base);
++	return (long long)onu_strtoull(cp, endp, base);
+ }
+ 
+ unsigned long onu_strtoul(const char *cp, char **endp, unsigned int base)
+diff -urN a/src/drv_onu_common.c b/src/drv_onu_common.c
+--- a/src/drv_onu_common.c	2026-09-02 13:39:34.133530169 +0100
++++ b/src/drv_onu_common.c	2026-09-02 13:39:34.138200188 +0100
+@@ -1536,12 +1536,33 @@
+ 	   the CURRENT interval, so a caller asking to clear the PREVIOUS one
+ 	   silently destroyed the live counters instead. Same "reset hits the
+ 	   wrong buffer" family as #155, which is why it is fixed here.
+-	   ⚠ NOT FIXED HERE (out of scope, belongs to #122): the oracle's 0xFFFF
+-	   arm falls through `j 0x20988` @0x208A8 into psm_counter_update @0x20994,
+-	   and its switch has a PSM case too. Our psm_counter_update has an
+-	   entirely different signature (word0/fresh/outptr) and is driven straight
+-	   from the PSM ioctls, so wiring it here is PSM-subsystem work, not a
+-	   one-liner. Recorded on #122 rather than smuggled in. */
++	   ✅ FIXED 2026-09-02 (999zzzzc2). W172 GAP 5: THE PERIODIC PSM ACCUMULATION
++	   IS NOW WIRED. This block used to end "NOT FIXED HERE (out of scope,
++	   belongs to #122) … wiring it here is PSM-subsystem work, not a one-liner",
++	   and the deferral was reasonable when the PSM FSM did not run. r319 landed
++	   the FSM, so the dwell array is now live and the accumulation is load-bearing.
++	   ⭐ W172 §2.3 SETTLED THE STRUCTURE, AND IT REFUTES THE "switch has a PSM
++	     case too" reading above: the oracle reaches psm_counter_update through TWO
++	     entry points into ONE `jal` — jump-table arm [32], which serves ONLY the
++	     two ioctls, and an UNCONDITIONAL `j 0x20988` @0x208a8 taken when
++	     `idx == 0xFFFF`, which is the periodic path. **Nothing in the oracle ever
++	     passes type == 32**: all four non-ioctl callers pass `type = 0,
++	     idx = 0xFFFF`. So the switch arm is unreachable by construction in our
++	     tree and the fall-through is the whole of the work — restoring the switch
++	     case instead would have restored nothing.
++	   ⭐ The signature maps term for term, which is why this is one line after all:
++	     `rst_mask` -> `word0` (its low 3 bits clear the accumulators, so mask 0 on
++	     the 1 Hz tick is a pure accumulate and UINT64_MAX on the 900 s bank flip
++	     accumulates then clears), `curr` -> `fresh`, `data` -> `outptr` (NULL on
++	     every periodic path).
++	   ⚠ WHAT THIS FIXES IS INTERVAL SEMANTICS, NOT LOST COUNTS, and saying so
++	     keeps the claim honest: W172 fact 42 shows the source `psm_fsm_time[]` is
++	     monotonic and never cleared by this chain, and the accumulator is
++	     `acc += new - last`, so a missed update was recovered in full by the next
++	     one. What was NOT recovered is the LATCH-AND-ZERO at the bank flip — the
++	     PSM bank was never cleared, so a delta spanned everything since the last
++	     ioctl rather than since the interval start, and FIO_ONU_COUNTERS_RESET
++	     could not clear the PSM counters at all. */
+ 	if (index == 0xFFFF) {
+ 		for (k = 0; k < ONU_GPE_MAX_GPIX; k++)
+ 			gpe_gem_cnt_update(ctrl, k, rst_mask, curr, data);
+@@ -1558,6 +1579,10 @@
+ 		/* ORACLE @0x208A0: sp+0x10 = $21 curr, sp+0x14 = $fp fec_tick,
+ 		   sp+0x18 = $20 data. */
+ 		gtc_counter_update(ctrl, rst_mask, curr, fec_tick, data);
++
++		/* ORACLE: the unconditional `j 0x20988` @0x208a8 fall-through — see the
++		   block above. Last in the arm, as in the oracle. */
++		psm_counter_update(ctrl, (uint32_t)rst_mask, curr, data);
+ 	} else {
+ 		switch (sel) {
+ 		case GEM_COUNTER:
+diff -urN a/src/drv_onu_gpe.c b/src/drv_onu_gpe.c
+--- a/src/drv_onu_gpe.c	2026-09-02 13:39:34.133134134 +0100
++++ b/src/drv_onu_gpe.c	2026-09-02 13:39:34.140424671 +0100
+@@ -10136,7 +10136,11 @@
+    (3x8) accumulator block at PSM_BASE+bank+0xb4. Then for i in 0..2: word0 bit i set -> zero accumulator[i].
+    a2 elided (dead for the 3-slot loop). thr=0, latch=NULL on each leaf.
+    #155: ctx is NO LONGER elided — it is what carries current_counter, the bank selector. */
+-static void psm_counter_update(struct onu_control *ctrl, uint32_t word0, bool fresh, void *outptr)
++/* ⚠ NO LONGER `static` (999zzzzc2 / W172 GAP 5): `onu_interval_counter_update` in
++   drv_onu_common.c now drives the PERIODIC accumulation through it, which is the oracle's own
++   and ONLY producer for this counter family. Declared in drv_onu_api.h beside the other
++   *_cnt_update entry points. */
++void psm_counter_update(struct onu_control *ctrl, uint32_t word0, bool fresh, void *outptr)
+ {
+ 	unsigned int bank;
+ 	int i;
+@@ -13938,6 +13942,14 @@
+ 	return ONU_STATUS_OK;
+ }
+ 
++/* 999zzzzc2 / W172 §3.2 — PSM event bit 0, "egress traffic activity". Declared HERE at its use
++   site rather than in a shared header, matching how every other PSM_EVENT_* constant in this tree
++   is declared (drv_onu_lan.c 0x1, drv_onu_ploam.c 0x20/0x40, drv_onu_common.c 0x800/0x1000); the
++   note above drv_onu_lan.c's copy records that convention explicitly. The VALUE is read off the
++   instruction stream — `addiu $5,$zero,0x1` @0x24a14, in the `jal`'s delay slot — not inferred
++   from a name. */
++#define GPE_PSM_EVENT_EGRESS_TRAFFIC	0x1
++
+ /** The gpe_omci_send function is used to send an OMCI control message to
+     the OLT.
+ */
+@@ -13987,6 +13999,26 @@
+ 		return ONU_STATUS_ERR;
+ 	}
+ 
++	/* 🔴 #FAITHFUL-PORT(999zzzzc2 / W172 §3.1): THE TRAFFIC-ACTIVITY EVENT ON A SUCCESSFUL
++	   UPSTREAM OMCI PUSH. The oracle posts it at @0x24a10 with `a1 = 1` in the `jal`'s DELAY
++	   SLOT (@0x24a14) and DISCARDS the rc, gated on `ssb_equeue_write` returning EXACTLY 0
++	   (`beqz $16,0x24a0c` @0x249e8) — which is the point we are at here.
++	   ⭐ THE RECORDED BLOCKER FOR THIS SITE HAS DISSOLVED. drv_onu_lan.c's `net_pdu_write`
++	     block said the other two bit-0 producers were "still missing and are filed separately;
++	     their guard conditions were not decoded, and guessing them is how a wrong event gets
++	     posted". W172 §3.1 supplies exactly that guard, so this is no longer a guess.
++	   ⚠ Bit 0 has exactly THREE producers in the oracle (17-site `a1` census, W172 §3.2):
++	     `gpe_omci_send`, `net_pdu_write` and `onu_mod_close`. We had only the middle one.
++	   ⚠ AND THIS IS NO LONGER STATE-ONLY. The sibling comment in drv_onu_lan.c still says
++	     "psm_event_set writes NO hardware register … the PSM FSM cluster is PORT-PENDING, so
++	     this changes no observable behaviour now" — true when written, stale since r319 landed
++	     the FSM. With the FSM live, an ONU in state >= 3 is now genuinely WOKEN by OMCI
++	     traffic, which is the behaviour this call exists to produce.
++	   ⛔ Below FSM state 3 `psm_event_set` DROPS bit 0 and does not wake — the oracle's own
++	     behaviour (W172 §3.3 re-derived that polarity independently), so the divergence this
++	     closes is confined to state >= 3. */
++	(void)psm_event_set(GPE_PSM_EVENT_EGRESS_TRAFFIC);
++
+ 	return ONU_STATUS_OK;
+ }
+ 
+diff -urN a/src/drv_onu_ll_fsqm.c b/src/drv_onu_ll_fsqm.c
+--- a/src/drv_onu_ll_fsqm.c	2026-09-02 13:39:34.133720597 +0100
++++ b/src/drv_onu_ll_fsqm.c	2026-09-02 13:39:34.141793573 +0100
+@@ -528,6 +528,31 @@
+ 
+ 	memset(&touched[0], 0x00, sizeof(touched));
+ 
++	/* 🔴 #FAITHFUL-PORT(999zzzzc2 / W144 ROW 5): FREEZE THE ALLOCATOR ACROSS THE WALK.
++	   The oracle brackets this whole function by SETTING and then CLEARING bit 2 of the FSQM
++	   control register, and I verified both halves in the binary rather than taking the spec's
++	   word:
++	       53e7c  jal onu_register_read
++	       53e84  ori $5,$2,0x4          <- SET bit 2
++	       53e88  jal onu_register_write
++	       ...
++	       540e8  jal onu_register_read
++	       540f8  jal onu_register_write
++	       540fc  and $5,$2,$5           <- CLEAR, in the WRITE's DELAY SLOT ($5 = ~0x4)
++	   ⭐ Bit 2 is `FSQM_CTRL_ALLOC_DIS` in our own register header, which is what makes the
++	     omission a real defect rather than a cosmetic one: without the freeze this whole
++	     free-segment-queue walk runs against a LIVE allocator, so OFSC, the list head/tail and
++	     every `llt` link can move under us and every count reported is a torn read. Bit 2 also
++	     never got set and never got cleared, so any hardware behaviour gated on it differed
++	     from stock for the duration.
++	   ⚠ THE EXIT VALUE IS `old & ~0x4`, read-modify-write — NOT a literal. The oracle computes
++	     it in a delay slot from a freshly re-read value, so anything else in that register that
++	     changed during the walk is preserved. `fsqm_w32_mask(clear, set, ctrl)` is exactly that
++	     read-modify-write, and it is already the idiom used by `fsqm_*_enable` in this file.
++	   ⚠ Keep W144's own caveat: this does NOT explain the known `ooops, can't get enough
++	     segments` message, which is on the REFUTED list. */
++	fsqm_w32_mask(0, FSQM_CTRL_ALLOC_DIS, ctrl);
++
+ 	/* check: free segment queue is back at its original length */
+ 	reg = fsqm_r32(ofsc);
+ 	if (reg == len) {
+@@ -610,6 +635,10 @@
+ 		pass =false;
+ 	}
+ 
++	/* ORACLE @0x540e8-@0x540fc — the matching CLEAR; see the SET at the top of this
++	   function. Read-modify-write, so bits other than 2 are preserved. */
++	fsqm_w32_mask(FSQM_CTRL_ALLOC_DIS, 0, ctrl);
++
+ 	return pass;
+ }
+ #endif /* ONU_LIBRARY */

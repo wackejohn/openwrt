@@ -1,0 +1,358 @@
+Give the gain-correction storage its real shape, and complete the debug shadow row
+
+Re-arrays `calibrate.gain_correct_p0/p1` from de-arrayed scalars to `uint16_t[OPTIC_POWERLEVEL_MAX]`
+indexed by `calibrate.powerlevel`, adds the two missing debug shadows (7.5.1 ctrl+0x544/0x546), and
+gives that shadow row the seeder and the teardown the oracle has and we did not.  This is the storage
+prerequisite for cal slots 61..65 (`cal_target_level_find`, `cal_gain_correction_set/get`,
+`cal_dbg_gain_correction_set/get`), all five of which are ABSENT.
+
+⭐ THE INDEX IS `powerlevel`, AND IT IS MEASURED TWICE, INDEPENDENTLY — this was the one thing worth
+getting right, because our tree's adjacent idiom is `[gainbank_active]` and the two bounds differ:
+  · optic_debug_switch @0xfacc `lw $18,0x558($4)`, then reads `0x526($17)` with `$17 = ctrl + 2*$18`
+  · cal_mpd_level_get @0x11478 loads the SAME ctrl+0x558 into $4 (in the NULL check's delay slot)
+and ctrl+0x558 is named by BOTH `optic_powerlevel_get` and `bosa_powerlevel_get`
+(`./ctx_access.py 0x558 --optic`).
+⚠ OPTIC_POWERLEVEL_MAX is 3, OPTIC_GAINBANK_MAX is 4.  Copying the neighbouring `[gainbank_active]`
+pattern onto these two fields is a one-past-the-end access that compiles clean and is wrong only at
+the boundary.  Called out at both new call sites.
+
+⭐⭐ THE SHADOW ROW IS EXACTLY ELEVEN CELLS, AND THE ORACLE'S TEARDOWN PROVES IT.  optic_debug_switch's
+disable half emits eleven consecutive `sh $zero` with no gaps at stride 2 — 0x532 0x534 0x536 0x538
+0x53a 0x53c 0x53e 0x540 0x542 0x544 0x546 (@0xfbd8..0xfc00), immediately after `sw $zero,0x77c`
+@0xfbb4.  We had nine of the eleven cells and zeroed NONE of them.  This patch adds the last two and
+tears down all eleven, so the row is now complete in both directions.
+⚠ Three of the eleven (0x53e/0x540/0x542) are NOT re-seeded on enable, and that asymmetry is the
+oracle's own — they are written only by `cal_dbg_cfratio_set`.  After a disable/enable cycle they
+legitimately read 0.  Do not "fix" that by seeding them.
+
+FOUR REAL DEFECTS FIXED ALONG THE WAY, none of them the one this patch set out to do:
+ 1. `cal_mpd_level_get` tested `param_in` TWICE — `param_out` was never checked and is `memset` two
+    lines later, so a NULL `param_out` was a kernel NULL deref rather than an error return.  The
+    oracle checks both: `beqz $5` @0x11474 then `beqz $6` @0x1147c.
+ 2. Slot 40's DEBUG arm was missing.  It had been omitted with the note "matching our existing
+    behaviour"; the truth was that the two cells it reads did not exist yet.  Oracle @0x114d0-0x114dc.
+ 3. Only slot [0] of each gain-correction cell was ever seeded to 0x800.  The oracle's reset loop
+    seeds all three.  A powerlevel change would have fed an uninitialised 0 into
+    `optic_calc_codeword`'s gain term.
+ 4. The `p1` member's doc comment said "P0" — a copy-paste.
+
+⭐ AND IT RESOLVES AN OWED ORACLE RECHECK. `CAL_TABLE_34_67_WIRE_LAYOUT` §slot 40 records the
+non-debug `gain_correction` read as ctrl+0x524, which cannot be a gain-correction source;
+`RECONCILE_CAL_GAIN_TARGET` §6.6 flagged it as needing one instruction re-read.  Resolved: @0x114d8
+`addiu $4,$4,0x290` sits in the `beqz`'s DELAY SLOT, so @0x114f8 `lhu $2,0x6($4)` reads
+ctrl + 0x520 + 0x6 + 2*pl = **ctrl+0x526 + 2*pl**.  The spec had dropped the load's +0x6
+displacement.  Same family as the documented companion trap: a base read without its displacement.
+
+TWO CITATION ERRORS IN THE SOURCE REPORT, CORRECTED HERE (the facts held, the addresses did not):
+  · it gave the shadow SEED as @0xfbfc/@0xfc00 — those are the ZEROER.  The seed is @0xfb88/@0xfb98.
+  · it therefore concluded the zero-on-disable half was simply absent from the oracle's contract for
+    these two cells; the oracle zeroes all eleven.
+⚠ I also briefly read `$18` as a gainbank because it indexes 0x4f0/0x4f6/0x4fc as well, and said so
+before measuring its provenance.  `lw $18,0x558($4)` settles it.  Recorded because the shape recurs:
+inferring an index's meaning from a SIBLING array rather than from its own load.
+
+⚠ ONE OF MY OWN WARNINGS IN THIS PATCH WAS OVERSTATED AND IS CORRECTED IN IT (#210, refuted the
+same day).  The first draft said indexing these arrays with the neighbouring `[gainbank_active]`
+idiom "would be a one-past-the-end write".  It would not: `optic_powerlevel2gainbank`
+(drv_optic_calc.c:461) is the EXACT IDENTITY over 0..2 and errors on anything else, and the enum is
+named for the power levels (GAINBANK_PL0/PL1/PL2), so `gainbank_active` and `powerlevel` are the same
+number by construction.  The real hazard for a [OPTIC_POWERLEVEL_MAX] array is a RAW gainbank —
+`OPTIC_GAINBANK_GLOBAL` is 3 and there is no slot 3.  Both comment blocks rewritten, not annotated.
+⚠ Related, and already documented in our own tree before I measured it: drv_optic_mpd_interface.h:47
+explains why the dac_offset_* arrays are deliberately [OPTIC_GAINBANK_MAX] and why the WIRE count is a
+separate constant (OPTIC_MPD_WIRE_GAINBANKS 3).  Grep our own source first.
+
+⬜ NOT DONE, deliberately: `ratio_p0/ratio_p1` (#206) are the same de-arraying on the adjacent oracle
+cells 0x51a/0x520, but they have 59 references against these 12.  Separate patch, same shape.
+⬜ NOT DONE: the neighbouring `dbg_dac_offset_*` lines in `cal_debug_enable` seed from
+`[gainbank_active]` while the oracle's seeder indexes those same arrays by POWERLEVEL ($17 again).
+That is a pre-existing question this patch does not touch and must not silently "fix" — filed.
+
+Verified: `patch -p1 --dry-run` clean; every anchor asserted at exactly 1 occurrence by patch_gen.
+
+Source: port_scoping/RECONCILE_CAL_GAIN_TARGET_2026-08-13.md §6
+Task: #192 (storage for slots 61..65), #206 (sibling, not done here)
+diff -urN a/src/drv_optic_cal.c b/src/drv_optic_cal.c
+--- a/src/drv_optic_cal.c	2026-08-13 15:32:34.313914202 +0100
++++ b/src/drv_optic_cal.c	2026-08-13 15:32:34.320380223 +0100
+@@ -92,6 +92,22 @@
+ 	cal->dbg_dac_offset_delta_p0_f = cal->dac_offset_delta_p0_f[gainbank_active];
+ 	cal->dbg_dac_offset_delta_p1_c = cal->dac_offset_delta_p1_c[gainbank_active];
+ 	cal->dbg_dac_offset_delta_p1_f = cal->dac_offset_delta_p1_f[gainbank_active];
++	/* 999w — seed the two gain-correction shadows.  Oracle optic_debug_switch:
++	     fb88: lhu $2, 0x526($17)   ; $17 = ctrl + 2*powerlevel
++	     fb8c: sh  $2, 0x544($16)
++	     fb90: lhu $2, 0x52c($17)
++	     fb98: sh  $2, 0x546($16)
++	   ⭐ INDEXED BY `powerlevel` because that is what the oracle's index register holds: it is
++	     loaded from ctrl+0x558, which ./ctx_access.py names via optic_powerlevel_get and
++	     bosa_powerlevel_get.  Spelling it `powerlevel` says so at the point of use.
++	   ⚠ `[gainbank_active]`, as the six lines above use, would select the IDENTICAL slot —
++	     optic_powerlevel2gainbank (drv_optic_calc.c:461) is the exact identity over 0..2 and
++	     errors otherwise, so the two are the same number by construction.  An earlier draft of
++	     this comment called that a one-past-the-end write; it is not, and the claim is corrected
++	     rather than left standing (#210).  The real hazard for a [OPTIC_POWERLEVEL_MAX] array is
++	     a RAW gainbank — OPTIC_GAINBANK_GLOBAL is 3 and there is no slot 3. */
++	cal->dbg_gain_correct_p0 = cal->gain_correct_p0[cal->powerlevel];
++	cal->dbg_gain_correct_p1 = cal->gain_correct_p1[cal->powerlevel];
+ 	/* GPONSW-818 end */
+ 
+ 	ret = optic_mpd_tia_offset_set ( p_ctrl, gainbank_active );
+@@ -110,12 +126,38 @@
+ enum optic_errorcode cal_debug_disable ( struct optic_device *p_dev )
+ {
+ 	struct optic_control *p_ctrl = p_dev->p_ctrl;
++	struct optic_calibrate *cal = &(p_ctrl->calibrate);
+ 	enum optic_powerlevel powerlevel = p_ctrl->calibrate.powerlevel;
+ 	enum optic_gainbank gainbank_active;
+ 	enum optic_errorcode ret;
+ 
+ 	p_ctrl->config.debug_mode = false;
+ 
++	/* 999w — TEAR DOWN THE WHOLE DEBUG SHADOW ROW.  We zeroed NONE of it; the oracle
++	   zeroes ALL ELEVEN cells, as eleven consecutive `sh $zero` immediately after clearing
++	   the debug flag (optic_debug_switch @0xfbb4 `sw $zero,0x77c`, then):
++	     fbd8 0x532  fbdc 0x534  fbe0 0x536  fbe4 0x538  fbe8 0x53a  fbec 0x53c
++	     fbf0 0x53e  fbf4 0x540  fbf8 0x542  fbfc 0x544  fc00 0x546
++	   No gaps, stride 2 — which is also the proof that the row is exactly eleven cells wide
++	   and that the two added by this patch belong at its end.
++	   ⚠ Three of the eleven (0x53e/0x540/0x542 = cfratio_mpd, ratio_p0, ratio_p1) are NOT
++	     re-seeded by cal_debug_enable, and that asymmetry is the oracle's: they are written
++	     only by cal_dbg_cfratio_set.  So after a disable/enable cycle they legitimately read
++	     0 until userland sets them again.  Do not "fix" that by seeding them here.
++	   ⚠ dbg_coarse_fine_ratio_mpd (0x53e) lives in struct optic_control, not optic_calibrate
++	     — the one cell of the row that is not a `cal->` member. */
++	cal->dbg_dac_offset_tia_c      = 0;	/* 0x532 */
++	cal->dbg_dac_offset_tia_f      = 0;	/* 0x534 */
++	cal->dbg_dac_offset_delta_p0_c = 0;	/* 0x536 */
++	cal->dbg_dac_offset_delta_p0_f = 0;	/* 0x538 */
++	cal->dbg_dac_offset_delta_p1_c = 0;	/* 0x53a */
++	cal->dbg_dac_offset_delta_p1_f = 0;	/* 0x53c */
++	p_ctrl->dbg_coarse_fine_ratio_mpd = 0;	/* 0x53e */
++	cal->dbg_ratio_p0              = 0;	/* 0x540 */
++	cal->dbg_ratio_p1              = 0;	/* 0x542 */
++	cal->dbg_gain_correct_p0       = 0;	/* 0x544 */
++	cal->dbg_gain_correct_p1       = 0;	/* 0x546 */
++
+ 	/* recover normal mode configuration */
+ 
+ 	ret = optic_powerlevel2gainbank ( powerlevel, &gainbank_active );
+@@ -1466,8 +1508,14 @@
+ {
+ 	struct optic_control *p_ctrl = p_dev->p_ctrl;
+ 	uint8_t level_select;
+-
+-	if ((param_in == NULL) || (param_in == NULL))
++	/* 999w — the gain-correction cells are powerlevel-indexed now.  The oracle loads the
++	   same field into $4 at @0x11478, in the NULL check's delay slot. */
++	uint8_t pl = p_ctrl->calibrate.powerlevel;
++
++	/* 999w — THIS TESTED `param_in` TWICE.  param_out was never checked and is memset two
++	   lines below, so a NULL param_out was a kernel NULL deref, not an error return.  The
++	   oracle checks BOTH: `beqz $5,0x115a0` @0x11474 then `beqz $6,0x115a0` @0x1147c. */
++	if ((param_in == NULL) || (param_out == NULL))
+ 		return OPTIC_STATUS_ERR;
+ 
+ 	level_select = param_in->level_select;
+@@ -1482,19 +1530,32 @@
+ 	   cannot produce.
+ 	   ⚠ mpd_actual and variation are ALWAYS 0 — their only oracle writer is ORACLE-DEAD
+ 	   (see drv_optic_common.h). Reporting 0 is stock parity, confirmed on the bench.
+-	   ⚠ The oracle also has a DEBUG arm reading ctrl+0x544/0x546 for gain_correction when
+-	   debug mode is on; we keep the normal arm only, matching our existing behaviour. That
+-	   is pre-existing and unchanged by this patch. */
++	   ⭐ 999w — THE DEBUG ARM IS NOW PRESENT.  It was previously omitted with the note
++	   "matching our existing behaviour"; the two shadow cells it needs (ctrl+0x544/0x546)
++	   simply did not exist until this patch.  Oracle, verified in the .ko:
++	       114d0: lw   $2, 0x77c($3)     ; config.debug_mode
++	       114d4: beqz $2, 0x114f0       ; -> the non-debug arm
++	       114dc: lhu  $2, 0x544($3)     ; the DEBUG shadow, a plain scalar
++	   and the non-debug arm @0x114f0-0x114f8 reads `0x6($4)` after `sll $4,$4,1` /
++	   `addu $4,$3,$4` with $4 biased by 0x290 in the beqz's delay slot @0x114d8
++	   ⇒ ctrl + 0x520 + 0x6 + 2*pl = ctrl+0x526 + 2*pl = gain_correct_p0[pl].
++	   ⚠ CAL_TABLE_34_67_WIRE_LAYOUT §slot 40 records this read as ctrl+0x524, which cannot
++	     be a gain-correction source and had a recheck owed against it.  Resolved here: the
++	     spec dropped the `lhu`'s +0x6 displacement.  0x526 is correct. */
+ 	switch (level_select) {
+ 	case 0:
+-		param_out->gain_correction = p_ctrl->calibrate.gain_correct_p0;
++		param_out->gain_correction = (p_ctrl->config.debug_mode == true)
++			? p_ctrl->calibrate.dbg_gain_correct_p0
++			: p_ctrl->calibrate.gain_correct_p0[pl];
+ 		param_out->mpd_target =
+ 			(int16_t) p_ctrl->calibrate.digit_codeword_p0;
+ 		param_out->mpd_actual = p_ctrl->calibrate.mpd_actual_p0;
+ 		param_out->variation  = p_ctrl->calibrate.variation_p0;
+ 		break;
+ 	case 1:
+-		param_out->gain_correction = p_ctrl->calibrate.gain_correct_p1;
++		param_out->gain_correction = (p_ctrl->config.debug_mode == true)
++			? p_ctrl->calibrate.dbg_gain_correct_p1
++			: p_ctrl->calibrate.gain_correct_p1[pl];
+ 		param_out->mpd_target =
+ 			(int16_t) p_ctrl->calibrate.digit_codeword_p1;
+ 		param_out->mpd_actual = p_ctrl->calibrate.mpd_actual_p1;
+diff -urN a/src/drv_optic_common.c b/src/drv_optic_common.c
+--- a/src/drv_optic_common.c	2026-08-13 15:32:34.313738142 +0100
++++ b/src/drv_optic_common.c	2026-08-13 15:32:34.317079195 +0100
+@@ -2772,10 +2772,19 @@
+ 
+ 	p_ctrl->calibrate.stable[0]              = false;
+ 	p_ctrl->calibrate.stable[1]              = false;
+-	p_ctrl->calibrate.gain_correct_p0        = 
+-		(1 << OPTIC_FLOAT2INTSHIFT_CORRFACTOR);
+-	p_ctrl->calibrate.gain_correct_p1        = 
+-		(1 << OPTIC_FLOAT2INTSHIFT_CORRFACTOR);
++	/* 999w — ALL THREE SLOTS, which is what the oracle's reset loop does: it stores the
++	   same 0x800 to 0x526[i] and 0x52c[i] for i = 0..2.  While these were scalars only
++	   slot [0] was ever seeded; a powerlevel change would then have read an uninitialised
++	   0 into optic_calc_codeword's gain term. */
++	{
++		unsigned int _pl;
++		for (_pl = 0; _pl < OPTIC_POWERLEVEL_MAX; _pl++) {
++			p_ctrl->calibrate.gain_correct_p0[_pl] =
++				(1 << OPTIC_FLOAT2INTSHIFT_CORRFACTOR);
++			p_ctrl->calibrate.gain_correct_p1[_pl] =
++				(1 << OPTIC_FLOAT2INTSHIFT_CORRFACTOR);
++		}
++	}
+ 	p_ctrl->calibrate.digit_codeword_p0      = 0;
+ 	p_ctrl->calibrate.digit_codeword_p1      = 0;
+ 	/* 7.5.1 optic_ctrl_reset zeroes 0x5b0/0x5b2/0x5b4/0x5b6/0x548/0x54a as SIX
+@@ -2897,10 +2906,17 @@
+ 		     stores the SAME 10240 to 0x514[i], 0x51a[i] AND 0x520[i].  0x51a/0x520 are
+ 		     calibrate.ratio_p0 / ratio_p1 on our side, DE-ARRAYED to scalars, so one
+ 		     assignment each is the faithful equivalent of the oracle's 3 stores.
+-		     0x526/0x52c (seeded to 0x800 = 1.0) are a different pair -- they are
+-		     gain-correction fields on the oracle side (cal_gain_correction_get,
+-		     optic_target_level_find) with no counterpart in this struct -- and remain
+-		     out of scope.
++		     0x526/0x52c (seeded to 0x800 = 1.0) are a different pair -- the
++		     gain-correction factors (cal_gain_correction_get, optic_target_level_find).
++		     999w gave them their real shape: calibrate.gain_correct_p0/p1 are now
++		     uint16_t[OPTIC_POWERLEVEL_MAX], indexed by calibrate.powerlevel exactly as
++		     the oracle indexes them, and ALL THREE slots of each are seeded above.
++		     ⚠ This comment previously said they had "no counterpart in this struct".
++		       That was false from the moment the scalars existed 260 lines above; the
++		       true statement had always been the narrower one -- no ARRAY counterpart,
++		       and only slot [0] seeded.  Reading the broad claim as "we do not have this
++		       state" is the same trap as temp_ref's "no wire writer" being read as "no
++		       writer" (#190).
+ 		   🔴 #198, patch 999h.  THIS SEED PREVENTS A LIVE DIVIDE-BY-ZERO, and the two
+ 		     "live writers" that were previously the reason to skip it are exactly why
+ 		     it is needed:
+diff -urN a/src/drv_optic_common.h b/src/drv_optic_common.h
+--- a/src/drv_optic_common.h	2026-08-13 15:32:34.313621614 +0100
++++ b/src/drv_optic_common.h	2026-08-13 15:32:34.316413357 +0100
+@@ -539,6 +539,20 @@
+ 	uint16_t dbg_ratio_p0;
+ 	/** 999p — the DEBUG cfratio override for P1.  7.5.1 ctrl+0x542. */
+ 	uint16_t dbg_ratio_p1;
++	/** 999w — the DEBUG override for the P0 gain-correction factor.  7.5.1 ctrl+0x544.
++	    ⭐⭐ THESE TWO COMPLETE AN ELEVEN-CELL ROW, AND THE ROW IS PROVEN CONTIGUOUS BY THE
++	      ORACLE'S OWN TEARDOWN: optic_debug_switch's disable half emits ELEVEN consecutive
++	      `sh $zero` over 0x532/0x534/0x536/0x538/0x53a/0x53c/0x53e/0x540/0x542/0x544/0x546
++	      (@0xfbd8-0xfc00, no gaps, stride 2).  We had nine of the eleven; these are the two
++	      that were missing, so the DECLARATION ORDER HERE IS LOAD-BEARING — keep them last.
++	    Seeded from gain_correct_p0[powerlevel] on debug-enable (oracle @0xfb88 `lhu 0x526($17)`
++	    -> @0xfb8c `sh 0x544($16)`); zeroed on debug-disable (@0xfbfc).
++	    Read by cal_mpd_level_get's debug arm (@0x114dc) and by slots 64/65 when they land. */
++	uint16_t dbg_gain_correct_p0;
++	/** 999w — the DEBUG override for the P1 gain-correction factor.  7.5.1 ctrl+0x546.
++	    Seeded from gain_correct_p1[powerlevel] (@0xfb90 -> @0xfb98); zeroed @0xfc00;
++	    read @0x11544. */
++	uint16_t dbg_gain_correct_p1;
+ 	/** 999p — MPD settle rounds, forwarded verbatim as optic_ll_mpd_level_find's `settle`.
+ 	    7.5.1 ctrl+0x90d, an 8-bit field.
+ 	    ⭐⭐ IT IS DEAD IN THE ORACLE ITSELF AND THAT IS WHY IT IS LEFT UNWRITTEN HERE.
+@@ -635,10 +649,29 @@
+ 	/** threshold codeword */
+ 	uint16_t thresh_codeword_ovl;
+ 
+-	/** P0 gain correction factor (<< OPTIC_FLOAT2INTSHIFT_CORRFACTOR) */
+-	uint16_t gain_correct_p0;
+-	/** P0 gain correction factor (<< OPTIC_FLOAT2INTSHIFT_CORRFACTOR) */
+-	uint16_t gain_correct_p1;
++	/** 999w — P0 gain correction factor (<< OPTIC_FLOAT2INTSHIFT_CORRFACTOR), ONE PER
++	    POWER LEVEL.  7.5.1 ctrl+0x526 + 2*powerlevel.
++	    ⭐ THE INDEX IS `powerlevel`, NOT `gainbank`, AND THAT IS MEASURED, NOT INFERRED:
++	      optic_debug_switch @0xfacc does `lw $18,0x558($4)` and then addresses this array as
++	      `0x526($17)` with `$17 = ctrl + 2*$18`, and ctrl+0x558 is named by BOTH
++	      optic_powerlevel_get AND bosa_powerlevel_get (./ctx_access.py 0x558 --optic).
++	      cal_mpd_level_get @0x11478 loads the same field into $4 in a DELAY SLOT and reads
++	      `0x6($4)` after `sll $4,$4,1` / `addu $4,$3,$4` with $4 pre-biased by 0x290 @0x114d8
++	      ⇒ ctrl + 0x520 + 0x6 + 2*pl = ctrl+0x526+2*pl.  Two independent sites, one index.
++	    ⚠ THE ARRAY IS [OPTIC_POWERLEVEL_MAX] = 3, AND enum optic_gainbank HAS FOUR VALUES.
++	      A RAW gainbank must never index it — `OPTIC_GAINBANK_GLOBAL` is 3 and there is no
++	      slot 3.  (drv_optic_mpd.c:861 legitimately passes GLOBAL to optic_mpd_tia_offset_set,
++	      whose arrays ARE [OPTIC_GAINBANK_MAX]; these are not those arrays.)
++	    ⭐ `gainbank_active` is SAFE here and is NOT the hazard: optic_powerlevel2gainbank
++	      (drv_optic_calc.c:461) is the exact identity over 0..2 and errors on anything else, and
++	      the enum is named for the power levels (GAINBANK_PL0/PL1/PL2), so gainbank_active and
++	      powerlevel are the SAME NUMBER by construction.  An earlier draft of this comment said
++	      copying the neighbouring `[gainbank_active]` idiom would be a one-past-the-end write;
++	      that was overstated — measured and corrected, see #210. */
++	uint16_t gain_correct_p0[OPTIC_POWERLEVEL_MAX];
++	/** 999w — P1 gain correction factor.  7.5.1 ctrl+0x52c + 2*powerlevel.
++	    (The comment on this member used to read "P0" — a copy-paste, corrected here.) */
++	uint16_t gain_correct_p1[OPTIC_POWERLEVEL_MAX];
+ 
+ 	/** digital codeword for P0 << OPTIC_FLOAT2INTSHIFT_DREF */
+ 	int32_t digit_codeword_p0;
+diff -urN a/src/drv_optic_mpd.c b/src/drv_optic_mpd.c
+--- a/src/drv_optic_mpd.c	2026-08-13 15:32:34.313834423 +0100
++++ b/src/drv_optic_mpd.c	2026-08-13 15:32:34.317896668 +0100
+@@ -1239,6 +1239,9 @@
+ 	enum optic_errorcode ret = OPTIC_STATUS_OK;
+ 	struct optic_calibrate *cal= &(p_ctrl->calibrate);
+ 	uint16_t temp_ext_corr;
++	/* 999w — the gain-correction cells are powerlevel-indexed arrays now.  The oracle
++	   reads ctrl+0x558 (calibrate.powerlevel) for exactly this purpose. */
++	uint8_t pl = p_ctrl->calibrate.powerlevel;
+ 
+         temp_ext_corr = optic_shift_temp_back ( p_ctrl->calibrate.
+         				        temperature_ext );
+@@ -1253,7 +1256,7 @@
+ 		if (offset_cancellation == true) {
+ 			ret = optic_calc_gain_correct (p_ctrl, true,
+ 					dac_coarse[0],	dac_fine[0],
+-					&(cal->gain_correct_p0));
++					&(cal->gain_correct_p0[pl]));
+ 			if (ret != OPTIC_STATUS_OK)
+ 				return ret;
+ 		}
+@@ -1264,7 +1267,7 @@
+ 	 * calibrations or we re-use the old ones (MPD_TIMEOUT)
+ 	 */
+ 	ret = optic_calc_codeword ( p_ctrl, true, temp_ext_corr,
+-	                            cal->gain_correct_p0,
++	                            cal->gain_correct_p0[pl],
+ 				    &(cal->digit_codeword_p0) );
+ 	if (ret != OPTIC_STATUS_OK)
+ 		return ret;
+@@ -1285,7 +1288,7 @@
+ 		if (offset_cancellation == true) {
+ 			ret = optic_calc_gain_correct ( p_ctrl, true,
+ 					dac_coarse[1], dac_fine[1],
+-					&(cal->gain_correct_p1));
++					&(cal->gain_correct_p1[pl]));
+ 			if (ret != OPTIC_STATUS_OK)
+ 				return ret;
+ 			/* Work around for "believed" wrong P1 gain control
+@@ -1296,13 +1299,13 @@
+ 			 * -> sometimes the P1 offset is wrong and this
+ 			 * leads to incorrect gain
+ 			 * correction settings for P1*/
+-			cal->gain_correct_p1 =
+-					p_ctrl->calibrate.gain_correct_p0;
++			cal->gain_correct_p1[pl] =
++					p_ctrl->calibrate.gain_correct_p0[pl];
+ 			/* END Work Around */
+ 		}
+ 	}
+ 	ret = optic_calc_codeword ( p_ctrl, false, temp_ext_corr,
+-					cal->gain_correct_p1,
++					cal->gain_correct_p1[pl],
+ 					&(cal->digit_codeword_p1) );
+ 	if (ret != OPTIC_STATUS_OK)
+ 		return ret;

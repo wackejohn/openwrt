@@ -1,0 +1,152 @@
+lan_loop_support_get: TBI_MAC(14) and TBI_PHY(15) belong to the SGMII arm — the only two of the
+oracle's sixteen mode-dispatch entries that differed (task #357 residual 3, W271 §5.3)
+
+APPLIES AFTER 999zzzzm7, which ported the row walk and the raw return code in the same body.
+This patch touches only lan_loop_support_get, which 999zzzzm7 does not, so the two are independent
+in content and ordered only by name (LC_ALL=C: 999zzzzm7 < 999zzzzn6).
+
+THE ORACLE'S DISPATCH, READ ENTRY BY ENTRY.  lan_loop_ctrl (.text+0x436ac..0x43d1c) selects the
+loop-capability flags with a 16-entry jump table, not a chain of compares:
+    43764  lw    $2,-0x1dc($18)     $18 = ctrl+0x10000+pport*0x124 => ctrl+0xFE24+pport*0x124
+    43768  sltiu $3,$2,0x10         >= 16 -> 0x43c6c, `addiu $fp,$zero,-0x1776'
+    43774  sll   $2,$2,0x2
+    43778  addiu $3,$3,-0x3fd0      $3 = .rodata + 0x1C030  (HI16/LO16 @0x43770/@0x43778)
+    43780  lw    $2,0x0($2)
+    43784  jr    $2
+The 16 words at .rodata+0x1C030..0x1C06C are R_MIPS_32 relocations against .text; their targets,
+and the three flag registers each target sets (identified by the guards that CONSUME them --
+$18 by `beqz $18,0x4391c'... the PHY block, $22 by `beqz $22,0x438e0' eim_mii_loop_enable, $21 by
+`beqz $21,0x43a0c' eim_sgmii_loop_enable), are:
+
+  mode  oracle target  $18 phy  $22 mii  $21 sgmii   ours (lan_loop_support_get)      verdict
+    0   0x43c64        return -0x177c                LAN_MODE_OFF -> NOT_INITIALIZED  MATCH
+    1   0x4379c          1        0        0         LAN_MODE_GPHY                    MATCH
+    2   0x4379c          1        0        0         LAN_MODE_EPHY                    MATCH
+    3   0x4378c          0        0        1         LAN_MODE_SGMII_SLOW              MATCH
+    4   0x4378c          0        0        1         LAN_MODE_SGMII_FAST              MATCH
+    5   0x43c84          0        0        0         LAN_MODE_RGMII_MAC               MATCH
+    6   0x43c84          0        0        0         LAN_MODE_RMII_MAC                MATCH
+    7   0x43c74          1        1        0         LAN_MODE_RMII_PHY                MATCH
+    8   0x43c84          0        0        0         LAN_MODE_GMII_MAC                MATCH
+    9   0x43c74          1        1        0         LAN_MODE_GMII_PHY                MATCH
+   10   0x43c84          0        0        0         LAN_MODE_MII_MAC                 MATCH
+   11   0x43c74          1        1        0         LAN_MODE_MII_PHY                 MATCH
+   12   0x43c84          0        0        0         LAN_MODE_TMII_MAC                MATCH
+   13   0x43c74          1        1        0         LAN_MODE_TMII_PHY                MATCH
+   14   0x4378c          0        0        1         LAN_MODE_TBI_MAC -> phy=0 only   *** DIFFERS
+   15   0x4378c          0        0        1         LAN_MODE_TBI_PHY -> mii=1,phy=1  *** DIFFERS
+
+⚠ EACH ARM SPANS A BRANCH AND ITS DELAY SLOT, so the delay-slot instruction belongs to the arm
+above it, not to the block that follows in address order:
+  4378c  addiu $21,$zero,0x1 / move $22,$zero / j 0x43c90 / move  $18,$zero      (SGMII)
+  4379c  move  $21,$zero     / move $22,$zero / j 0x43c90 / addiu $18,$zero,0x1  (PHY)
+  43c74  move  $21,$zero     / addiu $22,$zero,0x1 / j 0x43c90 / addiu $18,$zero,0x1 (PHY+xMII)
+  43c84  move  $21,$zero     / move $22,$zero / move $18,$zero                   (none)
+
+WHAT OURS DID, AND WHAT IT COST.  On a TBI port a loop request took the xMII/PHY path -- it called
+eim_mii_loop_enable and phy_loop_enable_set/lan_mdio_access -- and NEVER called
+eim_sgmii_loop_enable, so the loop was armed in the wrong block and the SerDes loop was never
+armed at all.  TBI and SGMII share the SerDes on this part, which is why 7.5.1 groups them.
+There is no third possibility to weigh: the table says 14 and 15 go to the same target as 3 and 4.
+
+⚠ `*mac' is dead on BOTH sides and is NOT touched: the oracle calls eim_mac_loop_enable
+unconditionally @0x43818, outside every guard, and so do we (drv_onu_lan.c, after the support_get
+call).  Removing the parameter would be an ours-only cleanup with no oracle counterpart.
+
+NO GUARD NEEDLE, DELIBERATELY (patch_gen guard 1's documented `guard=None' case): this patch moves
+two existing `case' labels and adds no identifier, so there is no string it introduces to CODE.
+Tree state was verified with `patch -p1 --dry-run' instead, against the r492 snapshot with
+999zzzzm7 already applied.
+
+GATE CLAUSE PROPOSED — assert the PARTITION, which is dispatch-strategy independent.
+  ⭐ THE TWO BINARIES DO NOT USE THE SAME DISPATCH AND A NAIVE CLAUSE WOULD BE VACUOUS.  The oracle
+  emits the 16-entry jump table above; OUR r492 build emits a BITMASK chain inside
+  lan_loop_cfg_set (lan_loop_support_get is STATIC and inlined):
+      413c4  sltiu $3,$4,0x3      modes 0..2 handled separately at 0x41560
+      413d0  addiu $3,$4,-0x3 / sltiu $3,$3,0xd     modes 3..15, else 0x417dc (reject)
+      413e0  sllv  $3,$3,$4       $3 = 1 << mode
+      413e4  andi  $4,$3,0x5560   -> 0x417cc   bits {5,6,8,10,12,14}   MAC group
+      413ec  andi  $4,$3,0xaa80   -> 0x41818   bits {7,9,11,13,15}     PHY+xMII group
+      413f4  andi  $3,$3,0x18     -> fallthrough bits {3,4}            SGMII group
+  So a clause keyed to a jump table reads ZERO on our side -- it must be keyed to the PARTITION.
+  (a) Build the partition on each side from whichever form that side emits (oracle: group the 16
+      .rodata+0x1C030 words by target; ours: group bits 3..15 by which `andi' mask claims them,
+      with the `sltiu ...,0x3' arm owning 0..2) and require the two partitions to be EQUAL as sets
+      of mode groups.  ⛔ BROKEN PROBE, not a pass, if neither a 16-word table nor >= 3 mask
+      immediates are found on our side -- GCC may switch strategies, and the clause must then be
+      RE-AIMED, never deleted.
+  (b) The cheap concrete form of (a) for today's emission: the three `andi' immediates inside
+      lan_loop_cfg_set must be exactly {0x1560, 0x2a80, 0xc018} after this patch (bit 14 moves out
+      of 0x5560, bit 15 out of 0xaa80, both into 0x18).  ⚠ This is an EMISSION assertion and it is
+      offered only as the concrete instance of (a); if GCC reassociates, (a) still holds and (b)
+      is what gets rewritten.  State the expected three values BEFORE running it.
+
+BLAST RADIUS: `reg_effect' (6t) -- on a TBI-configured port the loop now writes the SGMII loop
+register instead of the xMII one and no longer issues the PHY MDIO accesses; no register is
+touched that the oracle does not touch.  `ret_set' (6u) unchanged.  `arg_diff' (6ap) unchanged.
+`caller_diff' (6af) unchanged -- lan_loop_support_get is STATIC and inlined, so no edge moves;
+but the callee MULTISET of lan_loop_cfg_set is unchanged only because all four callees remain
+reachable from some other mode.  `string_diff' unchanged.  ⚠ Bench impact today: NONE observable
+-- our bench port 0 runs mode 15 (TBI_PHY, `lanpcs 0 ... gmux=4 mode=15'), but nothing on the
+bench issues FIO_LAN_LOOP_CFG_SET, and the handler is reached only from the lanlcs CLI verb.
+
+diff -urN a/src/drv_onu_lan.c b/src/drv_onu_lan.c
+--- a/src/drv_onu_lan.c	2026-09-09 08:07:59.903499544 +0100
++++ b/src/drv_onu_lan.c	2026-09-09 08:07:59.904161907 +0100
+@@ -2743,6 +2743,34 @@
+ 	*mii   = false;
+ 	*sgmii = false;
+ 
++	/* #FAITHFUL-999zzzzn6 THE TWO TBI MODES BELONG TO THE SGMII ARM, NOT TO THE
++	   xMII/MAC ARMS.  Follows 999zzzzm7, which ported the row walk in the same body.
++	   ORACLE: lan_loop_ctrl dispatches this switch through a 16-entry jump table at
++	   .rodata+0x1C030, reached by `lw $2,-0x1dc($18)' @0x43764 (= ctrl+0xFE24 +
++	   pport*0x124, our lan_port_cfg[].mode), `sltiu $3,$2,0x10' @0x43768 (>= 16 =>
++	   `addiu $fp,$zero,-0x1776' @0x43c70), `sll $2,$2,0x2' @0x43774 + `lw $2,0x0($2)'
++	   @0x43780 + `jr $2' @0x43784.  Read out of .rodata (R_MIPS_32 against .text at
++	   0x1c030..0x1c06c), the 16 targets partition the modes into exactly four groups
++	   plus the reject, and each target sets three flag registers whose meaning is fixed
++	   by the guards that consume them -- $18 by `beqz $18,0x43a0c' @0x4391c (the PHY
++	   block), $22 by `beqz $22,0x4391c' @0x438e0 (eim_mii_loop_enable), $21 by
++	   `beqz $21,0x43a24' @0x43a0c (eim_sgmii_loop_enable):
++	     mode 0                -> 0x43c64  return -0x177c (NOT_INITIALIZED)
++	     modes 1,2             -> 0x4379c  $18=1        phy only
++	     modes 3,4,14,15       -> 0x4378c  $21=1        SGMII only  <=== 14 and 15 HERE
++	     modes 5,6,8,10,12     -> 0x43c84  all zero     MAC modes
++	     modes 7,9,11,13       -> 0x43c74  $22=1,$18=1  PHY + xMII
++	   ⚠ Each group's flags are set across a branch and its DELAY SLOT (e.g. 0x4378c
++	   `addiu $21,$zero,0x1' / `move $22,$zero' / `j 0x43c90' / `move $18,$zero'), so the
++	   delay-slot instruction is part of the arm, not of the next one.
++	   OURS had LAN_MODE_TBI_PHY (15) in the xMII arm and LAN_MODE_TBI_MAC (14) in the
++	   MAC arm -- the only two entries of the sixteen that differed.  Consequence on
++	   hardware: on a TBI port a loop request drove eim_mii_loop_enable and the PHY
++	   block and never touched eim_sgmii_loop_enable, i.e. the wrong block entirely.
++	   TBI and SGMII share the SerDes on this part, which is why 7.5.1 groups them.
++	   ⚠ `*mac' is computed by this helper and never read, on BOTH sides: the oracle
++	   calls eim_mac_loop_enable unconditionally @0x43818, outside every guard, and so
++	   do we.  Left exactly as it is. */
+ 	switch (mode) {
+ 	case LAN_MODE_GPHY:
+ 	case LAN_MODE_EPHY:
+@@ -2751,11 +2779,12 @@
+ 	case LAN_MODE_GMII_PHY:
+ 	case LAN_MODE_MII_PHY:
+ 	case LAN_MODE_TMII_PHY:
+-	case LAN_MODE_TBI_PHY:
+ 		*mii = true;
+ 		break;
+ 	case LAN_MODE_SGMII_SLOW:
+ 	case LAN_MODE_SGMII_FAST:
++	case LAN_MODE_TBI_MAC:
++	case LAN_MODE_TBI_PHY:
+ 		*sgmii = true;
+ 		*phy   = false;
+ 		break;
+@@ -2764,7 +2793,6 @@
+ 	case LAN_MODE_GMII_MAC:
+ 	case LAN_MODE_MII_MAC:
+ 	case LAN_MODE_TMII_MAC:
+-	case LAN_MODE_TBI_MAC:
+ 		*phy = false;
+ 		break;
+ 	case LAN_MODE_OFF:

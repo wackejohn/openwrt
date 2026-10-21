@@ -1,0 +1,388 @@
+# 992-optic-bosa-tx-enable-restructure-751
+# 
+# #192 — THE 7.5.1 BOSA TX-ENABLE RESTRUCTURE, PLUS THE TWO EXPORTED RX LEAVES.
+# 
+# 🔴🔴 THE FINDING THIS PATCH EXISTS FOR: OUR LASER TX-ENABLE PATH WAS THE **4.5.0** BODY.
+# `bosa_tx_enable` still carried the vendor's own GPONSW-909 comment from the 4.5.0 source and
+# did three things: rogue-int, `optic_ll_int_reset`, `predriver_switch(ENABLE)`. 7.5.1 splits it
+# into an 8-byte wrapper + a 188-byte `optic_bosa_tx_enable`, and that body adds FOUR steps:
+#    (a) an event-FIFO notification (id 8, u32 payload 0) when a TX-FAULT pin is configured
+#    (b) ⭐ an SFP **TX_DISABLE INTERLOCK** — if a TX_DISABLE pin is configured and reads 1,
+#        REFUSE to light the laser and return **-4024**. The host asserting TX_DISABLE must not
+#        be overridden by the driver. We had no such refusal at all.
+#    (c) `optic_alarm_state_reset()` with its rc **PROPAGATED** (we discarded it)
+#    (d) `optic_ll_int_all_set(ENABLE)`, which 4.5.0 did not call here
+# 
+# HOW IT WAS FOUND, because the method generalises: `port_queue` listed `optic_bosa_tx_enable`
+# as "188 B absent". Rather than port it, the callee-set diff was run on BOTH sides first —
+# oracle {fifo_write, gpio_get, alarm_state_reset, mpd_rogue_int_set, int_all_set,
+# fcsi_predriver_switch} vs ours {int_reset ×2, fcsi_predriver_switch ×2, mpd_rogue_int_set}.
+# Four missing, one ours-extra, and `optic_ll_int_reset` **does not exist in the oracle at all**.
+# That is what identified the body as 4.5.0's rather than an incomplete 7.5.1 port, and it
+# turned a "port an absent function" task into "replace a wrong one".
+# 
+# ⚠⚠ FIELD MAPPING — THE ONE PLACE A TRANSCRIPTION PLAUSIBLY GOES WRONG. The two pins are ONE
+# BYTE APART and do DIFFERENT jobs:
+#       oracle +0x778 (our `tx_fault_pin`)   gates the FIFO WRITE
+#       oracle +0x779 (our `tx_disable_pin`) is the pin actually READ by `optic_gpio_get`
+# Swapping them compiles, runs, and silently interlocks on the wrong signal.
+# 
+# ⚠ GPIO POLARITY: oracle 0xf5ec `bne $2,$3` with `$3 = 1`; the FALL-THROUGH (gpio **== 1**) is
+# the leg that loaded -0xfb8 in the preceding delay slot. **1 = refuse.** 0 and every error
+# return continue to enable. Inverting it either lights the laser while the host says don't, or
+# never lights it at all.
+# 
+# ALSO IN THIS PATCH
+# · `optic_rx_enable` (28 B) + `optic_rx_status_get` (76 B), both EXPORTED. Their consumer is
+#   outside both modules (mod_sfp_i2c, #6) — the oracle's only relocation on each is its own
+#   __ksymtab entry. ABI completeness; **no bench probe of either is possible and none must be
+#   invented** (that was r148's P1 mistake). `optic_rx_status_get` writes ONE BYTE (`sb`, not
+#   `sw`) and returns the LITERAL **-2** on NULL.
+# · The ISR's FIFO-write deferral is RETIRED. Its comment said "we have no such field" — patch
+#   940 added `tx_fault_pin` and nothing rewrote the comment. ⇒ **Re-read a deferral's CONDITION
+#   before trusting its conclusion**; this arm landed three patches late for no reason.
+# · Two error literals named: `OPTIC_STATUS_ERR_NULL` (-2) and `OPTIC_STATUS_TX_DISABLED`
+#   (-4024). Both `name_source = inferred` — the LITERALS are verified, the NAMES are not.
+# 
+# DEFERRED HERE, each with its measured condition (none of these is "hard"):
+# · `optic_sgmii_clk_set_register` (12 B) — stores a function pointer at ctrl+0x908 whose ONLY
+#   reader is `optic_ll_pll_read_dsm`, which we do not have. Porting the setter alone is dead
+#   storage. CONDITION: port `optic_ll_pll_read_dsm` first.
+# · `optic_bosa_tx_disable` (8 B) + `optic_event_tx_disable` (24 B) — one unit; the latter is
+#   reached only from `optic_thread_worker`, whose event dispatch we structure differently
+#   (ours 1848 B vs oracle 764 B). Adding them with no caller is dead code ko_audit would flag
+#   as ours-extra. CONDITION: decode our thread_worker's event dispatch.
+# 
+# ⛔ NOT TOUCHED, DELIBERATELY — and it is the bigger finding: **the oracle's `optic_bosa_init`
+# calls NEITHER `optic_ll_int_all_set` NOR `optic_ll_fcsi_predriver_switch`** (it calls
+# `optic_ll_fcsi_predriver_SET`), while ours calls both at the end of init under 4.5.0's
+# GPONSW-1035 comment. That is why our laser arms at init rather than via the tx-enable path.
+# Correcting it is a whole-function restructure that also risks DISARMING the laser on a
+# fiber-less bench (nothing calls `optic_tx_enable` there), so it gets its own patch, its own
+# pre-registered probe and its own bisect slot. Filed as its own task. Bundling it here would
+# have put two independent changes in one bisect unit.
+# 
+# ⚠ NO DOUBLE-ENABLE IS INTRODUCED: `bosa_tx_enable` and `optic_bosa_init` are already two
+# separate call sites today, and both `predriver_switch` and `int_all_set` are idempotent
+# (bit-set / mask-set). This is not the `gpellme` shape, where a pre-enable made a later
+# faithful call return a fatal -3009.
+# 
+# ⬜ WHAT THIS PATCH CANNOT SHOW ON THE BENCH, said up front: both pins are OPTIC_PIN_UNUSED
+# until `optic_pin_cfg_set` (absent, #192), so (a) and (b) never fire fiber-less. Observable
+# here is (c)+(d) only. This is NOT the #110 synce_mode mistake — that arm was gated on a
+# predicate GCC could PROVE constant and folded away; this gate is a runtime read of a .bss
+# struct field, so both arms are emitted. Gate 2dl asserts exactly that.
+#
+diff -urN a/src/drv_optic_bosa.c b/src/drv_optic_bosa.c
+--- a/src/drv_optic_bosa.c	2026-08-12 00:49:30.865750483 +0100
++++ b/src/drv_optic_bosa.c	2026-08-12 00:49:30.887296877 +0100
+@@ -323,30 +323,101 @@
+ }
+ 
+ /**
+-	Enable the BOSA laser transmitter output
++	Enable the BOSA laser transmitter output.
++
++   #FAITHFUL-PORT 7.5.1 optic_bosa_tx_enable @0xf57c (188 B).
++
++   🔴🔴 WHAT THIS REPLACED WAS THE **4.5.0** BODY, NOT A PARTIAL 7.5.1 PORT.  The tell was
++     the vendor ticket comment (GPONSW-909) that shipped with the 4.5.0 source: our
++     bosa_tx_enable did rogue-int + optic_ll_int_reset + predriver_switch and nothing else.
++     7.5.1 splits the function in two — an 8-byte `bosa_tx_enable` that tail-calls this
++     188-byte body — and the body adds FOUR things we did not have:
++       (a) an event-FIFO notification (id 8, u32 payload 0) when a TX-FAULT pin is configured
++       (b) ⭐ an SFP **TX_DISABLE interlock**: if a TX_DISABLE pin is configured and reads 1,
++           REFUSE to light the laser and return -4024.  This is a genuine safety interlock —
++           the host asserting TX_DISABLE must not be overridden by the driver.
++       (c) optic_alarm_state_reset() with its return code **PROPAGATED** (we called
++           optic_ll_int_reset and DISCARDED the result; the oracle aborts the enable on it)
++       (d) optic_ll_int_all_set(ENABLE), which the oracle calls HERE and 4.5.0 did not
++     ⚠ (c) is not a rename: our optic_alarm_state_reset is a one-line wrapper around
++       optic_ll_int_reset, so the reset itself is unchanged — what changes is that a failure
++       now aborts instead of being swallowed.  The 52-B-vs-376-B body gap on
++       optic_alarm_state_reset is a SEPARATE, pre-existing ko_audit row; this patch does not
++       touch it and must not be read as closing it.
++
++   ⚠ FIELD MAPPING, and it is the one place a transcription would plausibly go wrong:
++       oracle +0x778 (= our tx_fault_pin)   gates the FIFO WRITE
++       oracle +0x779 (= our tx_disable_pin) is the pin actually READ by optic_gpio_get
++     They are DIFFERENT fields doing DIFFERENT jobs one byte apart.  Swapping them would
++     compile, run, and silently interlock on the wrong signal.
++
++   ⚠ GPIO POLARITY — oracle 0xf5ec `bne $2,$3` with `$3 = 1`, and the FALL-THROUGH (gpio
++     **== 1**) is the leg that loads -0xfb8 in the preceding delay slot.  So **1 = refuse**;
++     0 and every error return continue to enable.  Inverting this would either light the
++     laser while the host says don't, or never light it at all.
++
++   ⬜ NOT BENCH-OBSERVABLE TODAY, said plainly: both pins are OPTIC_PIN_UNUSED until
++     optic_pin_cfg_set (still absent, #192) runs, so on our bench (a) and (b) never fire and
++     the observable behaviour is (c)+(d) only.  This is NOT the #110 synce_mode mistake —
++     that arm was gated on a predicate GCC could PROVE constant and would have folded away.
++     Here the gate is a runtime read of a .bss struct field, so both arms are emitted; gate
++     2dl asserts exactly that.
+ */
+-enum optic_errorcode bosa_tx_enable ( struct optic_device *p_dev )
++enum optic_errorcode optic_bosa_tx_enable ( struct optic_control *p_ctrl )
+ {
+-	struct optic_control *p_ctrl = p_dev->p_ctrl;
++	enum optic_errorcode ret;
++	uint32_t msg = 0;
++
++	/* (a) oracle 0xf588 `lbu $3,0x778($4)` / 0xf594 `beq $3,$2` against 0xFF */
++	if (p_ctrl->tx_fault_pin != OPTIC_PIN_UNUSED)
++		(void) optic_fifo_write ( &(p_ctrl->event_worker),
++					  &(p_ctrl->fifo_worker),
++					  OPTIC_FIFO_TX_FAULT,
++					  (void *) &msg, sizeof(msg) );
++
++	/* (b) oracle 0xf5b8 `lbu $4,0x779($16)` -> optic_gpio_get -> 0xf5ec `bne $2,$3`,$3=1 */
++	if (p_ctrl->tx_disable_pin != OPTIC_PIN_UNUSED) {
++		if (optic_gpio_get ( p_ctrl->tx_disable_pin ) == 1)
++			return OPTIC_STATUS_TX_DISABLED;
++	}
+ 
+-	/* enable rougue ont interrupt */
++	/* (c) oracle 0xf5c8 `jal optic_alarm_state_reset` / 0xf5d0 `beqz $2,0xf5fc` */
++	ret = optic_alarm_state_reset ( p_ctrl );
++	if (ret != OPTIC_STATUS_OK)
++		return ret;
++
++	/* enable rogue ont interrupt — oracle 0xf5fc..0xf610, the `||` guard is oracle-exact
++	   (`bnez $4` then `beqz $5`, i.e. call unless BOTH are zero) */
+ 	if ((p_ctrl->config.monitor.rogue_interburst) ||
+ 	    (p_ctrl->config.monitor.rogue_intraburst))
+-		optic_ll_mpd_rogue_int_set (
++		(void) optic_ll_mpd_rogue_int_set (
+ 			p_ctrl->config.monitor.rogue_interburst,
+ 			p_ctrl->config.monitor.rogue_intraburst);
+ 
+-	optic_ll_int_reset (&(p_ctrl->state.interrupts));
++	/* (d) oracle 0xf618 `jal optic_ll_int_all_set` with `addiu $4,$zero,0x1` in the slot */
++	(void) optic_ll_int_all_set ( OPTIC_ENABLE );
+ 
+-	/* GPONSW-909
++	/* GPONSW-909 (the one 4.5.0 comment that is STILL TRUE on 7.5.1 — the oracle ends on
++	 * exactly this call, 0xf620 with `addiu $4,$zero,0x1` in the delay slot):
+ 	 * Switching on the TX part via PLL reset bit is not allowed!
+ 	 * For "software rogue" feature, TX shall be switched on by simple
+ 	 * enabling laser light to fiber via switching on pre driver in PMD.
+ 	 *
+-	 * The enable of pre driver at this position is allowed since
+-	 * the pre driver was configured properly already before !!!
+-	 * */
+-	return optic_ll_fcsi_predriver_switch ( OPTIC_ENABLE);
++	 * ⚠ The oracle has NO `move $2,$zero` anywhere in this function — success is whatever
++	 *   this last callee returns, which can itself be -4101.  Do not manufacture a 0. */
++	return optic_ll_fcsi_predriver_switch ( OPTIC_ENABLE );
++}
++
++/**
++	Enable the BOSA laser transmitter output (ABI/CLI entry).
++
++   #FAITHFUL-PORT 7.5.1 bosa_tx_enable @0xf638 (8 B) — `j optic_bosa_tx_enable` with
++   `move $4,$2` style forwarding; a pure tail call, no frame, no extra work.
++   It stays the goi_function_table / FIO_BOSA_TX_ENABLE / `bosate` entry point.
++*/
++enum optic_errorcode bosa_tx_enable ( struct optic_device *p_dev )
++{
++	return optic_bosa_tx_enable ( p_dev->p_ctrl );
+ }
+ 
+ /**
+diff -urN a/src/drv_optic_bosa.h b/src/drv_optic_bosa.h
+--- a/src/drv_optic_bosa.h	2026-08-12 00:49:30.865845479 +0100
++++ b/src/drv_optic_bosa.h	2026-08-12 00:49:30.887454590 +0100
+@@ -28,6 +28,9 @@
+ 
+ 
+ enum optic_errorcode optic_bosa_init ( struct optic_control *p_ctrl );
++/* 7.5.1 body behind the 8-byte bosa_tx_enable wrapper — see drv_optic_bosa.c for the
++   TX_DISABLE interlock and the +0x778/+0x779 field mapping. */
++enum optic_errorcode optic_bosa_tx_enable ( struct optic_control *p_ctrl );
+ /** read the temperature-corrected laser threshold current / slope efficiency
+     (7.5.1 optic_bosa_ith_se_get). Both out-pointers are optional. */
+ void optic_bosa_ith_se_get ( struct optic_control *p_ctrl,
+diff -urN a/src/drv_optic_linux.c b/src/drv_optic_linux.c
+--- a/src/drv_optic_linux.c	2026-08-12 00:49:30.865973778 +0100
++++ b/src/drv_optic_linux.c	2026-08-12 00:49:30.899100101 +0100
+@@ -1611,11 +1611,30 @@
+ 	live->tx_p0_intraburst_alarm = s.tx_p0_intraburst_alarm;
+ 
+ 	/* bits 15 `modulation_overload` and 27 `laser_overload`.
+-	   ⬜ The oracle ALSO writes FIFO id 8 (u32 payload = 1, len 4) when either RISES, gated on
+-	      `p_ctrl+0x778 != 0xFF` = the TX-FAULT GPIO PIN. We have no such field: it belongs to
+-	      the pin_cfg layer (#111) we have not ported. Porting the arm with no input would hand
+-	      GCC a constant condition -- the #110 synce_mode mistake. The MERGE below is faithful
+-	      and is what the status getters read; only the FIFO write waits. RE-OPEN with #111. */
++	   ✅ 992 RETIRES THE DEFERRAL THAT SAT HERE.  It said "we have no such field"; patch 940
++	      added `tx_fault_pin` (ctrl+0x778) and the field has existed since.  The blocker was
++	      real when written and nothing rewrote the comment when it was removed — which is why
++	      the arm is landing three patches late.  Re-read a deferral's CONDITION before
++	      trusting its conclusion.
++	   ⚠ ONE write for EITHER rising edge, not one per bit: oracle 0x13a70-0x13ab8 funnels both
++	     tests into a single `fifo:` label, so a per-bit write would double-report.
++	   ⚠ Payload is **1** here and **0** in optic_bosa_tx_enable — same id, opposite sense.
++	   ⚠ HARD-IRQ CONTEXT: this is the same optic_fifo_write that optic_alarm already calls
++	     from this very handler, so it adds no new locking exposure (lock_audit 6d /
++	     irq_context_audit 6e cover it). */
++	if (((s.tx_mod_limit   != live->tx_mod_limit)   && (s.tx_mod_limit   == true)) ||
++	    ((s.tx_overcurrent != live->tx_overcurrent) && (s.tx_overcurrent == true))) {
++		if (p_ctrl->tx_fault_pin != OPTIC_PIN_UNUSED) {
++			uint32_t txf_msg = 1;
++
++			(void) optic_fifo_write ( &(p_ctrl->event_worker),
++						  &(p_ctrl->fifo_worker),
++						  OPTIC_FIFO_TX_FAULT,
++						  (void *) &txf_msg,
++						  sizeof(txf_msg) );
++		}
++	}
++
+ 	live->tx_mod_limit   = s.tx_mod_limit;
+ 	live->tx_overcurrent = s.tx_overcurrent;
+ 
+@@ -2171,6 +2190,10 @@
+ 
+ EXPORT_SYMBOL(optic_register_read);
+ EXPORT_SYMBOL(optic_register_write);
++/* 7.5.1 parity (992): the oracle exports both and calls NEITHER in-module — the single
++   relocation on each is its own __ksymtab entry.  Consumer = mod_sfp_i2c (#6). */
++EXPORT_SYMBOL(optic_rx_enable);
++EXPORT_SYMBOL(optic_rx_status_get);
+ EXPORT_SYMBOL(optic_isr_register);
+ EXPORT_SYMBOL(optic_ll_tx_fifo_set);
+ EXPORT_SYMBOL(optic_ll_tx_fifo_get);
+diff -urN a/src/drv_optic_rx.c b/src/drv_optic_rx.c
+--- a/src/drv_optic_rx.c	2026-08-12 00:49:30.865890453 +0100
++++ b/src/drv_optic_rx.c	2026-08-12 00:49:30.887529949 +0100
+@@ -197,6 +197,67 @@
+    oracle: zero in-module callers, only cross-module from mod_onu). .ko-verified 3-step
+    (bert_get -> skip-if-active; afectrl(DISABLE,0); gtc_rx_reset; afectrl(ENABLE,0)).
+ */
++/**
++   Enable or disable the BOSA receiver.
++   #FAITHFUL-PORT 7.5.1 optic_rx_enable @0xe520 (28 B) — a two-way TAIL-CALL dispatcher.
++
++   ⚠ The test is FULL-WIDTH: oracle 0xe524 `beqz $4` with no `andi …,0xff` and no `seb`
++     anywhere in the 28-byte span, so ANY non-zero value (0x100 included) enables.  A
++     `bool`/`uint8_t` parameter would narrow it and diverge for callers passing a wide flag.
++   ⚠ The handle load `lw $2,0x10($2)` @0xe528 sits in the `beqz` DELAY SLOT, so it happens
++     on BOTH legs — hence it is hoisted above the branch here too.
++
++   EXPORTED, and its consumer is OUTSIDE both modules: neither mod_onu nor mod_optic calls
++   it (the oracle's only relocation is the __ksymtab entry).  The consumer is mod_sfp_i2c
++   (#6), which we do not have — so this is ABI completeness and **no bench probe of it is
++   possible**.  Do not invent one; that was r148's P1 mistake.
++*/
++enum optic_errorcode optic_rx_enable ( const uint32_t enable )
++{
++	struct optic_control *p_ctrl = (struct optic_control *) &optic_ctrl[0];
++	struct optic_device *p_dev = p_ctrl->p_dev_head;
++
++	if (enable)
++		return bosa_rx_enable ( p_dev );
++
++	return bosa_rx_disable ( p_dev );
++}
++
++/**
++   Read one byte of BOSA receiver status.
++   #FAITHFUL-PORT 7.5.1 optic_rx_status_get @0xe53c (76 B).
++
++   ⚠ THE OUTPUT IS **ONE BYTE**, not a word: the only store through the argument is
++     `sb $3,0x0($16)` @0xe570.  A uint32_t out-parameter would overwrite three bytes the
++     caller owns.
++   ⚠ NULL returns the LITERAL **-2** (@0xe574), not -1 — see OPTIC_STATUS_ERR_NULL.
++   ⚠ The reported byte is `(status_word0 != 0)` (`sltu $3,$zero,$3` @0xe568), i.e. a
++     BOOLEANISED flag, not the raw word.  Word 0 of the callee's 32-byte struct is
++     `rx_enable`, proven by bosa_rx_status_get's opening `memset(a1,0,0x20)`.
++   ⚠ On a non-zero callee return the oracle propagates it VERBATIM and leaves *out
++     untouched (`bnez $2,0xe578` @0xe560 skips the store).
++
++   EXPORTED; same mod_sfp_i2c-only consumer as optic_rx_enable above.
++*/
++enum optic_errorcode optic_rx_status_get ( uint8_t *p_status )
++{
++	struct optic_control *p_ctrl = (struct optic_control *) &optic_ctrl[0];
++	struct optic_device *p_dev = p_ctrl->p_dev_head;
++	struct optic_bosa_rx_status status;
++	enum optic_errorcode ret;
++
++	if (p_status == NULL)
++		return OPTIC_STATUS_ERR_NULL;
++
++	ret = bosa_rx_status_get ( p_dev, &status );
++	if (ret != OPTIC_STATUS_OK)
++		return ret;
++
++	*p_status = (status.rx_enable != false) ? 1 : 0;
++
++	return OPTIC_STATUS_OK;
++}
++
+ enum optic_errorcode optic_rx_pma_rx_data_reset ( void )
+ {
+ 	bool bert_active = false;
+diff -urN a/src/drv_optic_rx.h b/src/drv_optic_rx.h
+--- a/src/drv_optic_rx.h	2026-08-12 00:49:30.865932351 +0100
++++ b/src/drv_optic_rx.h	2026-08-12 00:49:30.887573500 +0100
+@@ -37,6 +37,10 @@
+ 				     int32_t *p_rx_offset );
+ 
+ enum optic_errorcode optic_rx_pma_rx_data_reset ( void );
++/* EXPORTED to mod_sfp_i2c (#6) — see the bodies in drv_optic_rx.c for why neither has a
++   bench probe.  optic_rx_enable's argument is deliberately uint32_t, not bool. */
++enum optic_errorcode optic_rx_enable ( const uint32_t enable );
++enum optic_errorcode optic_rx_status_get ( uint8_t *p_status );
+ 
+ 
+ /*! @} */
+diff -urN a/src/include/drv_optic_error.h b/src/include/drv_optic_error.h
+--- a/src/include/drv_optic_error.h	2026-08-12 00:49:30.866044058 +0100
++++ b/src/include/drv_optic_error.h	2026-08-12 00:49:30.886631862 +0100
+@@ -43,6 +43,13 @@
+ 	OPTIC_STATUS_WRN = 1,
+ 	/** Generic or unknown error occurred */
+ 	OPTIC_STATUS_ERR = -1,
++	/** NULL output pointer.
++	    ⚠ 7.5.1 returns the LITERAL -2 here and no vendor name is recoverable for it
++	      (`name_source = inferred`); the literal is what matters because it crosses the
++	      ioctl boundary to stock userland.  Sole site: optic_rx_status_get @0xe574
++	      `addiu $2,$zero,-0x2`.  Do NOT "tidy" this into OPTIC_STATUS_ERR (-1) — that
++	      would be a userland-visible ABI change. */
++	OPTIC_STATUS_ERR_NULL = -2,
+ 	/** Not supported by software yet */
+ 	OPTIC_STATUS_NOT_IMPLEMENTED = -4000,
+ 	/** Parameter Out Of Range */
+@@ -80,6 +87,11 @@
+ 	OPTIC_STATUS_INVAL_OCTHR = -4016,
+ 	/** No action was needed the calling function may continue */
+ 	OPTIC_STATUS_IGNORE = 4017,
++	/** Laser enable REFUSED because the host has asserted the SFP TX_DISABLE pin.
++	    ⚠ 7.5.1 literal -0xfb8 = -4024, from optic_bosa_tx_enable @0xf5f0
++	      `addiu $2,$zero,-0xfb8`.  `name_source = inferred` — the oracle ships no string
++	      for this code; the NAME is a hypothesis, the LITERAL is verified. */
++	OPTIC_STATUS_TX_DISABLED = -4024,
+ 
+ 	/* FCSI register hardware access */
+ 	/** FCSIC timeout read */
+diff -urN a/src/include/drv_optic_event_interface.h b/src/include/drv_optic_event_interface.h
+--- a/src/include/drv_optic_event_interface.h	2026-08-12 00:49:30.866103779 +0100
++++ b/src/include/drv_optic_event_interface.h	2026-08-12 00:49:30.886872950 +0100
+@@ -54,6 +54,16 @@
+ #define OPTIC_FIFO_ALARM                4
+ #define OPTIC_FIFO_TIMESTAMP            5
+ #define OPTIC_FIFO_BOSA_DUALLOOP_TRUE   6
++/** TX-fault state notification (7.5.1 addition; `name_source = inferred`).
++    ⚠ THE ID IS VERIFIED, THE NAME IS NOT.  The oracle writes control id **8** with a
++      single u32 payload from exactly TWO sites, and BOTH are gated on
++      `optic_control+0x778 != 0xFF` (= tx_fault_pin configured):
++        · optic_bosa_tx_enable @0xf5b0 — payload **0** (fault cleared / TX coming up)
++        · optic_bosa_tx_isr    @0x13ab8 — payload **1** (bit 15 or bit 27 just ROSE)
++      That gating is the evidence for the name: the message is only ever emitted when a
++      TX-FAULT pin exists to report about.
++    ⚠ ids 7 and 9+ are unmapped — do not assume this is the last one. */
++#define OPTIC_FIFO_TX_FAULT             8
+ 
+ /** Optical interface state definitions. */
+ enum optic_statetype {

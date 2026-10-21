@@ -1,0 +1,170 @@
+Faithful 7.5.1: optic_calc_power + optic_calc_power_rssi1490 — 4 checked divides, and the
+rangecheck rc STOPS aborting the RSSI computation (W53, oracle @0x6824 and @0x6874)
+
+⭐ BOTH ARE CONVERT-SAFE, but only after a TOOL FIX — and that is the headline. Until 2026-08-22
+`checked_arith_sweep.py` reported `optic_calc_power_rssi1490` as SEQ-DIFFERS with 2 wrapper sites,
+because its source parser classified `*power = ... optic_uint_div_rounded(...)` as a COMMENT (the
+line starts with `*`, the pointer dereference). With the third site visible our effective sequence
+is `div_round_i32, div_round_i32, div_round_u32` — exactly the oracle's, 3/3 — so this row is a
+pure report re-wire, i.e. the EASIER class. The same parser bug hid `optic_calc_power` entirely.
+⇒ A worklist tool that under-reports moves rows into the "needs a decode" bucket AND makes whole
+rows vanish. See TOOLS.md and gate 6x.
+
+🔴🔴 THE BEHAVIOURAL FIX, and it is not an error report: WE ABORTED WHERE STOCK DEGRADES.
+`optic_calc_power_rssi1490` called `optic_rangecheck_etemp_corr` and then did
+`if (ret != OPTIC_STATUS_OK) return ret;`. The oracle has no such test. VERIFIED PERSONALLY rather
+than taken from W53 — the exhaustive list of every access to the oracle's err slot `0x10($sp)`:
+
+    0x68b0  sw $zero      err = 0        (delay slot of the NULL check, always executes)
+    0x68c8  sw $2         err = THE RANGECHECK RC   (delay slot of `bnez $3,0x68d4`, both paths)
+    0x68ec  sw $zero      err = 0        <-- the rc is OVERWRITTEN
+    0x6910  lw            the FIRST read
+
+No `lw` of that slot exists between 0x68c8 and 0x68ec, so the rc is unreadable on the main path;
+on the multiply path `optic_mult_i32` writes `*err` on all three of its exits, so it is gone there
+too. It reaches the caller ONLY on the `dark_ref >= meas_value` early-out, which we already match.
+⇒ An out-of-range external temperature degrades the RSSI read to the CLAMPED table row in 7.5.1.
+Ours returned -4008/-4009 and the caller's `bltz` (optic_mm_power_get @0xa1ec) aborted.
+
+🔴 THE TWO EDITS ARE ONE CHANGE. Deleting the abort while leaving the tail `return ret` moves the
+leak instead of fixing it: the same -4008 would reach the same `bltz`, just 40 lines later. So the
+tail becomes `return mret` in the SAME patch — oracle 0x6a24 `lw $2,0x10($sp)` in the delay slot of
+`j 0x6a2c`, taken on every success path, which makes that exit both C7's error path and `return 0`.
+⚠ This is the "a fix that deletes a producer must delete its consumer in the same patch" rule
+applied to a RETURN VALUE rather than to a computed quantity.
+
+⭐ SAFE ONLY BECAUSE 999zzzb LANDED FIRST. Deleting the abort means the code now runs with an index
+the rangecheck REJECTED, so it is only sound because our `optic_rangecheck_etemp_corr` writes
+`temp_index` on both rejection paths (0 at the bottom, `max - min` at the top), matching the
+oracle's 0x489c/0x4930. Before that patch this edit would have indexed `t_corr[]` with an
+uninitialised value. The order these two landed in was load-bearing.
+
+⚠ NOT BENCH-OBSERVABLE, BY CONSTRUCTION — and that is the honest status, not a hedge.
+`meas_power_1490_rssi` reads **0 on stock and 0 on the clone** fiber-less (measured in
+r209's capture and in stock_bench_baseline), because there is no 1490 light to measure. A boot
+cannot distinguish this fix from no fix, which is METHOD 14 exactly: the oracle is the instrument.
+The 1550 siblings that DO read (6462/6463 against stock's 6456-6501) go through optic_calc_power,
+whose only change is the error report.
+
+⚠ FOUR CONVERSIONS, ZERO SHIFT CONVERSIONS. The divisors 16384 / 256 / 2048 / 256 are all powers of
+two and NONE is a shift: the helpers round half AWAY FROM ZERO, so `>>` is a different function on
+any operand whose remainder reaches half the divisor and systematically different for negatives —
+and it would delete the -4701/-4702/-4703 report. The inverse also holds: W53 measured ZERO
+arithmetic shifts in `optic_calc_power_rssi1490`, so "convert the shifts too" would ADD calls 7.5.1
+does not make. `optic_calc_power`'s multiply likewise stays RAW (oracle 0x6844 `mul`, no helper).
+
+⚠ optic_calc_power had no `ret` local; one is added. Fifth in this cluster.
+
+diff -urN a/src/drv_optic_calc.c b/src/drv_optic_calc.c
+--- a/src/drv_optic_calc.c	2026-08-22 09:29:58.853136317 +0100
++++ b/src/drv_optic_calc.c	2026-08-22 09:29:58.889998298 +0100
+@@ -3349,15 +3349,24 @@
+ 					const uint16_t b,
+ 					uint16_t *power )
+ {
++	enum optic_errorcode ret = OPTIC_STATUS_OK;
+ 	uint32_t temp;
+ 
+ 	if (power == NULL)
+ 		return OPTIC_STATUS_ERR;
+ 
++	/* #FAITHFUL (oracle optic_calc_power @0x6824, 1 jal): the multiply STAYS RAW --
++	   0x6844 `mul $4,$5,$4` with no helper -- and the single divide is checked.
++	   ⭐ THE RETURN SHAPE IS THE POINT AND IT IS EASY TO GET WRONG. The oracle does NOT
++	   branch on the error: it stores the quotient first (0x6854 `sw $2,0x0($16)`) and only
++	   then returns err, loaded in the DELAY SLOT of `j 0x6864` (0x685c `lw $2,0x10($sp)`).
++	   So on an arithmetic failure stock writes 0 to *power AND reports -- it does not leave
++	   the destination untouched. An `if (ret) return ret;` before the store would be a
++	   different function. */
+ 	temp = (uint32_t) a * (uint32_t) b;
+-	*power = (uint16_t) optic_uint_div_rounded ( temp, 0x100 );
++	*power = (uint16_t) optic_div_round_u32 ( temp, 0x100, &ret );
+ 
+-	return OPTIC_STATUS_OK;
++	return ret;
+ }
+ 
+ /* #FAITHFUL-PORT 7.5.1 optic_calc_power_rssi1490 @0x6874 (476 B). ABSENT from our tree before
+@@ -3419,8 +3428,27 @@
+ 		*power = 0;
+ 		return ret;
+ 	}
+-	if (ret != OPTIC_STATUS_OK)
+-		return ret;
++
++	/* 🔴 THE rangecheck rc is DISCARDED ON THE MAIN PATH -- we used to abort here and
++	   7.5.1 does not. VERIFIED PERSONALLY, not taken from the spec: the exhaustive list of
++	   every access to the oracle's error slot 0x10($sp) in this function is
++	     0x68b0 sw $zero   (err = 0, delay slot of the NULL check -- always runs)
++	     0x68c8 sw $2      (the RANGECHECK RC lands in the err slot, delay slot of the
++	                        `bnez $3,0x68d4` dark-current branch, so on BOTH paths)
++	     0x68ec sw $zero   (err = 0 again -- the rc is OVERWRITTEN)
++	     0x6910 lw         (the FIRST read)
++	   There is no `lw` of that slot between 0x68c8 and 0x68ec, so the rc cannot be tested.
++	   On the multiply path (0x68fc) optic_mult_i32 writes *err on every one of its exits,
++	   so it is gone there too. ⇒ An out-of-range external temperature does NOT abort the
++	   RSSI computation in stock; it DEGRADES it to the clamped table row.
++	   ⭐ SAFE FOR US ONLY BECAUSE 999zzzb ALREADY MADE THE CLAMP REAL: our
++	   optic_rangecheck_etemp_corr writes temp_index on both rejection paths (0 at the
++	   bottom, max-min at the top), matching 0x489c/0x4930. Before that patch, deleting this
++	   abort would have indexed t_corr[] with an uninitialised value -- so this is a pair,
++	   and the order it landed in mattered.
++	   ⚠ NOT BENCH-OBSERVABLE, by construction: meas_power_1490_rssi reads 0 on stock AND on
++	   the clone fiber-less, because there is no 1490 light. The oracle is the only
++	   instrument for this row (METHOD 14). */
+ 
+ 	delta = meas_value - dark_ref;
+ 
+@@ -3434,7 +3462,15 @@
+ 				     &mret );
+ 		if (mret != OPTIC_STATUS_OK)
+ 			return mret;
+-		t = optic_int_div_rounded ( t, 0x4000 );
++		/* #FAITHFUL C2 @0x6920: /16384 is a POWER OF TWO AND IS NOT A SHIFT. The helper
++		   rounds half AWAY FROM ZERO on the magnitude, so `>> 14` is a different function
++		   for every operand whose remainder reaches half the divisor, and systematically
++		   different for negatives -- and it would delete the -4701/-4702/-4703 report.
++		   W53 also measured ZERO arithmetic shifts in this function, so converting any of
++		   its shifts to optic_shift_u32 would ADD a call 7.5.1 does not make. */
++		t = optic_div_round_i32 ( t, 0x4000, &mret );
++		if (mret != OPTIC_STATUS_OK)
++			return mret;
+ 		if (t != 0) {
+ 			t = optic_mult_i32 ( t, (int32_t) delta, &mret );
+ 			if (mret != OPTIC_STATUS_OK)
+@@ -3453,7 +3489,12 @@
+ 			return mret;
+ 		p += lin;
+ 	}
+-	p = optic_int_div_rounded ( p, 0x100 );
++	/* #FAITHFUL C5 @0x69ac: same power-of-two-is-not-a-shift argument as C2. Note the
++	   additive term: the linear term is added UNDIVIDED and this single /256 follows it, so
++	   the `+` lands after both multiplies and before the divide (oracle 0x69a0 `addu`). */
++	p = optic_div_round_i32 ( p, 0x100, &mret );
++	if (mret != OPTIC_STATUS_OK)
++		return mret;
+ 
+ 	/* the temperature-correction factor is factor[0] — the row's FIRST slot, read at a FIXED
+ 	   offset with no index arithmetic (oracle @69d4 `lhu $5,0x0($20)` where $20 = base+idx*32).
+@@ -3471,9 +3512,18 @@
+ 	/* explicit absolute value, THEN an unsigned divide by 1<<CORRFACTOR. Oracle @6a04-6a1c. */
+ 	if (p < 0)
+ 		p = -p;
+-	*power = (uint16_t) optic_uint_div_rounded ( (uint32_t) p, 0x800 );
+-
+-	return ret;
++	/* #FAITHFUL C7 @0x6a14: the abs() is what makes the UNSIGNED helper legal here -- the
++	   sign of the whole chain is discarded before this divide, and the oracle switches from
++	   _i32 to _u32 at exactly this point. */
++	*power = (uint16_t) optic_div_round_u32 ( (uint32_t) p, 0x800, &mret );
++
++	/* ⭐ THE ARITHMETIC err IS THE RETURN VALUE, NOT the rangecheck rc: oracle 0x6a24
++	   `lw $2,0x10($sp)` sits in the DELAY SLOT of `j 0x6a2c` and is taken on EVERY success
++	   path, so this exit is simultaneously C7's error path and the `return 0`. Returning
++	   `ret` here would re-introduce the -4008/-4009 leak that deleting the abort above
++	   removed -- the two edits are ONE change and must never be split, or the caller's
++	   `bltz` (optic_mm_power_get @0xa1ec) aborts on the same input as before. */
++	return mret;
+ }
+ 
+ enum optic_errorcode optic_calc_thresh_current ( const uint16_t

@@ -1,0 +1,94 @@
+Faithful 7.5.1: the CDR3DSM word — K_DSM 4 -> 3 AND DSM_CTRL_OFFS 0xF1197C -> 0xF0ECB3, which also
+corrects both LOL alarm thresholds by 1.1% (oracle @0x1530c and @0x6d00)
+
+⭐ FOUND BY FOLLOWING AN "OURS-EXTRA" WORKLIST ROW TO ITS SOURCE, NOT BY CONVERTING IT.
+`checked_arith_sweep` flagged `optic_calc_lol_thresh` as OURS-EXTRA (ours makes SIGNED checked
+divides where the oracle makes UNSIGNED ones). Dumping the oracle to settle the signedness showed
+something else entirely: 7.5.1's version has **FOUR parameters, not five** — no `base` argument at
+all, because `base` is CONSTANT-FOLDED. The folded constant is -987981 (`lui 0xfff0` + `ori 0xecb3`
+at 0x6d40/0x6d48), i.e. `0xF0ECB3 - (1<<24)`. Ours passes `OPTIC_RX_DSM_CTRL_OFFS` = 0xF1197C,
+giving -977028. That is a **1.1% error on both LOL alarm thresholds**, and the arithmetic conversion
+the row was filed for would not have touched it.
+
+🔴 THE SAME CONSTANT IS ALSO A REGISTER FIELD, AND IT WAS WRONG THERE TOO — PLUS A SECOND ERROR IN
+THE SAME WORD. `optic_ll_rx_cdr_init` assembles gpon_rx_slice_pdi_cdr3dsm from two fields:
+    ORACLE  write pma+0xa0 = #0x7e1d966      (.text+0x1530c, via reg_effect --fn)
+    OURS    write pma+0xa0 = #0x9e232f8      (reg_effect --diff, WEAK VALUE-UNRESOLVED row)
+Decomposing the oracle's word: `(0x07E1D966 & K_DSM_MASK) >> 25 == 3` and
+`(0x07E1D966 & CTRL_OFFS_MASK) >> 1 == 0xF0ECB3`. So **K_DSM is 3 and we wrote 4** — an error
+independent of the offset, in the same 32-bit word.
+⭐ It was only visible because `reg_effect` compares the ASSEMBLED value. Two separate field errors
+that a per-field review would have had to catch twice; the composite catches both at once, and
+`(3<<25) | (0xF0ECB3<<1)` reproduces 0x07E1D966 exactly, which is the check that closes it.
+
+⚠ CHECKED FOR A SPLIT BEFORE CHANGING A SHARED CONSTANT. A constant with two meanings has already
+broken this bench once (r123, where the blast radius was in a different module and no gate saw it),
+so the question was whether 7.5.1 uses two different values here. It does not: the register field and
+the folded LOL base are the same 0xF0ECB3. One constant, one fix, both consumers corrected.
+
+⚠ ABSENCE CHECK, WITH ITS METHOD AND SPAN: `0xF1197C` (as `lui 0xf1` or `ori 0x197c`) occurs ZERO
+times in the whole 39,311-line disassembly of mod_optic.ko, and so does the `0xf0e850` in the
+commented-out alternative sitting beside the register write. Positive control: `ori 0xecb3` IS found,
+once. So the span was searched and the instrument works. ⚠ That sweep alone could NOT have concluded
+anything, because a shifted register field can hide inside a composite immediate — which is exactly
+what happened, and why the verdict comes from reg_effect's assembled-value comparison instead.
+
+⚠ NOT BENCH-OBSERVABLE, AND THIS ONE IS PON-SIDE. The CDR3 data-sync loop filter and the
+loss-of-lock alarm thresholds only do anything with a real optical signal, and there is no fiber on
+this bench. RX_LOS is forced low; nothing exercises LOL. So the oracle is the only instrument here —
+rule 2 in its purest form — and a clean boot after this patch confirms nothing about it beyond "we
+did not break bring-up".
+
+⚠ WHAT THIS PATCH DELIBERATELY DOES NOT DO: `optic_calc_lol_thresh` keeps its 5-parameter signature
+and its SIGNED helper calls. With the base corrected, ours is arithmetically identical to the
+oracle's folded form (`temp = -987981`, `abs(temp) = 987981`, both thresholds match term for term),
+and the caller `optic_ll_rx_lolalarm_thresh_set` DISCARDS the return value in the oracle too (0x153c8
+`move $2,$zero`, no test of the callee's rc), so the missing error propagation is faithful there.
+Dropping the parameter would be churn with no behavioural content.
+
+diff -urN a/src/drv_optic_ll_rx.c b/src/drv_optic_ll_rx.c
+--- a/src/drv_optic_ll_rx.c	2026-08-22 10:09:36.072778619 +0100
++++ b/src/drv_optic_ll_rx.c	2026-08-22 10:09:36.072967583 +0100
+@@ -223,8 +223,14 @@
+ 
+ 	/** CDR3 */
+ 	/* configure  data sync in cdr data loop filter:
+-	   DSM const=4, DSM offs=0xF1197C */
+-	reg = ((4 << PMA_CDR3DSM_K_DSM_OFFSET) & PMA_CDR3DSM_K_DSM_MASK) |
++	   DSM const=3, DSM offs=0xF0ECB3 -- BOTH corrected against the oracle 2026-08-22.
++	   The whole 32-bit word is checkable, which is what makes this unambiguous:
++	     ORACLE  optic_ll_rx_cdr_init  write pma+0xa0 = #0x7e1d966   (.text+0x1530c)
++	     OURS    before this patch     write pma+0xa0 = #0x9e232f8
++	   and 0x07E1D966 decomposes as (K_DSM_MASK) >> 25 == 3 and (CTRL_OFFS_MASK) >> 1 == 0xF0ECB3.
++	   K_DSM was 4 on our side -- a separate error from the offset, in the same word, and only
++	   visible because reg_effect compares the ASSEMBLED value rather than the two fields. */
++	reg = ((3 << PMA_CDR3DSM_K_DSM_OFFSET) & PMA_CDR3DSM_K_DSM_MASK) |
+ 	      ((OPTIC_RX_DSM_CTRL_OFFS << PMA_CDR3DSM_DSM_CTRL_OFFS_OFFSET) &
+ 			    PMA_CDR3DSM_DSM_CTRL_OFFS_MASK);
+ /*
+diff -urN a/src/drv_optic_ll_rx.h b/src/drv_optic_ll_rx.h
+--- a/src/drv_optic_ll_rx.h	2026-08-22 10:09:36.072701214 +0100
++++ b/src/drv_optic_ll_rx.h	2026-08-22 10:09:36.072856905 +0100
+@@ -29,7 +29,21 @@
+ */
+ 
+ #define OPTIC_RX_READ_CYCLES_LOL  8
+-#define OPTIC_RX_DSM_CTRL_OFFS  0xF1197C
++/* 🔴 0xF0ECB3, NOT 0xF1197C. This constant has TWO consumers and 7.5.1 uses the SAME value in
++   both, so there is one right answer and ours was wrong in both places:
++     · optic_ll_rx_cdr_init writes it into gpon_rx_slice_pdi_cdr3dsm's DSM_CTRL_OFFS field.
++       ORACLE writes #0x7e1d966 to pma+0xa0; ours wrote #0x9e232f8 (reg_effect --diff, and by
++       hand: (3<<25) | (0xF0ECB3<<1) == 0x07E1D966 exactly).
++     · optic_calc_lol_thresh takes it as `base` and derives the LOL alarm thresholds from
++       `base - (1<<24)`. The ORACLE has that function's base CONSTANT-FOLDED as -987981
++       (`lui 0xfff0` + `ori 0xecb3` at 0x6d40/0x6d48 = 0xFFF0ECB3), and
++       2^24 - 987981 == 0xF0ECB3. Ours gave -977028: a 1.1% error on both LOL thresholds.
++   ⚠ CHECKED FOR A SPLIT BEFORE CHANGING THE SHARED VALUE, because a constant with two meanings
++   has broken this bench before (r123): the oracle's register field and its folded LOL base are
++   the SAME 0xF0ECB3, so this is one constant, not two that happen to collide.
++   ⚠ Our 0xF1197C appears ZERO times in all of mod_optic.ko, as does the 0xf0e850 in the
++   commented-out alternative next to the register write. Positive control: `ori 0xecb3` IS found. */
++#define OPTIC_RX_DSM_CTRL_OFFS  0xF0ECB3
+ #define OPTIC_RX_ASYN_CNT 20 /* check GTC status in 20*50ms = 1000ms raster */
+ 
+ enum optic_rx_type {

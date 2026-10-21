@@ -1,0 +1,241 @@
+--- a/src/include/drv_onu_lan_interface.h
++++ b/src/include/drv_onu_lan_interface.h
+@@ -234,14 +234,69 @@
+ 	uint32_t gmux_mode;
+ } __PACKED__;
+ 
++/** #FAITHFUL-500 (task #43/#89): the 7.5.1 WIRE layout of
++    FIO_LAN_PORT_CFG_SET / FIO_LAN_PORT_CFG_GET (magic 7, nr 3/4) — 52 bytes.
++    struct lan_port_cfg above is the 4.5.0-ordered INTERNAL/CLI representation
++    only; raw-memcpy of it onto the wire (pre-500) shifted every field >= +8.
++    Field order verified two independent ways:
++    (a) stock 7.5.1 omcid (MIPS16 disasm): its "port is configured" gate reads
++        wire +0x10 = mode (omci_api_pptp_ethernet_uni_config @0x43e976,
++        _lan_is_available @0x43f178, _destroy @0x43f3f8); its SET writes
++        gmux_mode=4 @+0x0c and mode=14/15 @+0x10; the single u16 access
++        (max_frame_size, sh @0x43ebbe) sits @+0x22 = the layout anchor.
++        With the 4.5.0 memcpy the gate landed on flow_control_mode (=0 on the
++        stock SFP profile) -> omcid forever saw "lan port not configured" ->
++        no PPTP LCT UNI ME -> no LAN_PORT row-0 punt config (#89), no port-67
++        egress chain (#88).
++    (b) oracle mod_onu.ko lan_port_cfg_set @0x44850 consumes gmux from input
++        word +0x0c (patch 490).
++*/
++struct lan_port_cfg_751 {
++	/** Port selection, see \ref lan_port_cfg.index. */
++	uint32_t index;
++	/** Port enable. */
++	uint32_t uni_port_en;
++	/** MDIO PHY address of this port, -1 = none. Unused by this board's
++	    SGMII-only host lane; stored so omcid's read-modify-write cycles
++	    round-trip it unchanged. */
++	int32_t mdio_dev_addr;
++	/** GMAC mux source for this port (enum gmac_mux_mode, 4 = SGMII);
++	    the 7.5.1 per-port mux authority, see #FAITHFUL-490. */
++	uint32_t gmux_mode;
++	/** Interface mode (enum lan_mode_interface, 15 = TBI_AUTODETECT).
++	    Non-zero here = "port configured" to omcid. */
++	uint32_t mode;
++	/** enum lan_mode_duplex. */
++	uint32_t duplex_mode;
++	/** enum lan_mode_flow_control. */
++	uint32_t flow_control_mode;
++	/** enum lan_mode_speed. */
++	uint32_t speed_mode;
++	/** TX clock delay (RGMII modes only). */
++	uint8_t tx_clk_dly;
++	/** RX clock delay (RGMII modes only). */
++	uint8_t rx_clk_dly;
++	/** Maximum Ethernet frame length. */
++	uint16_t max_frame_size;
++	/** LPI mode enable. */
++	uint32_t lpi_enable;
++	/** enum sgmii_autoneg_mode. */
++	uint32_t autoneg_mode;
++	/** SerDes TX polarity inversion (-> GLP 0x64 bit1). */
++	uint32_t invtx;
++	/** SerDes RX polarity inversion (-> GLP 0xa4 bit2). */
++	uint32_t invrx;
++} __PACKED__;
++
+ /** Union to retrieve LAN port configuration data.
+     Used by \ref FIO_LAN_PORT_CFG_GET
+ */
+ union lan_port_cfg_get_u {
+ 	/** Specified LAN port index.*/
+ 	struct lan_port_index in;
+-	/** Retrieved LAN port configuration data.*/
+-	struct lan_port_cfg out;
++	/** Retrieved LAN port configuration data (7.5.1 wire layout,
++	    #FAITHFUL-500).*/
++	struct lan_port_cfg_751 out;
+ } __PACKED__;
+ 
+ /** LAN counter control.
+@@ -651,7 +706,9 @@
+   - An error code in case of error.
+ 
+ */
+-#define FIO_LAN_PORT_CFG_SET _IOW(LAN_MAGIC, 0x03, struct lan_port_cfg)
++/* #FAITHFUL-500: wire type = the 52-B 7.5.1 layout (cmd 0x80340703, byte-
++   identical to stock omcid's request). */
++#define FIO_LAN_PORT_CFG_SET _IOW(LAN_MAGIC, 0x03, struct lan_port_cfg_751)
+ 
+ /**
+   Read the Ethernet interface per-port hardware configuration.
+--- a/src/drv_onu_lan_api.h
++++ b/src/drv_onu_lan_api.h
+@@ -44,6 +44,15 @@
+ 				    const struct lan_port_index *in,
+ 				    struct lan_port_cfg *out);
+ 
++/* #FAITHFUL-500: 52-byte 7.5.1 WIRE marshal wrappers for the magic-7 nr 3/4
++   ioctls (omcid path). CLI/internal callers keep the 4.5.0-ordered struct. */
++enum onu_errorcode lan_port_cfg_set_751(struct onu_device *p_dev,
++					const struct lan_port_cfg_751 *param);
++
++enum onu_errorcode lan_port_cfg_get_751(struct onu_device *p_dev,
++					const struct lan_port_index *in,
++					struct lan_port_cfg_751 *out);
++
+ enum onu_errorcode lan_port_enable(struct onu_device *p_dev,
+ 				   const struct lan_port_index *param);
+ 
+--- a/src/drv_onu_lan.c
++++ b/src/drv_onu_lan.c
+@@ -1823,6 +1823,90 @@
+ 	return ONU_STATUS_OK;
+ }
+ 
++/* #FAITHFUL-500 (task #43/#89): 52-byte 7.5.1 WIRE marshal for the magic-7
++   nr 3/4 ioctls. The internal struct lan_port_cfg keeps the 4.5.0 field order
++   (all in-tree/CLI callers untouched); only the ioctl boundary translates.
++   Raw-memcpy of the 40-B internal struct (pre-500) put flow_control_mode at
++   wire +0x10 where omcid reads `mode` as its "port is configured" gate ->
++   deterministic "lan port 0 isn't configured yet" + "LCT create failed"
++   (ME 83 me_init -16), skipping the whole LAN_PORT row-0 punt config.
++   mdio_dev_addr / invtx / invrx have no internal field; they are shadowed
++   here (file-static, per the divergent-offsets->FILE-STATIC rule) so omcid's
++   GET->modify->SET cycles round-trip them, and invtx/invrx feed the same
++   polarity table the CLI path uses (oracle applies them in eim_sgmii_init). */
++static int32_t lan_wire751_mdio_shadow[ONU_GPE_MAX_ETH_UNI] = {
++	[0 ... ONU_GPE_MAX_ETH_UNI - 1] = ONU_LAN_MDIO_ADDR_NULL
++};
++static uint32_t lan_wire751_inv_shadow[ONU_GPE_MAX_ETH_UNI][2];
++
++enum onu_errorcode lan_port_cfg_set_751(struct onu_device *p_dev,
++					const struct lan_port_cfg_751 *param)
++{
++	extern void sgmii_polarity_set(const uint8_t, const uint8_t,
++				       const uint8_t);
++	struct lan_port_cfg cfg;
++	enum onu_errorcode ret;
++
++	memset(&cfg, 0, sizeof(cfg));
++	cfg.index = param->index;
++	cfg.uni_port_en = param->uni_port_en;
++	cfg.mode = (enum lan_mode_interface)param->mode;
++	cfg.duplex_mode = (enum lan_mode_duplex)param->duplex_mode;
++	cfg.flow_control_mode =
++		(enum lan_mode_flow_control)param->flow_control_mode;
++	cfg.speed_mode = (enum lan_mode_speed)param->speed_mode;
++	cfg.tx_clk_dly = param->tx_clk_dly;
++	cfg.rx_clk_dly = param->rx_clk_dly;
++	cfg.max_frame_size = param->max_frame_size;
++	cfg.lpi_enable = param->lpi_enable;
++	cfg.autoneg_mode = (enum sgmii_autoneg_mode)param->autoneg_mode;
++	cfg.gmux_mode = param->gmux_mode;
++
++	ret = lan_port_cfg_set(p_dev, &cfg);
++	if (ret == (enum onu_errorcode)ONU_STATUS_OK &&
++	    param->index < ONU_GPE_MAX_ETH_UNI) {
++		lan_wire751_mdio_shadow[param->index] = param->mdio_dev_addr;
++		lan_wire751_inv_shadow[param->index][0] = param->invtx;
++		lan_wire751_inv_shadow[param->index][1] = param->invrx;
++		sgmii_polarity_set((uint8_t)param->index,
++				   (uint8_t)param->invtx,
++				   (uint8_t)param->invrx);
++	}
++	return ret;
++}
++
++enum onu_errorcode lan_port_cfg_get_751(struct onu_device *p_dev,
++					const struct lan_port_index *in,
++					struct lan_port_cfg_751 *out)
++{
++	struct lan_port_cfg cfg;
++	enum onu_errorcode ret;
++
++	memset(&cfg, 0, sizeof(cfg));
++	ret = lan_port_cfg_get(p_dev, in, &cfg);
++	if (ret != (enum onu_errorcode)ONU_STATUS_OK)
++		return ret;
++
++	memset(out, 0, sizeof(*out));
++	out->index = cfg.index;
++	out->uni_port_en = cfg.uni_port_en;
++	out->mdio_dev_addr = lan_wire751_mdio_shadow[in->index];
++	out->gmux_mode = cfg.gmux_mode;
++	out->mode = (uint32_t)cfg.mode;
++	out->duplex_mode = (uint32_t)cfg.duplex_mode;
++	out->flow_control_mode = (uint32_t)cfg.flow_control_mode;
++	out->speed_mode = (uint32_t)cfg.speed_mode;
++	out->tx_clk_dly = cfg.tx_clk_dly;
++	out->rx_clk_dly = cfg.rx_clk_dly;
++	out->max_frame_size = cfg.max_frame_size;
++	out->lpi_enable = cfg.lpi_enable;
++	out->autoneg_mode = (uint32_t)cfg.autoneg_mode;
++	out->invtx = lan_wire751_inv_shadow[in->index][0];
++	out->invrx = lan_wire751_inv_shadow[in->index][1];
++
++	return ONU_STATUS_OK;
++}
++
+ /** The lan_port_enable function is used to enable a single UNI port.
+ */
+ 
+@@ -3634,13 +3718,16 @@
+ 		sizeof(struct lan_cfg),
+ 		lan_cfg_get),
+ 
++	/* #FAITHFUL-500: the wire ABI of (7,3)/(7,4) is the 52-B 7.5.1 layout
++	   (matches the oracle's abi table size_in/size_out = 52); the _751
++	   wrappers translate to/from the 4.5.0-ordered internal struct. */
+ 	TE1in(FIO_LAN_PORT_CFG_SET,
+-		sizeof(struct lan_port_cfg),
+-		lan_port_cfg_set),
++		sizeof(struct lan_port_cfg_751),
++		lan_port_cfg_set_751),
+ 	TE2(FIO_LAN_PORT_CFG_GET,
+ 		sizeof(struct lan_port_index),
+-		sizeof(struct lan_port_cfg),
+-		lan_port_cfg_get),
++		sizeof(struct lan_port_cfg_751),
++		lan_port_cfg_get_751),
+ 
+ 	TE1in(FIO_LAN_PORT_ENABLE,
+ 		sizeof(struct lan_port_index),
+--- a/src/drv_onu_abi751_tables.c
++++ b/src/drv_onu_abi751_tables.c
+@@ -341,8 +341,19 @@
+ 	GE(0x20000700, "FIO_LAN_INIT", 0, 0, lan_init, 0, 0),  /* nr 0 */
+ 	GE(0x80100701, "FIO_LAN_CFG_SET", 16, 0, 0, lan_cfg_set, 0),  /* nr 1 */
+ 	GE(0x40100702, "FIO_LAN_CFG_GET", 0, 16, 0, lan_cfg_get, 0),  /* nr 2 */
+-	GE(0x80340703, "FIO_LAN_PORT_CFG_SET", 52, 0, 0, lan_port_cfg_set, 0),  /* nr 3 */
+-	GE(0xc0340704, "FIO_LAN_PORT_CFG_GET", 4, 52, 0, 0, lan_port_cfg_get),  /* nr 4 */
++	/* #FAITHFUL-500b (task #43): THIS is the LIVE dispatch table -- onu_ioctl()
++	   in drv_onu_linux.c walks lan_function_table; the TE*() table over in
++	   drv_onu_lan.c is lan_function_table_dead450 and is NEVER dispatched.
++	   r28b wired the 52-B wire wrappers into the DEAD table only, so stock
++	   omcid's 52-B request kept being parsed as the 40-B 4.5.0 struct and its
++	   "is this port configured" gate (wire +0x10 = mode) kept reading our
++	   flow_control_mode = 0. Live-proven on the r27 bench (2026-07-28):
++	   omcid logged "lan port 0 isn't configured yet, skip configuration" x4
++	   then tore the MIB down; with that gate satisfied by hand it advanced
++	   into the LAN_PORT row build and died on the SET direction instead
++	   ("lan port cfg set error -6008") -- BOTH directions need translating. */
++	GE(0x80340703, "FIO_LAN_PORT_CFG_SET", 52, 0, 0, lan_port_cfg_set_751, 0),  /* nr 3 */
++	GE(0xc0340704, "FIO_LAN_PORT_CFG_GET", 4, 52, 0, 0, lan_port_cfg_get_751),  /* nr 4 */
+ 	GE(0x80040705, "FIO_LAN_PORT_ENABLE", 4, 0, 0, lan_port_enable, 0),  /* nr 5 */
+ 	GE(0x80040706, "FIO_LAN_PORT_DISABLE", 4, 0, 0, lan_port_disable, 0),  /* nr 6 */
+ 	GE(0x80200707, "FIO_LAN_LOOP_CFG_SET", 32, 0, 0, lan_loop_cfg_set, 0),  /* nr 7 */

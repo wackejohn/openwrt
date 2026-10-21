@@ -1,0 +1,105 @@
+Restore 7.5.1's tmu_ppt_dump columns and its free-list bound
+
+tmu_ppt_dump (oracle @0x66a40, 540 B) prints FIFTEEN columns; ours printed
+thirteen.  The two missing are hfpp and tfpp, and the obvious port of them is
+wrong:
+
+  they are NOT per-entry reads.  Both come from a single reg[tmu+0x04] fetched
+  once in the preamble at 0x66aa0 -- before the tmu+0x610 command write and
+  outside the row loop -- so they print the same constant on every row.
+  hfpp = bits [13:0] (andi 0x3fff @0x66aac), tfpp = bits [29:16]
+  (ext $2,$2,0x10,0xe @0x66ab0, stashed at sp+0x48 and reloaded @0x66b9c).
+  Corroborated: tmu_ppt_dump_start returns exactly hfpp, and the header block
+  is printed precisely when v == hfpp.
+
+Our code already computed both -- it simply published them in an ours-only
+header line, "Length = %4u TFPP = 0x%04x HFPP = 0x%04x", where the oracle prints
+the plain "Length = %4u" ($LC64) and puts the two values in every row instead.
+
+Second change, and it is not cosmetic: THE WALK IS NOW BOUNDED BY THE FREE-LIST
+LENGTH.  7.5.1 gates each row on `loopcnt < N` where N = reg[tmu+0x08]
+(sltu $16,$2,$16 @0x66b14; the failing arm's `addiu $2,$zero,-0x1` sits in the
+j delay slot @0x66c24, so it returns -1).  It has NEITHER of the two
+list-chasing terminations 4.5.0 used -- `pnext == hfpp` and `pos == tfpp` -- and
+both are removed here.  The count bound is also the only one of the three that
+terminates a corrupted or circular free list: the 4.5.0 pair would chase pnext
+forever inside a /proc read.
+
+Verified return set against the oracle: pnext with loopcnt++ on success
+(move $2,$23 @0x66c10), and -1 when the count guard fails.
+
+NOT CHANGED, deliberately: `ret = 0; seq_printf(...)`.  7.5.1 checks
+seq_printf's return (bltz $2,0x66c28 -> return pos), but seq_printf returns void
+on 6.12 (include/linux/seq_file.h:118), so that arm cannot be expressed.  This
+is the kernel-API divergence of FINISH_PLAN §0 row 7 -- the one row that MUST
+differ -- and the dead `if (ret < 0)` is now commented as such rather than
+looking like an unfinished stub.
+
+Display-only: no register write beyond the existing tmu+0x610 command, no ioctl,
+no datapath.
+
+diff -urN a/src/drv_onu_ll_tmu.c b/src/drv_onu_ll_tmu.c
+--- a/src/drv_onu_ll_tmu.c	2026-09-05 22:39:41.533957922 +0100
++++ b/src/drv_onu_ll_tmu.c	2026-09-05 22:39:41.554810967 +0100
+@@ -2797,13 +2797,22 @@
+ 
+ 	if (pos == (int)hfpp) {
+ 		seq_printf(s, "Packet Pointer Table (PPT) Free List\n");
+-		seq_printf(s, "Length = %4u TFPP = 0x%04x HFPP = 0x%04x\n",
+-			   fplen, tfpp, hfpp);
++		seq_printf(s, "Length = %4u\n", fplen);
+ 		seq_printf(s, "line - pcurr  pnext  offs hdrl qosl  pdut segl "
+-			   "col  gpix bdyl  hlsa   tlsa  \n");
++			   "col  gpix bdyl  hlsa   tlsa   hfpp   tfpp\n");
+ 		loopcnt = 0;
+ 	}
+ 
++	/* #FAITHFUL-999zzzzgc: 7.5.1 bounds the walk by the free-list LENGTH and
++	   by nothing else -- sltu $16,$2,$16 @0x66b14 over N = reg[tmu+0x08],
++	   failing to "return -1" whose addiu sits in the j delay slot @0x66c24.
++	   It has NEITHER of the two list-chasing terminations 4.5.0 used
++	   (pnext == hfpp, pos == tfpp), both removed below.  The count bound is
++	   also the only one that terminates a corrupted or circular free list;
++	   the 4.5.0 pair would walk it forever inside a /proc read. */
++	if (loopcnt >= fplen)
++		return -1;
++
+ 	tmu_w32(pos, pptc);
+ 	TMU_POLL_WAIT((tmu_r32(pptc) & TMU_PPTC_VAL) == 0);
+ 
+@@ -2823,21 +2832,27 @@
+ 	hlsa	= (ppt[3] & TMU_PPT3_HLSA_MASK) >> TMU_PPT3_HLSA_OFFSET;
+ 	tlsa	= (ppt[3] & TMU_PPT3_TLSA_MASK) >> TMU_PPT3_TLSA_OFFSET;
+ 
++	/* #FAITHFUL-999zzzzgc: FIFTEEN columns, not thirteen.  hfpp/tfpp are the
++	   last two, and they are NOT per-entry reads -- 7.5.1 takes them from the
++	   single reg[tmu+0x04] fetched in the preamble @0x66aa0, before the
++	   tmu+0x610 command write and outside the row loop, so they print the
++	   same constant on every row (andi 0x3fff @0x66aac; ext 0x10,0xe
++	   @0x66ab0).  Ours already computed both -- it just published them in an
++	   ours-only "Length = %4u TFPP = ... HFPP = ..." header line, which is
++	   now the oracle's plain "Length = %4u".
++	   ⚠ seq_printf() returns void on 6.12 (include/linux/seq_file.h:118), so
++	   the ret = 0 below is the KERNEL-API divergence of FINISH_PLAN §0 row 7,
++	   NOT a stub to fix: 7.5.1's bltz $2,0x66c28 -> "return pos" cannot be
++	   expressed against a void-returning seq_printf. */
+ 	ret = 0; seq_printf(s, "%04u - 0x%04x 0x%04x %4u %4u %5u %4u %4u %4u %4u "
+-			 "%5u 0x%04x 0x%04x\n",
++			 "%5u 0x%04x 0x%04x 0x%04x 0x%04x\n",
+ 			 loopcnt + 1, pos, pnext, offs, hdrl, qosl,
+-			 pdut, segl, col, gpix, bdyl, hlsa, tlsa);
++			 pdut, segl, col, gpix, bdyl, hlsa, tlsa, hfpp, tfpp);
+ 	if (ret < 0)
+ 		return pos;
+ 
+ 	loopcnt++;
+ 
+-	if (pos != (int)hfpp && pnext == hfpp)
+-		return -1;
+-
+-	if (pos == (int)tfpp)
+-		return -1;
+-
+ 	return pnext;
+ }
+ 

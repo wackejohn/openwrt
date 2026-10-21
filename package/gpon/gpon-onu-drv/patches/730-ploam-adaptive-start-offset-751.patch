@@ -1,0 +1,372 @@
+Port the 7.5.1 ADAPTIVE start-offset policy; delete the 4.5.0 offset_o5 invention (PLOAM-6b/7)
+
+Completes what patch 720 left open. Derivation and full access census:
+port_scoping/PLOAM_RANGING_ORACLE_SPEC.md (task #117).
+
+WHAT STOCK ACTUALLY DOES. `ploam_ctx+0x6EA` is the `start_offset_enable` field of
+struct gtc_status - confirmed independently, because gtc_status_get reads exactly that address
+at oracle 0x3DDCC. It is a latch that decides which start offset the NEXT ranging uses, and it
+is driven by two classes of BWMAP complaint accumulated while in O5:
+
+  +0x6EC  cur count of (bwmstat & (TCOVLP|PLOGAP)) == BOTH   gtc_us_handle  @0x3F478
+  +0x6F0  cur count of  bwmstat & STOP                       gtc_us_handle  @0x3F458
+  +0x6F4  previous interval's 0x6EC   } double-buffer rotate, onu_timer_exec_COUNTER @0x21B74
+  +0x6F8  previous interval's 0x6F0   }
+  O5 Deactivate_ONU-ID @0x688FC:  if (prev+cur >= 2) set/clear the latch, then -> O2
+  fsm_o4 @0x6A8EC:                latch ? header-derived offset : 0;  zero all four counters
+
+The rotate is what makes the test a TWO-INTERVAL SLIDING SUM rather than a lifetime total, so a
+single bad interval cannot flip the policy.
+
+The polarity is physically coherent, which is the best corroboration available without fiber:
+  STOP           = our burst ran PAST the allocated stop time -> pull back to START_OFFSET = 0
+  TCOVLP+PLOGAP  = we overlap the neighbouring T-CONT AND leave a PLOu gap, i.e. we transmit
+                   too EARLY -> push later by the upstream-header length
+
+⇒ 4.5.0 HAD THE DEFAULT BACKWARDS. Its fsm_o4 recomputed the header-derived offset unless a
+"forced" offset_o5 was set. Stock's post-init default (latch == 0, because ploam_context_init
+memsets the whole 0x73C context @0x69994) is START_OFFSET = 0, and the header-derived value is
+used ONLY after the OLT has complained twice. On fiber, 4.5.0's default is the wrong branch on
+the very first ranging.
+
+DELETED, with no oracle counterpart anywhere:
+ * `offset_o5` and the inline re-range. 4.5.0's gtc_us_handle derived an offset from sstop_max
+   and immediately forced O5 -> O2 via ploam_fsm_state_set + onu_ploam_state_change. The
+   ORACLE'S gtc_us_handle CALLS NEITHER FUNCTION AT ALL - it only accumulates. That was found by
+   ko_audit.py's OURS-EXTRA-CALLEE direction, the one the old ko_diff.py was structurally blind
+   to, and after this patch that finding shrinks from
+   ['gtc_ploam_wr','onu_ploam_state_change','ploam_fsm_state_set'] to ['gtc_ploam_wr'] -
+   onu total divergences 812 -> 810.
+ * the `sstart_min` tracking under GTC_USISTAT_RANGE. Patch 720 removed its only consumer, so it
+   was already dead computation. ⭐ And the oracle spends that SAME interrupt bit on something
+   entirely different (@0x3F508): gtc_ll_bwmap_flags_get(), then psm_event_set(psm, 0x10) - a
+   POWER-SAVING event. Independent evidence that the whole sstart_min/offset_o5 mechanism was a
+   4.5.0 invention.
+ * the GTC_FRM_RANGE read and its sstop_max/sstart_min derivation at the top of gtc_us_handle.
+   The oracle reads ONLY usistat there (@0x3F338); frm_range fed nothing but the deleted code.
+
+VERIFIED: `gtc_us_handle`'s ours-extra callee set shrank as above and the ko_audit ratchet stays
+green (0 NEW). Our final usistat W1C already matched the oracle byte-for-byte
+(`usistat & usimask`, @0x3F538) - left alone, now documented.
+
+BONUS: start_offset_enable is now GENUINELY POPULATED in gtc_status_get. Until now nothing wrote
+it, which is precisely why patch 700 had to add the entry memset - printing an unwritten field
+leaked a kernel pointer (0xC05BE008, measured on r54). The memset STAYS; it is what keeps the
+other still-unpopulated fields reading 0.
+
+⬜ NOT PORTED, deliberately left visible rather than silently dropped (own follow-up task):
+   the RANGE-bit PSM event (needs gtc_ll_bwmap_flags_get, absent from our tree) · EMPTY ->
+   the oracle's ploam_msg_send vs our gtc_ploam_wr · the REQE serial-number-request
+   counter/threshold at ploam_ctx+0x72C/0x730 (0x730 is patch 690's
+   serial_number_request_threshold, which now has a visible consumer).
+
+⚠ METHOD NOTE, because this patch exists only after a RETRACTION. I first concluded the four
+counters were never incremented and that stock therefore ALWAYS wrote START_OFFSET = 0. Wrong:
+my census searched only `0x6f0($` - a positive displacement off a ploam_context* - while the
+oracle also reaches the same fields as NEGATIVE displacements off a ctrl+0x10000 base
+(`-0xf70($19)`). MIPS displacements are signed 16-bit and onu_control is ~0x30000 B, so that is
+the NORMAL addressing mode past ctrl+0x8000. ./ctx_access.py now enumerates every form; use it
+before ever claiming a field is unwritten.
+
+⛔ FIBER-ONLY EFFECT. Every path here needs an OLT: the counters only increment in O5, the latch
+only changes in the Deactivate handler, and the branch only runs at O4->O5. Acceptance is
+oracle-exactness by construction plus ZERO bench regression. There is nothing bench-observable
+to gain, and its absence is not a failure.
+
+--- a/src/drv_onu_api.h
++++ b/src/drv_onu_api.h
+@@ -258,8 +258,36 @@
+ 	uint16_t offset_curr;
+ 	/** start offset correction value */
+ 	int16_t offset_corr;
+-	/** forced start offset value for state O5*/
++	/** ⛔ 4.5.0-ONLY, NO ORACLE COUNTERPART, now DEAD — see patch 730 and
++	    port_scoping/PLOAM_RANGING_ORACLE_SPEC.md. 7.5.1 has no "forced O5 offset" concept
++	    at all; it selects between 0 and the header-derived value via start_offset_enable
++	    below. Kept only so the field ordering of this internal struct is undisturbed;
++	    nothing reads it. Delete when convenient. */
+ 	uint16_t offset_o5;
++	/** ⭐ start_offset_enable — the ADAPTIVE start-offset latch. ORACLE ploam_ctx+0x6EA
++	    (== onu_control+0xF08A), and confirmed to be the identically-named field of
++	    struct gtc_status, which gtc_status_get reads at oracle 0x3DDCC.
++	      0        => fsm_o4 programs START_OFFSET = 0
++	      non-zero => fsm_o4 programs the upstream-header-derived offset
++	    ploam_context_init memsets the whole context, so this is 0 for the FIRST ranging.
++	    Set/cleared by the O5 Deactivate_ONU-ID handler (oracle 0x68938 / 0x68960) from a
++	    TWO-INTERVAL SLIDING SUM of the two BWMAP-status classes below. */
++	uint8_t start_offset_enable;
++	/** BWMAP-status event counters that drive start_offset_enable. Incremented in
++	    gtc_us_handle while in state O5 (oracle 0x3F478 / 0x3F458), rotated into the _prev
++	    slots and cleared on every ONU_TIMER_COUNTER tick (oracle onu_timer_exec_COUNTER
++	    @0x21B74), and all four zeroed by fsm_o4 on entry to O5 (oracle 0x6A98C-0x6A998).
++
++	    The physical meaning of the two classes, which is why the polarity is what it is:
++	      early: (bwmstat & (TCOVLP|PLOGAP)) == both  -> our burst overlaps the neighbour AND
++	             leaves a PLOu gap, i.e. we transmit too EARLY  -> enable = 1 (push later by
++	             the upstream-header length)
++	      late:  bwmstat & STOP                      -> our burst ran PAST the allocated stop
++	             time                                -> enable = 0 (pull back to offset 0)   */
++	uint32_t bwm_early_cur;		/* oracle ploam_ctx+0x6EC */
++	uint32_t bwm_late_cur;		/* oracle ploam_ctx+0x6F0 */
++	uint32_t bwm_early_prev;	/* oracle ploam_ctx+0x6F4 */
++	uint32_t bwm_late_prev;		/* oracle ploam_ctx+0x6F8 */
+ 	/** TBD*/
+ 	bool sn_mode;
+ 	/** current power level */
+--- a/src/drv_onu_common.c
++++ b/src/drv_onu_common.c
+@@ -1225,6 +1225,20 @@
+ 		if (!ctrl->cnt_cfg.disable_update)
+ 			onu_counter_update(ctrl);
+ 
++		/* ORACLE onu_timer_exec_COUNTER @0x21B74-0x21B88: a DOUBLE-BUFFER ROTATE of the
++		   two BWMAP burst-timing event counters — read both current counters, zero them,
++		   and copy them into the _prev slots. That is what makes the O5
++		   Deactivate_ONU-ID handler's test a TWO-INTERVAL SLIDING SUM rather than a
++		   lifetime total, so a single bad interval cannot flip the start-offset policy.
++		   The oracle emits this as negative displacements off a ctrl+0x10000 base
++		   (-0xf70/-0xf74/-0xf6c/-0xf68), which is why an earlier census of these fields
++		   missed it entirely — see ./ctx_access.py and
++		   port_scoping/PLOAM_RANGING_ORACLE_SPEC.md (task #117). */
++		ploam_ctx->bwm_early_prev = ploam_ctx->bwm_early_cur;
++		ploam_ctx->bwm_late_prev = ploam_ctx->bwm_late_cur;
++		ploam_ctx->bwm_early_cur = 0;
++		ploam_ctx->bwm_late_cur = 0;
++
+ 		onu_timer_start(ONU_TIMER_COUNTER, ONU_TIMER_COUNTER_VALUE);
+ 	} else if (timer_no == ONU_TIMER_LAN_PORT_POLL) {
+ 		if (onu_lan_status_update(ctrl) < ONU_STATUS_OK)
+--- a/src/drv_onu_gtc.c
++++ b/src/drv_onu_gtc.c
+@@ -443,6 +443,14 @@
+ 
+ 	gtc_ll_status_get(param);
+ 
++	/* ⭐ NOW GENUINELY POPULATED (patch 730). The oracle reads this field from
++	   ploam_ctx+0x6EA (== onu_control+0xF08A) at 0x3DDCC — which is precisely how 0x6EA was
++	   IDENTIFIED as the adaptive start-offset latch. Until 730, nothing in our tree wrote it,
++	   which is exactly why patch 700 had to add the memset above: printing an unwritten
++	   struct field leaked a kernel pointer to userspace (0xC05BE008, measured on r54).
++	   ⚠ The memset STAYS — it is what keeps every OTHER still-unpopulated field reading 0. */
++	param->start_offset_enable = ploam_ctx->start_offset_enable;
++
+ 	/* Physical Equipment Error (PEE) received from OLT through PLOAMd */
+ 	param->ds_physical_equipment_error = ploam_ctx->ds_pee;
+ 
+@@ -942,17 +950,13 @@
+ {
+ 	struct ploam_context *ploam_ctx = &ctrl->ploam_ctx;
+ 	vuint32_t upstr_gtc_usistat;
+-	vuint32_t upstr_gtc_frm_range;
+-	uint16_t sstop_max;
+-	uint16_t sstart_min;
+-	uint16_t offset_o5_new = 0xFFFF;
+ 
+-	upstr_gtc_frm_range = gtc_r32(upstr_gtc_frm_range);
++	/* ORACLE @0x3F338-0x3F350 reads ONLY usistat (gtc+0x138) at entry. 4.5.0 also read
++	   GTC_FRM_RANGE and derived sstop_max/sstart_min from it, but those fed nothing except
++	   the offset_o5 / sstart_min machinery that patches 720 and 730 removed — and the oracle
++	   never reads frm_range in this function at all. Dropped with them. */
+ 	upstr_gtc_usistat = gtc_r32(upstr_gtc_usistat);
+ 
+-	sstop_max = upstr_gtc_frm_range & GTC_FRM_RANGE_MAX_MASK;
+-	sstart_min = upstr_gtc_frm_range >> GTC_FRM_RANGE_MIN_OFFSET;
+-
+ 	if (upstr_gtc_usistat & GTC_USISTAT_REQE) {
+ 		if(ploam_ctx->sn_mode) {
+ 			if(ploam_ctx->onu_id == ONU_ID_VALUE_BROADCAST) {
+@@ -974,32 +978,29 @@
+ 			event_add(ctrl, ONU_EVENT_BWMAP_TRACE,
+ 					&ploam_ctx->bwmstat, sizeof(uint32_t));
+ 		} else {
+-			if (ploam_ctx->bwmstat & GTC_BWMSTAT_STOP) {
+-				ONU_DEBUG_MSG("GTC_BWMSTAT.STOP");
+-				if (ploam_ctx->curr_state == PLOAM_STATE_O5) {
+-					if (sstop_max == 65535)
+-						/* Special case for some OLTs with non-standard
+-							BWMaps*/
+-						offset_o5_new = 0;
+-					else if (sstop_max <= 19439 && (19439 - sstop_max) <= GTC_START_OFFSET_OFFSET_MASK)
+-						offset_o5_new = 19439 - sstop_max;
+-					else {
+-						gtc_w32_mask(0, GTC_BWMT_CTRL_RST_MAX, upstr_gtc_bwmt_ctrl);
+-						ONU_DEBUG_MSG("GTC_FRM_RANGE.MAX = %d, ignored, offset unchanged.", sstop_max);
+-					}
+-					if (offset_o5_new != 0xFFFF) {
+-						ONU_DEBUG_ERR("Re-range because of new max sstop time %d (new offset %d)",
+-										sstop_max, offset_o5_new);
+-						ploam_ctx->offset_o5 = offset_o5_new;
+-						ploam_fsm_state_set(ploam_ctx, PLOAM_STATE_O2);
+-						onu_ploam_state_change(ctrl,
+-												  PLOAM_STATE_O2,
+-												  PLOAM_STATE_O5,
+-												  ploam_ctx->elapsed_msec);
+-					}
+-				} else {
+-					ONU_DEBUG_MSG("Ignore GTC_BWMSTAT.STOP in state O%d", ploam_ctx->curr_state);
+-				}
++			/* ORACLE @0x3F440-0x3F490. Stock does NOT force a state change
++			   from here: it only ACCUMULATES two classes of burst-timing
++			   complaint while in O5. The decision is taken later, in the O5
++			   Deactivate_ONU-ID handler, from a two-interval sliding sum
++			   (see fsm_o5_deact_onu_id_handle and
++			   port_scoping/PLOAM_RANGING_ORACLE_SPEC.md, task #117).
++
++			   4.5.0 instead derived an offset inline from sstop_max and
++			   re-ranged immediately. The oracle's gtc_us_handle calls NEITHER
++			   ploam_fsm_state_set NOR onu_ploam_state_change anywhere — that
++			   was caught by ko_audit.py's OURS-EXTRA-CALLEE direction, the one
++			   ko_diff.py was structurally blind to. */
++			if (ploam_ctx->curr_state == PLOAM_STATE_O5) {
++				/* burst ran PAST the allocated stop time (oracle 0x3F44C) */
++				if (ploam_ctx->bwmstat & GTC_BWMSTAT_STOP)
++					ploam_ctx->bwm_late_cur++;
++				/* burst too EARLY: overlaps the neighbouring T-CONT AND leaves
++				   a PLOu gap. The oracle tests `(x & 0xC0) == 0xC0`, i.e. BOTH
++				   bits, not either one (oracle 0x3F464-0x3F46C). */
++				if ((ploam_ctx->bwmstat &
++				     (GTC_BWMSTAT_TCOVLP | GTC_BWMSTAT_PLOGAP)) ==
++				    (GTC_BWMSTAT_TCOVLP | GTC_BWMSTAT_PLOGAP))
++					ploam_ctx->bwm_early_cur++;
+ 			}
+ 			gtc_w32(0xFFFFFFFF, upstr_gtc_bwmstat);
+ 		}
+@@ -1022,29 +1023,27 @@
+ 	if (upstr_gtc_usistat & GTC_USISTAT_EMPTY)
+ 		gtc_ploam_wr(NULL, 0);
+ 
+-	if (upstr_gtc_usistat & GTC_USISTAT_RANGE) {
+-		/* Exclude some special cases */
+-		if (sstop_max == 65535 && sstart_min == 65535) {
+-			ONU_DEBUG_MSG("GTC_USISTAT_RANGE %d/%d (Ignore)",
+-			   sstart_min, sstop_max);
+-		} else if (sstop_max >= 19439 && sstart_min == 0) {
+-			ONU_DEBUG_MSG("GTC_USISTAT_RANGE %d/%d (Ignore)",
+-			   sstart_min, sstop_max);
+-		} else {
+-			if (ploam_ctx->sstart_min > sstart_min) {
+-				ploam_ctx->sstart_min = sstart_min;
+-				ONU_DEBUG_MSG("GTC_USISTAT_RANGE %d/%d, "
+-					      "sstart_min changed",
+-							ploam_ctx->sstart_min,
+-							sstop_max);
+-			} else {
+-				ONU_DEBUG_MSG("GTC_USISTAT_RANGE %d/%d, "
+-					      "sstart_min unchanged",
+-							sstart_min, sstop_max);
+-			}
+-		}
+-	}
+-
++	/* ⛔ GTC_USISTAT_RANGE (0x200) — 4.5.0 used this interrupt to maintain a running
++	   `sstart_min` minimum feeding the offset_o5 machinery. Both are gone: patch 720 removed
++	   sstart_min's only consumer (gtc_offset_set), and patch 730 removed offset_o5, so the
++	   tracking was pure dead computation. Deleted rather than carried.
++
++	   ⭐ THE ORACLE USES THE SAME BIT FOR SOMETHING COMPLETELY DIFFERENT (@0x3F508-0x3F534):
++	       if (usistat & GTC_USISTAT_RANGE) {
++	               flags = gtc_ll_bwmap_flags_get();
++	               if (flags & 0x40)
++	                       psm_event_set(<psm ctx>, 0x10);   // a POWER-SAVING event
++	       }
++	   which is strong independent evidence that the sstart_min/offset_o5 mechanism was a
++	   4.5.0 invention: stock spends this interrupt on PSM, not on offset bookkeeping.
++
++	   ⬜ NOT YET PORTED, and deliberately left visible rather than silently dropped: the PSM
++	   event needs gtc_ll_bwmap_flags_get(), which does not exist in our tree. Tracked as its
++	   own task alongside the other gtc_us_handle divergences (EMPTY -> ploam_msg_send vs our
++	   gtc_ploam_wr, and the REQE serial-number-request counter/threshold at
++	   ploam_ctx+0x72C/0x730). */
++	/* ORACLE @0x3F538-0x3F54C: acknowledge only the bits that are unmasked, i.e.
++	   write(usistat, usistat & usimask). Ours already matched byte-for-byte. */
+ 	gtc_w32(upstr_gtc_usistat & gtc_r32(upstr_gtc_usimask),
+ 		upstr_gtc_usistat);
+ 
+--- a/src/drv_onu_ploam.c
++++ b/src/drv_onu_ploam.c
+@@ -478,27 +478,21 @@
+ 
+ 	tmp_off = ploam_ctx->offset_curr;
+ 
+-	if (ploam_ctx->offset_o5 == 0xFFFF) {
++	/* ORACLE @0x6A8E8-0x6A930. The arm is selected by start_offset_enable; 7.5.1 has NO
++	   "forced offset" concept and never writes gtc+0x14C outside gtc_offset_set().
++	   ⚠ NOTE THE POLARITY: the DEFAULT after ploam_context_init (latch == 0) is
++	   START_OFFSET = 0. The header-derived value is used only once the OLT's BWMAP has
++	   reported the burst-too-early class twice across two counter intervals — which means
++	   4.5.0 had this backwards: it recomputed from the header by default.
++	   Full derivation: port_scoping/PLOAM_RANGING_ORACLE_SPEC.md (PLOAM-6b/7, task #117). */
++	if (ploam_ctx->start_offset_enable == 0) {
++		gtc_offset_set(0, &ploam_ctx->offset_curr);
++	} else {
+ 		gtc_offset_set((ploam_ctx->guard_bits +
+ 				ploam_ctx->t1_bits +
+ 				ploam_ctx->t2_bits +
+ 				ploam_ctx->t3_ranged_bits + 0x30) >> 3,
+ 			       &ploam_ctx->offset_curr);
+-	} else {
+-		/* ⚠ PLOAM-6b / PLOAM-7 REMNANT, still 4.5.0-shaped - see
+-		   port_scoping/PLOAM_RANGING_ORACLE_SPEC.md and task #117.
+-		   The oracle's fsm_o4 (@0x6A8E8) branches on a BYTE LATCH at
+-		   ploam_ctx+0x6EA and its special arm calls gtc_offset_set(0, ...)
+-		   i.e. START_OFFSET := 0. It has no offset_o5 concept and never
+-		   writes gtc+0x14C outside gtc_offset_set().
+-		   offset_o5 is set from the bandwidth map at drv_onu_gtc.c:993
+-		   (19439 - sstop_max), so this arm DOES go live on fiber.
+-		   Left as-is deliberately: correcting it requires decoding the
+-		   0x6EA latch semantics first (oracle 0x68938), and a half-guessed
+-		   change here would be worse than a documented divergence. */
+-		ploam_ctx->offset_curr = ploam_ctx->offset_o5;
+-		gtc_w32(ploam_ctx->offset_o5, upstr_gtc_start_offset);
+-		ONU_DEBUG_MSG("Forced O5 OFFSET: %d", ploam_ctx->offset_o5);
+ 	}
+ 
+ 	/* ORACLE @0x6A938-0x6A960, transcribed. Three things differ from the
+@@ -518,9 +512,18 @@
+ 			 (uint32_t)ploam_ctx->offset_curr << 3);
+ 	gtc_ranged_delay_enable(true);
+ 
+-	ONU_DEBUG_MSG("FSM O4 RangedDelay=0x%x offset=%d corr=%d",
++	ONU_DEBUG_MSG("FSM O4 RangedDelay=0x%x offset=%d corr=%d soe=%u",
+ 		      ploam_ctx->ranged_delay, ploam_ctx->offset_curr,
+-		      ploam_ctx->offset_corr);
++		      ploam_ctx->offset_corr, ploam_ctx->start_offset_enable);
++
++	/* ORACLE @0x6A984-0x6A998: clear the latched BWMAP status and reset all four
++	   burst-timing event counters as we enter O5, so the sliding sum that decides the NEXT
++	   ranging cannot carry stale events across an O5 period. */
++	gtc_ll_bwmstat_set(0xFFFFFFFF);
++	ploam_ctx->bwm_early_cur = 0;
++	ploam_ctx->bwm_late_cur = 0;
++	ploam_ctx->bwm_early_prev = 0;
++	ploam_ctx->bwm_late_prev = 0;
+ 
+ 	gtc_tx_enable(true);
+ 	gtc_ploam_request_only_enable(false);
+@@ -672,6 +675,26 @@
+ {
+ 	(void)msg;
+ 	ONU_DEBUG_MSG("FSM O5->O2 received Deactivate_ONUID message");
++
++	/* ORACLE @0x68904-0x68968: before leaving O5, decide which start-offset policy the NEXT
++	   ranging should use, from a TWO-INTERVAL SLIDING SUM of the BWMAP-status classes
++	   accumulated in gtc_us_handle. Both tests use `>= 2` (the oracle codes them as
++	   `sltiu sum, 2` + `bnez`), and both arms are evaluated in this order, so when both fire
++	   in the same call the second wins. Reproduced exactly.
++	   See port_scoping/PLOAM_RANGING_ORACLE_SPEC.md. */
++	if (ploam_ctx->bwm_early_prev + ploam_ctx->bwm_early_cur >= 2) {
++		ploam_ctx->start_offset_enable = 1;
++		ONU_DEBUG_ERR("FSM O5 burst too EARLY (TCOVLP|PLOGAP x%u) - next ranging "
++			      "will use the header-derived START_OFFSET",
++			      ploam_ctx->bwm_early_prev + ploam_ctx->bwm_early_cur);
++	}
++	if (ploam_ctx->bwm_late_prev + ploam_ctx->bwm_late_cur >= 2) {
++		ploam_ctx->start_offset_enable = 0;
++		ONU_DEBUG_ERR("FSM O5 burst too LATE (BWMSTAT.STOP x%u) - next ranging "
++			      "will use START_OFFSET = 0",
++			      ploam_ctx->bwm_late_prev + ploam_ctx->bwm_late_cur);
++	}
++
+ 	ploam_fsm_state_set(ploam_ctx, PLOAM_STATE_O2);
+ 	return 0;
+ }

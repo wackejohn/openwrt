@@ -1,0 +1,135 @@
+🔴🔴 CORRECTS 999zzzza4 (already blessed and booted): the RSSI-1490 threshold shift is 17, not
+OPTIC_FLOAT2INTSHIFT_POWER (14) — an 8x error on BOTH sides of the set/get pair, which is exactly
+why it was invisible
+
+⭐ FOUND BY THE INVERSE-PAIR SELF-TEST, which is the only reason this was catchable at all. W54's
+rule: when two functions are a get/set pair, write down the identity and assert it. Here the SET
+shifts LEFT by N and the GET divides by 2^N, so the oracle's two sides must agree on N — and they do,
+at **17**:
+    mm_cfg_set  0x86e0  `addiu $5,$zero,0x11` = 17   ($5 NOT rewritten before the call at 0x87bc —
+                                                      verified by scanning every write to $5 in
+                                                      0x86e0..0x87c0; there is exactly one)
+    mm_cfg_set  0x87f0  `addiu $5,$zero,0x11` = 17   (adjacent to its call at 0x87f8)
+    mm_cfg_get  0x8c18  `lui $5,0x2` = 0x20000       = 131072 = 2^17 (adjacent to its call)
+    mm_cfg_get  0x8c54  `lui $5,0x2`                 = same
+**Ours used 14 on both sides.** A set-then-get round trip therefore returned the correct number and
+nothing in userland could see the error: consistently wrong CANCELS. Only comparing each side against
+the oracle separately exposes it — comparing them against each other never would.
+
+⚠ WHAT IT MEANT IN PRACTICE. `optic_shift_u32(x, 17)` overflows u32 at x >= 32768; shift 14 only
+rejects at x >= 262144. So 999zzzza4 shipped a validator that accepted an **8x wider range than
+stock**, and its own header claimed the -4707 threshold was 32768 — true of the correct shift, not of
+the one it shipped. That claim is corrected in a4's header too. The r209 boot saw no -4707 either
+way, so nothing regressed; the reject was simply in the wrong place.
+
+⛔ THE `#define` IS DELIBERATELY LEFT AT 14, and this is the r123 hazard handled rather than
+re-triggered. `OPTIC_FLOAT2INTSHIFT_POWER` is also used by `optic_calc_thresh_current` and
+`optic_calc_thresh_voltage_1490` (3 sites in drv_optic_calc.c). Changing the macro would move those
+silently. Their correct value is a SEPARATE, UNVERIFIED question and the numbers do not line up with
+17 either: with PSCALREF = 11 our formula there emits 11 where W53 reports the oracle emitting 9. So
+that family is probably also wrong — but not by this amount and not for this reason. Filed, not
+bundled. A local `RSSI_1490_THRESH_SHIFT` keeps the four threshold sites from drifting apart again.
+
+⚠ THE GET SIDE ALSO GAINS ITS CHECKED CALLS (the CONVERT-CHECK row this started as): the oracle is
+`div_round_u32(mult_u32(x, 1000), 131072)` twice, each with its own `lw 0x10($sp)` / `bnez`. Ours
+multiplied raw and swallowed the divide's error.
+⚠ 131072 is a power of two and is NOT a shift — `optic_div_round_u32` rounds half away from zero.
+⚠ NO ADDITIVE TERM, verified rather than assumed: the oracle's region 0x8bf0..0x8c68 has no `addiu`
+on the dataflow between the multiply and the divide. An earlier note of mine claimed a `+65536` sat
+between them; the dump refutes it, and given the `<<20`/`+64`/`<<5` incident an unchecked claim about
+where an additive term lands is the last thing worth inheriting.
+
+diff -urN a/src/drv_optic_mm.c b/src/drv_optic_mm.c
+--- a/src/drv_optic_mm.c	2026-08-22 12:39:52.144303068 +0100
++++ b/src/drv_optic_mm.c	2026-08-22 12:39:52.145512403 +0100
+@@ -111,8 +111,33 @@
+ 	   ⚠ The divide's own error is unobservable in practice (b is the literal 1000, and W56
+ 	   proves the -4703 arm algebraically dead for unsigned inputs), but it is propagated
+ 	   anyway because gate 6u measures the return SET, not the reachable subset. */
++	/* 🔴🔴 THE SHIFT IS 17, NOT OPTIC_FLOAT2INTSHIFT_POWER (14). This CORRECTS 999zzzza4,
++	   which is already blessed and booted -- it used the macro and was 3 bits short.
++	   Measured directly, both sides of the pair:
++	     mm_cfg_set  0x86e0  `addiu $5,$zero,0x11` = 17, and $5 is NOT rewritten anywhere
++	                         before `jal optic_shift_u32` at 0x87bc (verified by scanning
++	                         every write to $5 in 0x86e0..0x87c0 -- there is exactly one)
++	     mm_cfg_set  0x87f0  `addiu $5,$zero,0x11` = 17, adjacent to its call at 0x87f8
++	     mm_cfg_get  0x8c18  `lui $5,0x2`  = 0x20000 = 131072 = 2^17, adjacent to its call
++	     mm_cfg_get  0x8c54  `lui $5,0x2`  = same
++	   ⭐ THE INVERSE IDENTITY IS WHAT MAKES THIS CERTAIN, and it is W54's trick: the SET
++	   shifts LEFT by N and the GET divides by 2^N. Both oracle sides say N = 17. Ours said
++	   14 on BOTH sides, so a set-then-get ROUND TRIP returned the right number and the error
++	   was invisible from userland -- consistently wrong cancels.
++	   ⛔ AND THE #define STAYS AT 14. It is shared with optic_calc_thresh_current and
++	   optic_calc_thresh_voltage_1490 (3 sites in drv_optic_calc.c) whose correct value is a
++	   SEPARATE unverified question -- with PSCALREF = 11 our formula there emits 11 where W53
++	   reports the oracle emitting 9, so that family is wrong too but not wrong by THIS amount.
++	   Changing the macro would silently move those three as well: the r123 "constant with two
++	   meanings" hazard, which is why this is a local constant and not an edit to the header.
++	   ⚠ WHAT THIS CHANGES FOR USERLAND: `optic_shift_u32(x, 17)` overflows u32 at x >= 32768,
++	   where shift 14 only rejected at x >= 262144. So 999zzzza4's header claim that it rejects
++	   >= 32768 was only true for the CORRECT shift -- as shipped it accepted an 8x wider range
++	   than stock. That header is corrected alongside this patch. */
++#define RSSI_1490_THRESH_SHIFT 17
++
+ 	temp = optic_shift_u32 ( param->RSSI_1490threshold_low,
+-				 OPTIC_FLOAT2INTSHIFT_POWER, &ret );
++				 RSSI_1490_THRESH_SHIFT, &ret );
+ 	if (ret != OPTIC_STATUS_OK)
+ 		return ret;
+ 	cm->RSSI_1490threshold_low = optic_div_round_u32 ( temp, 1000, &ret );
+@@ -120,7 +145,7 @@
+ 		return ret;
+ 
+ 	temp = optic_shift_u32 ( param->RSSI_1490threshold_high,
+-				 OPTIC_FLOAT2INTSHIFT_POWER, &ret );
++				 RSSI_1490_THRESH_SHIFT, &ret );
+ 	if (ret != OPTIC_STATUS_OK)
+ 		return ret;
+ 	cm->RSSI_1490threshold_high = optic_div_round_u32 ( temp, 1000, &ret );
+@@ -145,6 +170,8 @@
+ enum optic_errorcode mm_cfg_get ( struct optic_device *p_dev,
+ 				  struct optic_mm_config *param )
+ {
++	enum optic_errorcode ret = OPTIC_STATUS_OK;
++	uint32_t temp;
+ 	struct optic_control *p_ctrl = p_dev->p_ctrl;
+ 	struct optic_config_measurement *cm = &(p_ctrl->config.measurement);
+ 
+@@ -171,14 +198,31 @@
+ 	param->rssi_1490_dark_ref = cm->meas_dark_current_1490_rssi;
+ 
+ 	param->RSSI_autolevel = cm->RSSI_autolevel;
++	/* #FAITHFUL: the oracle's GET is `div_round_u32(mult_u32(x, 1000), 131072)` twice --
++	   0x8c00/0x8c1c and 0x8c3c/0x8c58, each followed by its own `lw 0x10($sp)` / `bnez`.
++	   Ours multiplied raw and swallowed the divide's error, AND divided by 2^14 instead of
++	   2^17 (see the RSSI_1490_THRESH_SHIFT note above -- same 8x error, same root cause).
++	   ⚠ 131072 IS A POWER OF TWO AND IS NOT A SHIFT: optic_div_round_u32 rounds half away
++	   from zero, so `>> 17` is a different function and would delete the -470x report.
++	   ⚠ NO ADDITIVE TERM. Verified rather than assumed -- the oracle's whole region
++	   0x8bf0..0x8c68 contains no `addiu` on the dataflow between the multiply and the
++	   divide; the rounding lives entirely inside the helper. (An earlier note of mine claimed
++	   a `+65536` sat between them. The dump refutes it.) */
++	temp = optic_mult_u32 ( cm->RSSI_1490threshold_low, 1000, &ret );
++	if (ret != OPTIC_STATUS_OK)
++		return ret;
+ 	param->RSSI_1490threshold_low =
+-			optic_uint_div_rounded(
+-					cm->RSSI_1490threshold_low * 1000,
+-					1 << OPTIC_FLOAT2INTSHIFT_POWER);
++			optic_div_round_u32 ( temp, 1 << RSSI_1490_THRESH_SHIFT, &ret );
++	if (ret != OPTIC_STATUS_OK)
++		return ret;
++
++	temp = optic_mult_u32 ( cm->RSSI_1490threshold_high, 1000, &ret );
++	if (ret != OPTIC_STATUS_OK)
++		return ret;
+ 	param->RSSI_1490threshold_high =
+-			optic_uint_div_rounded(
+-					cm->RSSI_1490threshold_high * 1000,
+-					1 << OPTIC_FLOAT2INTSHIFT_POWER);
++			optic_div_round_u32 ( temp, 1 << RSSI_1490_THRESH_SHIFT, &ret );
++	if (ret != OPTIC_STATUS_OK)
++		return ret;
+ 
+ 	/* 7.5.1 wire fields 16-18 (patch 830, #186) */
+ 	param->t_src =     cm->t_src;

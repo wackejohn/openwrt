@@ -1,0 +1,458 @@
+Port the cal trimming / mpdxt / scalefactor / laser-age group — SEVEN 7.5.1 handlers (Patch A, 1 of 2)
+
+Oracle cal slots 52, 53, 58, 59, 60, 66, 67: cal_mpd_trimming_set/get, cal_dbg_scalefactor_set/get,
+cal_laser_age_set, cal_dbg_mpdxt_set/get.  Adds 7 storage fields, 3 payload structs, 4 size asserts
+and 7 prototypes.
+
+⭐ FULLY ADDITIVE BY CONSTRUCTION — no existing struct is redefined and no `cal_function_table` row
+or `FIO_` id is touched, so ioctl dispatch is byte-identical to r172.  The seven handlers land with
+ZERO callers on purpose.
+⛔ THEY ARE NOT DISPATCHABLE YET, AND THAT IS THE SAFETY PROPERTY.  `optic_ioctl` asserts
+`_IOC_NR(id) == index` and cal slots must be contiguous, so adding an id/row for any one of them
+before the full 42..67 renumber would make every cal ioctl from the first hole upward return -EINVAL.
+The wiring — ids, table rows and CLI wrappers — is patch 999za (#209's atomic flip).
+
+WHY THE CFRATIO GROUP IS NOT IN THIS PATCH, measured rather than assumed: it requires REDEFINING
+`struct optic_cfratio` from 4 to 6 bytes, and that struct's size is baked into
+`FIO_CAL_MPD_CFRATIO_SET _IOW(OPTIC_CAL_MAGIC, 42, struct optic_cfratio)`
+(`include/drv_optic_cal_interface.h:1353`) AND into its table row (`drv_optic_cal.c:2399`).
+Slot 42 is where stock issues a 4-byte `POWERSAVE_SET`, so widening it before the renumber turns a
+wrong-field write into a 6-byte read of a 4-byte user buffer — the precise "worse than either alone"
+state #209 exists to avoid.  ⇒ cfratio lands INSIDE 999za.
+
+THE FIVE `= 1` SEEDS ARE MANDATORY, NOT TIDINESS.  Three of the five trimming flags are read as
+BOOLEANS in the oracle (`beqz` @0xb534 on ctrl+0x5b8, @0xae14 on 0x5c8, @0x5728 on 0x5cc), so a .bss
+0 default would INVERT three live gates — silently selecting the NEW calibration behaviour
+everywhere stock selects the OLD one.  Placed unconditionally in optic_ctrl_reset, which ALWAYS runs,
+rather than in an init path that can abort early (#194/r156 measured optic_bosa_init returning -4002
+and aborting).
+
+⚠⚠ `struct optic_mpd_trimming` IS FIVE NAMED WORDS, NOT `uint32_t[5]`.  The oracle's ctrl
+destinations are 0x5b8, 0x5bc, 0x5c0, **0x5c8**, 0x5cc — there is a 4-byte HOLE at 0x5c4 that the
+wire does not carry.  An array would compile, would be exactly 20 bytes, and would place
+`p0_mpdxt_cal` one word early on the ctrl side.  ctrl+0x5c4 gets no field at all (one writer, zero
+readers, no ioctl exposure — static_audit would flag it and GCC would delete it).
+
+THE GATE PATTERN, uniform and asymmetric: the three setters with a gate return **+4801**
+(`OPTIC_STATUS_CAL_DEBUG_DISABLED`, a POSITIVE status) and exit BEFORE their store when
+`config.debug_mode` is false.  The getters have NO gate — a verified absence, not an omission; all 8
+module sites of that literal are setters, and adding one would return an error where stock returns
+zeros.  `cal_laser_age_set` has no gate either (its exit list is `-0x1` and a hard-coded `0`).
+
+FOUR DELIBERATE NON-ADDITIONS, each because the oracle's exit list forbids it:
+ · no range check on `mpd_xt` (exits are exactly {-0x1, 0x12c1, 0}) — its sibling
+   `cal_mpd_dbg_gain_set` DOES have one; do not copy that line across;
+ · no zero check on `scalefactor_mod` — the zero is handled in optic_calc_mod2reg/reg2mod where the
+   oracle handles it, and reaching it requires debug mode ON anyway;
+ · no trailing apply call on either dbg setter — `cal_mpd_dbg_gain_set` ends in optic_init_mpdcf +
+   optic_mpd_gainctrl_set, and a gratuitous apply would re-enter the MPD path from an ioctl the
+   oracle keeps inert;
+ · no pre-clear in `cal_mpd_trimming_get` — all 20 bytes are written, and the sibling getters that
+   DO pre-clear have the `sb $zero` run in their disassembly while this one does not.
+
+⚠ `cal_laser_age_set` posts its event UNCONDITIONALLY and passes **the ctrl cell**, not the user
+buffer: a3 = ctrl+0x554 = &cal->timestamp.  Posting &param->seconds would publish a pointer into the
+ioctl kbuf, which optic_ll_copy REUSES across calls.  Both existing posts in this tree are
+CONDITIONAL; copying either shape would add a guard the oracle does not have.  The `#ifndef
+OPTIC_LIBRARY` is required, not stylistic — optic_fifo_write is declared under it.
+
+⚠ `cal_dbg_scalefactor` gets NO CLI wrapper in 999za either: the oracle has none for either half of
+the pair, and inventing one would add a verb stock lacks.
+⚠ `optic_dbg_scalefactor.scalefactor_mod` is the one field name here that is `inferred` rather than
+`abi_string` — the pair has no usage[] block, no registered name and no format string in the oracle.
+Its offset, width and unsignedness ARE verified.
+
+Verified: 7 anchors, each asserted at exactly 1 occurrence by patch_gen; `patch -p1 --dry-run` clean.
+Spec: port_scoping/IMPL_CAL_TRIMMING_MPDXT_2026-08-13.md
+Task: #209 (Patch A part 1), #192
+diff -urN a/src/drv_optic_api.h b/src/drv_optic_api.h
+--- a/src/drv_optic_api.h	2026-08-13 16:35:22.300899115 +0100
++++ b/src/drv_optic_api.h	2026-08-13 16:35:22.303669283 +0100
+@@ -299,6 +299,27 @@
+ 					    struct optic_debug_status *param );
+ enum optic_errorcode cal_laser_age_get ( struct optic_device *p_dev,
+ 					 struct optic_timestamp *param );
++/* 999y — the trimming / mpdxt / scalefactor / laser-age group, oracle cal slots
++   52 53 58 59 60 66 67.  ⛔ NOT YET DISPATCHABLE — no FIO_ id and no cal_function_table row
++   until patch 999za (#209's atomic renumber); `optic_ioctl` asserts `_IOC_NR(id) == index`
++   and the slots must be contiguous, so a partial landing would -EINVAL every cal ioctl from
++   the first hole upward.  Their CLI wrappers land with the wiring, for the same reason. */
++enum optic_errorcode cal_laser_age_set ( struct optic_device *p_dev,
++					 const struct optic_timestamp *param );
++enum optic_errorcode cal_mpd_trimming_set ( struct optic_device *p_dev,
++					    const struct optic_mpd_trimming
++					    *param );
++enum optic_errorcode cal_mpd_trimming_get ( struct optic_device *p_dev,
++					    struct optic_mpd_trimming *param );
++enum optic_errorcode cal_dbg_scalefactor_set ( struct optic_device *p_dev,
++					       const struct optic_dbg_scalefactor
++					       *param );
++enum optic_errorcode cal_dbg_scalefactor_get ( struct optic_device *p_dev,
++					       struct optic_dbg_scalefactor *param );
++enum optic_errorcode cal_dbg_mpdxt_set ( struct optic_device *p_dev,
++					 const struct optic_dbg_mpdxt *param );
++enum optic_errorcode cal_dbg_mpdxt_get ( struct optic_device *p_dev,
++					 struct optic_dbg_mpdxt *param );
+ enum optic_errorcode cal_ibiasimod_table_set ( struct optic_device *p_dev,
+ 					       const struct optic_ibiasimod_set
+ 					       *param );
+diff -urN a/src/drv_optic_cal.c b/src/drv_optic_cal.c
+--- a/src/drv_optic_cal.c	2026-08-13 16:35:22.300834243 +0100
++++ b/src/drv_optic_cal.c	2026-08-13 16:35:22.303600444 +0100
+@@ -2303,6 +2303,217 @@
+ typedef char optic_level_set_is_5[(sizeof (struct optic_level_set) == 5) ? 1 : -1];
+ typedef char optic_level_get_out_is_12[
+ 	(sizeof (struct optic_level_get_out) == 12) ? 1 : -1];
++/* ══════════════════════════════════════════════════════════════════════════════════════
++   999y — SEVEN 7.5.1 CAL HANDLERS: the trimming / mpdxt / scalefactor / laser-age group.
++   #FAITHFUL-PORT oracle cal slots 52, 53, 58, 59, 60, 66, 67.
++   Spec: port_scoping/IMPL_CAL_TRIMMING_MPDXT_2026-08-13.md
++   ⛔ NONE OF THESE IS DISPATCHABLE YET.  They are deliberately NOT in cal_function_table and
++     have no FIO_ id: `optic_ioctl` asserts `_IOC_NR(id) == index` and the slots must be filled
++     contiguously, so a partial landing would make every cal ioctl from the first hole upward
++     return -EINVAL.  The wiring is patch 999za (#209's atomic renumber).  Until then each is
++     reachable only from its CLI wrapper, which calls it directly.
++   ⭐ THE GATE PATTERN, uniform across the three setters that have one: the oracle returns
++     **+4801** (a POSITIVE status, OPTIC_STATUS_CAL_DEBUG_DISABLED) and exits BEFORE its
++     store when config.debug_mode is false.  The getters have NO gate — verified absence, not
++     an omission, and adding one would return an error where stock returns zeros.
++   ══════════════════════════════════════════════════════════════════════════════════════ */
++
++/**
++	Reads back the MPD crosstalk debug override.
++*/
++enum optic_errorcode cal_dbg_mpdxt_get ( struct optic_device *p_dev,
++					 struct optic_dbg_mpdxt *param )
++{
++	struct optic_control *p_ctrl = p_dev->p_ctrl;
++
++	if (param == NULL)
++		return OPTIC_STATUS_ERR;		/* -1, oracle @0x1146c */
++
++	/* The oracle pre-clears with 2 x `sb $zero` before writing the two payload bytes. */
++	memset ( param, 0, sizeof(struct optic_dbg_mpdxt) );
++
++	param->mpd_xt = p_ctrl->config.debug.mpd_xt;		/* 0x720 */
++
++	/* ⛔ NO debug gate on the GET side.  Verified absence; all 8 module sites of the +4801
++	   literal are SETTERS.  Do not "normalise" this against its setter twin. */
++	return OPTIC_STATUS_OK;				/* 0, oracle @0x11454 */
++}
++
++/**
++	Configures the MPD crosstalk override for the debug mode.
++	Debug mode has to be activated for this.
++*/
++enum optic_errorcode cal_dbg_mpdxt_set ( struct optic_device *p_dev,
++					 const struct optic_dbg_mpdxt *param )
++{
++	struct optic_control *p_ctrl = p_dev->p_ctrl;
++
++	if (param == NULL)
++		return OPTIC_STATUS_ERR;		/* -1, oracle @0x10a14 */
++
++	/* THE GATE COMES FIRST AND RETURNS A POSITIVE STATUS.  Oracle @0x109e4: `beqz` on
++	   ctrl+0x77c with `addiu $2,$zero,0x12c1` @0x109f4 in the DELAY SLOT, exiting BEFORE
++	   the store (`sh $4,0x720($3)` @0x10a10) => NO STORE on the reject path. */
++	if (p_ctrl->config.debug_mode == false)
++		return OPTIC_STATUS_CAL_DEBUG_DISABLED;	/* +4801, oracle @0x109f4 */
++
++	p_ctrl->config.debug.mpd_xt = param->mpd_xt;		/* 0x720 */
++
++	/* ⚠ NO RANGE CHECK: the oracle's exit list is exactly {-0x1, 0x12c1, 0}.  Its sibling
++	     cal_mpd_dbg_gain_set DOES have a range arm — do not copy that line across.
++	   ⚠ NO trailing apply call.  cal_mpd_dbg_gain_set ends in optic_init_mpdcf +
++	     optic_mpd_gainctrl_set; slot 66 has none, and a gratuitous apply would re-enter the
++	     MPD path from an ioctl the oracle keeps inert. */
++	return OPTIC_STATUS_OK;				/* 0, oracle @0x10a00 */
++}
++
++/**
++	Reads back the Imod scale-factor debug override.
++*/
++enum optic_errorcode cal_dbg_scalefactor_get ( struct optic_device *p_dev,
++					       struct optic_dbg_scalefactor *param )
++{
++	struct optic_control *p_ctrl = p_dev->p_ctrl;
++
++	if (param == NULL)
++		return OPTIC_STATUS_ERR;		/* -1, oracle @0x1143c */
++
++	memset ( param, 0, sizeof(struct optic_dbg_scalefactor) );
++
++	/* ⛔ RAW, NOT SHIFTED.  The cell is Q11 but the ioctl carries the stored uint16_t; the
++	   /proc printer is where optic_float2int(v, 11, 1000) belongs. */
++	param->scalefactor_mod = p_ctrl->config.debug.scalefactor_mod;	/* 0x716 */
++
++	return OPTIC_STATUS_OK;				/* 0, oracle @0x11424 */
++}
++
++/**
++	Configures the Imod scale factor specially for the debug mode.
++	Debug mode has to be activated for this.
++*/
++enum optic_errorcode cal_dbg_scalefactor_set ( struct optic_device *p_dev,
++					       const struct optic_dbg_scalefactor
++					       *param )
++{
++	struct optic_control *p_ctrl = p_dev->p_ctrl;
++
++	if (param == NULL)
++		return OPTIC_STATUS_ERR;		/* -1, oracle @0x109d8 */
++
++	/* Oracle @0x109a8: `beqz` on ctrl+0x77c, `addiu $2,$zero,0x12c1` @0x109b8 in the DELAY
++	   SLOT, exiting BEFORE `sh $4,0x716($3)` @0x109d4.  ⭐ THIS is the verb the +4801 enum
++	   member was originally added for. */
++	if (p_ctrl->config.debug_mode == false)
++		return OPTIC_STATUS_CAL_DEBUG_DISABLED;	/* +4801, oracle @0x109b8 */
++
++	p_ctrl->config.debug.scalefactor_mod = param->scalefactor_mod;	/* 0x716 */
++
++	/* ⚠ NO RANGE CHECK AND NO ZERO CHECK.  Exit list is exactly {-0x1, 0x12c1, 0}.
++	   ⛔ Do NOT add `if (scalefactor_mod == 0) return ...` "for safety" — that returns a
++	     code stock never returns.  The zero is handled where the oracle handles it, in
++	     optic_calc_mod2reg/reg2mod, and reaching it requires debug mode ON anyway. */
++	return OPTIC_STATUS_OK;				/* 0, oracle @0x109c4 */
++}
++
++/**
++	Sets the laser age (system timestamp) and notifies the application.
++*/
++enum optic_errorcode cal_laser_age_set ( struct optic_device *p_dev,
++					 const struct optic_timestamp *param )
++{
++	struct optic_control *p_ctrl = p_dev->p_ctrl;
++	struct optic_calibrate *cal = &(p_ctrl->calibrate);
++
++	if (param == NULL)
++		return OPTIC_STATUS_ERR;		/* -1, oracle @0x11704 */
++
++	cal->timestamp = param->seconds;		/* sw @0x116e0, $7 = ctrl+0x554 */
++
++	/* The oracle posts the event UNCONDITIONALLY and DISCARDS the return; its own return is
++	   a hard-coded 0 (`move $2,$zero` @0x116f0).  Call site @0x116b8:
++	     a0 = ctrl+0x18   -> &event_worker
++	     a1 = ctrl+0x68   -> &fifo_worker
++	     a2 = 5           -> OPTIC_FIFO_TIMESTAMP
++	     a3 = ctrl+0x554  -> &cal->timestamp   (THE STORED CELL, not the user buffer)
++	     arg5 = 4         -> sizeof, set in the jal's DELAY SLOT
++	   ⚠⚠ a3 IS THE CTRL CELL.  Posting &param->seconds would publish a pointer into the
++	     ioctl kbuf, which optic_ll_copy REUSES across calls.
++	   ⚠⚠ BOTH EXISTING POSTS IN THIS TREE ARE CONDITIONAL AND THIS ONE IS NOT
++	     (drv_optic_common.c:1306 fires only on an update_laser_age boundary, :2064 only on
++	     the learning path behind two compile-time switches).  Copying either shape would add
++	     a guard the oracle does not have.
++	   ⚠ The #ifndef is required, not stylistic: optic_fifo_write is declared under it. */
++#ifndef OPTIC_LIBRARY
++	(void) optic_fifo_write ( &(p_ctrl->event_worker),
++				  &p_ctrl->fifo_worker,
++				  OPTIC_FIFO_TIMESTAMP,
++				  (void*) &(cal->timestamp),
++				  sizeof(cal->timestamp) );
++#endif
++
++	return OPTIC_STATUS_OK;				/* 0, oracle @0x116f0 */
++}
++
++/**
++	Reads back the MPD trimming flags.
++*/
++enum optic_errorcode cal_mpd_trimming_get ( struct optic_device *p_dev,
++					    struct optic_mpd_trimming *param )
++{
++	struct optic_control *p_ctrl = p_dev->p_ctrl;
++	struct optic_calibrate *cal = &(p_ctrl->calibrate);
++
++	if (param == NULL)
++		return OPTIC_STATUS_ERR;		/* -1, oracle @0x10af0 */
++
++	/* ⚠ NO PRE-CLEAR, deliberately: the oracle @0x10aa0 is an exact mirror of the setter and
++	   every one of the 20 bytes is written below.  The sibling getters that DO pre-clear
++	   (slots 57/59/65/67) all have the `sb $zero` run in their disassembly; this one does
++	   not.  A memset would be harmless and would not be what stock does. */
++	param->p0_gain_cal     = cal->p0_gain_cal;	/* 0x5b8 */
++	param->p1_gain_cal     = cal->p1_gain_cal;	/* 0x5bc */
++	param->tia_offset_cal  = cal->tia_offset_cal;	/* 0x5c0 */
++	param->p1_delta_offset = cal->p1_delta_offset;	/* 0x5c8 -- note the hole at 0x5c4 */
++	param->p0_mpdxt_cal    = cal->p0_mpdxt_cal;	/* 0x5cc */
++
++	return OPTIC_STATUS_OK;				/* 0, oracle @0x10aac */
++}
++
++/**
++	Configures the MPD trimming flags.
++*/
++enum optic_errorcode cal_mpd_trimming_set ( struct optic_device *p_dev,
++					    const struct optic_mpd_trimming
++					    *param )
++{
++	struct optic_control *p_ctrl = p_dev->p_ctrl;
++	struct optic_calibrate *cal = &(p_ctrl->calibrate);
++
++	if (param == NULL)
++		return OPTIC_STATUS_ERR;		/* -1, oracle @0x10a9c */
++
++	/* Five plain `sw`, NO transform on any of them (0x5b8 @0x10a60, 0x5bc @0x10a6c,
++	   0x5c0 @0x10a78, 0x5c8 @0x10a84, 0x5cc @0x10a94).
++	   ⚠ p1_delta_offset IS STORED RAW HERE while the mpd_cfg path stores the INVERSE into
++	     the SAME cell (@0xc974).  That asymmetry is the oracle's, not a transcription slip.
++	   ⚠ NO debug gate, NO range check, NO apply call — exit list is exactly {-1, 0}. */
++	cal->p0_gain_cal     = param->p0_gain_cal;
++	cal->p1_gain_cal     = param->p1_gain_cal;
++	cal->tia_offset_cal  = param->tia_offset_cal;
++	cal->p1_delta_offset = param->p1_delta_offset;
++	cal->p0_mpdxt_cal    = param->p0_mpdxt_cal;
++
++	return OPTIC_STATUS_OK;				/* 0, oracle @0x10a58 */
++}
++
++/* 999y — the four payload sizes the oracle's cal slots 52/53/58/59/60/66/67 encode.  Each is
++   only reachable with __PACKED__ and no padding; a tidy-up that drops the attribute compiles
++   fine and produces a wrong ABI, which these turn into a build failure. */
++typedef char optic_dbg_mpdxt_is_2[(sizeof (struct optic_dbg_mpdxt) == 2) ? 1 : -1];
++typedef char optic_dbg_scalefactor_is_2[
++	(sizeof (struct optic_dbg_scalefactor) == 2) ? 1 : -1];
++typedef char optic_mpd_trimming_is_20[(sizeof (struct optic_mpd_trimming) == 20) ? 1 : -1];
++typedef char optic_timestamp_is_4[(sizeof (struct optic_timestamp) == 4) ? 1 : -1];
+ 
+ const struct optic_entry cal_function_table[OPTIC_CAL_MAX] =
+ {
+diff -urN a/src/drv_optic_common.c b/src/drv_optic_common.c
+--- a/src/drv_optic_common.c	2026-08-13 16:35:22.300756257 +0100
++++ b/src/drv_optic_common.c	2026-08-13 16:35:22.303448409 +0100
+@@ -2787,6 +2787,18 @@
+ 	}
+ 	p_ctrl->calibrate.digit_codeword_p0      = 0;
+ 	p_ctrl->calibrate.digit_codeword_p1      = 0;
++	/* 999y — THE FIVE MPD TRIMMING FLAGS SEED TO **1**, NOT 0, AND UNCONDITIONALLY.
++	   Three of the five are read as booleans in the oracle (`beqz` @0xb534 on 0x5b8,
++	   @0xae14 on 0x5c8, @0x5728 on 0x5cc), so a .bss 0 would invert three live gates —
++	   i.e. it would silently select the NEW calibration behaviour everywhere stock selects
++	   the OLD one.  Placed here, outside any `first_start` arm, because optic_ctrl_reset
++	   ALWAYS runs while the init paths that could seed them can abort early (#194/r156
++	   proved optic_bosa_init aborts and returns -4002). */
++	p_ctrl->calibrate.p0_gain_cal            = 1;
++	p_ctrl->calibrate.p1_gain_cal            = 1;
++	p_ctrl->calibrate.tia_offset_cal         = 1;
++	p_ctrl->calibrate.p1_delta_offset        = 1;
++	p_ctrl->calibrate.p0_mpdxt_cal           = 1;
+ 	/* 7.5.1 optic_ctrl_reset zeroes 0x5b0/0x5b2/0x5b4/0x5b6/0x548/0x54a as SIX
+ 	   consecutive `sh $zero` (@0x1eb0-0x1ec4) — which is also what proves they are
+ 	   [2]-element arrays. The first two are digit_codeword_p0/p1 above. */
+diff -urN a/src/drv_optic_common.h b/src/drv_optic_common.h
+--- a/src/drv_optic_common.h	2026-08-13 16:35:22.300677880 +0100
++++ b/src/drv_optic_common.h	2026-08-13 16:35:22.303180857 +0100
+@@ -718,6 +718,23 @@
+ 	int16_t variation_p0;
+ 	int16_t variation_p1;
+ 
++	/** 999y — THE FIVE MPD TRIMMING FLAGS.  7.5.1 ctrl+0x5b8/0x5bc/0x5c0/0x5c8/0x5cc.
++	    Wire payload of cal slots 52/53 (`struct optic_mpd_trimming`, 20 bytes).
++	    ⚠⚠ NOTE THE HOLE: 0x5c0 -> 0x5c8 skips 0x5c4, which gets no field here (one writer,
++	      zero readers, no ioctl exposure — static_audit would flag it and GCC would delete
++	      it).  That is why these are five NAMED members and not a uint32_t[5]: an array
++	      would be the right size and would place p0_mpdxt_cal one word early.
++	    ⛔⛔ ALL FIVE ARE SEEDED `= 1` IN optic_ctrl_reset AND THAT IS MANDATORY, NOT
++	      TIDINESS: three of them are read as BOOLEANS in the oracle (`beqz` @0xb534 for
++	      0x5b8, @0xae14 for 0x5c8, @0x5728 for 0x5cc), so a 0 default INVERTS three live
++	      gates.  uint32_t, not bool — the wire is 4 bytes each and the default is 1, not
++	      `true`. */
++	uint32_t p0_gain_cal;
++	uint32_t p1_gain_cal;
++	uint32_t tia_offset_cal;
++	uint32_t p1_delta_offset;
++	uint32_t p0_mpdxt_cal;
++
+ 	/** flag for current dualloop control: 0: P0, 1: P1
+ 					       (in these cases toggling)
+ 					       2: P0 & P1 (always both) */
+@@ -1016,6 +1033,12 @@
+ 	uint8_t tia_gain_selector;
+ 	/** calibration selector (100uA/1mA) */
+ 	uint8_t cal_current;
++	/** 999y — Imod scale-factor debug override.  7.5.1 ctrl+0x716.
++	    Written by cal_dbg_scalefactor_set (slot 58), read by cal_dbg_scalefactor_get (59).
++	    ⚠ NO optic_ctrl_reset seed, and that is faithful: the oracle has no store to 0x716
++	      in its reset, so the .bss zero IS the default.  Do not "helpfully" seed it to
++	      2048 — that would make debug mode start from a different scale than stock. */
++	uint16_t scalefactor_mod;
+ 
+ 	/** DcalrefP0 at Tref */
+ 	int32_t dcal_ref_p0;
+@@ -1025,6 +1048,11 @@
+ 	int32_t dref_p0;
+ 	/** DrefP1 */
+ 	int32_t dref_p1;
++	/** 999y — MPD crosstalk debug override.  7.5.1 ctrl+0x720, and it is the LAST cell of
++	    the oracle's debug block, which is why it goes last here.
++	    Written by cal_dbg_mpdxt_set (slot 66), read by cal_dbg_mpdxt_get (67).
++	    ⚠ SIGNED (both oracle readers use `lh`).  ⚠ No reset seed — .bss 0 is faithful. */
++	int16_t mpd_xt;
+ };
+ 
+ /** OMU config parameters */
+diff -urN a/src/include/drv_optic_cal_interface.h b/src/include/drv_optic_cal_interface.h
+--- a/src/include/drv_optic_cal_interface.h	2026-08-13 16:35:22.300570408 +0100
++++ b/src/include/drv_optic_cal_interface.h	2026-08-13 16:35:22.301234795 +0100
+@@ -315,6 +315,61 @@
+ 	uint8_t tia_gain_selector;
+ } __PACKED__;
+ 
++/** 999y — MPD crosstalk debug override.  Used by \ref FIO_CAL_DBG_MPDXT_SET and
++   \ref FIO_CAL_DBG_MPDXT_GET (oracle cal slots 66/67).
++   ⚠ SIGNED, with three independent confirmations: the oracle's own CLI help declares
++     `int16_t mpd_xt`, both CLI formats are `%hd`, and both consumers of ctrl+0x720 load it
++     with `lh`.  `uint16_t` would be wrong, and our config.monitor.mpd_xt[] is int16_t too. */
++struct optic_dbg_mpdxt {
++	/** MPD crosstalk compensation, debug override (SIGNED). */
++	int16_t mpd_xt;
++} __PACKED__;
++
++/** 999y — Imod scale-factor debug override.  Used by \ref FIO_CAL_DBG_SCALEFACTOR_SET and
++   \ref FIO_CAL_DBG_SCALEFACTOR_GET (oracle cal slots 58/59).
++   ⚠ UNSIGNED — all five oracle readers use `lhu`, never `lh`.
++   ⚠ THE FIELD NAME IS `inferred`, not `abi_string`: this pair has no usage[] block, no
++     registered CLI name and no format string anywhere in the oracle.  Offset 0, width 2 and
++     the unsignedness ARE verified; the NAME rests on the /proc label " scale factor Imod:".
++     Our tree spelling the ARRAY the same way is a coincidence, not corroboration.
++   ⛔ NO SHIFT ON THE WIRE.  The cell is Q11 and the /proc printer applies
++     optic_float2int(v, 11, 1000), but the ioctl carries the RAW stored uint16_t.  Adding a
++     `<< OPTIC_FLOAT2INTSHIFT_CORRFACTOR` here is exactly the trap #186's sibling fell into. */
++struct optic_dbg_scalefactor {
++	/** Scale factor for the Imod<->Dmod translation, debug override,
++	    << OPTIC_FLOAT2INTSHIFT_CORRFACTOR (Q11: 2048 == 1.0). */
++	uint16_t scalefactor_mod;
++} __PACKED__;
++
++/** 999y — MPD trimming flags.  Used by \ref FIO_CAL_MPD_TRIMMING_SET and
++   \ref FIO_CAL_MPD_TRIMMING_GET (oracle cal slots 52/53).
++   ⚠⚠ FIVE INDIVIDUALLY NAMED WORDS, **NOT** `uint32_t[5]`.  The oracle's ctrl destinations
++     are 0x5b8, 0x5bc, 0x5c0, 0x5c8, 0x5cc — note the JUMP from 0x5c0 to 0x5c8, a 4-byte hole
++     at 0x5c4 that the wire does not carry.  An array here would compile, would be the right
++     SIZE, and would silently put p0_mpdxt_cal one word early on the ctrl side.
++   ⚠ ctrl+0x5c4 deliberately gets NO field: one writer, zero readers, no ioctl exposure.
++     static_audit (6f) would flag it and GCC would delete it.
++   ⚠ uint32_t and not bool/enum even though at least three are read as booleans
++     (`beqz` @0xb534, @0xae14, @0x5728): the wire is 4 bytes per field and the reset default
++     is 1, not `true`.  A bool would be 1 byte and break the 20.
++   ⭐ The FIELD NAMES here are `abi_string` — they come from the oracle's own CLI sprintf
++     format, which is stronger provenance than optic_dbg_scalefactor's inferred name.
++   ⚠ The ctrl offsets are written bare, without a leading asterisk, on purpose: an asterisk
++     immediately before a slash CLOSES a C comment early — the typo that broke
++     drv_optic_mpd_interface.h's first build. */
++struct optic_mpd_trimming {
++	/** Use the old P0 gain-calibration behaviour.    7.5.1 ctrl+0x5b8. */
++	uint32_t p0_gain_cal;		/* wire +0  */
++	/** Use the old P1 gain-calibration behaviour.    7.5.1 ctrl+0x5bc. */
++	uint32_t p1_gain_cal;		/* wire +4  */
++	/** Use the old TIA-offset calibration behaviour. 7.5.1 ctrl+0x5c0. */
++	uint32_t tia_offset_cal;	/* wire +8  */
++	/** Use the old P1 delta-offset behaviour.        7.5.1 ctrl+0x5c8. */
++	uint32_t p1_delta_offset;	/* wire +12 */
++	/** Use the old P0 MPD-crosstalk behaviour.       7.5.1 ctrl+0x5cc. */
++	uint32_t p0_mpdxt_cal;		/* wire +16 */
++} __PACKED__;
++
+ /** MPD calibration current value. Used by \ref FIO_CAL_MPD_CAL_CURRENT_SET */
+ struct optic_cal_set {
+ 	/** Gain bank selector: power level0..2 and global */

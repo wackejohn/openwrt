@@ -1,0 +1,285 @@
+# #152 BUNDLE A -- the AES KEY LIFETIME, and a call site that was in the wrong handler.
+# Both oracle sites re-verified in the .ko myself before writing a line (the #149 placement
+# below is exactly what happens when that step is skipped).
+#
+# 1. 🔴 THE KEY LIVED ON THE STACK, SO THE KEY SET HAD TO HAPPEN AT THE WRONG MOMENT.
+#    G.984.3 splits AES rekeying across two PLOAM exchanges: Request_Key (msg 13) generates the
+#    key and sends it upstream; Key_Switching_Time (msg 19) names the downstream frame counter
+#    at which both ends start using it. The oracle honours that split --
+#       handler 13 @0x68ED0: 4x onu_random_get -> `sw` to ploam_ctx+0x71C..0x72B  (@0x68F3C-54)
+#       handler 19 @0x69468: `lw` those four words -> gtc_key_set -> gtc_switching_time_set
+#    -- and gtc_key_set has EXACTLY ONE relocation in the whole module, at 0x694B4, inside
+#    handler 19. Ours generated into `uint32_t tmp[4]` on the stack, which cannot survive the
+#    return, so it had no choice but to call gtc_key_set at the end of handler 13.
+#    ⚠ CONSEQUENCE: GTC_AES_DEKEY is loaded with the new key the instant it is generated, i.e.
+#    BEFORE the OLT begins encrypting with it. Every downstream frame between Request_Key and
+#    the OLT's switching time then decrypts to garbage. Fiber-less, nothing can observe it.
+#    FIX: `uint32_t aes_key[4]` in struct ploam_context (mirroring the oracle's own placement
+#    between pon_id and sn_request_count), generated in 13, consumed in 19.
+#    ⚠⚠ THE REVERSED WORD ORDER IS CORRECT AND IS PRESERVED VERBATIM. The oracle loads
+#    a0<-+0x728, a1<-+0x724, a2<-+0x720, a3<-+0x71C, and gtc_key_set writes a0 to GTC+0x040 =
+#    aes_dekey[0] .. a3 to GTC+0x04C. The hardware register file is filled back-to-front
+#    relative to the key words. Do not "fix" it.
+#
+# 2. 🔴 gtc_key_switching_time_invalidate() WAS IN THE WRONG HANDLER -- MY OWN #149 ERROR.
+#    Patch 990 added the function and placed its call in fsm_o5_assign_alloc_id_handle's
+#    de-assign branch, with a comment claiming the site was "PLACED, not guessed" from the
+#    oracle's relocation neighbourhood at 0x68efc. The ADDRESS is right (it is the module's only
+#    relocation to that function); the NEIGHBOURHOOD CLAIM IS FALSE. 0x68efc is inside
+#    ploam_o5_handlers[13] = Request_Key (.text+0x68ED0 .. 0x69064), whose relocations are
+#    onu_debug_print, gtc_key_switching_time_invalidate, onu_random_get and ploam_msg_send x6.
+#    octrlg_tcont_alloc_id_delete does not appear anywhere near it.
+#    In the oracle it is the FIRST call after the debug print, with the key-buffer address
+#    computed in its DELAY SLOT (`addiu $19,$17,0x71c` @0x68F00) -- unmistakably part of the
+#    rekey sequence: a new Request_Key supersedes whatever switching time was already armed.
+#    ⚠ Where it sat, it clobbered GTC+0x50 on every Alloc-ID teardown, so tearing down one
+#    Alloc-ID could cancel a key switchover the OLT had scheduled for an unrelated one.
+#    ⇒ THE LESSON: "the neighbouring relocations identify the region" is only sound if the
+#    region's EXTENT is established first. Handler bodies here are name-stripped statics; the
+#    extent comes from the dispatch table (ploam_o5_handlers @.rodata+0x1E578, 25 x 4 B), and
+#    reading it takes one command.
+#
+# 3. REPEAT FACTOR: three sends at repeat 1, not one send at repeat 3.
+#    Both "send three times" handlers do it the same way in the oracle --
+#       handler 9  Request_Password @0x68B94 / @0x68BA4 / @0x68BB4
+#       handler 13 Request_Key      @0x68FA4 / @0x68FB4 / @0x68FC4 (frag 0)
+#                                   @0x6901C / @0x6902C / @0x6903C (frag 1)
+#    every one with `addiu $6,$zero,0x1`. The third argument reaches
+#    GTC_MTX_CTRL_REPEAT_MASK (drv_onu_reg_gtc.h:1770), so repeat=3 is ONE FIFO entry the GTC
+#    re-sends while stock queues THREE.
+#    ⚠ HONEST BOUND: both put three PLOAMu on the wire. What differs is FIFO occupancy, the
+#    behaviour when TXFUL hits mid-sequence (we lose all three atomically; stock loses only the
+#    untransmitted tail), and the PLOAM_US event log omcid reads -- 1 record vs 3. Fidelity plus
+#    a small robustness gain, not a headline defect.
+#
+# 4. The Key_Index byte was never set. ORACLE: a file-static at .bss+0x2CF40 with exactly two
+#    accesses module-wide (`lbu` @0x68F08, `sb` @0x68F2C), POST-incremented so the message
+#    carries the OLD value and the first key ever sent is index 0. Ours memset the message and
+#    left key_index at 0 forever, so the OLT could not tell successive keys apart. It is a
+#    file-static rather than a context field because .bss+0x2CF40 is past the end of onu_control
+#    (.bss+0x118, size 0x25660), and it deliberately survives a context re-init.
+#
+# ⛔ NO IN-BAND TEST IS POSSIBLE AND NONE IS CLAIMED. Handlers 13 and 19 are reachable only from
+# fsm_o5, i.e. only with an OLT. Acceptance is gate 2ak plus the oracle reads cited above.
+#
+# ⚠ FILENAME `999c-`, not `1001-`: OpenWrt applies patches in LEXICAL order and this touches
+# drv_onu_ploam.c alongside 991-999b. See the 999a header.
+#
+diff -ru a/src/drv_onu_api.h b/src/drv_onu_api.h
+--- a/src/drv_onu_api.h
++++ b/src/drv_onu_api.h
+@@ -387,6 +387,14 @@
+ 	uint8_t powerlevel;
+ 	/** last PON-ID information */
+ 	struct ploam_dn_pon_id pon_id;
++	/** #FAITHFUL-PORT (patch 999c): ORACLE ploam_context+0x71C..0x72B — the 16-byte
++	    AES key, GENERATED in the O5 Request_Key handler and CONSUMED in the O5
++	    Key_Switching_Time handler. Ours kept it in a stack array, so it ceased to
++	    exist the moment Request_Key returned. Placed here to mirror the oracle's own
++	    neighbourhood: it sits between pon_id (+0x6FE..0x709) and sn_request_count
++	    (+0x72C). Word order on the wire and into gtc_key_set is documented at both
++	    use sites; do not reorder. */
++	uint32_t aes_key[4];
+ 	/** TO1 value, given in multiples of 1 ms */
+ 	uint32_t ploam_timeout_1;
+ 	/** TO2 value, given in multiples of 1 ms */
+diff -ru a/src/drv_onu_ploam.c b/src/drv_onu_ploam.c
+--- a/src/drv_onu_ploam.c
++++ b/src/drv_onu_ploam.c
+@@ -74,6 +74,21 @@
+ STATIC onu_lock_t ploam_tx_lock;
+ #endif
+ 
++/** Key_Index carried by the upstream Encryption_Key message.
++
++    ORACLE: a file-static byte at .bss+0x2CF40 with EXACTLY TWO accesses in the whole
++    module — `lbu $2,-0x30c0($3)` @0x68F08 and `sb $4,-0x30c0($3)` @0x68F2C, both inside
++    the O5 Request_Key handler. It is POST-incremented: the OLD value goes into the
++    message (`sb $2,0x12($sp)` @0x68F30) and the incremented one is stored back, so the
++    first key ever sent carries index 0.
++    ⚠ NOT a ploam_context field: .bss+0x2CF40 is past the end of onu_control
++    (.bss+0x118, size 0x25660 -> ends 0x25778), so a file-static is the faithful shape,
++    and it deliberately SURVIVES a context re-init — the OLT distinguishes successive
++    keys by this index.
++    ⚠ ours has both a reader and a writer, so static_audit (#137) will not delete it;
++    a write-only or read-only key index would silently vanish. */
++STATIC uint8_t ploam_key_index;
++
+ /**
+    Send a PLOAM upstream message, serialised against every other sender.
+ 
+@@ -963,8 +978,17 @@
+ 	       PLOAM_FIELD_PASSWORD_LEN);
+ 
+ 	/* ORACLE: the log lives INSIDE ploam_msg_send (@0x69D58); routing through it also
+-	   serialises the PLOAM TX FIFO. See patch 740. */
+-	ploam_msg_send(ploam_ctx, &msg_up, 3);
++	   serialises the PLOAM TX FIFO. See patch 740.
++	   #FAITHFUL-PORT (patch 999c): THREE CALLS AT REPEAT 1, not one call at repeat 3.
++	   Oracle @0x68B94 / @0x68BA4 / @0x68BB4, each with `addiu $6,$zero,0x1`. The third
++	   argument is the HARDWARE repeat factor (GTC_MTX_CTRL_REPEAT_MASK, drv_onu_reg_gtc.h
++	   :1770), so repeat=3 is ONE FIFO entry the GTC re-sends, while stock queues THREE.
++	   Both put three PLOAMu on the wire; what differs is FIFO occupancy, behaviour when
++	   TXFUL hits mid-sequence (we would lose all three atomically, stock loses only the
++	   untransmitted tail), and the PLOAM_US event log omcid reads — 1 record vs 3. */
++	ploam_msg_send(ploam_ctx, &msg_up, 1);
++	ploam_msg_send(ploam_ctx, &msg_up, 1);
++	ploam_msg_send(ploam_ctx, &msg_up, 1);
+ 
+ 	return 0;
+ }
+@@ -1094,14 +1118,16 @@
+ 		gpe_enqueue_enable(ploam_ctx->ctrl, repn, false);
+ 		gtc_tcont_alloc_id_remove(alloc_id);
+ 		octrlg_tcont_alloc_id_delete(alloc_id);
+-		/* #FAITHFUL-PORT (#149): the oracle cancels any pending AES key switchover on the
+-		   same Alloc-ID teardown. Call-site PLACED, not guessed: the oracle's single
+-		   R_MIPS_26 to gtc_key_switching_time_invalidate is at 0x68efc, inside a
+-		   name-stripped static region whose other relocations are exactly
+-		   octrlg_tcont_alloc_id_delete + gtc_tcont_alloc_id_remove + gpe_enqueue_enable —
+-		   i.e. the three calls immediately above this line, which identifies the region as
+-		   this de-assign branch. */
+-		gtc_key_switching_time_invalidate();
++		/* 🔴 #149's gtc_key_switching_time_invalidate() call USED TO BE HERE AND WAS IN THE
++		   WRONG HANDLER — corrected by patch 999c. The address 0x68efc it cited is real and
++		   is the module's ONLY relocation to that function, but it lies inside the O5
++		   Request_Key handler (ploam_o5_handlers[13] = .text+0x68ED0, running to 0x69064),
++		   NOT in this de-assign branch. The neighbourhood argument was simply false: the
++		   relocations around 0x68efc are onu_debug_print, onu_random_get and ploam_msg_send
++		   x6 — there is no octrlg_tcont_alloc_id_delete anywhere near it.
++		   ⚠ The bug it caused was not cosmetic: invalidating here clobbers GTC+0x50 on every
++		   Alloc-ID teardown, which can cancel a key switchover the OLT has already scheduled
++		   on an unrelated Alloc-ID. */
+ 		break;
+ 	default:
+ 		ONU_DEBUG_ERR("FSM O5 - Alloc-ID with type field = 0x%02x",
+@@ -1125,52 +1151,86 @@
+ 					union ploam_dn_msg *msg)
+ {
+ 	union ploam_up_msg msg_up;
+-	uint32_t tmp[4], i;
++	uint32_t i;
+ 
+ 	(void)msg;
+ 
+ 	ONU_DEBUG_MSG("FSM O5 received Request_Key message");
+ 
++	/* #FAITHFUL-PORT (patch 999c): CANCEL ANY PENDING KEY SWITCHOVER FIRST.
++	   ORACLE @0x68EFC — the module's one and only relocation to this function, and it is
++	   the FIRST call after the debug print, with the key-buffer address computed in its
++	   DELAY SLOT (`addiu $19,$17,0x71c`). A new Request_Key supersedes whatever switching
++	   time the OLT armed for the previous key; leaving the old one armed would switch the
++	   GTC to a key we are in the middle of replacing.
++	   ⚠ This call previously sat in fsm_o5_assign_alloc_id_handle's de-assign branch — see
++	   the retraction comment there. */
++	gtc_key_switching_time_invalidate();
++
+ 	memset(&msg_up, 0, sizeof(union ploam_up_msg));
+ 	msg_up.encrypt_key.msg_id = PLOAM_UP_ENCRYPTION_KEY;
+ 	msg_up.encrypt_key.onu_id = ploam_ctx->onu_id;
++	/* ORACLE @0x68F08-0x68F30: POST-increment — the message carries the OLD value. */
++	msg_up.encrypt_key.key_index = ploam_key_index++;
+ 
+ 	msg_up.encrypt_key.frag_index = 0;
+ 
++	/* #FAITHFUL-PORT (patch 999c): THE KEY LIVES IN THE CONTEXT, NOT ON THE STACK.
++	   ORACLE @0x68F3C-0x68F54 writes the four words straight to ploam_ctx+0x71C..0x72B
++	   (`sw $2,0($3)` with $3 = ctx+0x71c + i*4), and the Key_Switching_Time handler reads
++	   them back from there at @0x694A8-0x694B8. Our stack array meant the key was gone by
++	   the time the OLT told us to switch, so gtc_key_set() had to be called too early —
++	   see the note at the end of this function. */
+ 	for (i=0;i<4;i++)
+-		tmp[i] = onu_random_get(0, 0xFFFFFFFF);
++		ploam_ctx->aes_key[i] = onu_random_get(0, 0xFFFFFFFF);
+ 
+-	msg_up.encrypt_key.key[3] = tmp[0] & 0xFF;
+-	msg_up.encrypt_key.key[2] = (tmp[0] >> 8) & 0xFF;
+-	msg_up.encrypt_key.key[1] = (tmp[0] >> 16) & 0xFF;
+-	msg_up.encrypt_key.key[0] = (tmp[0] >> 24) & 0xFF;
+-	msg_up.encrypt_key.key[7] = tmp[1] & 0xFF;
+-	msg_up.encrypt_key.key[6] = (tmp[1] >> 8) & 0xFF;
+-	msg_up.encrypt_key.key[5] = (tmp[1] >> 16) & 0xFF;
+-	msg_up.encrypt_key.key[4] = (tmp[1] >> 24) & 0xFF;
++	/* Wire order: key[0] is the MOST significant byte of word 0. ORACLE @0x68F64-0x68FA0
++	   emits srl 24/16/8/0 into msg bytes 4,5,6,7 in that order. */
++	msg_up.encrypt_key.key[3] = ploam_ctx->aes_key[0] & 0xFF;
++	msg_up.encrypt_key.key[2] = (ploam_ctx->aes_key[0] >> 8) & 0xFF;
++	msg_up.encrypt_key.key[1] = (ploam_ctx->aes_key[0] >> 16) & 0xFF;
++	msg_up.encrypt_key.key[0] = (ploam_ctx->aes_key[0] >> 24) & 0xFF;
++	msg_up.encrypt_key.key[7] = ploam_ctx->aes_key[1] & 0xFF;
++	msg_up.encrypt_key.key[6] = (ploam_ctx->aes_key[1] >> 8) & 0xFF;
++	msg_up.encrypt_key.key[5] = (ploam_ctx->aes_key[1] >> 16) & 0xFF;
++	msg_up.encrypt_key.key[4] = (ploam_ctx->aes_key[1] >> 24) & 0xFF;
+ 
+ 	msg_up.encrypt_key.frag_index = 0;
+ 
+ 	/* ORACLE: the log lives INSIDE ploam_msg_send (@0x69D58); routing through it also
+-	   serialises the PLOAM TX FIFO. See patch 740. */
+-	ploam_msg_send(ploam_ctx, &msg_up, 3);
++	   serialises the PLOAM TX FIFO. See patch 740.
++	   #FAITHFUL-PORT (patch 999c): three calls at repeat 1 — oracle @0x68FA4 / @0x68FB4 /
++	   @0x68FC4, each `addiu $6,$zero,0x1`. Rationale in fsm_o5_req_pwd_handle. */
++	ploam_msg_send(ploam_ctx, &msg_up, 1);
++	ploam_msg_send(ploam_ctx, &msg_up, 1);
++	ploam_msg_send(ploam_ctx, &msg_up, 1);
+ 
+-	msg_up.encrypt_key.key[3] = tmp[2] & 0xFF;
+-	msg_up.encrypt_key.key[2] = (tmp[2] >> 8) & 0xFF;
+-	msg_up.encrypt_key.key[1] = (tmp[2] >> 16) & 0xFF;
+-	msg_up.encrypt_key.key[0] = (tmp[2] >> 24) & 0xFF;
+-	msg_up.encrypt_key.key[7] = tmp[3] & 0xFF;
+-	msg_up.encrypt_key.key[6] = (tmp[3] >> 8) & 0xFF;
+-	msg_up.encrypt_key.key[5] = (tmp[3] >> 16) & 0xFF;
+-	msg_up.encrypt_key.key[4] = (tmp[3] >> 24) & 0xFF;
++	msg_up.encrypt_key.key[3] = ploam_ctx->aes_key[2] & 0xFF;
++	msg_up.encrypt_key.key[2] = (ploam_ctx->aes_key[2] >> 8) & 0xFF;
++	msg_up.encrypt_key.key[1] = (ploam_ctx->aes_key[2] >> 16) & 0xFF;
++	msg_up.encrypt_key.key[0] = (ploam_ctx->aes_key[2] >> 24) & 0xFF;
++	msg_up.encrypt_key.key[7] = ploam_ctx->aes_key[3] & 0xFF;
++	msg_up.encrypt_key.key[6] = (ploam_ctx->aes_key[3] >> 8) & 0xFF;
++	msg_up.encrypt_key.key[5] = (ploam_ctx->aes_key[3] >> 16) & 0xFF;
++	msg_up.encrypt_key.key[4] = (ploam_ctx->aes_key[3] >> 24) & 0xFF;
+ 
+ 	msg_up.encrypt_key.frag_index = 1;
+ 
+-	/* ORACLE: the log lives INSIDE ploam_msg_send (@0x69D58); routing through it also
+-	   serialises the PLOAM TX FIFO. See patch 740. */
+-	ploam_msg_send(ploam_ctx, &msg_up, 3);
++	/* ORACLE @0x6901C / @0x6902C / @0x6903C, again repeat 1 each. */
++	ploam_msg_send(ploam_ctx, &msg_up, 1);
++	ploam_msg_send(ploam_ctx, &msg_up, 1);
++	ploam_msg_send(ploam_ctx, &msg_up, 1);
+ 
+-	gtc_key_set(tmp[3], tmp[2], tmp[1], tmp[0]);
++	/* 🔴 #FAITHFUL-PORT (patch 999c): THERE IS DELIBERATELY NO gtc_key_set() HERE.
++	   The oracle's Request_Key handler runs from 0x68ED0 to 0x69064 and contains exactly
++	   four distinct callees — onu_debug_print, gtc_key_switching_time_invalidate,
++	   onu_random_get and ploam_msg_send. gtc_key_set has ONE relocation in the entire
++	   module and it is at 0x694B4, inside the Key_Switching_Time handler.
++	   ⚠ WHY IT MATTERS: G.984.3 keys are switched at an OLT-chosen frame counter. Loading
++	   the new key into GTC_AES_DEKEY the instant we generate it switches the receiver over
++	   BEFORE the OLT starts encrypting with it, so every downstream frame in the window
++	   between Request_Key and Key_Switching_Time decrypts to garbage. Fiber-less nothing
++	   can observe this. */
+ 
+ 	return 0;
+ }
+@@ -1455,6 +1515,18 @@
+ 	if (ploam_ctx->ds_repeat_count)
+ 		return 0;
+ 
++	/* #FAITHFUL-PORT (patch 999c): LOAD THE KEY, THEN ARM THE SWITCHOVER.
++	   ORACLE @0x694A8-0x694B8: the four arguments are loaded from ploam_ctx+0x728, +0x724,
++	   +0x720, +0x71C into a0..a3 — i.e. the key words IN REVERSE. That is not a mistake to
++	   correct: gtc_key_set writes a0 to GTC+0x040 = aes_dekey[0] and a3 to GTC+0x04C =
++	   aes_dekey[3] (see the citation on gtc_key_set in drv_onu_ll_gtc.c), so the hardware
++	   register file is filled back-to-front relative to the key words. Our previous
++	   (misplaced) call already had this order right — it is preserved verbatim.
++	   ⚠ It sits INSIDE the ds_repeat_count guard, so a retransmitted Key_Switching_Time
++	   re-arms nothing and reloads nothing, exactly as the oracle's `beqz` @0x694A0 does. */
++	gtc_key_set(ploam_ctx->aes_key[3], ploam_ctx->aes_key[2],
++		    ploam_ctx->aes_key[1], ploam_ctx->aes_key[0]);
++
+ 	gtc_switching_time_set(msg->key_switch_time.frame_counter[0] << 24 |
+ 			       msg->key_switch_time.frame_counter[1] << 16 |
+ 			       msg->key_switch_time.frame_counter[2] << 8 |

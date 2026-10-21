@@ -1,0 +1,58 @@
+#221 — gpe_exception_profile_cfg_get read ONE PE instance where every writer writes all six.
+
+THE DEFECT, and it needed no oracle to detect: our own file contradicted itself.
+  drv_onu_gpe.c:12801 (the read-modify-write path)  tbl.instance = ONU_GPE_ALL_PE_MASK;  /* 0x3F */
+      with the comment "matching the oracle (li 63)"
+  drv_onu_gpe.c:12866 (this getter)                 table.instance = 1;
+Same table (ONU_GPE_EXCEPTION_TABLE_ID = 78 = 0x4e), same rows, 60 lines apart, different instance
+mask. A read-modify-write built on the getter could therefore narrow a mask meant to be global.
+
+CONFIRMED AGAINST THE ORACLE ANYWAY (llvm-objdump -d -r, never bare -d):
+  7.5.1 SPLITS this into two functions where we have one.
+    gpe_exception_profile_cfg_get @0x3cda4 — a thin wrapper: `sltiu $3,$2,0x8` range check, copy
+      the profile through, then a TAIL CALL (`j` + R_MIPS_26) to gpe_exception_profile_curr_cfg_get.
+    gpe_exception_profile_curr_cfg_get @0x3ccf8 — builds the descriptor:
+        addiu $3, $zero, 0x4e   ->  sw $3, 0x18($sp)   =  table.id       = 0x4e
+        addiu $3, $zero, 0x3f   ->  sw $3, 0x1c($sp)   =  table.instance = 0x3F
+  Our tree has NO gpe_exception_profile_curr_cfg_get at all (grep: zero hits) — our single function
+  IS the merge of the two, and it is verdicted MERGED in coverage_ledger_onu.txt on that basis.
+  The merge is correct; it simply carried 4.5.0's instance value across.
+
+⇒ ONE LINE: instance 1 -> ONU_GPE_ALL_PE_MASK. The range bound already matches (ours checks
+  >= ONU_GPE_EXCEPTION_TABLE_SIZE, which is 8; the oracle's wrapper checks < 8).
+
+⛔ SCOPE — DELIBERATELY NOT WIDENED, AND THIS IS THE POINT. `table.instance = 1;` appears THREE
+  times in this file. The other two (:12543, :12572) are gpe_exception_queue_cfg_get and are a
+  DIFFERENT and BIGGER defect: the oracle reads table 0x49 with instance 0x3F and a bound of 32,
+  while we read ONU_GPE_LAN_PORT_TABLE_ID (0x43) — a WRONG TABLE, not just a wrong instance.
+  Filed as #224 with the full decode. Pattern-matching this fix onto those two sites would fix the
+  instance and leave the wrong table, which is worse than leaving them alone: it would look fixed.
+
+⚠ NOT BENCH-OBSERVABLE. The exception profile is programmed by omcid over the PON; fiber-less the
+  getter is not exercised. Evidence is the oracle plus our own internal contradiction, per the
+  standing rule that the oracle must be sufficient.
+
+Generated with ./patch_gen.py (guard=None — this patch introduces no new identifier; the
+occurrence-count assertion on a 3-line unique anchor is what protects it).
+
+diff -urN a/src/drv_onu_gpe.c b/src/drv_onu_gpe.c
+--- a/src/drv_onu_gpe.c	2026-08-13 22:27:24.854087638 +0100
++++ b/src/drv_onu_gpe.c	2026-08-13 22:27:24.855723559 +0100
+@@ -12863,7 +12863,16 @@
+ 	out->exception_profile = in->exception_profile;
+ 
+ 	table.id = ONU_GPE_EXCEPTION_TABLE_ID;
+-	table.instance = 1;
++	/* instance = ALL_PE (0x3F), NOT 1.  MEASURED in the oracle: this getter is a thin
++	   wrapper there — it range-checks (< 8) and tail-calls gpe_exception_profile_curr_cfg_get
++	   @0x3ccf8, which builds the table descriptor with `addiu $3,$zero,0x4e` -> id and
++	   `addiu $3,$zero,0x3f` -> instance.  We merged the two functions into this one (our tree
++	   has no gpe_exception_profile_curr_cfg_get), which is fine — but the merge carried a 4.5.0
++	   instance of 1, so this getter spanned ONE PE while every writer spans all six.
++	   ⇒ Our OWN sibling 60 lines up already had it right and said so:
++	     "Uses instance = ALL_PE (0x3F), matching the oracle (li 63)" (:12801).  Setter and getter
++	     disagreed with each other, which is why no oracle comparison was needed to spot it. */
++	table.instance = ONU_GPE_ALL_PE_MASK;	/* 0x3F */
+ 	table.index = in->exception_profile;
+ 
+ 	if (table.index >= ONU_GPE_EXCEPTION_TABLE_SIZE)

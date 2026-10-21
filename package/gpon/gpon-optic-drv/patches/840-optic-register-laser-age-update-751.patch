@@ -1,0 +1,176 @@
+#108 — the LASER-AGE cross-module callback: both halves existed, nothing connected them.
+
+MEASURED FIRST (the import gap, re-derived rather than quoted):
+    readelf -sW <ko> | awk "\$7==\"UND\" && \$8 ~ /^optic_/" on both, then comm
+  oracle imports 15 optic_* symbols, we import 12, MISSING exactly three:
+  optic_register_laser_age_update · optic_register_los_pin_update · optic_tx_status_get
+  (0 ours-only). This wave closes the FIRST of the three.
+
+🔴 THE TASK RECORD WAS WRONG ABOUT WHAT WAS MISSING, IN BOTH DIRECTIONS.
+#108 filed these as "3 missing optic_* imports", which reads as "we have not written the code".
+Measured 2026-08-10:
+  * `octrlg_laser_ageupdate` — the CALLBACK BODY — has existed in mod_onu since the LL port
+    (drv_onu_ll_octrlg.c:520, declared in drv_onu_ll_octrlg.h:264).
+  * `optic_register_los_pin_update` — the sibling setter — is ALREADY defined AND
+    EXPORT_SYMBOL-ed on the optic side, and `optic_check_rx_alarm` ALREADY invokes it.
+  ⇒ An absent import can mean the CONSUMER is missing, not that the API was never mapped.
+    Two of the three "missing imports" were missing WIRING, not missing functions.
+
+WHAT THE ORACLE ACTUALLY DOES, decoded (`llvm-objdump -d -r`, never bare -d):
+  setter   @0x12da0, 12 B: `lui $2,HI16 optic_ctrl` / `jr $ra` / `sw $4,0x900($2)` (delay slot).
+           Exactly the sibling of optic_register_los_pin_update @0x12dac, which writes 0x904.
+  reader   optic_thread_measure @0x300, at .text+0x49c:
+               49c: lw   $2, 0x900($16)        ; the registered callback
+               4a0: beqz $2, 0x584             ; NULL => SKIP, there is no fallback
+               4a4: sb   $zero, 0x938(.bss)    ; DELAY SLOT => UNCONDITIONAL counter clear
+               4a8: jalr $2
+               4ac: addiu $4, $sp, 0x18        ; DELAY SLOT: a0 = &4-byte stack slot
+               4b8: lw   $3, 0x18($sp)         ; result read back as FOUR bytes
+  onu_init @0x450: `R_MIPS_LO16 octrlg_laser_ageupdate` -> a0, `jal ...register...`
+  onu_exit @0x30 : `jal ...register...` with `move $4,$zero` in the DELAY SLOT => a0 = NULL
+
+⭐ IT IS NOT A HOLLOW WRAPPER, AND THAT WAS CHECKED BEFORE WRITING A LINE. The reader was
+decoded first. Shipping a registration API whose reader is unported is the #96 shape that cost
+this project weeks, and it is exactly why a previous session DELIBERATELY withheld the sibling
+los_pin setter until patch 690 landed optic_check_rx_alarm (see the note in drv_optic_common.c).
+That note is now stale and is rewritten by this patch.
+
+🔴 THE BUG THIS WOULD HAVE INTRODUCED IF TRANSCRIBED VERBATIM: our 4.5.0 optic-local LL is
+`optic_ll_octrlg_ageupdate(uint8_t *)` and optic_increase_age passed `&sec` on a `uint8_t sec`.
+The 7.5.1 callback takes `uint32_t *` — proven by the oracle reading its result back with
+`lw $3,0x18($sp)`, a FOUR-byte load. Handing the callback a uint8_t address writes 3 bytes past
+it. The local is now `uint32_t`.
+
+⚠ ARCHITECTURAL POINT, and it is why the callback exists at all: on 7.5.1 the OCTRLG register
+block belongs to mod_onu, so mod_optic does not read the laser-age counter itself — it calls UP
+into mod_onu. Our port had mod_optic reading OCTRLG directly through its own LL. The LL function
+is left defined but now uncalled; deleting it is out of scope for this wave.
+
+⚠ NO FALLBACK TO THE LL, DELIBERATELY. The oracle `beqz`-skips on NULL. Adding a fallback would
+let a missing registration pass silently as "working" — the failure mode this project keeps
+paying for. If mod_onu has not registered, the age does not advance, which is what stock does.
+
+⚠ RELEVANCE NOW, not later: `optic_increase_age` is reached from the measure thread, and the
+measure thread only began running with patch 820 (#186) — before r140 `optic_mm_control` had
+never been called once. With temp_monitor_interval=1000 the age arm fires every 10th cycle, so
+this code path is executing for the first time in the project's history.
+
+--- a/src/drv_optic_common.h
++++ b/src/drv_optic_common.h
+@@ -1131,6 +1131,17 @@
+ 	    optic_register_los_pin_update. Read ONLY by optic_check_rx_alarm, which is why the
+ 	    export looked like a "missing import" until now: its single consumer was unported. */
+ 	void (*los_pin_update)(uint32_t los);
++	/** Laser-age update callback (oracle ctrl+0x900), registered from mod_onu via
++	    optic_register_laser_age_update. ⭐ THE OCTRLG REGISTER BLOCK BELONGS TO mod_onu on
++	    7.5.1, so mod_optic does not read the laser-age counter itself — it calls UP into
++	    mod_onu. Read by optic_thread_measure's age arm (oracle `lw $2,0x900($16)` @.text+0x49c,
++	    `beqz`, `jalr` with a0 = &a 4-byte stack slot at sp+0x18, result consumed by
++	    `lw $3,0x18($sp)` @0x4b8).
++	    🔴 THE OUT-PARAMETER IS uint32_t, NOT uint8_t. 4.5.0's optic-local LL took a `uint8_t *`
++	    and optic_increase_age passed `&sec` on a `uint8_t sec`; handing that same address to
++	    this callback would write FOUR bytes into a ONE-byte stack slot. The oracle's own
++	    `lw $3,0x18($sp)` read-back is what proves the width. */
++	void (*laser_age_update)(uint32_t *seconds);
+ 	/** measurement interval time */
+ 	uint32_t mm_interval;
+ 	/** number of internal temperature measurements to allow a 
+@@ -1305,6 +1316,8 @@
+ void optic_gpio_set ( const uint8_t pin, const uint8_t dir );
+ /** register the LOS-pin update callback (7.5.1 optic_register_los_pin_update) */
+ void optic_register_los_pin_update ( void (*cb)(uint32_t los) );
++/** register the laser-age update callback (7.5.1 optic_register_laser_age_update @0x12da0) */
++void optic_register_laser_age_update ( void (*cb)(uint32_t *seconds) );
+ void optic_alarm ( struct optic_control *p_ctrl,
+ 		   const uint32_t code,
+ 		   const uint8_t val );
+--- a/src/drv_optic_common.c
++++ b/src/drv_optic_common.c
+@@ -1227,18 +1227,29 @@
+ 	static uint8_t cycle_cnt = 0;
+ 	struct optic_calibrate *cal = &(p_ctrl->calibrate);
+ 	struct optic_config *conf = &(p_ctrl->config);
+-	uint8_t sec;
++	/* 🔴 uint32_t, NOT uint8_t (patch 840). The 7.5.1 out-parameter is FOUR bytes: the oracle
++	   passes `&sp+0x18` and reads the result back with `lw $3,0x18($sp)` @.text+0x4b8. Handing
++	   a `uint8_t`'s address to the registered callback would overwrite 3 bytes of stack. */
++	uint32_t sec = 0;
+ 
+ 	if (++cycle_cnt < (OPTIC_LASERAGE_UPDATE/conf->temperature_check_time))
+ 		return ret;
+ 
+ 	cycle_cnt = 0;
+ 
+-#ifdef OPTIC_LIBRARY
+-	octrlg_laser_ageupdate (&sec);
+-#else
+-	optic_ll_octrlg_ageupdate ( &sec );
+-#endif
++	/* #FAITHFUL-PORT 7.5.1 (patch 840): the laser-age counter lives in OCTRLG, which on 7.5.1
++	   is mod_onu's register block — so mod_optic calls UP into mod_onu through the callback
++	   mod_onu registered, instead of reading OCTRLG itself.
++	   Oracle: `lw $2,0x900($16)` @0x49c · `beqz $2, +0x284` (NULL => skip, no fallback) ·
++	   `jalr $2` with a0 = &4-byte slot.
++	   ⚠ NO FALLBACK TO THE 4.5.0 OPTIC-LOCAL LL, deliberately: the oracle has none, and adding
++	   one would let a missing registration pass silently as "working". If mod_onu has not
++	   registered, the age simply does not advance — which is what stock does.
++	   ⚠ `cycle_cnt = 0` above is UNCONDITIONAL and stays that way: in the oracle the counter
++	   clear (`sb $zero,0x938`) sits in the beqz DELAY SLOT, so it executes whether or not the
++	   callback is registered. A MIPS delay-slot store is not part of the branch. */
++	if (p_ctrl->laser_age_update != NULL)
++		p_ctrl->laser_age_update ( &sec );
+ 
+ 	cal->timestamp += sec;
+ 
+@@ -2728,15 +2739,19 @@
+    thing they can change is what mod_onu is able to do, and mod_onu does not call
+    them yet. Consumers land with the #68 onu-side wave.
+ 
+-   ⛔ NOT INCLUDED, deliberately: optic_register_los_pin_update (oracle @0x12dac,
+-   three instructions, `optic_ctrl[0x904] = fn`). Its ONE reader is
+-   optic_check_rx_alarm @0x13650 (`lw $2,0x904($16)` @0x13740, `jalr $2` with
+-   a0 = bit 29 of optic_ctrl[0x8f4]), and we do not have optic_check_rx_alarm at
+-   all — it is already carried as ORACLE-ONLY-CALLED debt in
+-   ko_audit_baseline_optic.txt. Shipping the setter without its caller would give
+-   a registration API that silently never fires: exactly the hollow-wrapper shape
+-   that cost this project weeks in #96. It belongs with the RX-alarm port, in the
+-   laser wave.
++   ✅ BOTH REGISTRATION SETTERS ARE NOW IN: optic_register_los_pin_update (oracle @0x12dac,
++   `optic_ctrl[0x904] = fn`, landed with patch 690) and optic_register_laser_age_update
++   (@0x12da0, `optic_ctrl[0x900] = fn`, patch 840). Their readers exist too —
++   optic_check_rx_alarm @0x13650 `jalr`s the LOS one, optic_thread_measure @.text+0x49c `jalr`s
++   the laser-age one — so neither is a hollow API.
++   ⭐⭐ THE RULE THAT GOVERNED THE WAIT, AND IT IS THE DURABLE PART: a registration setter must
++   not ship before its READER. Until patch 690 optic_check_rx_alarm was unported, so shipping
++   the LOS setter would have given an API that silently never fires — the exact hollow-wrapper
++   shape that cost this project weeks in #96. Decode the reader FIRST, every time.
++   ⚠ And the converse trap, measured on 2026-08-10: once the reader landed, #108 still listed
++   these as "missing optic_* imports" for weeks, because the missing piece had moved to the
++   CONSUMER side (mod_onu never called the setter). An absent import can mean nothing REACHES
++   the code rather than that the API was never mapped.
+    =================================================================== */
+ 
+ /**
+--- a/src/drv_optic_linux.c
++++ b/src/drv_optic_linux.c
+@@ -1951,6 +1951,20 @@
+ }
+ EXPORT_SYMBOL(optic_register_los_pin_update);
+ 
++/* #FAITHFUL-PORT 7.5.1 optic_register_laser_age_update @0x12da0 (12 B, three instructions:
++   `lui $2,HI16 optic_ctrl` / `jr $ra` / `sw $4,0x900($2)` in the delay slot). The sibling of
++   optic_register_los_pin_update, one slot lower.
++   ⭐ WHY IT IS NOT A HOLLOW WRAPPER — the check that #96 taught this project to make BEFORE
++   shipping a registration API: the reader EXISTS and was decoded first. optic_thread_measure
++   loads it at .text+0x49c and `jalr`s it, so a registered callback really fires. Registering a
++   setter whose reader is unported is the exact shape that cost weeks in #96, and it is why the
++   sibling los_pin setter was deliberately withheld until patch 690 landed optic_check_rx_alarm. */
++void optic_register_laser_age_update ( void (*cb)(uint32_t *seconds) )
++{
++	optic_ctrl[0].laser_age_update = cb;
++}
++EXPORT_SYMBOL(optic_register_laser_age_update);
++
+ int __init optic_init ( void )
+ {
+ 	int result=0, i;

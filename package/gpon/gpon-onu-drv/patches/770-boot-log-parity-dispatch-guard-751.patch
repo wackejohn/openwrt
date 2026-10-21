@@ -1,0 +1,317 @@
+Stock-parity boot log, handler-less-ioctl dispatch guard, LAN_PORT_POLL arm (#130)
+
+Four independent cleanups that came out of #129's boot-log triage. None of them
+touches a datapath; all four remove OURS-ONLY behaviour or divergence.
+
+(1) DELETE the dead `onu_table_check` + its six call sites (drv_onu_linux.c).
+    It printed 13 `size 0` errors on every boot about a table that is
+    BYTE-IDENTICAL to the oracle's. Three measurements, all in #129:
+      - stock's dmesg prints ZERO such lines (and its 7.5.1 banner at t=22.836
+        proves the log covers module load, so this is observation, not absence);
+      - the oracle's .text references NONE of the four format strings — they
+        survive only as orphans in the mergeable string pool;
+      - the oracle's own FIO_GPE_NAPT_ADD row is {id,name,0,0,0,0,0}, i.e. ours
+        exactly: the zero-size rows are deliberate index-alignment placeholders
+        because _IOC_NR(id) == index is enforced and the tables must stay dense.
+    ⇒ the check is 4.5.0-only; 7.5.1 does not run it. Behaviour-preserving by
+    inspection: `res` was overwritten by each of the six calls, never tested, and
+    onu_init's success path is `return 0`.
+    The INVARIANT was kept, not dropped — it is a static property of a static
+    table, so it moved to BUILD time as abi_wire_check.py:shape_check() with its
+    own SHAPE_LEDGER, ratchet-tested both ways.
+
+(2) GUARD the dispatcher against handler-less rows (drv_onu_linux.c onu_io_copy).
+    The build gate from (1) immediately found what the boot check could not
+    distinguish: nine rows that declare REAL payload sizes but dispatch to
+    NOTHING — gpe_function_table[115..125], FTTDP x8 + ROUTER_PORT_TOTAL_COUNTER_GET.
+    They fall through every p_entry branch, so:
+      (a) `exchange->error` is never written. It arrives from copy_from_user() of
+          the caller's own fio_exchange, so the ioctl reports whatever the caller
+          put there — normally 0, i.e. SUCCESS WHILE DOING NOTHING. That is the
+          hollow-wrapper shape that gated RX for weeks (patch 570).
+      (b) the _IOC_READ tail copy_to_user()s size_out bytes of p_dev->io_buf,
+          which is not zeroed per-ioctl ⇒ 4/40/20/8 stale kernel bytes to
+          userland. Root-only, low severity, same class as #700.
+    Verified byte-identical in the oracle (.rodata+0x1a1a8 = {id,name,4,44,0,0,0}),
+    so the rows are VENDOR-INHERITED and stock has both effects too. This is
+    therefore a DELIBERATE, DOCUMENTED DIVERGENCE.
+    Safe to diverge, MEASURED not assumed: all 194 files of the stock rootfs were
+    scanned for the ten ioctl ids (0x…0472-0x…047d) both as literals and as
+    lui/ori pairs — the only hits are inside mod_onu.ko's own table. Every FTTDP
+    path in the stock init scripts is gated on /etc/config/.fttdp (absent on stock
+    AND clone) or on board name FTTDP8/easy88388 (ours is SFP). So no stock caller
+    can observe the changed return code — the check that patch 580 and the
+    `onu gpellme` -3009 fatality taught us to run BEFORE changing a return value.
+    ⚠ ONU_STATUS_NOT_IMPLEMENTED is NOT usable: the vendor defines it as 0, the
+    same value as ONU_STATUS_OK, so it would signal nothing. This corrects the
+    original #130 plan, which named it. We use ONU_STATUS_IOCTL_NOT_FOUND_ERR (-3),
+    which this same dispatcher already returns for an ioctl in no table at all, so
+    a row that dispatches to nothing now looks exactly like a row that is absent.
+
+(3) REMOVE the 4.5.0-only LAN_PORT_POLL arming site in sgmii_config_set
+    (drv_onu_lan.c) — the source of the recurring "timer 5 is pending" boot line.
+    Enumerated EXHAUSTIVELY from relocations: the oracle has 19 onu_timer_start
+    call sites, all 19 resolved to their containing function, and add_timer /
+    del_timer each have exactly ONE relocation in the whole module (both inside
+    onu_timer_start/_stop), so it was never inlined and the list is complete.
+    Only TWO of the 19 pass the LAN_PORT_POLL index (oracle idx 6):
+      - onu_line_enable_set @0x1f114 ($4=6, $5=0x1f4=500 ms), guarded by a .bss
+        once-flag at +0x577c that the delay slot sets, followed by idx 3 (COUNTER,
+        1000 ms) and idx 5 (STUCK_WD, 1000 ms) — the exact trio, in the exact
+        order, that OUR onu_line_enable_set arms, with matching constants;
+      - onu_timer_exec_LAN_PORT_POLL @0x21010 — the body's own tail re-arm.
+    NO lan/sgmii config function is among the 19 ⇒ the oracle's poll starts at
+    line-enable, not at LAN_PORT_CFG_SET.
+    Why it logged: our extra site fires during lan.sh, long before omcid enables
+    the line, so the once-gated arm in onu_line_enable_set always finds the timer
+    already pending — and onu_timer_start skips AND logs.
+    ⚠ The printk is FAITHFUL: the oracle (@0x4cbb8) has the same open-coded
+    timer_pending() → printk → add_timer shape and the same "timer %d is pending"
+    string. Silencing it would have been the WRONG FIX; stock's log is empty
+    because stock never collides. Removing our extra arm makes ours match while
+    keeping the line as a real signal.
+    ⚠ ACCEPTANCE: this moves the first LAN status poll from lan.sh to line-enable,
+    i.e. it changes carrier bring-up TIMING — the most fragile subsystem here. The
+    bar is unchanged: carrier=1 plus bidirectional ping (./verify_clone.sh).
+
+(4) LEVEL-GATE the three shipped raw printk(KERN_ERR) instrumentation sites
+    (drv_onu_gpe_tables.c x2 from the RX chase, drv_onu_lan.c x1 from task #53,
+    which is CLOSED — the arm was confirmed a NON-defect). All three are
+    ours-only, none exists in the oracle, and all three shipped at unconditional
+    error level in every image. Downgraded to ONU_DEBUG_MSG, which is runtime
+    gated on onu_debug_lvl (ONU_DBG_ERR at init) ⇒ silent by default,
+    re-enablable without a rebuild. The 6-shot limiter on the #53 probe is kept,
+    since that is what makes it usable at all.
+
+Not a bug fix: (1) and (4) are log hygiene, (3) is faithfulness, and only (2)
+changes an observable ABI result — for nine ioctls proven unreachable from the
+stock userland.
+--- a/src/drv_onu_linux.c
++++ b/src/drv_onu_linux.c
+@@ -590,49 +590,23 @@
+ 	return 0;
+ }
+ 
+-STATIC int onu_table_check(const char *name,
+-			   const struct onu_entry *tbl,
+-			   const uint32_t num)
+-{
+-	uint32_t i;
+-	int ret = 0;
+-
+-	for(i = 0; i < num; i++) {
+-		if(_IOC_NR(tbl[i].id == 0))
+-			continue;
+-		if(_IOC_NR(tbl[i].id) != i) {
+-			ONU_DEBUG_ERR("%s[%02d] %s - cmd 0x%08x - "
+-				      "id not in ascending order",
+-				      name, i, tbl[i].name, tbl[i].id);
+-			ret = -1;
+-		}
+-		if (_IOC_DIR(tbl[i].id) & _IOC_READ && tbl[i].size_out == 0) {
+-			ONU_DEBUG_ERR("%s[%02d] %s - cmd 0x%08x - read size 0",
+-				      name, i, tbl[i].name, tbl[i].id);
+-			ret = -1;
+-		}
+-		if (_IOC_DIR(tbl[i].id) & _IOC_WRITE && tbl[i].size_in == 0) {
+-			ONU_DEBUG_ERR("%s[%02d] %s - cmd 0x%08x - write size 0",
+-					name, i, tbl[i].name, tbl[i].id);
+-			ret = -1;
+-		}
+-		if ((_IOC_DIR(tbl[i].id) & _IOC_READ) == 0 && tbl[i].size_out) {
+-			ONU_DEBUG_ERR("%s[%02d] %s - cmd 0x%08x - "
+-				      "read size %d but _IOC_READ not set",
+-				      name, i, tbl[i].name, tbl[i].id,
+-				      tbl[i].size_out);
+-			ret = -1;
+-		}
+-		if ((_IOC_DIR(tbl[i].id) & _IOC_WRITE) == 0 && tbl[i].size_in) {
+-			ONU_DEBUG_ERR("%s[%02d] %s - cmd 0x%08x - "
+-				      "write size %d but _IOC_WRITE not set",
+-				      name, i, tbl[i].name, tbl[i].id,
+-				      tbl[i].size_out);
+-			ret = -1;
+-		}
+-	}
+-	return ret;
+-}
++/* #129/#130: `onu_table_check` DELETED — it was 4.5.0-only and its 13 boot-time
++   "size 0" errors were complaints about a BYTE-FAITHFUL table.
++   Evidence that 7.5.1 does not run it:
++     - stock's own dmesg (stock_bench_baseline/dmesg_20260723.log, 7.5.1 banner at
++       t=22.836 so it demonstrably covers module load) prints ZERO such lines;
++     - the oracle's .text references NONE of the four format strings — they survive
++       only as orphans in the mergeable string pool (e.g. "… read size 0" at
++       .rodata.str1.4+0xad24);
++     - the oracle's own FIO_GPE_NAPT_ADD row is {id, name, 0,0,0,0,0}, i.e.
++       byte-identical to ours: those rows are deliberate index-alignment
++       placeholders, because _IOC_NR(id) == index is enforced and the tables must
++       stay dense.
++   The INVARIANT was kept, not discarded: it is a static property of a static
++   table, so it now runs at BUILD time as abi_wire_check.py:shape_check() with its
++   own SHAPE_LEDGER (handler-LESS rows exempt — the oracle ships placeholders with
++   zero sizes AND zero handlers, so zero is correct there). That build gate is what
++   found the nine handler-less-but-sized rows guarded in onu_io_copy() below. */
+ 
+ /**
+    Check whether given IOCTL (with handler passed via `f`) is allowed to be
+@@ -708,6 +682,46 @@
+ 							  p_dev->io_buf);
+ 		else
+ 			exchange->error = ONU_STATUS_GPE_NOT_INITIALIZED;
++	} else {
++		/* #130 — DELIBERATE, DOCUMENTED DIVERGENCE FROM STOCK.
++		   A row with a declared payload size but NO handler falls through
++		   every branch above. Stock 7.5.1 has nine such rows and inherits
++		   both consequences; we refuse them instead:
++
++		   (a) `exchange->error` was never written. It arrives here straight
++		       from copy_from_user() of the caller's own fio_exchange, so the
++		       ioctl REPORTS WHATEVER THE CALLER PUT THERE — normally 0, i.e.
++		       success, while doing nothing. That is the hollow-wrapper shape
++		       that gated RX for weeks (patch 570).
++		   (b) the _IOC_READ tail below copy_to_user()s size_out bytes of
++		       p_dev->io_buf, which is NOT zeroed per-ioctl, disclosing
++		       4/40/20/8 stale kernel bytes to userland (same class as #700).
++
++		   Verified byte-identical in the oracle at .rodata+0x1a1a8
++		   ({id,name,4,44,0,0,0}), so these rows are VENDOR-INHERITED, not a
++		   porting mistake, and both effects are present in stock too.
++
++		   SAFE TO DIVERGE — measured, not assumed: the nine rows are
++		   gpe_function_table[115..125] (FTTDP x8 + ROUTER_PORT_TOTAL_COUNTER_GET)
++		   and NOTHING in the stock userland reaches them. All 194 files of the
++		   stock rootfs were scanned for the ten ioctl ids (0x…0472-0x…047d) as
++		   literals and as lui/ori pairs: the ONLY hits are inside mod_onu.ko's
++		   own table. Every FTTDP path in the stock init scripts is gated on
++		   /etc/config/.fttdp (absent on both stock and clone) or on board name
++		   FTTDP8/easy88388 (ours is SFP). So no stock caller can observe the
++		   changed return code — which is the check that patch 580 and the
++		   `onu gpellme` -3009 fatality taught us to run FIRST.
++
++		   ONU_STATUS_NOT_IMPLEMENTED is NOT usable here: the vendor defines it
++		   as 0, the same value as ONU_STATUS_OK, so it would signal nothing.
++		   ONU_STATUS_IOCTL_NOT_FOUND_ERR (-3) is what this same dispatcher
++		   already returns when an ioctl is in no table at all, so a row that
++		   dispatches to nothing now looks identical to a row that is absent. */
++		exchange->error = ONU_STATUS_IOCTL_NOT_FOUND_ERR;
++		exchange->length = 0;
++		ONU_DEBUG_WRN("ioctl %s (0x%08x) has no handler - not dispatched",
++			      table->name, table->id);
++		return;
+ 	}
+ 
+ 	if (_IOC_DIR(table->id) & _IOC_READ) {
+@@ -2161,18 +2175,11 @@
+ 	onu_debug_lvl = ONU_DBG_ERR;
+ 	reg_dump_enable = 0;
+ 
+-	res = onu_table_check(	"common", &common_function_table[0],
+-				common_function_table_size);
+-	res = onu_table_check(	"gtc", &gtc_func_tbl[0],
+-				gtc_func_tbl_size);
+-	res = onu_table_check(	"ploam", &ploam_function_table[0],
+-				ploam_function_table_size);
+-	res = onu_table_check(	"gpe", &gpe_function_table[0],
+-				gpe_function_table_size);
+-	res = onu_table_check(	"gpe_table", &gpe_table_function_table[0],
+-				gpe_table_function_table_size);
+-	res = onu_table_check(	"lan", &lan_function_table[0],
+-				lan_function_table_size);
++	/* #130: the six onu_table_check() calls that used to sit here are GONE — see
++	   the block comment where the function was defined. They were pure logging:
++	   `res` was overwritten by each call, never tested, and onu_init's success
++	   path is `return 0`, so removing them is behaviour-preserving by inspection.
++	   The invariant now runs in abi_wire_check.py (build_verify check 6b). */
+ 
+ 	major_number = register_chrdev(0, ONU_NAME, &onu_fops);
+ 	if (!major_number) {
+--- a/src/drv_onu_lan.c
++++ b/src/drv_onu_lan.c
+@@ -1610,7 +1610,37 @@
+ 	ctrl->lan_port_en_fct[in->index] = sgmii_port_enable;
+ 	ctrl->lan_port_sts_fct[in->index] = sgmii_phy_status_update;
+ 
+-	onu_timer_start(ONU_TIMER_LAN_PORT_POLL, ONU_TIMER_LAN_PORT_POLL_VALUE);
++	/* #130: the 4.5.0 `onu_timer_start(ONU_TIMER_LAN_PORT_POLL, …)` that used to
++	   be here is REMOVED — it is an arming site the oracle does not have, and it
++	   is the source of the recurring "timer 5 is pending" boot line.
++
++	   Enumerated EXHAUSTIVELY from relocations: the oracle has 19 call sites of
++	   onu_timer_start (all 19 resolved to their containing function; add_timer and
++	   del_timer each have exactly ONE relocation in the whole module, both inside
++	   onu_timer_start/_stop, so it was never inlined and the list is complete).
++	   Only TWO of the 19 pass the LAN_PORT_POLL index (oracle idx 6):
++	     - onu_line_enable_set     @0x1f114  ($4=6, $5=0x1f4=500 ms), guarded by a
++	       .bss once-flag at +0x577c which the delay slot sets, and followed by
++	       idx 3 (COUNTER, 1000 ms) and idx 5 (STUCK_WD, 1000 ms) — the exact trio,
++	       in the exact order, that our own onu_line_enable_set arms;
++	     - onu_timer_exec_LAN_PORT_POLL @0x21010 — the body's own tail re-arm.
++	   NO lan/sgmii config function is among the 19. So the oracle's poll starts at
++	   line-enable, not at LAN_PORT_CFG_SET.
++
++	   Why it logged: this site fires during lan.sh, long before omcid enables the
++	   line, so by the time the once-gated arm in onu_line_enable_set runs the timer
++	   is already pending — and onu_timer_start (oracle @0x4cbb8, ours identical:
++	   open-coded timer_pending() then printk then add_timer) skips AND logs. The
++	   printk is FAITHFUL — the oracle prints the same "timer %d is pending" string
++	   from the same branch — which is exactly why silencing it would be the wrong
++	   fix: stock's dmesg contains ZERO of these lines because stock never collides.
++	   Removing the extra arm makes ours match, and keeps the log line available as
++	   a real signal.
++
++	   ⚠ ACCEPTANCE: this DELAYS the first LAN status poll from lan.sh to
++	   line-enable, so it moves carrier bring-up timing — the most fragile
++	   subsystem here. The bar is unchanged: carrier=1 plus bidirectional ping
++	   (./verify_clone.sh). */
+ 
+ 	return ONU_STATUS_OK;
+ }
+@@ -3795,13 +3825,16 @@
+ 
+ 	/* #53 instrumentation (onu onurg is broken, errorcode=-4): net_rx_enable is the sole
+ 	   IRNEN=0x400 arm; surface idx + both gate results + the arm bit for the first few calls
+-	   (lct0 + exc). The arm at the tail runs iff init && tmu_act && mask!=0. */
++	   (lct0 + exc). The arm at the tail runs iff init && tmu_act && mask!=0.
++	   #130: task #53 is CLOSED (the arm was confirmed a NON-defect), so this no longer
++	   belongs at unconditional KERN_ERR. Kept — including the 6-shot limiter, which is
++	   what makes it usable at all — but downgraded to the gated ONU_DEBUG_MSG. */
+ 	{
+ 		static int rxen_log;
+ 		if (rxen_log < 6) {
+ 			rxen_log++;
+-			printk(KERN_ERR "[onu] net_rx_enable#%d port=%u idx=%d en=%d "
+-			       "init=%d tmu_act=%d mask=0x%x armbit=0x%x\n", rxen_log,
++			ONU_DEBUG_MSG("net_rx_enable#%d port=%u idx=%d en=%d "
++			       "init=%d tmu_act=%d mask=0x%x armbit=0x%x", rxen_log,
+ 			       netdev_port, idx, enable, onu_is_initialized(),
+ 			       sys_gpe_hw_is_activated(SYS_GPE_ACT_TMU_SET),
+ 			       net_rx_enable_mask[idx],
+--- a/src/drv_onu_gpe_tables.c
++++ b/src/drv_onu_gpe_tables.c
+@@ -960,8 +960,12 @@
+ {
+ 	struct onu_control *ctrl = p_dev->ctrl;
+ 
++	/* #130: was a raw printk(KERN_ERR) — ours-only RX-chase instrumentation that
++	   shipped in every image at unconditional error level. Kept as a diagnostic
++	   but now runtime-gated on onu_debug_lvl (ONU_DBG_ERR at init), so it is
++	   silent by default and re-enablable without a rebuild. */
+ 	if (param->id == ONU_GPE_LAN_PORT_TABLE_ID || param->id == ONU_GPE_BRIDGE_TABLE_ID || param->id == ONU_GPE_BRIDGE_PORT_TABLE_ID || param->id == ONU_GPE_FID_ASSIGNMENT_TABLE_ID || param->id == ONU_GPE_FID_HASH_TABLE_ID)
+-		printk(KERN_ERR "RXDBG tes SET id=0x%x idx=%u\n", (unsigned)param->id, (unsigned)param->index);
++		ONU_DEBUG_MSG("tes SET id=0x%x idx=%u", (unsigned)param->id, (unsigned)param->index);
+ 	return gpe_table_entry_intcmd(ctrl, param, ONU_GPE_COP_SET);
+ }
+ 
+@@ -977,8 +981,10 @@
+ {
+ 	struct onu_control *ctrl = p_dev->ctrl;
+ 
++	/* #130: see gpe_table_entry_set above — same ours-only instrumentation,
++	   same downgrade from raw printk(KERN_ERR) to the gated ONU_DEBUG_MSG. */
+ 	if (param->id == ONU_GPE_LAN_PORT_TABLE_ID || param->id == ONU_GPE_BRIDGE_TABLE_ID || param->id == ONU_GPE_BRIDGE_PORT_TABLE_ID || param->id == ONU_GPE_FID_ASSIGNMENT_TABLE_ID || param->id == ONU_GPE_FID_HASH_TABLE_ID)
+-		printk(KERN_ERR "RXDBG tes ADD id=0x%x idx=%u\n", (unsigned)param->id, (unsigned)param->index);
++		ONU_DEBUG_MSG("tes ADD id=0x%x idx=%u", (unsigned)param->id, (unsigned)param->index);
+ 	return gpe_table_entry_intcmd(ctrl, param, ONU_GPE_COP_ADD);
+ }
+ 

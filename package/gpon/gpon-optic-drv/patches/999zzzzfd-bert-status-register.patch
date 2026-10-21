@@ -1,0 +1,92 @@
+# #FAITHFUL-PORT — `bert_status_get` was reading the WRONG REGISTER for `bert_enable`, and the field is
+# wire-visible. Spec: port_scoping/a4_specs/W74_WIRE_PAYLOAD_LAYOUTS.md §8.
+# 
+# `bert_enable` is `FIO_BERT_STATUS_GET`'s payload word at +0x00 — a `uint32_t`, named from the oracle's
+# own help blob AND its printf format. The oracle sources it from **`optic_ll_tx_path_bert_get`**; we
+# used **`optic_ll_bert_analyzer_get`**. Those are two different registers and two different bits,
+# decoded from the oracle:
+#     `optic_ll_tx_path_bert_get`  @`0x16040` : `lw +0x200` then `ext $3,$3,0x9,0x1` → **bit 9** of the
+#                                               TX-slice datapath register
+#     `optic_ll_bert_analyzer_get` @`0x19364` : `lw +0x300` then `andi $3,$3,0x1`    → **bit 0** of the
+#                                               BERT control register
+# ⇒ stock reports *"the TX datapath is routed through the BERT"*; we reported *"the BERT analyzer is
+# enabled"*. Different signals, same field.
+# 
+# ⚠ **THE ORACLE HAS `optic_ll_bert_analyzer_get` (44 B) AND SIMPLY DOES NOT CALL IT HERE.** So this was
+# never an absence — it is the wrong choice between two getters we both have, which is exactly why no
+# coverage instrument could see it: `coverage_ledger` and `port_queue` both report optic complete, and
+# they are right. `ko_audit` surfaced it as an `OURS-EXTRA-CALLEE` row **with no artefact annotation**,
+# and that absence of an annotation is what made it worth a decode — the rows around it were all
+# annotated as inlining or name-stripped-static artefacts.
+# 
+# ⚠ BOTH CALLEE RETURNS ARE NOW DISCARDED, and that is the oracle's behaviour rather than sloppiness:
+# W74 §8 shows `move $2,$zero` in the delay slot of the final `j`, with neither callee's `$2` tested. A
+# failed register read therefore reports zeros AND success, exactly as stock does. **Do not "harden"
+# this into an error path 7.5.1 does not have** — that is the same class as the `cal_mpd_level_find`
+# print-and-discard.
+# ⚠ The oracle compares the received word against the **literal 1** (`xori`+`sltiu` @`0xdc28`), not
+# against truthiness. Preserved.
+# ⚠ The NULL guard stays — W74 §8 confirms the oracle has one on this verb (→ `-1`).
+# 
+# PRE-REGISTERED EFFECT: the `OURS-EXTRA-CALLEE bert_status_get` baseline row should go quiet, and a
+# `MISSING-CALLEE` row for the same function should NOT appear — the callee sets become
+# `{optic_ll_tx_path_bert_get, optic_ll_bert_counter_get}` on both sides, i.e. identical. If a
+# MISSING-CALLEE row does appear, the swap is incomplete.
+
+diff -urN a/src/drv_optic_bert.c b/src/drv_optic_bert.c
+--- a/src/drv_optic_bert.c	2026-08-25 10:46:56.314338506 +0100
++++ b/src/drv_optic_bert.c	2026-08-25 10:46:56.314856209 +0100
+@@ -605,25 +605,39 @@
+ enum optic_errorcode bert_status_get ( struct optic_device *p_dev,
+                                        struct optic_bert_status *param )
+ {
+-	enum optic_errorcode ret = OPTIC_STATUS_OK;
+-	enum optic_activation mode;
+-	(void) p_dev;
++	bool bert_on = false;
+ 
+ 	if (param == NULL)
+-		return OPTIC_STATUS_ERR;
++		return OPTIC_STATUS_ERR;		/* -1, oracle has this guard */
+ 
+ 	memset(param, 0x00, sizeof(struct optic_bert_status));
+ 
+-	ret = optic_ll_bert_analyzer_get ( &mode );
+-	if (ret != OPTIC_STATUS_OK)
+-		return ret;
+-
+-	param->bert_enable = (mode == OPTIC_ENABLE) ? true : false;
+-
+-	ret = optic_ll_bert_counter_get ( &(param->word_cnt),
+-	                                        &(param->error_cnt) );
+-	if (ret != OPTIC_STATUS_OK)
+-		return ret;
++	/* #FAITHFUL-999zzzzfd -- WE WERE READING THE WRONG REGISTER, and it is wire-visible.
++	   `bert_enable' is FIO_BERT_STATUS_GET's payload word at +0x00 (W74 SS8, uint32_t, named
++	   from the oracle's own help blob AND its printf format).  The oracle sources it from
++	   `optic_ll_tx_path_bert_get' -- we used `optic_ll_bert_analyzer_get'.  Those are two
++	   DIFFERENT registers and two different bits, decoded from the oracle:
++	       optic_ll_tx_path_bert_get  @0x16040: `lw +0x200' then `ext $3,$3,0x9,0x1'  -> bit 9
++	                                            of the TX-slice datapath register
++	       optic_ll_bert_analyzer_get @0x19364: `lw +0x300' then `andi $3,$3,0x1'     -> bit 0
++	                                            of the BERT control register
++	   So stock reports "the TX datapath is routed through the BERT" and we reported "the BERT
++	   analyzer is enabled".  ⚠ The oracle HAS optic_ll_bert_analyzer_get (44 B) and simply does
++	   not call it from this verb, so this is not an absence -- it is the wrong choice of two
++	   available getters, which is why no coverage instrument could see it.  ko_audit found it as
++	   an OURS-EXTRA-CALLEE row with no artefact annotation; that is what made it worth a decode.
++	   ⚠ BOTH CALLEE RETURNS ARE DISCARDED, and that is the oracle's behaviour, not sloppiness:
++	   W74 SS8 shows `move $2,$zero' in the delay slot of the final `j', with neither callee's $2
++	   tested.  A failed register read therefore reports zeros and success, exactly as stock does.
++	   Do not "harden" this into an error path 7.5.1 does not have.
++	   ⚠ The oracle compares the word it received against the literal 1 (`xori`+`sltiu` @0xdc28),
++	   not against a truthiness -- preserved below. */
++	(void) optic_ll_tx_path_bert_get ( &bert_on );
++
++	param->bert_enable = (bert_on == true) ? 1 : 0;
++
++	(void) optic_ll_bert_counter_get ( &(param->word_cnt),
++	                                  &(param->error_cnt) );
+ 
+ 	return OPTIC_STATUS_OK;
+ }

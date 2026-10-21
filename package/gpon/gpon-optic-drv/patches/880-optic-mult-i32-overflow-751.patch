@@ -1,0 +1,227 @@
+#183: port optic_mult_i32 — the oracle's multiply DETECTS TWO OVERFLOW CONDITIONS AND LOGS BOTH AT
+      ERR LEVEL. Patch 870 used plain `*` and silently wrapped. ko_audit caught it.
+
+🔴 THIS EXISTS BECAUSE PATCH 870's HEADER WAS WRONG, AND THE GATE SAID SO.
+870 claimed the oracle's helper error plumbing was "abstraction … OMITTED rather than invented,"
+on the grounds that our div helpers carry no error out-param. ko_audit then failed the r144 bless
+with one NEW row:
+    MISSING-CALLEE optic_calc_power_rssi1490: oracle calls
+      [optic_debug_print, optic_div_round_i32, optic_div_round_u32, optic_rangecheck_etemp_corr]
+Three are explained (GCC inlined the rangecheck and both div helpers — the function has ZERO
+callees — and ours are named optic_int_div_rounded / optic_uint_div_rounded). The fourth was not:
+`optic_debug_print` arrives through the multiply helper, and that helper does REAL WORK.
+⇒ An "abstraction difference" was actually a dropped error-detection path. The gate was right and
+  the patch header was rationalising.
+
+WHAT optic_mult_i32 ACTUALLY IS — a STUB/BODY SPLIT, and both halves matter
+--------------------------------------------------------------------------
+`optic_mult_i32` @0x4068 is a 36-byte stub; `optic_mult_u32` @0x408c is its sibling. Both were
+ABSENT from our tree. The stub:
+    4068  beqz $4, 0x4080       a == 0 ?
+    406c  move $2, $6           DELAY SLOT: $2 = the err out-ptr
+    4070  beqz $5, 0x4080       b == 0 ?
+    4078  j    0x3ec8           TAIL CALL into the 476-B body
+    4080  sw   $zero, 0x0($2)   *err = 0
+    4088  move $2, $zero        return 0
+⚠ A ZERO OPERAND SHORT-CIRCUITS TO (0, no error) WITHOUT ENTERING THE CHECKS — and it must, because
+  the body divides by |a| and would fault on zero. Do not fold this into the body.
+The body @0x3ec8:
+    3ec8-3ee0  p = |a| * |b|                    (sra/xor/subu twice = abs, then mul)
+    3ef4-3f0c  divu p/|a| ; quotient != |b|  =>  MAGNITUDE OVERFLOW
+    3f14       *err = -0x1261 = -4705
+    3f28       optic_debug_print(level 2 = ERR, $LC5, __FILE__, __func__, line 137)
+    3f34-3f3c  slt $4,$zero,$4 ; slt $5,$zero,$5 ; beq — same sign?
+    3f44-3f48  negu $2,$8 ; blez — different sign: negate; if -p > 0 the negation ITSELF overflowed
+    3f50       *err = -0x1260 = -4704
+    3f60       optic_debug_print(ERR, $LC6, …)
+    3f7c/3f80  both error paths return 0
+    3f84       *err = 0 on success; the SIGNED product is returned
+
+STRINGS AND CODES, resolved by RELOCATION SYMBOL INDEX (never a name grep — `$LC` labels repeat
+once per translation unit, which is a documented trap in this project):
+    $LC5 -> .rodata.str1.4 + 0xe24  =  "multiplication overflow in %s/%s #%d"   err -4705
+    $LC6 -> .rodata.str1.4 + 0xe4c  =  "mult sign loss in %s/%s #%d"            err -4704
+    $LC3 -> .rodata.str1.4 + 0xd74  =  the build path (__FILE__)
+    arg4 -> .rodata       + 0x3a4   =  "optic_mult_i32"  (__func__)  <-- and this NAMES the body,
+             which sits in a region with no FUNC symbol; the objdump label
+             `optic_proc_temperatures_get+0x7ac` is an annotation, not an identity.
+Both codes were ABSENT from drv_optic_error.h and are added here as OPTIC_STATUS_MULT_OVERFLOW /
+OPTIC_STATUS_MULT_SIGN_LOSS.
+⚠ Level 2 = ERR ⇒ these PRINT at the default onu_debug_lvl, so their absence IS evidence. That is
+  precisely why silently wrapping was the wrong call: on the 1490 path we would have reported a
+  wrong optical power where stock reports an error.
+
+WHAT CHANGES IN optic_calc_power_rssi1490
+-----------------------------------------
+All FOUR multiplies now go through optic_mult_i32, each followed by the error test the oracle does
+after every single call (`lw $2,0x10($sp)` + bnez @6910 / @6968 / @6998 / @69fc), returning the
+error rather than continuing with a wrapped value. Four oracle call sites, four ported call sites.
+
+⬜ STILL DEFERRED (unchanged): `optic_mult_u32` (the unsigned sibling, 36 B) is not ported — nothing
+   in the 1490 path calls it. And `OPTIC_CFACTOR_MAX = 5 -> 2`, which 870 unblocked.
+
+--- a/src/include/drv_optic_error.h
++++ b/src/include/drv_optic_error.h
+@@ -129,6 +129,18 @@
+ 	/** Level/offset DAC saturation */
+ 	OPTIC_STATUS_RXDAC_SATURATION = -4401,
+ 
++	/* #183, patch 880 — the two arithmetic-overflow codes optic_mult_i32 reports. Both were
++	   ABSENT from our tree; the literals are the oracle's, read off the instruction stream:
++	     -0x1261 = -4705  @0x3f14, logged with "multiplication overflow in %s/%s #%d"
++	     -0x1260 = -4704  @0x3f50, logged with "mult sign loss in %s/%s #%d"
++	   Both strings resolved by RELOCATION SYMBOL INDEX ($LC5 -> .rodata.str1.4+0xe24,
++	   $LC6 -> +0xe4c), never by a name grep — `$LC` labels repeat once per translation unit.
++	   ⚠ Both are logged at optic_debug_print level 2 = ERR, so they PRINT at the default
++	   onu_debug_lvl. That is why their absence is evidence and why silently wrapping was wrong. */
++	/** 32-bit multiplication overflowed */
++	OPTIC_STATUS_MULT_OVERFLOW = -4705,
++	/** multiplication result lost its sign on negation */
++	OPTIC_STATUS_MULT_SIGN_LOSS = -4704,
+ 
+ 	/** DCDC APD sw ramp needed */
+ 	OPTIC_STATUS_DCDC_APD_RAMP = 4501,
+--- a/src/drv_optic_calc.c
++++ b/src/drv_optic_calc.c
+@@ -2669,6 +2669,72 @@
+ 	/note: meas_value is current for RSSI_1490
+ 		and voltage for RF_1550 and RSSI 1550
+ */
++/* #FAITHFUL-PORT 7.5.1 optic_mult_i32 @0x4068 (36 B stub) + its body @0x3ec8.
++   ⭐⭐ A STUB/BODY SPLIT, and the stub half is load-bearing. @0x4068:
++       4068  beqz $4, 0x4080          a == 0 ?
++       406c  move $2, $6              (DELAY SLOT) $2 = the err out-ptr
++       4070  beqz $5, 0x4080          b == 0 ?
++       4078  j    0x3ec8              TAIL CALL into the 476-B body
++       4080  sw   $zero, 0x0($2)      *err = 0
++       4088  move $2, $zero           return 0
++   i.e. a ZERO operand short-circuits to (0, no error) WITHOUT entering the overflow checks.
++   The body @0x3ec8 then does:
++       3ec8-3ee0  p = |a| * |b|
++       3ef4-3f0c  divu p/|a| ; quotient != |b|  =>  MAGNITUDE OVERFLOW
++       3f14-3f28  *err = -0x1261 ; optic_debug_print(level 2 = ERR, "multiplication overflow …")
++       3f34-3f3c  slt/slt/beq  — do a and b have the SAME sign?
++       3f44-3f48  negu $2,$8 ; blez  — different sign: negate, and if -p > 0 the negation itself
++                                       overflowed (|a|*|b| had bit31 set)
++       3f4c-3f64  *err = -0x1260 ; optic_debug_print(ERR, "mult sign loss …")
++       3f7c/3f80  the error paths return 0
++       3f84       *err = 0 on success, and the signed product is returned
++   🔴 THIS IS WHY ko_audit FAILED THE r144 BLESS, and the gate was right. Patch 870's header said
++   the oracle's helper error plumbing was "abstraction, omitted rather than invented" — but the
++   helper does REAL WORK: it detects two distinct overflow conditions, returns a distinct code for
++   each, and logs BOTH at ERR level. Plain `*` silently wraps, so on the 1490 path we would report
++   a wrong optical power where stock reports an error. `optic_mult_i32` and `optic_mult_u32` are
++   both NAMED FUNC symbols in the oracle (36 B each) and were ABSENT from our tree entirely.
++   ⚠ Do NOT "simplify" the zero short-circuit into the body: the oracle checks it in the stub,
++   before the divide, and the divide would fault on |a| == 0. */
++static int32_t optic_mult_i32 ( const int32_t a, const int32_t b,
++				enum optic_errorcode *err )
++{
++	uint32_t ua, ub, p;
++
++	/* stub half @0x4068: either operand zero -> (0, no error), no overflow checks. */
++	if ((a == 0) || (b == 0)) {
++		*err = OPTIC_STATUS_OK;
++		return 0;
++	}
++
++	ua = (a < 0) ? (uint32_t)(-a) : (uint32_t) a;
++	ub = (b < 0) ? (uint32_t)(-b) : (uint32_t) b;
++	p  = ua * ub;
++
++	/* body @0x3efc: the divu magnitude check. */
++	if ((p / ua) != ub) {
++		*err = OPTIC_STATUS_MULT_OVERFLOW;
++		OPTIC_DEBUG_ERR("multiplication overflow");
++		return 0;
++	}
++
++	/* body @0x3f34-0x3f48: sign restore, and catch a negation that overflowed. */
++	if ((a > 0) != (b > 0)) {
++		int32_t n = -(int32_t) p;
++
++		if (n > 0) {
++			*err = OPTIC_STATUS_MULT_SIGN_LOSS;
++			OPTIC_DEBUG_ERR("mult sign loss");
++			return 0;
++		}
++		*err = OPTIC_STATUS_OK;
++		return n;
++	}
++
++	*err = OPTIC_STATUS_OK;
++	return (int32_t) p;
++}
++
+ /* #FAITHFUL-PORT 7.5.1 optic_calc_power @0x6824 (80 B). THREE arguments and no table access.
+    Oracle body, complete:
+        683c  beqz  $6, ...            out-ptr NULL -> -1  (OPTIC_STATUS_ERR)
+@@ -2742,6 +2808,7 @@
+ 	uint16_t delta;
+ 	uint16_t corr_factor;
+ 	int32_t t, p;
++	enum optic_errorcode mret = OPTIC_STATUS_OK;
+ 
+ 	if (power == NULL)
+ 		return OPTIC_STATUS_ERR;
+@@ -2760,21 +2827,35 @@
+ 
+ 	delta = meas_value - dark_ref;
+ 
+-	/* parabolic term: (delta * parabolic_ref) / 2^14, then * delta.  Oracle @68fc-6968. */
++	/* parabolic term: (delta * parabolic_ref) / 2^14, then * delta.  Oracle @68fc-6968.
++	   Every multiply goes through optic_mult_i32 so an overflow is REPORTED, not wrapped —
++	   and each call is followed by the error test the oracle does (`lw $2,0x10($sp)` + bnez
++	   after every single one, @6910/@6968/@6998/@69fc). */
+ 	t = 0;
+ 	if ((delta != 0) && (parabolic_ref != 0)) {
+-		t = optic_int_div_rounded ( (int32_t) delta *
+-					    (int32_t) parabolic_ref, 0x4000 );
+-		if (t != 0)
+-			t = t * (int32_t) delta;
+-		else
++		t = optic_mult_i32 ( (int32_t) delta, (int32_t) parabolic_ref,
++				     &mret );
++		if (mret != OPTIC_STATUS_OK)
++			return mret;
++		t = optic_int_div_rounded ( t, 0x4000 );
++		if (t != 0) {
++			t = optic_mult_i32 ( t, (int32_t) delta, &mret );
++			if (mret != OPTIC_STATUS_OK)
++				return mret;
++		} else {
+ 			t = 0;
++		}
+ 	}
+ 
+ 	/* linear term ADDED UNDIVIDED, then ONE divide by 2^8. Oracle @6974-69ac. */
+ 	p = t;
+-	if (scal_ref != 0)
+-		p += (int32_t) delta * (int32_t) scal_ref;
++	if (scal_ref != 0) {
++		int32_t lin = optic_mult_i32 ( (int32_t) delta,
++					       (int32_t) scal_ref, &mret );
++		if (mret != OPTIC_STATUS_OK)
++			return mret;
++		p += lin;
++	}
+ 	p = optic_int_div_rounded ( p, 0x100 );
+ 
+ 	/* the temperature-correction factor is factor[0] — the row's FIRST slot, read at a FIXED
+@@ -2782,10 +2863,13 @@
+ 	   ⚠ 7.5.1 has only TWO factor slots and index 0 is the one this path consumes; there is no
+ 	   RSSI1550/RF1550 factor at all. See the spec's D2 section. */
+ 	corr_factor = t_corr[temp_index].factor[0].corr_factor;
+-	if ((p != 0) && (corr_factor != 0))
+-		p = p * (int32_t) corr_factor;
+-	else
++	if ((p != 0) && (corr_factor != 0)) {
++		p = optic_mult_i32 ( p, (int32_t) corr_factor, &mret );
++		if (mret != OPTIC_STATUS_OK)
++			return mret;
++	} else {
+ 		p = 0;
++	}
+ 
+ 	/* explicit absolute value, THEN an unsigned divide by 1<<CORRFACTOR. Oracle @6a04-6a1c. */
+ 	if (p < 0)

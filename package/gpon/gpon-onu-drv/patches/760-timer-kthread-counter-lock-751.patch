@@ -1,0 +1,699 @@
+Run timer bodies in a kthread and unify THE counter lock — the oracle's model (#124)
+
+Closes task #124. Two CONFIRMED bugs plus the architectural divergence that caused them. Found
+by ./lock_audit.py (which exists because being faithful to the oracle is NOT sufficient here —
+see below), then hand- and oracle-verified.
+
+⚠ WHY THE BENCH NEVER COMPLAINED: OpenWrt release builds set CONFIG_DEBUG_ATOMIC_SLEEP=n, so
+neither of these ever printed a splat. Fifteen consecutive clean boots (r47..r60) were not
+evidence.
+
+
+=== THE ROOT CAUSE: WE KEPT 4.5.0's EXECUTION MODEL, NOT THE ORACLE'S ===
+
+The oracle does NOT run timer work in softirq. Fully decoded from mod_onu.ko (md5 3e31698d7b38),
+llvm-objdump -d -r, every address below re-verified by hand this session:
+
+  dispatch table  .rodata+0x1D064, stride 8:  { void (*fn)(struct onu_control *);
+                                                uint8_t deferred @+4; }
+      idx 0 onu_timer_exec_TO0           @0x21974  deferred=1
+      idx 1 onu_timer_exec_TO1           @0x2197C  deferred=1
+      idx 2 onu_timer_exec_TO2           @0x21984  deferred=1
+      idx 3 onu_timer_exec_COUNTER       @0x21B58  deferred=1
+      idx 4 onu_timer_exec_AGING_TRIG    @0x20EE4  deferred=1
+      idx 5 onu_timer_exec_STUCK_WD      @0x20F40  deferred=1
+      idx 6 onu_timer_exec_LAN_PORT_POLL @0x20F64  deferred=1
+      idx 7 onu_timer_exec_PSM           @0x21018  deferred=0   <- its ONLY inline timer
+    (read from the .rel.rodata entries at 0x1d064..0x1d09c plus the raw flag bytes; no
+     onu_timer_exec_* has any R_MIPS_26 caller, i.e. this table is their only entry point)
+
+  per-timer slot  .bss+0x59C4, stride 0x30:   { struct timer_list    @+0x00;
+                                                uint32_t max_run    @+0x1C;
+                                                struct completion   @+0x20;
+                                                struct task_struct *@+0x2C; }
+    Confirmed three independent ways: the callback writes max_run at slot+0x1C and completes
+    slot+0x20; init_module's __init_waitqueue_head(arg) lands at slot+0x24, so the completion
+    (done@+0, wait@+4) starts at +0x20; the exit loop walks .bss+0x59E4 (=+0x20) to +0x5B64
+    in steps of 0x30 and loads the task from +0xC off that cursor (= slot+0x2C).
+
+  timer callback  .text+0x4AE78:
+      idx = data & 0xffff;
+      if (tbl[idx].deferred) { complete(&slot[idx].done); return; }   /* tail call @0x4AECC */
+      t0 = mfc0 $9; tbl[idx].fn(&onu_control[data >> 16]);
+      dt = mfc0 $9 - t0; if (slot[idx].max_run < dt) slot[idx].max_run = dt;
+
+  worker thread   .text+0x4AD34, one per deferred timer, named "timer/onu-%d":
+      ONU_DEBUG_MSG("Timer-%d thread started...");            /* $LC5 @.rodata.str1.4+0x13480 */
+      for (;;) { if (wait_for_completion_interruptible(&slot->done)) break;
+                 if (kthread_should_stop()) break;
+                 t0 = mfc0 $9; tbl[idx].fn(ctrl);             /* jalr @0x4ADF8 */
+                 dt = mfc0 $9 - t0; if (slot->max_run < dt) slot->max_run = dt; }
+      ONU_DEBUG_MSG("Timer-%d thread stopped");               /* $LC6 @+0x1349C */
+      while (!kthread_should_stop()) { set_current_state(TASK_INTERRUPTIBLE); schedule(); }
+
+  init_module     .init.text+0x30C..0x39C: init_timer_key for all 8, function/data set for all 8,
+                  then FOR DEFERRED ONLY: init_completion + kthread_create_on_node(fn, i,
+                  NUMA_NO_NODE, "timer/onu-%d", i) + wake_up_process if !IS_ERR.
+  exit_module     .exit.text+0x12C..0x154: del_timer, then FOR DEFERRED ONLY: complete() +
+                  kthread_stop(slot->task).
+
+Ours (4.5.0's model) called onu_timer_exec DIRECTLY from the timer callback, i.e. in SOFTIRQ,
+and wrapped it in local_irq_save()/local_irq_restore() — a pair that appears NOWHERE in the
+oracle's callback. So every timer body ran with interrupts disabled.
+
+
+=== BUG 1: THE TIMER BODY SLEEPS ===
+
+onu_timer_exec reaches event_add -> IFXOS_MutexGet -> down() (verified in drv_ifxos.ko @0x19f4)
+on two independent paths: the ONU_TIMER_COUNTER PEE branch calls event_add directly
+(drv_onu_common.c:1220) and onu_counter_update calls it at :1077. Both were running in softirq,
+with IRQs off.
+
+⭐ THE MEASUREMENT THAT BOUNDS THIS, and it is the reason this patch is scoped the way it is: a
+mechanical forward walk of the built .ko from every interrupt entry point shows the timer
+callback is the ONLY context in mod_onu that reaches a sleeper illegally.
+
+    HARD-IRQ (request_threaded_irq with a PRIMARY handler and NULL thread_fn):
+      onu_isr_fsqm · onu_isr_fsqm_err · onu_isr_pre_wdt        -> reach NO sleeper.  CLEAN.
+    THREADED (primary NULL => thread_fn, IRQF_ONESHOT — the 8 onu_irq_tbl lines):
+      gtc_ds/gtc_us/iqm/link/config_break/sce/tmu/tod          -> DO reach event_add -> down,
+      which is LEGAL: they run in process context (that is exactly what patches 420/430 bought).
+    SOFTIRQ:
+      onu_timer_handler                                        -> reaches it. THE BUG.
+
+That the three CLEAN roots are precisely the three hard-IRQ lines, with no overlap, is a strong
+consistency check on the walk rather than a coincidence.
+
+FIX = the oracle's architecture, transplanted: the callback only complete()s, and a per-timer
+kthread runs the body in process context with the oracle's CP0-Count max_run tracking. The
+local_irq_save/restore pair is deleted. ⚠ Do not reinstate it.
+
+
+=== BUG 2: THE COUNTER LOCK WAS SPLIT IN TWO, SO IT EXCLUDED NOTHING ===
+
+We had TWO locks for one piece of state where the oracle has ONE (CNT_CTX+0xE800):
+
+  ctrl->cnt_lock   a SPINLOCK   — onu_counter_reset, onu_interval_counter_update,
+                                  + 8 onu_locked_memcpy sites
+  onu_cnt_lock     a SEMAPHORE  — file-static in drv_onu_gpe.c, its own debug string was
+                                  literally "&ctrl->cnt_lock"; used by onu_counter_total_reset,
+                                  psm_counter_get, psm_counter_reset
+
+Same state, different locks => the interval counter poll did not serialise against
+FIO_PSM_COUNTER_GET or FIO_GTC_TOTAL_COUNTER_RESET at all. Reachable today, no fiber needed.
+
+Unified onto ctrl->cnt_lock, as a SEMAPHORE, because the region it guards sleeps: all five
+gpe_gem_cnt_update / lan_cnt_update / gpe_bridge_cnt_update / gpe_bridge_port_cnt_update /
+gtc_counter_update calls inside onu_interval_counter_update (drv_onu_common.c:1021-1032,
+unconditional, not a branch artefact) reach event_add -> down. The oracle brackets the SAME
+region with its sleeping lock — the callee sequence at 0x20750 is _onu_lock_get, the five
+updates + psm_counter_update, onu_lock_release. Safe for us only because of Bug 1's fix: every
+holder is now process context, per the walk above.
+
+onu_counter_total_reset takes a struct onu_control * now, so it can reach THE lock (the oracle
+passes its CNT_CTX for the same reason).
+
+⚠ ORDERING TRAP THIS PATCH ALSO CLOSES: onu_init memset()s onu_control. A zeroed spinlock reads
+as "unlocked", so initialising cnt_lock far down in onu_init was harmless before; a zeroed
+SEMAPHORE has count==0, i.e. permanently held. cnt_lock is therefore sema_init()ed immediately
+after that memset, before device_create has published /dev/onu0 and before any timer thread
+exists.
+
+
+=== DELIBERATE DIVERGENCES (both documented in-tree at the site) ===
+
+1. slot->stop. The oracle's teardown does complete() and THEN kthread_stop(). That cannot
+   terminate: the complete() wakes the thread, it finds should_stop still clear, runs one more
+   body and waits again; the following kthread_stop() then wakes a task blocked on a completion
+   with done==0 and no signal pending, so wait_for_completion_interruptible() sleeps again and
+   kthread_stop() waits forever. The oracle would HANG on rmmod. Nothing on a stock unit ever
+   unloads mod_onu so it is latent there; we unload during bring-up, so we carry one extra flag
+   and stop in the order del_timer -> stop -> complete -> kthread_stop.
+
+2. We keep 4.5.0's merged onu_timer_exec(ctrl, timer_no) instead of splitting it into the
+   oracle's eight per-timer functions. Structural only — dispatch is by index either way.
+
+3. ⚠ OUR ONU_TIMER_* INDICES DIVERGE FROM THE ORACLE'S from index 4 on (we have a LAN_POLL it
+   does not; it has a PSM timer we do not — see #122). The deferred table is therefore written
+   with designated initialisers in OUR order with the oracle's index annotated per row, and the
+   mapping is BY NAME. All seven of our timers that exist in the oracle are deferred there, so
+   all seven are deferred here. ONU_TIMER_LAN_POLL is 4.5.0-only and DEAD (grep: defined,
+   never started, no onu_timer_exec branch); it is marked deferred anyway so that if anyone
+   ever starts it, it lands in a thread rather than in softirq.
+
+A kthread_create failure is now FATAL to onu_init (new out_stop_timer_threads unwind). Leaving
+a task NULL is not benign once the callback only complete()s: that timer's body would never run
+at all.
+
+NOT DONE ON PURPOSE, do not "finish" it without per-path analysis: the other ~99
+onu_spin_lock_get sites are untouched. The oracle's onu_spin_lock_get @0x4CC7C is not even a
+spinlock (typed arg: 1 = do nothing, 4 = local_bh_disable, anything else = return -1 WITHOUT
+locking, plus a CP0-Count hold-time measure), and BH-disabled context may sleep where
+spin_lock_irqsave may not — so a bulk conversion in either direction is how you get a new bug.
+Establish the context of each path first.
+
+--- a/src/drv_onu_api.h
++++ b/src/drv_onu_api.h
+@@ -26,6 +26,10 @@
+ 
+ #if defined(LINUX) && defined(__KERNEL__)
+ #include <linux/seq_file.h>
++/* #124: struct onu_control now has an onu_sema_t MEMBER (cnt_lock), so the complete
++   struct semaphore type has to be visible here, not just in the TUs that happen to
++   include <linux/semaphore.h> before us. */
++#include <linux/semaphore.h>
+ #endif
+ 
+ #ifdef HAVE_CONFIG_H
+@@ -397,6 +401,16 @@
+    theory in CLAUDE.md). Called directly from gtc_us_handle on GTC_USISTAT_RANGE. */
+ enum onu_errorcode psm_event_set(uint32_t ev);
+ int32_t onu_spin_lock_release(onu_lock_t *id, ulong_t flags);
++
++/* #124 THE ORACLE'S SLEEPING LOCK. onu_spin_lock_get is NOT the oracle's counter lock:
++   the oracle's @0x4CC7C is a TYPED wrapper (arg 1 = do nothing, 4 = local_bh_disable,
++   anything else = return -1 WITHOUT LOCKING) that also measures hold time via CP0 Count,
++   while everything that must serialise against a SLEEPING region uses _onu_lock_get
++   @0x4CDD4 = down_interruptible, at 28 call sites. Both were already here (defined in
++   drv_onu_gpe.c for the counter-engine work in #69); they are declared here now because
++   ctrl->cnt_lock became the single coarse counter lock the oracle has at CNT_CTX+0xE800. */
++int _onu_lock_get(onu_sema_t *sem, const char *name);
++int onu_lock_release(onu_sema_t *sem);
+ #endif
+ 
+ #define ONU_COUNTER_ACC          0
+@@ -473,8 +487,18 @@
+ 	struct ploam_context ploam_ctx;
+ 	/** FIFO to inform applications about status changes & PLOAM messages */
+ 	struct onu_fifo nfc_fifo;
+-	/** counters access lock*/
+-	onu_lock_t cnt_lock;
++	/** THE counters access lock — oracle CNT_CTX+0xE800, a SLEEPING lock.
++
++	    #124: this used to be a spinlock AND there used to be a second, file-static
++	    semaphore called onu_cnt_lock in drv_onu_gpe.c (its debug string was literally
++	    "&ctrl->cnt_lock") guarding the same counter state. Two locks where the oracle has
++	    ONE means the interval poll did not serialise against FIO_PSM_COUNTER_GET at all.
++	    Unified here, as a semaphore, because the region it protects SLEEPS: all five
++	    *_cnt_update() calls inside onu_interval_counter_update() reach
++	    event_add -> IFXOS_MutexGet -> down. Take it with _onu_lock_get / release with
++	    onu_lock_release. Every holder is process context — verified mechanically by
++	    walking the built .ko forward from every interrupt entry point (#124). */
++	onu_sema_t cnt_lock;
+ 	/** MDIO access lock*/
+ 	onu_lock_t mdio_lock;
+ 	/** pointer to the current counter arrays */
+@@ -917,7 +941,9 @@
+ #endif
+ #endif
+ 
+-enum onu_errorcode onu_locked_memcpy(onu_lock_t *lock,
++/* #124: takes the coarse counter semaphore, not a spinlock. All 8 call sites pass
++   &ctrl->cnt_lock and all 8 are ABI handlers (process context). */
++enum onu_errorcode onu_locked_memcpy(onu_sema_t *lock,
+ 				     void *to, const void *from,
+ 				     size_t sz_byte);
+ 
+--- a/src/drv_onu_common.c
++++ b/src/drv_onu_common.c
+@@ -920,12 +920,11 @@
+ 
+ STATIC void onu_counter_reset(struct onu_control *ctrl)
+ {
+-	unsigned long flags = 0;
+-
+-	onu_spin_lock_get(&ctrl->cnt_lock, &flags);
++	/* #124: coarse counter semaphore (oracle CNT_CTX+0xE800), was spin_lock_irqsave */
++	_onu_lock_get(&ctrl->cnt_lock, "&ctrl->cnt_lock");
+ 	/* switch intervals*/
+ 	ctrl->current_counter = ctrl->current_counter ? 0 : 1;
+-	onu_spin_lock_release(&ctrl->cnt_lock, flags);
++	onu_lock_release(&ctrl->cnt_lock);
+ 
+ 	/* reset all current interval GPE counters*/
+ 	onu_interval_counter_update(ctrl, 0xFFFF, 0, UINT64_MAX, true, NULL);
+@@ -1012,9 +1011,15 @@
+ 						void *data)
+ {
+ 	uint32_t k;
+-	unsigned long flags = 0;
+ 
+-	onu_spin_lock_get(&ctrl->cnt_lock, &flags);
++	/* #124 THE BUG THIS CLOSES: this region SLEEPS. Every one of the five *_cnt_update()
++	   calls below reaches event_add -> IFXOS_MutexGet -> down (drv_ifxos.ko @0x19f4), and
++	   they are unconditional, not a branch artefact. We held a spin_lock_irqsave across it.
++	   The ORACLE brackets the SAME region with its SLEEPING lock — callee sequence at
++	   0x20750 is _onu_lock_get, the five updates + psm_counter_update, onu_lock_release —
++	   which is legal precisely because stock runs this in process context (its timer
++	   callback only complete()s; see drv_onu_linux.c #124). Now so do we. */
++	_onu_lock_get(&ctrl->cnt_lock, "&ctrl->cnt_lock");
+ 
+ 	if (index == 0xFFFF) {
+ 		for (k = 0; k < ONU_GPE_MAX_GPIX; k++)
+@@ -1052,7 +1057,7 @@
+ 		}
+ 	}
+ 
+-	onu_spin_lock_release(&ctrl->cnt_lock, flags);
++	onu_lock_release(&ctrl->cnt_lock);
+ 
+ 	return ONU_STATUS_OK;
+ }
+@@ -1278,15 +1283,15 @@
+ 	return ONU_STATUS_OK;
+ }
+ 
+-enum onu_errorcode onu_locked_memcpy(	onu_lock_t *lock,
++enum onu_errorcode onu_locked_memcpy(	onu_sema_t *lock,
+ 					void *to, const void *from,
+ 					size_t sz_byte)
+ {
+-	unsigned long flags = 0;
+-
+-	onu_spin_lock_get(lock, &flags);
++	/* #124: the coarse counter semaphore, so these copies actually exclude against
++	   onu_interval_counter_update() and the PSM counter ioctls. */
++	_onu_lock_get(lock, "&ctrl->cnt_lock");
+ 	memcpy(to, from, sz_byte);
+-	onu_spin_lock_release(lock, flags);
++	onu_lock_release(lock);
+ 
+ 	return ONU_STATUS_OK;
+ }
+--- a/src/drv_onu_gpe.c
++++ b/src/drv_onu_gpe.c
+@@ -6918,15 +6918,20 @@
+ static uint32_t cnt_acc_c;		/* CNT_CTX+0xE814 — 32-bit accumulator "C" */
+ static uint8_t  cnt_gen_flag;		/* CNT_CTX+0xE7F4 — active-generation bank selector */
+ static uint8_t  cnt_acc_e550[0x1f8 + 21 * 8];	/* CNT_CTX+0xE550 — 21x8B per bank (bank1 @+0x1F8) */
+-static DEFINE_SEMAPHORE(onu_cnt_lock, 1);	/* CNT_CTX+0xE800 coarse counter lock */
+ 
+-int _onu_lock_get(struct semaphore *sem, const char *name)
++/* #124: the file-static `onu_cnt_lock` that used to live here is GONE. It was a SECOND lock
++   for the same counter state — its own debug string was "&ctrl->cnt_lock" — so the interval
++   poll (which took ctrl->cnt_lock) and FIO_PSM_COUNTER_GET / FIO_GTC_TOTAL_COUNTER_RESET
++   (which took this one) never excluded each other. The oracle has exactly ONE lock at
++   CNT_CTX+0xE800. Its three users below now take ctrl->cnt_lock. */
++
++int _onu_lock_get(onu_sema_t *sem, const char *name)
+ {
+ 	(void)name;			/* oracle also BUG_ONs if in-irq; dropped (BENCH_DEVIATION) */
+ 	return down_interruptible(sem);
+ }
+ 
+-int onu_lock_release(struct semaphore *sem)
++int onu_lock_release(onu_sema_t *sem)
+ {
+ 	up(sem);
+ 	return 0;
+@@ -6981,13 +6986,16 @@
+ 
+ /* onu_counter_total_reset@0x20cb4: dispatcher #2. id_filter==0xFFFF => always; else category!=8 =>
+    no-op. Takes the coarse counter lock (return ignored, like the oracle). Always returns 0. */
+-static enum onu_errorcode onu_counter_total_reset(uint32_t id_filter, uint32_t category,
++static enum onu_errorcode onu_counter_total_reset(struct onu_control *ctrl,
++						  uint32_t id_filter, uint32_t category,
+ 						  uint32_t rmask)
+ {
+-	_onu_lock_get(&onu_cnt_lock, "&ctrl->cnt_lock");
++	/* #124: ctrl is threaded in so this takes THE counter lock (was a private duplicate).
++	   The oracle passes its CNT_CTX here for the same reason. */
++	_onu_lock_get(&ctrl->cnt_lock, "&ctrl->cnt_lock");
+ 	if ((id_filter & 0xffff) == 0xffff || category == 8)
+ 		gtc_counter_total_reset(rmask);
+-	onu_lock_release(&onu_cnt_lock);
++	onu_lock_release(&ctrl->cnt_lock);
+ 	return ONU_STATUS_OK;
+ }
+ 
+@@ -6995,8 +7003,7 @@
+    COUNTERS_ABI_MAP signature correction). Oracle: onu_counter_total_reset(CNT_CTX,0,8,_,0,mask). */
+ enum onu_errorcode gtc_total_counter_reset(struct onu_device *p_dev, void *buf)
+ {
+-	(void)p_dev;
+-	return onu_counter_total_reset(0, 8, *(const uint32_t *)buf);
++	return onu_counter_total_reset(p_dev->ctrl, 0, 8, *(const uint32_t *)buf);
+ }
+ 
+ /* ------------------------------------------------------------------------
+@@ -7066,11 +7073,12 @@
+ enum onu_errorcode psm_counter_get(struct onu_device *p_dev, const void *in, void *out)
+ {
+ 	const uint32_t *w = (const uint32_t *)in;
++	struct onu_control *ctrl = p_dev->ctrl;
+ 
+-	(void)p_dev;
+-	_onu_lock_get(&onu_cnt_lock, "&ctrl->cnt_lock");
++	/* #124: THE counter lock, so this now actually serialises against the interval poll */
++	_onu_lock_get(&ctrl->cnt_lock, "&ctrl->cnt_lock");
+ 	psm_counter_update(w[0], w[1] != 0, (uint8_t *)out + 8);
+-	onu_lock_release(&onu_cnt_lock);
++	onu_lock_release(&ctrl->cnt_lock);
+ 	memmove(out, in, 8);
+ 	return ONU_STATUS_OK;
+ }
+@@ -7079,11 +7087,12 @@
+ enum onu_errorcode psm_counter_reset(struct onu_device *p_dev, void *buf)
+ {
+ 	const uint32_t *w = (const uint32_t *)buf;
++	struct onu_control *ctrl = p_dev->ctrl;
+ 
+-	(void)p_dev;
+-	_onu_lock_get(&onu_cnt_lock, "&ctrl->cnt_lock");
++	/* #124: THE counter lock (was the private duplicate) */
++	_onu_lock_get(&ctrl->cnt_lock, "&ctrl->cnt_lock");
+ 	psm_counter_update(w[0], w[1] != 0, NULL);
+-	onu_lock_release(&onu_cnt_lock);
++	onu_lock_release(&ctrl->cnt_lock);
+ 	return ONU_STATUS_OK;
+ }
+ 
+--- a/src/drv_onu_linux.c
++++ b/src/drv_onu_linux.c
+@@ -43,6 +43,9 @@
+ #   include <generated/utsrelease.h>
+ #endif
+ #include <linux/semaphore.h>
++#include <linux/completion.h>	/* #124 per-timer completion (oracle slot +0x20) */
++#include <linux/kthread.h>	/* #124 per-timer worker (oracle .text+0x4AD34) */
++#include <linux/sched.h>
+ #include <linux/interrupt.h>
+ #include <linux/of.h>
+ #include <linux/of_irq.h>
+@@ -223,7 +226,81 @@
+ STATIC int onu_proc_install(void);
+ #endif
+ 
+-STATIC struct timer_list onu_timer[ONU_MAX_TIMER];
++/* ------------------------------------------------------------------------------------------
++   #124 TIMER EXECUTION CONTEXT — the oracle's model, transplanted (was 4.5.0's).
++
++   4.5.0 (what we shipped up to r60) ran the ENTIRE timer body straight out of the timer
++   callback, i.e. in SOFTIRQ context, and our onu_timer_handler wrapped it in
++   local_irq_save()/local_irq_restore() on top.  The 7.5.1 oracle does NOT: its
++   timer_list.function (.text+0x4AE78) only complete()s a per-timer completion, and one
++   kthread per timer (.text+0x4AD34) does the work in PROCESS context.
++
++   That is not a style difference.  onu_timer_exec -> event_add -> IFXOS_MutexGet -> down()
++   can SLEEP, and every timer body reaches it; a mechanical forward walk of the built .ko
++   from every interrupt entry point (scratch irq_reach.py, #124) shows the timer callback is
++   the ONLY context in mod_onu that reaches a sleeper illegally — the three PRIMARY-only
++   hard-IRQ lines (fsqm/fsqm_err/pre_wdt) reach none, and the other eight onu_irq_tbl lines
++   are request_threaded_irq() thread_fn's where sleeping is legal.  So this single change
++   closes the whole class, and it is what makes the counter-lock unification below safe.
++   ⚠ CONFIG_DEBUG_ATOMIC_SLEEP=n in OpenWrt release builds, so the bench never warned.
++
++   Oracle layout, byte-verified (llvm-objdump -d -r, mod_onu.ko md5 3e31698d7b38):
++     dispatch table  .rodata+0x1D064, stride 8 = { void (*fn)(struct onu_control *);
++                                                   uint8_t deferred @+4; }
++     per-timer slot  .bss+0x59C4, stride 0x30 = { struct timer_list   @+0x00;
++                                                  uint32_t max_run   @+0x1C;
++                                                  struct completion  @+0x20;
++                                                  struct task_struct *@+0x2C; }
++     init loop       .init.text+0x30C..0x39C — init_timer_key for all 8, then (deferred only)
++                     init_completion + kthread_create_on_node(fn, i, NUMA_NO_NODE,
++                     "timer/onu-%d", i) + wake_up_process
++     exit loop       .exit.text+0x12C..0x154 — del_timer, then (deferred only) complete() +
++                     kthread_stop(slot->task)
++   Oracle table order/flags (all seven of ITS timers deferred, only PSM inline):
++     0 TO0 1 · 1 TO1 1 · 2 TO2 1 · 3 COUNTER 1 · 4 AGING_TRIG 1 · 5 STUCK_WD 1 ·
++     6 LAN_PORT_POLL 1 · 7 PSM 0
++   ⚠ OUR ONU_TIMER_* INDICES DIVERGE from index 4 on (we have LAN_POLL, we have no PSM
++   timer — see #122), so this table is written in OUR order with the oracle index annotated.
++   Mapping is BY NAME, never by index.
++   ------------------------------------------------------------------------------------------ */
++
++/** oracle per-timer slot, .bss+0x59C4 stride 0x30 */
++struct onu_timer_slot {
++	/** oracle slot +0x00 */
++	struct timer_list timer;
++	/** oracle slot +0x1C — peak CP0-Count ticks ever spent in this timer's body */
++	uint32_t max_run;
++	/** oracle slot +0x20 — the timer callback complete()s this, the kthread waits on it */
++	struct completion done;
++	/** oracle slot +0x2C */
++	struct task_struct *task;
++	/** OURS, not in the oracle: see the teardown note in onu_exit() */
++	bool stop;
++};
++
++STATIC struct onu_timer_slot onu_timer[ONU_MAX_TIMER];
++
++/** oracle dispatch table .rodata+0x1D064 — deferred=1 means "hand it to the kthread".
++    The oracle stores a per-timer function pointer here; we keep 4.5.0's merged
++    onu_timer_exec(ctrl, timer_no) and dispatch on the index inside it, so only the flag
++    is tabulated. Structural divergence only — the dispatch is by index either way. */
++STATIC const uint8_t onu_timer_deferred[ONU_MAX_TIMER] = {
++	[ONU_TIMER_TO0]		= 1,	/* oracle idx 0 */
++	[ONU_TIMER_TO1]		= 1,	/* oracle idx 1 */
++	[ONU_TIMER_TO2]		= 1,	/* oracle idx 2 */
++	[ONU_TIMER_COUNTER]	= 1,	/* oracle idx 3 */
++	[ONU_TIMER_LAN_POLL]	= 1,	/* NO oracle counterpart — 4.5.0-only and DEAD (never
++					   started, no onu_timer_exec branch). Deferred anyway so
++					   that if anyone ever starts it, it lands in a thread
++					   like every other timer rather than in softirq. */
++	[ONU_TIMER_LAN_PORT_POLL] = 1,	/* oracle idx 6 */
++	[ONU_TIMER_AGING_TRIG]	= 1,	/* oracle idx 4 */
++	[ONU_TIMER_STUCK_WD]	= 1,	/* oracle idx 5 */
++	/* the oracle's idx 7 = PSM, its ONLY deferred=0 entry, has no counterpart here (#122) */
++};
++
++static uint32_t get_cp0_count(void);
++
+ #ifdef DEFINE_SEMAPHORE
+ STATIC DEFINE_SEMAPHORE(RW_buf_sem, 1);
+ #else
+@@ -1280,20 +1357,114 @@
+    (register the line, then disable_irq_nosync to stop the dump_stack storm it caused); the
+    faithful fix is simply not to register hwirq 65/83/147 at all (see onu_irq_tbl comment). */
+ 
+-/** Timer Handler
++/** Timer Handler — oracle .text+0x4AE78
++
++   Runs in SOFTIRQ context. For a deferred timer it does nothing but hand the work to that
++   timer's kthread; only a non-deferred timer runs its body here (the oracle's PSM timer is
++   its sole such entry — we have none, so today this function never runs a body at all).
++
++   ⚠ The local_irq_save()/local_irq_restore() that used to bracket the onu_timer_exec() call
++   was OURS ALONE — no such pair exists anywhere in the oracle's callback — and it is exactly
++   what turned "sleeps in softirq" into "sleeps with interrupts off". Do not reinstate it.
+ 
+-   \param timer_no Indicates the timer index
++   \param t The timer_list embedded in this timer's slot
+ */
+ STATIC void onu_timer_handler(struct timer_list *t)
+ {
+-	unsigned long timer_no = t - onu_timer;
++	struct onu_timer_slot *slot = container_of(t, struct onu_timer_slot, timer);
++	unsigned long timer_no = slot - onu_timer;
+ 	uint32_t num = timer_no & 0xFFFF;
+ 	struct onu_control *ctrl = &onu_control[timer_no >> 16];
+-	unsigned long flags;
++	uint32_t t0, dt;
++
++	if (onu_timer_deferred[num]) {
++		complete(&slot->done);		/* oracle: tail-calls complete() @0x4AECC */
++		return;
++	}
+ 
+-	local_irq_save(flags);
++	/* oracle @0x4AED4-0x4AF4C: time the body and keep the peak */
++	t0 = get_cp0_count();
+ 	onu_timer_exec(ctrl, num);
+-	local_irq_restore(flags);
++	dt = get_cp0_count() - t0;
++	if (slot->max_run < dt)
++		slot->max_run = dt;
++}
++
++/** Per-timer worker thread — oracle .text+0x4AD34
++
++   One of these per deferred timer. The oracle names them "timer/onu-%d" and creates them with
++   kthread_create_on_node(.., NUMA_NO_NODE, ..) + wake_up_process (.init.text+0x35C..0x38C).
++
++   \param arg (dev << 16) | timer index, same encoding the timer callback uses
++*/
++STATIC int onu_timer_thread(void *arg)
++{
++	unsigned long timer_no = (unsigned long)arg;
++	uint32_t num = timer_no & 0xFFFF;
++	struct onu_control *ctrl = &onu_control[timer_no >> 16];
++	struct onu_timer_slot *slot = &onu_timer[num];
++	uint32_t t0, dt;
++
++	ONU_DEBUG_MSG("Timer-%d thread started...", num);
++
++	for (;;) {
++		if (wait_for_completion_interruptible(&slot->done))
++			break;
++		/* ⚠ slot->stop is OURS: the oracle checks only kthread_should_stop() here, and
++		   its teardown does complete() BEFORE kthread_stop(). That ordering cannot
++		   work — the complete() wakes us, we see should_stop still clear, run one more
++		   body and go back to waiting; the subsequent kthread_stop() then wakes a task
++		   that is blocked on a completion with done==0 and no signal pending, so
++		   wait_for_completion_interruptible() just sleeps again and kthread_stop()
++		   waits forever. The oracle would therefore HANG on rmmod. Nothing on the
++		   stock unit ever unloads mod_onu, so the bug is latent there; we do unload it
++		   during bring-up, so we carry one extra flag instead. */
++		if (kthread_should_stop() || slot->stop)
++			break;
++
++		t0 = get_cp0_count();
++		onu_timer_exec(ctrl, num);
++		dt = get_cp0_count() - t0;
++		if (slot->max_run < dt)
++			slot->max_run = dt;	/* oracle slot+0x1C */
++	}
++
++	ONU_DEBUG_MSG("Timer-%d thread stopped", num);
++
++	/* oracle @0x4AE38-0x4AE4C: park until kthread_stop() arrives, so the task never exits
++	   behind kthread_stop()'s back. */
++	while (!kthread_should_stop()) {
++		set_current_state(TASK_INTERRUPTIBLE);
++		schedule();
++	}
++	__set_current_state(TASK_RUNNING);
++
++	return 0;
++}
++
++/** Stop every timer and its worker — oracle .exit.text+0x12C..0x154
++
++   Order matters and it is NOT the oracle's: del_timer first so no new completion can be
++   posted, then raise slot->stop, then complete() to lift the thread out of
++   wait_for_completion_interruptible(), and only then kthread_stop(). See the slot->stop
++   comment in onu_timer_thread() for why the oracle's complete()-then-kthread_stop() cannot
++   terminate. Idempotent: safe to call from the onu_init() unwind with a partially built set.
++*/
++STATIC void onu_timer_threads_stop(void)
++{
++	uint32_t i;
++
++	for (i = 0; i < ONU_MAX_TIMER; i++) {
++		del_timer(&onu_timer[i].timer);
++
++		if (!onu_timer[i].task)
++			continue;
++
++		onu_timer[i].stop = true;
++		complete(&onu_timer[i].done);
++		kthread_stop(onu_timer[i].task);
++		onu_timer[i].task = NULL;
++	}
+ }
+ 
+ STATIC void onu_irq_mask_set(uint32_t mask)
+@@ -1432,11 +1603,12 @@
+ void onu_timer_start(const uint32_t timer_no, uint32_t timeout)
+ {
+ 	/*printk("start timer %d" ONU_CRLF, timer_no); */
+-	if (timer_pending(&onu_timer[timer_no])) {
++	if (timer_pending(&onu_timer[timer_no].timer)) {
+ 		printk("timer %d is pending" ONU_CRLF, timer_no);
+ 	} else {
+-		onu_timer[timer_no].expires = jiffies + timeout * HZ / 1000;
+-		add_timer(&onu_timer[timer_no]);
++		onu_timer[timer_no].timer.expires =
++					jiffies + timeout * HZ / 1000;
++		add_timer(&onu_timer[timer_no].timer);
+ 	}
+ }
+ 
+@@ -1448,7 +1620,7 @@
+ void onu_timer_stop(const uint32_t timer_no)
+ {
+ 	/*printk("stop timer %d" ONU_CRLF, timer_no); */
+-	del_timer(&onu_timer[timer_no]);
++	del_timer(&onu_timer[timer_no].timer);
+ }
+ 
+ /*
+@@ -2025,6 +2197,14 @@
+ 
+ 	memset(onu_control, 0x00, sizeof(onu_control));
+ 
++	/* #124: cnt_lock is now a SEMAPHORE, and the memset above leaves a semaphore at
++	   count==0 — i.e. permanently held. A zeroed spinlock reads as "unlocked", so the old
++	   code got away with initialising it much further down (after device_create had already
++	   published /dev/onu0). Initialise it here, at the earliest correct point, so no ioctl
++	   or timer thread can ever meet an uninitialised-and-therefore-locked semaphore. */
++	for (i = 0; i < MAX_ONU_INSTANCES; i++)
++		sema_init(&onu_control[i].cnt_lock, 1);
++
+ 	for (i = 0; i < ARRAY_SIZE(onu_reg_tbl); i++) {
+ 		*onu_reg_tbl[i].reg = onu_probe(onu_reg_tbl[i].base,
+ 			onu_reg_tbl[i].size, onu_reg_tbl[i].name);
+@@ -2048,8 +2228,31 @@
+ 	onu_proc_install();
+ #endif
+ 
++	/* #124 oracle .init.text+0x30C..0x39C: arm every timer, then give each DEFERRED timer
++	   its own completion + kthread so its body runs in process context. */
+ 	for (i = 0; i < ONU_MAX_TIMER; i++) {
+-		timer_setup(&onu_timer[i], onu_timer_handler, 0);
++		timer_setup(&onu_timer[i].timer, onu_timer_handler, 0);
++		onu_timer[i].max_run = 0;
++		onu_timer[i].stop = false;
++		onu_timer[i].task = NULL;
++
++		if (!onu_timer_deferred[i])
++			continue;
++
++		init_completion(&onu_timer[i].done);
++		onu_timer[i].task = kthread_create(onu_timer_thread,
++						   (void *)(unsigned long)i,
++						   "timer/onu-%d", i);
++		if (IS_ERR(onu_timer[i].task)) {
++			ONU_DEBUG_ERR("can't start timer-%d thread", i);
++			onu_timer[i].task = NULL;
++			/* Leaving it NULL is NOT benign: this timer's body would then never
++			   run at all, because the softirq path only complete()s. Fail loudly
++			   rather than boot into a half-armed timer set. */
++			res = -ENOMEM;
++			goto out_stop_timer_threads;
++		}
++		wake_up_process(onu_timer[i].task);
+ 	}
+ 
+ 	if (onu_spin_lock_init( &mailbox_lock, "mailbox") != 0)
+@@ -2089,10 +2292,7 @@
+ 		ONU_DEBUG_ERR("can't init mc_engine spinlock");
+ 
+ 	for (i = 0; i < MAX_ONU_INSTANCES; i++) {
+-		if (onu_spin_lock_init(&onu_control[i].cnt_lock, "cnt") != 0) {
+-			ONU_DEBUG_ERR("can't init cnt_lock spinlock %d", i);
+-			continue;
+-		}
++		/* cnt_lock is sema_init()ed above, right after the onu_control memset (#124) */
+ 		if (onu_spin_lock_init(	&onu_control[i].mdio_lock,
+ 					"mdio") != 0) {
+ 			ONU_DEBUG_ERR("can't init mdio_lock spinlock %d", i);
+@@ -2137,6 +2337,8 @@
+ 
+ 	return 0;
+ 
++out_stop_timer_threads:
++	onu_timer_threads_stop();
+ out_unreg_class:
+ 	class_destroy(gpon_class);
+ out_unreg_chrdev:
+@@ -2167,8 +2369,7 @@
+ 	unregister_chrdev(major_number, ONU_NAME);
+ 	class_destroy(gpon_class);
+ 
+-	for (i = 0; i < ONU_MAX_TIMER; i++)
+-		del_timer(&onu_timer[i]);
++	onu_timer_threads_stop();
+ 
+ #ifdef INCLUDE_CLI_SUPPORT
+ 	onu_cli_shutdown();
+@@ -2203,7 +2404,7 @@
+ 		ploam_context_free(&onu_control[i]);
+ 	}
+ 	for (i = 0; i < MAX_ONU_INSTANCES; i++) {
+-		onu_spin_lock_delete(&onu_control[i].cnt_lock);
++		/* cnt_lock is a semaphore now (#124) — nothing to destroy */
+ 		onu_spin_lock_delete(&onu_control[i].mdio_lock);
+ 	}
+ 

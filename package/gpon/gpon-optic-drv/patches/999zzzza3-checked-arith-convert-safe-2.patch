@@ -1,0 +1,123 @@
+Faithful 7.5.1: the two remaining CONVERT-SAFE members — optic_calc_current_1490 (2 sites) and
+optic_ln_lookuptable (1 site), the latter signalling through the oracle's own -1 sentinel
+
+⭐ BOTH ARE CONVERT-SAFE, meaning `checked_arith_sweep.py` verified our EFFECTIVE helper sequence
+already equals the oracle's, so only the error report was missing and nothing is reordered.
+
+⭐ optic_ln_lookuptable IS THE INTERESTING ONE: it returns a VALUE (int32_t), not an errorcode, so it
+cannot propagate — and the oracle does not either. It SIGNALS WITH A SENTINEL:
+    6f5c  addiu $3, $zero, -0x1
+    6f60  jr    $ra
+    6f64  move  $2, $3            ; DELAY SLOT: the -1 is the return value
+and it DOES consume the error (one load of its err slot at 0x10($sp)). Our out-of-range path already
+returns 0xFFFFFFFF — the same -1 as an int32 — so an arithmetic failure now takes the existing
+sentinel path instead of returning a silently wrong logarithm.
+⚠ Do NOT "improve" this by adding an errorcode out-parameter: the oracle's signature is a plain
+value return and every caller expects the sentinel.
+⚠ Its local `ret` already holds the int32 VALUE, not an errorcode. The new locals are `div` and
+`err` precisely to avoid shadowing that — the naming is what makes this function easy to break.
+
+⚠ THREE THINGS W51 ESTABLISHED THAT THIS PATCH DELIBERATELY PRESERVES:
+· **The shifts stay raw.** Every shift in `optic_calc_current_1490` is an inline `sll`/`srl`;
+  `optic_shift_u32` is NEVER called there. Converting `<< shift` or `>> EXTATT` would ADD a call
+  7.5.1 does not make.
+· **The +256 is already in the right place**, verified not assumed: oracle `sll 0x3` / `addiu +0x100`
+  / `srl 0x9` at 0x6788-0x6790 = `(t*1000 + 256) >> 9`; ours is `temp *= 1000; temp += (1 <<
+  (EXTATT-1)); temp >>= EXTATT` with EXTATT == 9. Same term, same position. W51 gives the equivalence
+  class too: `(t*125 + 32) >> 6` is faithful; `(t*1000 + 32) >> 9` and `(t*125 + 256) >> 9` are NOT.
+· **Mode 1's `sll $4,$4,0x3` WRAPS for A >= 33,555** — silently, across the top ~49% of the declared
+  u16 domain — and the oracle does not check it either (raw `sll`). That is an oracle property to
+  reproduce, not a bug to fix here. Mode 1's divisor `300*rcal_mm + 89600` is in [89600, 166100] and
+  can never be zero, so -4701 is unreachable on that arm; mode 0's divisor CAN be zero and now reports.
+
+⚠ `optic_calc_current_1490` had no `ret` local; one is added. Third occurrence in this cluster
+(optic_mm_calibrate, optic_calc_thresh_current) — a property of the family, since a function that
+never reported an error never needed the variable.
+
+diff -urN a/src/drv_optic_calc.c b/src/drv_optic_calc.c
+--- a/src/drv_optic_calc.c	2026-08-21 23:46:18.094376087 +0100
++++ b/src/drv_optic_calc.c	2026-08-21 23:46:18.096904791 +0100
+@@ -3159,6 +3159,7 @@
+ 					       uint16_t *current_1490,
+ 					       bool *is_positive )
+ {
++	enum optic_errorcode ret = OPTIC_STATUS_OK;
+ 	uint32_t temp;
+ 	int8_t shift;
+ 
+@@ -3187,7 +3188,21 @@
+ 		        OPTIC_FLOAT2INTSHIFT_VOLTAGE_FINE;
+ 		temp = (voltage_1490 << shift) * ext_att;
+ 
+-		temp = optic_uint_div_rounded ( temp, rssi_1490_shunt_res);
++		/* #FAITHFUL (W51 CONVERT-SAFE): the oracle calls optic_div_round_u32 directly here
++		   and propagates. Verdict CONVERT-SAFE = our EFFECTIVE sequence already matches the
++		   oracle's (div_round_u32 x2), so only the report was missing -- no reordering.
++		   ⚠ THE SHIFTS IN THIS FUNCTION STAY RAW. W51 measured every shift here as an inline
++		   `sll`/`srl`: optic_shift_u32 is NEVER called in optic_calc_current_1490, so
++		   converting `<< shift` or `>> EXTATT` would ADD a call 7.5.1 does not make.
++		   ⭐ AND THE +256 IS ALREADY IN THE RIGHT PLACE, verified rather than assumed: the
++		   oracle is `sll 0x3` / `addiu +0x100` / `srl 0x9` at 0x6788-0x6790, i.e.
++		   `(t*1000 + 256) >> 9`, and ours is `temp *= 1000; temp += (1 << (EXTATT-1)); temp >>=
++		   EXTATT` with EXTATT == 9 -- the same term between the same two steps. W51 also gives
++		   the equivalence class: `(t*125 + 32) >> 6` is faithful, `(t*1000 + 32) >> 9` and
++		   `(t*125 + 256) >> 9` are NOT. Do not "simplify" this expression. */
++		temp = optic_div_round_u32 ( temp, rssi_1490_shunt_res, &ret );
++		if (ret != OPTIC_STATUS_OK)
++			return ret;
+ 
+ 		temp = temp * 1000;
+ 		temp += (1 << (OPTIC_FLOAT2INTSHIFT_EXTATT - 1));
+@@ -3224,9 +3239,18 @@
+ 	                    OPTIC_FLOAT2INTSHIFT_VOLTAGE_FINE;
+ 		temp = (voltage_1490 << shift) * 1000;
+ 
+-		temp = optic_uint_div_rounded ( temp,
+-						(700 * 128) +
+-						       (fuses->rcal_mm * 300) );
++		/* #FAITHFUL (W51 CONVERT-SAFE), mode 1. ⚠ W51 records that this arm's
++		   `sll $4,$4,0x3` WRAPS for A >= 33,555 (A*128000 vs 2^32/128000 = 33,554.4), i.e.
++		   silently, across the top ~49%% of the declared u16 domain -- and the oracle does NOT
++		   check it (raw `sll`, not optic_shift_u32). That is an ORACLE property to reproduce,
++		   not a bug to fix here; reachability depends on writers outside this function.
++		   ⭐ The divisor `300*rcal_mm + 89600` is in [89600, 166100] and can never be 0, so
++		   -4701 is unreachable on THIS arm (W51); mode 0's divisor can be 0 and it is not. */
++		temp = optic_div_round_u32 ( temp,
++					     (700 * 128) +
++					     (fuses->rcal_mm * 300), &ret );
++		if (ret != OPTIC_STATUS_OK)
++			return ret;
+ 
+ 		*current_1490 = (uint16_t) temp;
+ 		*is_positive = true;
+@@ -3745,6 +3769,8 @@
+ 	int8_t i;
+ 	int32_t split;
+ 	int32_t ret;
++	int32_t div;
++	enum optic_errorcode err = OPTIC_STATUS_OK;
+ 	static uint8_t step = 1 << OPTIC_LN_LOOKUP_SHIFT;
+ 
+ #if (OPTIC_FLOAT2INTSHIFT_LOG == 10)
+@@ -3771,8 +3797,19 @@
+ 	if ((i) && (i < OPTIC_LN_LOOKUP_VALUES)) {
+ 		ret = (int32_t) LN[i-1];
+ 		split = value - (i<<OPTIC_LN_LOOKUP_SHIFT);
+-		return ret +
+-		       optic_int_div_rounded (split * (LN[i] - LN[i-1]), step);
++		/* #FAITHFUL (W51/W52 CONVERT-SAFE): this function returns a VALUE, not an errorcode,
++		   so it cannot propagate -- and the oracle does not either. It SIGNALS with a
++		   SENTINEL: `optic_ln_lookuptable` @0x6f5c materialises `addiu $3,$zero,-0x1` and
++		   returns it (`move $2,$3` in the `jr`'s delay slot), and it DOES consume the error
++		   (one load of its err slot at 0x10($sp)). Our out-of-range path already returns
++		   0xFFFFFFFF, which is that same -1 as an int32 -- so the arithmetic failure now takes
++		   the existing sentinel path instead of returning a silently wrong logarithm.
++		   ⚠ Do NOT invent an errorcode out-parameter here to "improve" it: the oracle's
++		   signature is a plain value return and every caller expects the sentinel. */
++		div = optic_div_round_i32 (split * (LN[i] - LN[i-1]), step, &err);
++		if (err != OPTIC_STATUS_OK)
++			return 0xFFFFFFFF;
++		return ret + div;
+ 	}
+ 
+ 	return 0xFFFFFFFF;

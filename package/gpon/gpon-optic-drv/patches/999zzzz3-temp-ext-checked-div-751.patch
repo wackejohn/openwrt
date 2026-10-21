@@ -1,0 +1,144 @@
+Faithful 7.5.1: optic_calc_temperature_ext's three divisions go through the CHECKED arithmetic
+layer and propagate their error — we were swallowing three failure modes and returning OK
+
+⭐ THE DEFECT IS THE DISCARDED ERROR, NOT THE ARITHMETIC — and the distinction was MEASURED,
+not assumed. Our `optic_int_div_rounded` is a 4.5.0-era two-argument wrapper whose entire body is:
+
+    int32_t optic_int_div_rounded ( int32_t divident, int32_t divisor )
+    {
+            enum optic_errorcode ret = OPTIC_STATUS_OK;
+            return optic_div_round_i32 ( divident, divisor, &ret );   /* <-- ret THROWN AWAY */
+    }
+
+So the checked function was already being reached, through a wrapper that dropped its verdict on
+the floor. The arithmetic was right; the error was unreportable. Where stock hands userland
+-4700/-4701/-4702, we returned OPTIC_STATUS_OK carrying a number nobody had validated — and that
+is the worse of the two failure shapes, because it is silent.
+
+⚠ HOW I NEARLY GOT THIS WRONG, recorded because the near-miss is the useful part. My first
+candidate gate clause was "count the `R_MIPS_26 optic_div_round_i32` relocations in
+optic_calc_temperature_ext" — expecting 0 before and 3 after. Measured: **2 on the r198 fixture and
+2 on r199.** The wrapper had been inlined at two sites all along, so that clause reads the same on
+both sides and would have passed while proving nothing. This is the "gate clauses the compiler
+erases" failure exactly, and it was caught only by measuring the clause on the FIXTURE before
+writing it. ⇒ The discriminator for THIS patch is the RETURN-CODE SET (gate 6u / ret_set.py), not
+any relocation or instruction count.
+
+⭐ ZERO ARITHMETIC RISK, therefore. On every input where the old code produced a number, the new
+code produces the SAME number: same divisor, same rounding, same abs(). The only behavioural change
+is that a failing division now returns its code instead of being silently ignored.
+
+⭐ THE ORACLE'S PATTERN, IDENTICAL AT ALL THREE SITES (err lives at sp+0x10):
+    63a8  sw    $zero, 0x10($sp)     ; err = 0 — in the NULL-check beqz's DELAY SLOT, so it runs
+                                     ;   on BOTH sides of that branch
+    63b4  jal   optic_div_round_i32                  [R_MIPS_26]
+    63b8  addiu $6, $sp, 0x10        ; &err — DELAY SLOT, so it IS argument 3
+    63bc  lw    $3, 0x10($sp)
+    63c0  bnez  $3, 0x6430           ; err != 0 -> the epilogue, which does `move $2,$3`
+    63c4  lw    $ra, 0x2c($sp)       ; DELAY SLOT: a return-address restore, NOT an argument
+…repeated at 63d8/63e0/63e4 and at 6404/640c/6410. The error is returned VERBATIM, not remapped.
+
+⚠ WHICH ARM IS REACHABLE, so this is not a theoretical fidelity point: the bracket
+`X - voltage - offset` is signed and goes negative as soon as the measured voltage exceeds the
+V(0K) reference — precisely the regime a mis-scaled reading sits in. That path reaches
+`optic_div_round_i32`'s DIV_SIGN_LOSS arm. CLAUDE.md already records that substituting a shift
+for this function "deletes the -4701/2/3 reporting"; the unchecked two-argument form deletes it
+just as completely, and less visibly.
+
+⚠ DO NOT COLLAPSE THE THREE CODES into one OPTIC_STATUS_ERR. Gate 6u (ret_set.py) is the
+instrument that measures which return codes we can hand userland, and a collapse is exactly how
+an ours-only row appears there.
+
+⚠ ASSERT THE PROPERTY, NOT THE EMISSION. The oracle's third dividend is emitted as
+`(((t<<7) - (t<<2)) + t) << 3` — GCC's strength-reduction of `1000*t`, carrying no semantic
+content. What is load-bearing is the DIVISOR (1024 = 1 << (VOLTAGE_FINE − TEMPERATURE)) and the
+checked call. A gate written against those shifts would fail on correct code.
+
+⚠ SCOPE: this changes the RETURN-CODE SET and not the arithmetic RESULT. On every input where the
+old code was right, the new code returns the same number. It is landed alongside 999zzzz1/2 rather
+than folded into them because its observable is gate 6u's diff, not the reported temperature.
+
+diff -urN a/src/drv_optic_calc.c b/src/drv_optic_calc.c
+--- a/src/drv_optic_calc.c	2026-08-21 14:04:18.176053450 +0100
++++ b/src/drv_optic_calc.c	2026-08-21 14:04:18.178116466 +0100
+@@ -2644,6 +2644,7 @@
+ 						  uint16_t *t_nom )
+ {
+ 	int32_t temp;
++	enum optic_errorcode ret = OPTIC_STATUS_OK;
+ 	uint8_t shift = OPTIC_FLOAT2INTSHIFT_VOLTAGE_FINE -
+ 		        OPTIC_FLOAT2INTSHIFT_TEMPERATURE;
+ 
+@@ -2746,16 +2747,63 @@
+ 	     bracket, which at this unit's tscal_ref == 1004 is +901 * 0.478745 = +431 in K x 16,
+ 	     i.e. +27 K. That is the OPPOSITE direction from W40 D4's -245 K, which is why neither
+ 	     defect could be diagnosed from the reported value alone while the other stood. */
+-	temp = (v0k_tref << OPTIC_FLOAT2INTSHIFT_VOLTAGE_FINE);
+-	temp = optic_int_div_rounded ( temp, 1000 );
++	/* 🔴 #FAITHFUL (W40 D7): ALL THREE DIVISIONS GO THROUGH THE CHECKED LAYER, and each
++	   one's error is TESTED IMMEDIATELY and RETURNED. We were using the 4.5.0 two-argument
++	   `optic_int_div_rounded', which cannot report anything, so three failure modes the oracle
++	   propagates to userland were silently swallowed here and the function returned
++	   OPTIC_STATUS_OK carrying a wrong number.
++	     ORACLE optic_calc_temperature_ext @0x6378, the whole body, err at sp+0x10:
++	       63a8  sw    $zero, 0x10($sp)      ; err = 0 -- DELAY SLOT of the NULL-check beqz,
++	                                         ;   so it runs on both sides of that branch
++	       63ac  sll   $4, $7, 0xe           ; a = v0k_tref << 14
++	       63b0  addiu $5, $zero, 0x3e8      ; b = 1000
++	       63b4  jal   optic_div_round_i32   [R_MIPS_26]
++	       63b8  addiu $6, $sp, 0x10         ; &err -- DELAY SLOT, so it IS argument 3
++	       63bc  lw    $3, 0x10($sp)
++	       63c0  bnez  $3, 0x6430            ; err != 0 -> return err  (NOT a fixed code)
++	       63c4  lw    $ra, 0x2c($sp)        ; DELAY SLOT: the $ra restore, not an argument
++	       63c8  subu  $19, $2, $19          ; X - voltage
++	       63cc  subu  $4, $19, $18          ; ... - offset
++	       63d0  mul   $4, $4, $17           ; * tscal_ref
++	       63d4  addiu $5, $zero, 0x800      ; / 2048 = 1 << OPTIC_FLOAT2INTSHIFT_TSCALREF
++	       63d8  jal   optic_div_round_i32 ; 63e0/63e4  the SAME lw/bnez err test
++	       63ec  sll   $4, $2, 0x7           ; 128*t ...
++	       63f0  sll   $3, $2, 0x2           ;   ... -4*t = 124*t
++	       63f8  addu  $4, $3, $2            ;   ... +t   = 125*t
++	       63fc  sll   $4, $4, 0x3           ;   ... <<3  = 1000*t  (strength-reduced multiply)
++	       6400  addiu $5, $zero, 0x400      ; / 1024 = 1 << (VOLTAGE_FINE - TEMPERATURE)
++	       6404  jal   optic_div_round_i32 ; 640c/6410  the SAME lw/bnez err test
++	       6414  sra   $4, $2, 0x1f ; 6418 xor ; 641c subu   ; branchless abs()
++	       6424  sh    $4, 0x0($16)          ; the store is in the SUCCESS path's j delay slot
++	   ⚠ ASSERT THE PROPERTY, NOT THE EMISSION: the `(125*t)<<3' sequence is GCC's
++	   strength-reduction of `1000*t' and carries no semantic content -- do not "port" the
++	   shifts. What is load-bearing is the DIVISOR (1024) and the checked call.
++	   ⭐ WHAT THIS ACTUALLY BUYS, and it is not cosmetic: optic_div_round_i32 can return
++	   OPTIC_STATUS_DIV_BY_ZERO, _DIV_OVERFLOW and _DIV_SIGN_LOSS (-4700/-4701/-4702). The
++	   SIGN_LOSS arm is the reachable one here -- the bracket `X - voltage - offset' is signed
++	   and goes negative whenever the measured voltage exceeds the V(0K) reference, which is
++	   exactly the regime a mis-scaled reading lands in. CLAUDE.md already records that
++	   substituting a shift for optic_div_round_i32 "deletes the -4701/2/3 reporting"; using
++	   the unchecked two-argument form deletes it just as completely.
++	   ⚠ The error is returned RAW, not remapped: the oracle's `bnez $3' arms fall into the
++	   common epilogue which does `move $2,$3', i.e. the callee's code verbatim. Do not wrap
++	   these in a single OPTIC_STATUS_ERR -- gate 6u (ret_set.py) is the instrument that cares,
++	   and collapsing them is how an ours-only return-code row appears. */
++	temp = optic_div_round_i32 ( v0k_tref << OPTIC_FLOAT2INTSHIFT_VOLTAGE_FINE,
++				    1000, &ret );
++	if (ret != OPTIC_STATUS_OK)
++		return ret;
++
++	temp = optic_div_round_i32 ( (temp - voltage - voltage_offset_pn) * tscal_ref,
++				    1 << OPTIC_FLOAT2INTSHIFT_TSCALREF, &ret );
++	if (ret != OPTIC_STATUS_OK)
++		return ret;
++
++	temp = optic_div_round_i32 ( temp * 1000, 1 << shift, &ret );
++	if (ret != OPTIC_STATUS_OK)
++		return ret;
+ 
+-	temp = (temp - voltage - voltage_offset_pn) * tscal_ref;
+-
+-	temp = optic_int_div_rounded ( temp,
+-				       1 << OPTIC_FLOAT2INTSHIFT_TSCALREF );
+-
+-	*t_nom = (uint16_t) abs( optic_int_div_rounded ( temp * 1000,
+-							 1 << shift ));
++	*t_nom = (uint16_t) abs( temp );
+ 
+ 	return OPTIC_STATUS_OK;
+ }

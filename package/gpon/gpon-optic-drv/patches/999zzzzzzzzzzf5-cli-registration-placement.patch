@@ -1,0 +1,290 @@
+CLI REGISTRATION PLACEMENT, mod_optic: optic_cli_init registers nothing (task #362, W270)
+
+WHAT THE ORACLE DOES.  optic_cli_init @0x24074 (304 B) in port_scoping/oracle_751/ko/mod_optic.ko
+makes NO optic_cli_command_add call at all.  Its complete callee multiset, read with
+`./re_callees.py --ko port_scoping/oracle_751/ko/mod_optic.ko optic_cli_init', is
+    optic_debug_print x5 - optic_cli_misc_register x2 - optic_cli_autogen_register x2 -
+    IFXOS_MemAlloc x1 - memset x1
+and the relocation order inside 0x24074..0x241a4 shows the familiar two-pass shape: misc_register
+@0x240c4 then autogen_register @0x240cc (the CLI_COUNT pass), IFXOS_MemAlloc @0x24110, memset
+@0x2414c, then misc_register @0x24158 and autogen_register @0x24160 (the CLI_ALLOCATE pass).
+Every one of 7.5.1's 151 CLI verbs is registered from exactly two functions:
+    optic_cli_misc_register     @0x23a2c  268 B   9 registrations
+    optic_cli_autogen_register  @0x21e5c 3992 B 142 registrations
+The nine misc registrations, in emitted call order (llvm-objdump-18 -d -r
+--start-address=0x23a2c --stop-address=0x23b38; each row is one R_MIPS_26 optic_cli_command_add):
+    1 0x23a48 help       Help                      handler by NAMED reloc optic_cli_help
+    2 0x23a64 vig        version_info_get          handler by NAMED reloc optic_cli_version_info_get
+    3 0x23a80 goilcs     goi_lts_cfg_set           .text+0x237c8
+    4 0x23a9c goilcg     goi_lts_cfg_get           .text+0x234b8
+    5 0x23ab8 bertcs     bert_cfg_set              .text+0x233c8
+    6 0x23ad4 bertcg     bert_cfg_get              .text+0x23354
+    7 0x23af0 bosaicg    bosa_int_coeff_get        .text+0x22f94
+    8 0x23b0c calmr1490g cal_measure_rssi_1490_get .text+0x22e00
+    9 0x23b30 goidea     goi_dbg_event_add         .text+0x23880   (TAIL call, j not jal)
+
+WHAT OURS DID.  optic_cli_init @0x284dc (516 B in port_scoping/snapshots/mod_optic.r492.ko) had
+the same six callees PLUS optic_cli_command_add x6 - three verbs (help, vig, goidea) registered
+once in each of the two passes, at drv_optic_cli_core.c:467,468,471 and :492,493,496.  A fourth
+verb, bosaicg, sat in optic_cli_autogen_register (drv_optic_cli.c:6503).  Per-function counts were
+therefore init 6 / misc 5 / autogen 143 against the oracle's 0 / 9 / 142.
+
+WHY THIS IS FAITHFUL.  The verb SET was already exact and stays exact: I re-derived all 151 verbs
+on both sides from the relocations of the registration functions (not from `strings'), and the
+set-diff is empty before and after this patch, so gate 2fd is untouched.  Only the registering
+function changes, and it changes TO the one the oracle uses, in the oracle's own order.  Nothing
+observable moves: optic_cli_tree_print walks the command tree IN ORDER, so `optic help' is
+lexicographic regardless of insertion order, and no short name occurs twice among the 151, so
+optic_cli_command_add's one order-sensitive path (CLI_STATUS_DUPLICATE_KEY, first registration
+wins) is never reached.  The node budget is unchanged at 151 x 2, because the moved calls land in
+functions that are themselves called in both the COUNT and the ALLOCATE pass.
+optic_cli_help and optic_cli_version_info_get lose `static' because 7.5.1 itself references them
+across translation units - misc_register reaches them by NAMED relocation while its other seven
+handlers are .text plus an addend.  cli_goi_dbg_event_add and cli_bosa_int_coeff_get are exported
+rather than moved into drv_optic_cli_misc.c; the oracle has them same-TU with misc_register, and
+the body move is deferred because cli_goi_dbg_event_add drags the file-static optic_strtoul
+(drv_optic_cli_core.c:57, its only user) with it.  All four are address-taken, so no inlining or
+call-graph consequence either way.
+
+GATE CLAUSE PROPOSED - 2fe, two-binary, in the 2fd family (full text in W270 section 3):
+per-registration-function optic_cli_command_add counts compared against the oracle's own numbers
+read in the same run, with a BROKEN-PROBE arm first because _rc_sum returns BROKEN as a string and
+a bare 0 would pass the init arm vacuously:
+    _rc_sum "$FRESHOPTIC" optic_cli_init             vs _rc_sum "$ORACLE_OPTIC" 0x24074+0x130
+    _rc_sum "$FRESHOPTIC" optic_cli_misc_register    vs _rc_sum "$ORACLE_OPTIC" 0x23a2c+0x10c
+    _rc_sum "$FRESHOPTIC" optic_cli_autogen_register vs _rc_sum "$ORACLE_OPTIC" 0x21e5c+0xf98
+all against '^optic_cli_command_add$'.  PRE-REGISTERED expected values after this patch: 0, 9, 142.
+The r492 build reads 6, 5, 143, so all three arms fail on the pre-patch binary and none is vacuous.
+
+BLAST RADIUS.  Four symbols go LOCAL to GLOBAL (optic_cli_help, optic_cli_version_info_get,
+cli_goi_dbg_event_add, cli_bosa_int_coeff_get); all four are address-taken so the call graph is
+unchanged, and binding is an already-systematic ours-side difference (ours 735 GLOBAL vs the
+oracle's 86; optic_cli_misc_register and optic_cli_autogen_register are themselves GLOBAL here and
+LOCAL there).  This is the opposite direction from 999zzzzf1, so it is named rather than buried.
+optic_cli_init shrinks 516 -> about 304 B, which RETIRES the ("SIZE-OVERSIZE","optic_cli_init")
+row in ko_audit.py - its stated cause, "+212 B is the six calls plus their three string-pointer
+loads each", is exactly what is removed - and the ("OURS-EXTRA-CALLEE","optic_cli_init") row too.
+optic_cli_misc_register grows 156 -> about 268 B and optic_cli_autogen_register shrinks about 28 B;
+both may raise a fresh ko_audit SIZE row and both then read as CONVERGENCE on the oracle's 268 B
+and 3992 B.  No MMIO, no ioctl, no ABI table, no wire payload, no return-code change: reg_effect,
+ret_set, ioc_size_check and wire_layout_check are unmoved.  Link order shifts, so ours-side
+absolute addresses near these functions move.
+
+NOT IN THIS PATCH.  A separate ORDER divergence inside optic_cli_autogen_register: with bosaicg
+removed, thirteen verbs in three blocks (callas; calmls/calmlg/calmlf; calmps..calrof) sit at
+different positions than the oracle's.  It has no observable for the reason given above, and the
+three ledgered comment blocks at drv_optic_cli.c:6565, :6581 and :6590 make POSITIONAL claims
+("the four dcdc verbs below", "the oracle has the APD pair immediately above") that a reorder would
+silently falsify, so it wants its own patch with those comments rewritten.  Mapping in W270
+section 4 residual 1.
+
+Evidence: port_scoping/a4_specs/W270_RECONCILE_OPTIC_CLI_REGISTRATION_PLACEMENT.md
+Generated by port_scoping/drafts/patches_2026-09-09_wave5/999zzzzzzzzzzf5.gen.py against the
+IMMUTABLE snapshot port_scoping/snapshots/src_r492/gpon_optic_drv-4.5.0/src.
+
+diff -urN a/src/drv_optic_cli.c b/src/drv_optic_cli.c
+diff -urN a/src/drv_optic_cli.c b/src/drv_optic_cli.c
+--- a/src/drv_optic_cli.c	2026-09-09 08:10:19.341236335 +0100
++++ b/src/drv_optic_cli.c	2026-09-09 08:10:19.344067146 +0100
+@@ -3253,7 +3253,9 @@
+    \param[in] p_cmd     Input commands
+    \param[in] p_out     Output FD
+ */
+-static int cli_bosa_int_coeff_get(
++/* #FAITHFUL-999zzzzzzzzzzf5: exported so optic_cli_misc_register can register `bosaicg', which is where
++   7.5.1 registers it -- see the deletion further down in this file. */
++int cli_bosa_int_coeff_get(
+ 	struct optic_device *p_dev,
+ 	const char *p_cmd,
+ 	const uint32_t bufsize_max,
+@@ -6500,7 +6502,12 @@
+ optic_cli_command_add("bosatsg", "bosa_tx_status_get", cli_bosa_tx_status_get);
+ optic_cli_command_add("bosaasg", "bosa_alarm_status_get", cli_bosa_alarm_status_get);
+ optic_cli_command_add("bosaasc", "bosa_alarm_status_clear", cli_bosa_alarm_status_clear);
+-optic_cli_command_add("bosaicg", "bosa_int_coeff_get", cli_bosa_int_coeff_get);
++/* #FAITHFUL-999zzzzzzzzzzf5 (W270, task #362): `bosaicg' MOVED OUT of the autogen list.  7.5.1 registers it
++   from optic_cli_misc_register @0x23af0 -- registration SEVEN of nine, between `bertcg'
++   and `calmr1490g' ($LC28 = "bosaicg", $LC29 = "bosa_int_coeff_get").  With it gone this
++   function makes 142 optic_cli_command_add calls, which is the oracle's count for
++   optic_cli_autogen_register @0x21e5c exactly.  The verb SET is unchanged (gate 2fd:
++   151 = 151 both before and after); only the registering function changes. */
+ optic_cli_command_add("bosasg", "bosa_stable_get", cli_bosa_stable_get);
+ optic_cli_command_add("bosatpg", "bosa_tx_power_get", cli_bosa_tx_power_get);
+ optic_cli_command_add("calde", "cal_debug_enable", cli_cal_debug_enable);
+diff -urN a/src/drv_optic_cli_core.c b/src/drv_optic_cli_core.c
+--- a/src/drv_optic_cli_core.c	2026-09-09 08:10:19.341171643 +0100
++++ b/src/drv_optic_cli_core.c	2026-09-09 08:10:19.342929562 +0100
+@@ -280,7 +280,15 @@
+    \param[in] pcmds     Input commands
+    \param[in] p_out     Output FD
+ */
+-STATIC int optic_cli_help ( struct optic_device *p_dev,
++/* #FAITHFUL-999zzzzzzzzzzf5 (W270, task #362): NOT static any more.  7.5.1 registers `help' from
++   optic_cli_misc_register @0x23a2c, and the handler argument of that call is a NAMED
++   relocation -- `lui $6, R_MIPS_HI16 optic_cli_help' @0x23a34 with its LO16 in the delay
++   slot @0x23a4c -- while the seven other handlers that function registers are `.text'
++   plus an addend.  A named relocation means the symbol was undefined in that translation
++   unit at assembly time, i.e. cross-TU; a section-relative one means same-TU.  So in
++   7.5.1 this handler is visible outside drv_optic_cli_core.c and the registration lives
++   in the misc list, which is what this patch restores. */
++int optic_cli_help ( struct optic_device *p_dev,
+ 			    const char *p_cmds,
+ 			    const uint32_t bufsize_max,
+ 			    char *p_out)
+@@ -332,7 +340,9 @@
+ }
+ 
+ 
+-static int optic_cli_version_info_get ( struct optic_device *p_dev,
++/* #FAITHFUL-999zzzzzzzzzzf5: cross-TU for the same measured reason as optic_cli_help above --
++   `R_MIPS_HI16 optic_cli_version_info_get' @0x23a58 inside optic_cli_misc_register. */
++int optic_cli_version_info_get ( struct optic_device *p_dev,
+ 	                                const char *p_cmd,
+ 	                                const uint32_t bufsize_max,
+ 	                                char *p_out )
+@@ -374,7 +384,13 @@
+    \param[in] bufsize_max Output buffer size
+    \param[out] p_out    Output FD
+ */
+-static int cli_goi_dbg_event_add(
++/* #FAITHFUL-999zzzzzzzzzzf5: `goidea' is registration NINE of optic_cli_misc_register in 7.5.1 -- the
++   TAIL call `j optic_cli_command_add' @0x23b30, short name $LC32 = "goidea", long name
++   $LC33 = "goi_dbg_event_add".  The oracle reaches its handler as `.text'+0x23880, i.e.
++   same-TU with misc_register; we keep the body here and export it instead of moving it,
++   because the move would drag the file-static optic_strtoul (its only user) along and
++   that is a separate, larger change.  See W270 section 4 residual 2. */
++int cli_goi_dbg_event_add(
+ 	struct optic_device *p_dev,
+ 	const char *p_cmd,
+ 	const uint32_t bufsize_max,
+@@ -464,11 +480,16 @@
+ 	/* count necessary number of nodes */
+ 	optic_cli_nodes_number = 0;
+ 	optic_cli_register_mode = CLI_COUNT;
+-	optic_cli_command_add("help", "Help", optic_cli_help);
+-	optic_cli_command_add("vig", "version_info_get",
+-	                             optic_cli_version_info_get);
++	/* #FAITHFUL-999zzzzzzzzzzf5 (W270, task #362): THE ORACLE'S optic_cli_init @0x24074 (304 B) MAKES NO
++	   optic_cli_command_add CALL AT ALL.  Its whole callee multiset is optic_debug_print
++	   x5, optic_cli_misc_register x2, optic_cli_autogen_register x2, IFXOS_MemAlloc x1,
++	   memset x1 -- two passes, misc before autogen in each, exactly the shape below.
++	   Ours additionally called optic_cli_command_add six times (help/vig/goidea, once per
++	   pass); all three verbs are registrations 1, 2 and 9 of optic_cli_misc_register in
++	   7.5.1, so they move there and this function's callee set now equals the oracle's.
++	   Behaviour is unchanged: misc_register is itself called in BOTH passes, so each verb
++	   is still counted once and allocated once, and the node budget stays 151 x 2. */
+ 	optic_cli_misc_register();
+-	optic_cli_command_add("goidea", "goi_dbg_event_add", cli_goi_dbg_event_add);
+ 	optic_cli_autogen_register();
+ 
+ 	if (optic_cli_nodes_number == 0) {
+@@ -489,11 +510,8 @@
+ 		 optic_cli_nodes_number * sizeof(struct cli_node) );
+ 
+ 	optic_cli_register_mode = CLI_ALLOCATE;
+-	optic_cli_command_add("help", "Help", optic_cli_help);
+-	optic_cli_command_add("vig", "version_info_get",
+-	                             optic_cli_version_info_get);
++	/* #FAITHFUL-999zzzzzzzzzzf5: same removal in the ALLOCATE pass -- oracle @0x24158 / @0x24160. */
+ 	optic_cli_misc_register();
+-	optic_cli_command_add("goidea", "goi_dbg_event_add", cli_goi_dbg_event_add);
+ 	optic_cli_autogen_register();
+ 	optic_cli_register_mode = CLI_ACTIVE;
+ 
+diff -urN a/src/drv_optic_cli_core.h b/src/drv_optic_cli_core.h
+--- a/src/drv_optic_cli_core.h	2026-09-09 08:10:19.341091473 +0100
++++ b/src/drv_optic_cli_core.h	2026-09-09 08:10:19.341446709 +0100
+@@ -68,6 +68,26 @@
+ 			    char const *long_name,
+ 			    optic_cli_entry cli_entry );
+ 
++/* #FAITHFUL-999zzzzzzzzzzf5 (W270, task #362): the four handlers 7.5.1 registers from optic_cli_misc_register
++   but defines in drv_optic_cli_core.c / drv_optic_cli.c (cross-TU in the oracle: named
++   relocations, not .text+addend). Declared once here so every defining TU sees a prototype. */
++int optic_cli_help ( struct optic_device *p_dev,
++		     const char *p_cmds,
++		     const uint32_t bufsize_max,
++		     char *p_out );
++int optic_cli_version_info_get ( struct optic_device *p_dev,
++				 const char *p_cmd,
++				 const uint32_t bufsize_max,
++				 char *p_out );
++int cli_goi_dbg_event_add ( struct optic_device *p_dev,
++			    const char *p_cmd,
++			    const uint32_t bufsize_max,
++			    char *p_out );
++int cli_bosa_int_coeff_get ( struct optic_device *p_dev,
++			     const char *p_cmd,
++			     const uint32_t bufsize_max,
++			     char *p_out );
++
+ /**
+    Execute CLI command.
+ 
+diff -urN a/src/drv_optic_cli_misc.c b/src/drv_optic_cli_misc.c
+--- a/src/drv_optic_cli_misc.c	2026-09-09 08:10:19.341367521 +0100
++++ b/src/drv_optic_cli_misc.c	2026-09-09 08:10:19.344212670 +0100
+@@ -26,6 +26,27 @@
+ 	const uint32_t bufsize_max,
+ 	char *p_out);
+ 
++/* #FAITHFUL-999zzzzzzzzzzf5 (W270, task #362): the four handlers 7.5.1 registers from
++   optic_cli_misc_register but defines elsewhere.  Declared here, next to the file's
++   existing optic_cli_check_help extern, rather than in a header, because that is this
++   file's own idiom. */
++extern int optic_cli_help ( struct optic_device *p_dev,
++			    const char *p_cmds,
++			    const uint32_t bufsize_max,
++			    char *p_out );
++extern int optic_cli_version_info_get ( struct optic_device *p_dev,
++					const char *p_cmd,
++					const uint32_t bufsize_max,
++					char *p_out );
++extern int cli_goi_dbg_event_add ( struct optic_device *p_dev,
++				   const char *p_cmd,
++				   const uint32_t bufsize_max,
++				   char *p_out );
++extern int cli_bosa_int_coeff_get ( struct optic_device *p_dev,
++				    const char *p_cmd,
++				    const uint32_t bufsize_max,
++				    char *p_out );
++
+ /** \addtogroup OPTIC_CLI_COMMANDS
+    @{
+ */
+@@ -304,11 +325,35 @@
+ /** Register misc commands */
+ void optic_cli_misc_register ( void )
+ {
++/* #FAITHFUL-999zzzzzzzzzzf5 (W270, task #362): NINE registrations, in 7.5.1's own emitted call order.
++   Decoded from optic_cli_misc_register @0x23a2c (268 B): every row below is one
++   R_MIPS_26 optic_cli_command_add with its short/long name pair immediately above it,
++   and the ninth is a TAIL call.
++     1  0x23a48  help        Help                       optic_cli_help
++     2  0x23a64  vig         version_info_get           optic_cli_version_info_get
++     3  0x23a80  goilcs      goi_lts_cfg_set
++     4  0x23a9c  goilcg      goi_lts_cfg_get
++     5  0x23ab8  bertcs      bert_cfg_set
++     6  0x23ad4  bertcg      bert_cfg_get
++     7  0x23af0  bosaicg     bosa_int_coeff_get
++     8  0x23b0c  calmr1490g  cal_measure_rssi_1490_get
++     9  0x23b30  goidea      goi_dbg_event_add          (tail call, j not jal)
++   Four of the nine were elsewhere in our tree: help, vig and goidea in optic_cli_init
++   and bosaicg in optic_cli_autogen_register.  ORDER is reproduced because it is free to
++   reproduce, not because it is observable: optic_cli_tree_print walks the command tree
++   IN ORDER (left, print, right) so the help listing is lexicographic whatever the
++   insertion order, and no short name occurs twice among the 151 verbs, so the one
++   order-sensitive path in optic_cli_command_add -- CLI_STATUS_DUPLICATE_KEY, where the
++   first registration wins -- is never reached. */
++optic_cli_command_add("help", "Help", optic_cli_help);
++optic_cli_command_add("vig", "version_info_get", optic_cli_version_info_get);
+ optic_cli_command_add("goilcs", "goi_lts_cfg_set", cli_goi_lts_cfg_set);
+ optic_cli_command_add("goilcg", "goi_lts_cfg_get", cli_goi_lts_cfg_get);
+ optic_cli_command_add("bertcs", "bert_cfg_set", cli_bert_cfg_set);
+ optic_cli_command_add("bertcg", "bert_cfg_get", cli_bert_cfg_get);
++optic_cli_command_add("bosaicg", "bosa_int_coeff_get", cli_bosa_int_coeff_get);
+ optic_cli_command_add("calmr1490g", "cal_measure_rssi_1490_get", cli_cal_measure_rssi_1490_get);
++optic_cli_command_add("goidea", "goi_dbg_event_add", cli_goi_dbg_event_add);
+ }
+ 
+ /*! @} */

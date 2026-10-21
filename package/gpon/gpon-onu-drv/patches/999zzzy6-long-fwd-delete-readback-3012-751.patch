@@ -1,0 +1,124 @@
+# 999zzzy6-long-fwd-delete-readback-3012-751
+#
+# gpe_long_fwd_delete was missing the oracle's SECOND rejection: a read-back consistency check that
+# returns -3012 (GPE_STATUS_CONFIG_MISMATCH). Our tree already knew about it -- the block comment
+# above gpe_long_fwd_add says so explicitly and labels it "NOT INCLUDED, and stated so it is not
+# mistaken for done". This patch lands it.
+#
+# ORACLE gpe_long_fwd_delete @0x38b80 (572 B), decoded instruction by instruction:
+#
+#   38d40  jal gpe_table_entry_intresp   ; $4 = p_dev, $5 = &entry (sp+0x18), $6 = 3 (READ) in the
+#                                        ;   jal's DELAY SLOT at 38d44
+#   38d48  bnez $2, 0x38da0              ; a failed read propagates, it does not fall through
+#   38d4c  lw   $3, 0x30($sp)            ; (delay slot) entry base sp+0x18 => entry + 0x18
+#   38d50  lwl  $2, 0x1c($16)            \  UNALIGNED 32-bit load of the WIRE payload
+#   38d54  lwr  $2, 0x1f($16)            /  at param_in + 0x1c
+#   38d58  ext  $3, $3, 0x15, 0x1        ; bit 21 of the entry word
+#   38d5c  bne  $3, $2, 0x38d9c          ; mismatch
+#   38d9c  addiu $2, $zero, -0xbc4       ; -3012
+#
+# FIELD ATTRIBUTION, against our __PACKED__ struct gpe_table_entry
+# {id 0, instance 4, index 8, nil 12, data 16..}:
+#   entry + 0x18 = data.message.data[2]   <- the word whose bit 21 is tested
+#   param_in + 0x1c = data.message.data[3] <- the raw wire u32 it is compared against
+# The oracle uses lwl/lwr for the second because the wire payload is not 4-byte aligned there.
+#
+# ⛔ THE COMPARISON IS `bit == field`, NOT `bit == !!field`. $3 is a single extracted bit (0 or 1);
+# $2 is the RAW wire u32. A wire value of 2 therefore does NOT match a set bit. Normalising either
+# side with `!!` changes behaviour while looking correct -- our own in-tree comment flagged this
+# trap before the code existed, and it is reproduced verbatim at the check.
+#
+# WHERE IT LANDS, and why not in gpe_long_fwd_delete itself: the oracle performs the check AFTER
+# reading the entry, and in our tree that read lives inside the shared `general_delete` helper
+# ("4.) get next field (address) and end field" -> TABLE_READ(ctrl, &entry), which is the same
+# ONU_GPE_COP_READ the oracle's intresp issues). Rather than duplicate the search+read in the
+# caller, `general_delete` gains a `const uint32_t *rb_expect` parameter carrying the expected
+# value down to the point where the entry is in hand.
+#
+# ⛔ NULL MEANS NO CHECK, AND THAT IS LOAD-BEARING. The oracle performs this comparison ONLY in
+# gpe_long_fwd_delete -- not in the shared delete path. Making it unconditional would reject
+# requests stock accepts. general_delete has exactly two call sites; gpe_fid_delete passes NULL and
+# gpe_long_fwd_delete passes &in->data.message.data[3].
+#
+# ⚠ BEHAVIOUR CHANGE, stated plainly: we now REJECT some delete requests we previously accepted.
+# That is the point -- stock rejects them -- but it means an OMCI client sending a mismatched
+# read-back field will start seeing -3012 where it used to see success. This is the strict
+# direction, matching the oracle.
+#
+# ⚠ NOT claimed: any bench validation. The PON side is unexercised on this bench and no OMCI client
+# drives this path here. The evidence is the disassembly above and nothing else.
+#
+diff -urN a/src/drv_onu_gpe_tables.c b/src/drv_onu_gpe_tables.c
+--- a/src/drv_onu_gpe_tables.c	2026-08-29 09:34:34.639764869 +0100
++++ b/src/drv_onu_gpe_tables.c	2026-08-29 09:34:34.675648468 +0100
+@@ -543,10 +543,16 @@
+ 
+ 	For more detailed information see microcode documentation !
+ */
++/* #FAITHFUL D-wave8e: `rb_expect` carries the oracle's READ-BACK consistency check down to the
++   point where the entry has actually been read. NULL means "no check", which is what every caller
++   but gpe_long_fwd_delete passes -- the oracle performs this comparison ONLY in that function
++   (@0x38d5c), not in the shared delete path, so making it unconditional would reject requests
++   stock accepts. */
+ STATIC enum onu_errorcode general_delete(struct onu_device *p_dev,
+ 					 struct gpe_table_entry *in,
+ 					 uint32_t hash_id,
+-					 uint32_t table_id)
++					 uint32_t table_id,
++					 const uint32_t *rb_expect)
+ {
+ 	struct onu_control *ctrl = p_dev->ctrl;
+ 	struct gpe_table_entry entry;
+@@ -612,6 +618,27 @@
+ 	ret = TABLE_READ(ctrl, &entry);
+ 	/* entry must exist, therefore no check here */
+ 
++	/* #FAITHFUL D-wave8e: the oracle's READ-BACK consistency check, ORACLE
++	   gpe_long_fwd_delete @0x38d40-0x38d9c, decoded instruction by instruction:
++
++	     38d40  jal gpe_table_entry_intresp   ; $5 = &entry, $6 = 3 (READ) in the DELAY SLOT
++	     38d48  bnez $2, ...                  ; propagate a read failure
++	     38d4c  lw   $3, 0x30($sp)            ; (delay slot) entry base is sp+0x18, so this is
++	                                          ;   entry + 0x18 = data.message.data[2]
++	     38d50  lwl  $2, 0x1c($16)            \  UNALIGNED 32-bit load of the WIRE payload at
++	     38d54  lwr  $2, 0x1f($16)            /  param_in + 0x1c = data.message.data[3]
++	     38d58  ext  $3, $3, 0x15, 0x1        ; bit 21 of data[2]
++	     38d5c  bne  $3, $2, 0x38d9c          ; mismatch -> 0x38d9c
++	     38d9c  addiu $2, $zero, -0xbc4       ; = -3012, GPE_STATUS_CONFIG_MISMATCH
++
++	   ⛔ THE COMPARISON IS `bit == field`, NOT `bit == !!field`. `$3` is a single extracted
++	   bit (0 or 1) and `$2` is the RAW wire u32 -- so a wire value of 2 does NOT match a set
++	   bit. Normalising either side with `!!` changes behaviour and is the one way to get this
++	   wrong while looking correct. */
++	if (rb_expect &&
++	    ((entry.data.message.data[2] >> 21) & 1u) != *rb_expect)
++		return GPE_STATUS_CONFIG_MISMATCH;	/* -3012, oracle @0x38d9c */
++
+ 	pos = (cop_tbl_cfg[table_id].entry_width / 32) - 1;
+ 	next_addr = (entry.data.message.data[pos] >>
+ 				ONU_GPE_COP_NEXT_POS) & ONU_GPE_COP_NEXT_MSK;
+@@ -2043,7 +2070,8 @@
+ 
+ 	return general_delete(p_dev, &entry,
+ 			      ONU_GPE_FID_HASH_TABLE_ID,
+-			      ONU_GPE_FID_ASSIGNMENT_TABLE_ID);
++			      ONU_GPE_FID_ASSIGNMENT_TABLE_ID,
++			      NULL);	/* #FAITHFUL D-wave8e: oracle checks only in long_fwd_delete */
+ }
+ 
+ /** The gpe_fid_get function is used to get an entry of the FID table.
+@@ -3643,9 +3671,13 @@
+ 	memcpy(&(entry.data.message.data[0]), &(in->data.message.data[0]),
+ 	       sizeof(entry.data.message));
+ 
++	/* #FAITHFUL D-wave8e: wire byte 0x1c is data.message.data[3] on our __PACKED__
++	   struct gpe_table_entry (id 0, instance 4, index 8, nil 12, data 16..). The oracle
++	   reads it with lwl/lwr because the wire payload is not 4-byte aligned there. */
+ 	return general_delete(p_dev, &entry,
+ 			      ONU_GPE_LONG_FWD_HASH_TABLE_ID,
+-			      ONU_GPE_LONG_FWD_TABLE_IPV6_ID);
++			      ONU_GPE_LONG_FWD_TABLE_IPV6_ID,
++			      &in->data.message.data[3]);
+ }
+ 
+ /** The gpe_long_fwd_forward function is used to forward

@@ -1,0 +1,441 @@
+Disabling a LAN port must clear its loops in HARDWARE: port the oracle's second lan_loop_ctrl
+caller into our `+0x18' enable/disable bodies, and un-merge lan_loop_ctrl from lan_loop_cfg_set so
+it can be called with restart_aneg = 0 (task #366, stage-B W275 §2.4, reconcile W278)
+
+⛔ APPLIES AFTER 999zzzzo3.  Hunks 1 and 4 quote lines 999zzzzo3 introduces (the fephy_port_enable
+rejection block and `SYS_ETH_ACT_GPHY0 << xmii'); hunks 6/7 depend on its re-declared xmii_idx.
+LC_ALL=C: 999zzzzm7 < 999zzzzn6 < 999zzzzo3 < 999zzzzo4, and patch_gen GUARD 6 confirms every
+sibling name in this text applies EARLIER.
+🔴 AND `patch --dry-run' DOES NOT PROVE THAT ORDER, MEASURED 2026-09-09 -- IT EXITS 0 ON THE
+PRISTINE TREE.  Default fuzz is 2, so hunks 1 and 4 match with `fuzz 2' after silently dropping
+the o3 context lines, and the run reports 15/15 succeeded.  With `--fuzz=0' the same run is rc 1,
+"Hunk #1 FAILED at 75 / Hunk #4 FAILED at 1033 / 2 out of 15 hunks FAILED", and against the
+o3-applied tree `--fuzz=0' is rc 0 with no offsets at all.  ⇒ VERIFY ORDER DEPENDENCIES WITH
+`patch -p1 --fuzz=0 --dry-run'.  This is CLAUDE.md PROCESS 14's "a dry-run cannot see an
+apply-order dependency" with a second, quieter mechanism: not just that the anchor exists in a
+fully-patched build_dir, but that fuzz will invent a match where none exists.
+
+WHAT THE ORACLE DOES.  `lan_loop_ctrl' @0x436ac has exactly TWO callers (`./re_callees.py --ko
+mod_onu 0x436ac+0x670 --callers'):
+  (1) the ABI handler `lan_loop_cfg_set' @0x47904 -- a 164-byte wrapper that range-checks the
+      index (-5), rejects an unset mux (`lbu $5,-0x214($5)' @0x47964 -> -0x177c) and a NULL
+      `+0x18' slot (`lw $2,-0x1f8($3)' @0x4798c -> -0x177c), then TAIL-JUMPS `j 0x436ac' @0x47998
+      with `addiu $5,$zero,0x1' IN THE DELAY SLOT.  arg1 = 1.
+  (2) the shared `lan_port[].+0x18' hw enable/disable body `anon@0x48720', on its DISABLE arm:
+        4877c  bnez $21,0x48c30           a2 != 0 -> the ENABLE arm, none of this runs
+        48bec  onu_debug_print(1, $LC65 "LAN(%u) port_%s", idx, $LC12 "disable")
+        48c14  jal _onu_lock_get(&lan_port[idx].lock, $LC66 "&lan_port->lock")
+        48c1c  lw   $2,0x34($fp)          $fp = ctrl+0xFDF0+idx*0x124 => ctrl+0xFE24+idx*0x124
+        48c20  bnez $2,0x4878c            GATE -- zero means skip the clear entirely
+        4878c  sb   $zero,0x84($fp)       lan_force_link[idx] = false
+        48790  move $5,$zero              arg1 = 0: do NOT restart autonegotiation
+        48798..487b0  sw $zero,0x24..0x3c($sp)      a 32-byte all-zero lan_loop_cfg
+        487b4  jal  0x436ac               lan_loop_ctrl(ctrl, 0, &param)
+        487b8  sw   $18,0x20($sp)         DELAY SLOT: param.index = idx
+        487bc  beqz $2,0x48bd8 else j 0x48810 -> onu_lock_release, `move $2,$16' => rc raw
+      It is BEFORE every other call in that 1604-byte body: before the `+0x10' phy_pwr_down_set
+      jalr @0x48cd0, before the `+0x14' leaf jalr @0x48b68, before all MDIO, before
+      onu_lan_status_update @0x48bb4, before onu_lock_release.
+arg1 is the autoneg-restart gate: `move $20,$5' @0x4373c saves it, `beqz $20,0x43a0c' @0x439a8
+skips `phy_mdio_access(..., MODE_CTRL, AUTONEG_RESTART)' @0x43a00 when it is zero.
+
+⭐ WHAT `+0x34' IS -- W275 §3.1's residual, RESOLVED, and resolved from MEANING not from the
+displacement.  0xFDF0 + 0x34 = 0xFE24, and lan_loop_ctrl's own mode dispatch reads exactly that
+word: `lw $2,-0x1dc($18)' @0x43764 ($18 = ctrl+0x10000+pport*0x124), `sltiu $3,$2,0x10' @0x43768,
+16-entry jump table at .rodata+0x1C030 (W271 §5.3).  Sixteen modes and a `lw' ⇒ it is `enum
+lan_mode_interface' = OUR `ctrl->lan_port_cfg[idx].mode', whose LAN_MODE_OFF is 0
+(drv_onu_types.h:409).  The gate therefore reads "only if an interface is configured on this
+port".  ⚠ Our onu_control is parallel per-port ARRAYS, not the oracle's 0x124-stride struct, so
+there is no `+0x34' here for `./struct_offset.py' to resolve -- carrying the displacement across
+would have been the error the brief warns about.
+
+🔴 WHERE IT GOES, AND WHY W271 §5.2 SAID IT COULD NOT BE PLACED.  §5.2 concluded the host was
+unidentifiable because `anon@0x48720's callee set matches none of our five `*_port_enable'
+bodies.  That is true and it is the wrong test -- the SLOT settles it.  Our
+`ctrl->lan_port_en_fct[]' is read by lan_port_enable and lan_port_disable and called with
+(ctrl, index, enable); the oracle's `lan_port_disable' @0x45ee4 reads `lw $2,-0x1f8($2)' @0x45f58
+= `+0x18' and `jalr's it with `move $6,$zero' in the delay slot.  `-0x1f8' off ctrl+0x10000+
+pport*0x124 IS `lan_port[pport].+0x18'.  ⇒ our five `*_port_enable' bodies ARE the `+0x18' role,
+split five ways; the oracle's `+0x14' leaves are `*_hw_enable', called FROM that body.  So the
+clear goes into all five, via one helper, at the top of the disable path.
+
+WHAT OURS DID.  Nothing in hardware.  `lan_port_disable' (drv_onu_lan.c) did
+`ctrl->lan_force_link[index] = false' and `memset(&ctrl->lan_loop_cfg[index], 0, ...)' -- two
+CACHE writes, ours-only: the oracle's 168-byte lan_port_disable does neither (its whole body is
+the range check, the mux check, the `+0x18' NULL check, the jalr, and `movz $3,$zero,$2' @0x45f70
+mapping a non-zero rc to -0x17d3).  So a disabled port kept `eim_mac_loop_enable' /
+`eim_mii_loop_enable' / `eim_sgmii_loop_enable' / the PHY loop armed in silicon while the driver
+believed it had cleared them.
+
+⚠⚠ AND THE TWO CACHE WRITES HAD TO GO, OR THIS PATCH WOULD HAVE BEEN A NO-OP.  999zzzzm7 gave
+lan_loop_ctrl the oracle's `memcmp' early-out (`jal memcmp' @0x43748 against
+ctrl->lan_loop_cfg[pport], len 0x20, `beqz $2,0x43ce8' @0x43750 => return 0 touching no hardware).
+Zeroing the cache in lan_port_disable BEFORE calling the fct makes the incoming all-zero request
+compare EQUAL, so the clear would return OK and program nothing.  Both statements move into
+lan_port_loops_clear, where the oracle has them and where the ordering is right.
+
+THE CHANGE
+ 1. `lan_loop_cfg_set' keeps its three rejections and becomes a two-line wrapper that calls
+    `lan_loop_ctrl(ctrl, true, param)' -- the oracle's split, including which checks live in which
+    half (index in BOTH, mux/en_fct only in the wrapper).
+ 2. New STATIC `lan_loop_ctrl(ctrl, restart_aneg, param)' holds the old body verbatim plus the
+    oracle's own index re-check and the `if (restart_aneg)' gate on the autoneg-restart MDIO.
+ 3. New STATIC `lan_port_loops_clear(ctrl, idx)': the `+0x34' gate, `lan_force_link[idx] = false',
+    a zeroed 32-byte `lan_loop_cfg' with only `.index' set, `lan_loop_ctrl(ctrl, false, &clr)',
+    rc returned raw.
+ 4. Called from all five `*_port_enable' bodies on `!enable', immediately after the per-port
+    semaphore is taken (sgmii_port_enable takes none, so it returns directly instead of
+    `goto release').
+ 5. `lan_port_disable' loses the two ours-only cache writes.
+
+HAZARDS CHECKED
+ * SLEEP UNDER A LOCK: `lan_loop_ctrl' can reach `lan_phy_loop_enable_set' and `lan_mdio_access',
+   which sleep.  It is called here with `ctrl->lan_lock[idx]' held -- which is exactly what the
+   oracle does (`_onu_lock_get' @0x48c14 precedes `jal 0x436ac' @0x487b4, and W152 already
+   established that lock is a SEMAPHORE, `_onu_lock_get' @0x4cdd4 tail-jumping to
+   down_interruptible).  Not a spinlock, so no atomic-context violation.
+ * RECURSION / SELF-DEADLOCK: `lan_loop_ctrl' takes `gpe_cfg_lock' (oracle global_onu_locks+0xd8,
+   slot 9) inside lan_port_ingress_loop_enable / lan_port_mac_swap_enable -- a DIFFERENT object
+   from lan_lock, and the oracle nests exactly this pair itself.
+ * THE `lan_port_sts_fct' RE-ENTRY, which WOULD have been a deadlock: lan_loop_ctrl calls
+   `ctrl->lan_port_sts_fct[index](...)' when a loop forces the link up, and three of the five
+   status callbacks take `ctrl->lan_lock[idx]' themselves.  On the CLEAR path both
+   `phy_egress_loop_en' and `mac_egress_loop_en' are 0, so the `else' arm runs and the callback is
+   not reached.  Stated because it is the one way this could have bitten.
+ * A BOUND THAT MUST NEVER FIRE NEEDS NO PRINT: `lan_port_loops_clear' adds none.
+ * NO CONSTANT WIDENED, NO PRODUCER DELETED WITHOUT ITS CONSUMERS (see the memcmp note above).
+
+GATE CLAUSE PROPOSED (2fo)
+ (a) TWO-BINARY CALLEE MULTISET on the disable body.  Oracle `anon@0x48720+0x644' (re_callees):
+     {onu_debug_print×7, iqm_iqueue_enable_set×3, onu_udelay×3, phy_mdio_access×3,
+      onu_lock_release×2, eim_phy_autopoll_enable_set×2, _onu_lock_get×2, phy_mode_control_set,
+      phy_is_lantiq, phy_lantiq_cfg_set, phy_lpi_rxckst_enable, phy_led_c_set, phy_led_i_set,
+      onu_lan_status_update, anon@0x436ac(=lan_loop_ctrl), anon@0x43d1c, anon@0x44398,
+      anon@0x433f4} + 4 jalr.  ⚠ DO NOT ASSERT SET EQUALITY: ours is split five ways and the sets
+     legitimately differ.  Assert the EDGE: on our side, `lan_loop_ctrl' (or, if GCC inlines it,
+     `eim_mac_loop_enable') must be reachable within 2 levels from EACH of the five
+     `*_port_enable' bodies, and from `lan_loop_cfg_set'.  ⇒ six edges, pre-registered.  Zero
+     edges = BROKEN PROBE, never a pass.
+ (b) TWO-BINARY EDGE COUNT on the callee side.  Oracle: `lan_loop_ctrl' has exactly 2 callers.
+     Ours after this patch: 6 source call sites, but GCC may clone or inline -- so assert
+     `_rc_sum'-style that the number of CALL SITES reaching lan_loop_ctrl's body is >= 2 and that
+     `lan_loop_cfg_set' is one of them.  Read the emission first (`llvm-objdump -d -r' on OUR
+     unstripped .ko) and write the clause against what was EMITTED, not against this list.
+ (c) THE GATE ITSELF.  `lan_port_loops_clear' must contain a load of `lan_port_cfg[idx].mode' and
+     a branch on it before any call.  Resolve the member offset with
+     `./struct_offset.py --path onu_control.lan_port_cfg' from OUR DWARF; never the oracle's 0x34.
+ (d) ABSENCE.  `memset (&ctrl->lan_loop_cfg[param->index]' must no longer appear in
+     lan_port_disable (source-level grep, one line).
+
+BLAST RADIUS
+ * ret_set (6u): `lan_loop_cfg_set' currently carries an ours-only `const:-6099' whose explanation
+   is "<- anon@0x436ac returns const:-6099" (r493 row 112).  After the un-merge our
+   lan_loop_cfg_set's own set shrinks to {-5, -6012, prop:lan_loop_ctrl}, which is the oracle
+   wrapper's set exactly -- expect that row to CHANGE OR DISAPPEAR.  That is an improvement, not a
+   regression; re-run and read the HEALTH line.  Measured pre-patch on r493: 72 ours-only-const
+   rows, 5 STRONG (0 OPEN) / 67 WEAK (0 OPEN).
+ * reg_effect (6t): the `--diff --union' whole-module multiset is UNCHANGED -- this patch adds no
+   register access of its own, and every register touch it can now reach (eim_mac_loop_enable,
+   eim_mii_loop_enable, eim_sgmii_loop_enable, the PHY MDIO writes) was already in the module and
+   already reachable from lan_loop_cfg_set.  What changes is REACHABILITY at runtime, which
+   `--union' cannot see by construction and the per-function view will attribute differently.
+ * caller_diff (6af): a NEW edge whose oracle endpoints are BOTH symbol-less (`anon@0x48720' ->
+   `anon@0x436ac'), so this axis is structurally blind to it in either direction -- W271 §5.2
+   measured `MISSING-EDGE 0 / UNCONFIRMABLE 0 / 0 hits for lan_loop'.  Do not read that zero as a
+   pass after this lands; the clause in (a) is what covers it.
+ * ko_audit / sym_map: two new STATIC functions (`lan_loop_ctrl', `lan_port_loops_clear'), both
+   likely inlined or cloned; expect symbol-keyed rows to move.  `lan_loop_cfg_set' shrinks a lot.
+ * lock_audit: a new sleeping call chain under `ctrl->lan_lock[]' -- see HAZARDS.
+ * abi_wire_check: unchanged.  `lan_loop_cfg_set' keeps its name, signature and table row.
+
+RISKS
+ 1. `lan_port_disable' no longer zeroes `lan_loop_cfg[]` itself; the zeroing now happens inside
+    lan_loop_ctrl's trailing 32-byte copy (oracle swl/swr @0x43c20-0x43c60, ours the memcpy at the
+    tail).  If the `+0x34' gate is false (mode == LAN_MODE_OFF) neither runs -- which is the
+    oracle's behaviour, and on a port with no interface there is nothing to clear.
+ 2. Any `*_port_enable' failure edge now returns lan_loop_ctrl's raw code instead of
+    LAN_STATUS_ERR.  `lan_port_disable' then maps non-zero to LAN_STATUS_ERR anyway (oracle `movz
+    $3,$zero,$2' @0x45f70), so the ABI-visible code is unchanged; a CLI caller of the fct through
+    another path would see the raw code, which is what the oracle propagates.
+ 3. `lan_port_cfg_set' calls these bodies too (e.g. `rxmii_port_enable(ctrl, in->index, false)').
+    At that point `lan_port_cfg[index].mode' is the PREVIOUS mode, so the clear runs on a
+    reconfiguration -- which is what the oracle's `jal 0x48720' with a2 = 0 @0x492d4/@0x48eb0/
+    @0x496ac does, since it enters the same gated arm.
+
+diff -urN a/src/drv_onu_lan.c b/src/drv_onu_lan.c
+--- a/src/drv_onu_lan.c	2026-09-09 13:15:38.306941503 +0100
++++ b/src/drv_onu_lan.c	2026-09-09 13:15:38.316611529 +0100
+@@ -75,6 +75,19 @@
+    that would change what a reader sees before lan_cfg_set has ever run. */
+ STATIC int8_t lan_xmii_idx[ONU_GPE_MAX_ETH_UNI];
+ 
++/* #FAITHFUL-999zzzzo4 (task #366, W275 §2.4 / W278): the oracle's loop engine is a SEPARATE
++   function from the ABI handler.  `lan_loop_cfg_set' @0x47904 is a 164-byte wrapper that does the
++   range / mux / en_fct rejections and then TAIL-JUMPS (`j 0x436ac' @0x47998) with
++   `addiu $5,$zero,0x1' in the delay slot; the body is `lan_loop_ctrl' @0x436ac (1648 B, named by
++   its own __func__ at .rodata+0x1c4cc, printed by the arg-check @0x4370c).  Arg1 is the
++   autoneg-restart gate (`move $20,$5' @0x4373c, `beqz $20,0x43a0c' @0x439a8).  We had merged the
++   two, which is why the SECOND caller could not be ported: it needs arg1 = 0. */
++STATIC enum onu_errorcode lan_loop_ctrl(struct onu_control *ctrl,
++					const bool restart_aneg,
++					const struct lan_loop_cfg *param);
++STATIC enum onu_errorcode lan_port_loops_clear(struct onu_control *ctrl,
++					       const uint8_t idx);
++
+ STATIC enum onu_errorcode lan_phy_loop_enable_set(struct onu_control *ctrl,
+ 		const int8_t phy_addr, const bool fe, const bool ne);
+ STATIC enum onu_errorcode lan_phy_mode_control_set(struct onu_control *ctrl,
+@@ -874,6 +887,15 @@
+ 
+ 	_onu_lock_get(&ctrl->lan_lock[idx], "&ctrl->lan_port[i].lock");
+ 
++	/* #FAITHFUL-999zzzzo4 oracle anon@0x48720 @0x4878c-0x487bc: on the DISABLE arm only,
++	   with the per-port semaphore already held, before every other call in the body, and
++	   with the return code propagated raw. */
++	if (!enable) {
++		ret = lan_port_loops_clear(ctrl, idx);
++		if (ret != ONU_STATUS_OK)
++			goto release;		/* oracle beqz $2,0x48bd8 / j 0x48810 */
++	}
++
+ 	if (phy_pwr_down_set(ctrl, phy_addr_get(ctrl, port_num),
+ 			     !enable) != ONU_STATUS_OK){
+ 		ONU_DEBUG_ERR("phy %s failed, port=%u",
+@@ -903,6 +925,7 @@
+ 	if (ret == ONU_STATUS_OK)
+ 		ctrl->lan_port_en_status[idx] = enable;
+ 
++release:
+ 	onu_lock_release(&ctrl->lan_lock[idx]);
+ 
+ 	return ret;
+@@ -1023,6 +1046,15 @@
+ 
+ 	_onu_lock_get(&ctrl->lan_lock[port_num], "&ctrl->lan_port[i].lock");
+ 
++	/* #FAITHFUL-999zzzzo4 oracle anon@0x48720 @0x4878c-0x487bc: on the DISABLE arm only,
++	   with the per-port semaphore already held, before every other call in the body, and
++	   with the return code propagated raw. */
++	if (!enable) {
++		ret = lan_port_loops_clear(ctrl, (uint8_t)(port_num & 0x3));
++		if (ret != ONU_STATUS_OK)
++			goto release;		/* oracle beqz $2,0x48bd8 / j 0x48810 */
++	}
++
+ 	if (enable) {
+ 		if (!sys_eth_hw_is_activated (SYS_ETH_ACT_GPHY0 << xmii)) {
+ 			/* MAC and GPHY activation is done only once for A22 */
+@@ -1051,6 +1083,7 @@
+ 	if (ret == ONU_STATUS_OK)
+ 		ctrl->lan_port_en_status[port_num] = enable;
+ 
++release:
+ 	onu_lock_release(&ctrl->lan_lock[port_num]);
+ 
+ 	return ret;
+@@ -1185,6 +1218,15 @@
+ 
+ 	_onu_lock_get(&ctrl->lan_lock[idx], "&ctrl->lan_port[i].lock");
+ 
++	/* #FAITHFUL-999zzzzo4 oracle anon@0x48720 @0x4878c-0x487bc: on the DISABLE arm only,
++	   with the per-port semaphore already held, before every other call in the body, and
++	   with the return code propagated raw. */
++	if (!enable) {
++		ret = lan_port_loops_clear(ctrl, idx);
++		if (ret != ONU_STATUS_OK)
++			goto release;		/* oracle beqz $2,0x48bd8 / j 0x48810 */
++	}
++
+ 	if (phy_pwr_down_set(ctrl, phy_addr_get(ctrl, port_num),
+ 			     !enable) != ONU_STATUS_OK) {
+ 		ONU_DEBUG_ERR("phy %s failed, port=%u",
+@@ -1216,6 +1258,7 @@
+ 	if (ret == ONU_STATUS_OK)
+ 		ctrl->lan_port_en_status[idx] = enable;
+ 
++release:
+ 	onu_lock_release(&ctrl->lan_lock[idx]);
+ 
+ 	return ret;
+@@ -1322,6 +1365,15 @@
+ 
+ 	_onu_lock_get(&ctrl->lan_lock[idx], "&ctrl->lan_port[i].lock");
+ 
++	/* #FAITHFUL-999zzzzo4 oracle anon@0x48720 @0x4878c-0x487bc: on the DISABLE arm only,
++	   with the per-port semaphore already held, before every other call in the body, and
++	   with the return code propagated raw. */
++	if (!enable) {
++		ret = lan_port_loops_clear(ctrl, idx);
++		if (ret != ONU_STATUS_OK)
++			goto release;		/* oracle beqz $2,0x48bd8 / j 0x48810 */
++	}
++
+ 	eim_gmii_mode_get(port_num, &mode);
+ 	if (mode == EIM_GMII_MODE_GMII) {
+ 		if (enable)
+@@ -1354,6 +1406,7 @@
+ 	if (ret == ONU_STATUS_OK)
+ 		ctrl->lan_port_en_status[idx] = enable;
+ 
++release:
+ 	onu_lock_release(&ctrl->lan_lock[idx]);
+ 
+ 	return ret;
+@@ -2082,6 +2135,18 @@
+ STATIC int sgmii_port_enable(struct onu_control *ctrl,
+ 			     const uint8_t port_num, const bool enable)
+ {
++	/* #FAITHFUL-999zzzzo4 oracle anon@0x48720 @0x4878c-0x487bc, first thing on the DISABLE
++	   arm.  This body takes no lock of its own (the oracle's per-port semaphore has no
++	   counterpart on the SGMII lane in our port), so the failure edge is a plain return
++	   rather than the `goto release' the four locked bodies use. */
++	if (!enable) {
++		const enum onu_errorcode lret =
++			lan_port_loops_clear(ctrl, port_num);
++
++		if (lret != ONU_STATUS_OK)
++			return lret;
++	}
++
+ 	/* #FAITHFUL-540 (LAN_PORT_CFG_SET_ORACLE_SPEC.md §3): three per-port steps the
+ 	   oracle drives from its activate fptr (sub_48720) that we omitted entirely, all
+ 	   on the PHYSICAL lane (3 - port):
+@@ -2850,10 +2915,19 @@
+ 	    ctrl->lan_port_en_fct[param->index] == NULL)
+ 		return LAN_STATUS_NOT_INITIALIZED;
+ 
+-	ctrl->lan_force_link[param->index] = false;
+-	memset (&ctrl->lan_loop_cfg[param->index], 0,
+-		sizeof(struct lan_loop_cfg));
+-
++	/* #FAITHFUL-999zzzzo4 THE TWO OURS-ONLY STATEMENTS THAT USED TO BE HERE ARE GONE, AND
++	   REMOVING THEM IS WHAT MAKES THE PORTED CLEAR WORK AT ALL.
++	   The oracle's lan_port_disable @0x45ee4 is 168 bytes and does exactly four things: the
++	   `sltiu $2,$5,0x4' range check (-5), `lbu $3,-0x214($3)' == 0 -> -0x177c, `lw
++	   $2,-0x1f8($2)' == 0 -> -0x177c, then `jalr $2' with `move $6,$zero' in the delay slot
++	   and `movz $3,$zero,$2' @0x45f70 mapping a non-zero rc to -0x17d3.  It clears NO
++	   force-link byte and memsets NO loop config -- both of those happen inside the `+0x18'
++	   body, on the `+0x34 != 0' arm, which is where lan_port_loops_clear now puts them.
++	   ⚠ AND LEAVING THE memset HERE WOULD HAVE MADE THE PORT A NO-OP: 999zzzzm7 gave
++	   lan_loop_ctrl the oracle's `memcmp' early-out against ctrl->lan_loop_cfg[index], so
++	   zeroing the cache first makes the incoming all-zero request compare EQUAL and the
++	   function returns ONU_STATUS_OK without touching a single register.  A producer deleted
++	   needs its consumers checked; this is the same check run in the other direction. */
+ 	if (ctrl->lan_port_en_fct[param->index](ctrl, param->index,
+ 						false) != 0) {
+ 		return LAN_STATUS_ERR;
+@@ -3069,6 +3143,59 @@
+ 	return ONU_STATUS_OK;
+ }
+ 
++/* #FAITHFUL-999zzzzo4 THE LOOP-CLEAR THE ORACLE RUNS WHEN A LAN PORT IS DISABLED.
++   In 7.5.1 this lives inside the shared `lan_port[].+0x18' hw enable/disable body
++   `anon@0x48720' (1604 B, installed at all five `*_config_set' sites, reached by `jalr' from
++   lan_port_enable @0x46c1c with a2=1 and lan_port_disable @0x45f64 with a2=0).  Decoded
++   instruction by instruction:
++     4877c  bnez $21,0x48c30            a2 != 0 -> ENABLE arm
++     48bec  onu_debug_print(1, $LC65 "LAN(%u) port_%s", idx, $LC12 "disable")
++     48c14  jal _onu_lock_get(&lan_port[idx].lock, $LC66)      <<< the per-port semaphore
++     48c1c  lw   $2,0x34($fp)           $fp = ctrl+0xFDF0+idx*0x124  =>  ctrl+0xFE24+idx*0x124
++     48c20  bnez $2,0x4878c             THE GATE: only when it is non-zero
++     48c28  j 0x48bdc                   ... otherwise skip the clear entirely
++     4878c  sb   $zero,0x84($fp)        lan_force_link[idx] = false
++     48790  move $5,$zero               a1 = 0  -> do NOT restart autonegotiation
++     48798..487b0  sw $zero,0x24..0x3c($sp)     a 32-byte all-zero lan_loop_cfg
++     487b4  jal  0x436ac                lan_loop_ctrl(ctrl, 0, &param)
++     487b8  sw   $18,0x20($sp)          DELAY SLOT: param.index = idx
++     487bc  beqz $2,0x48bd8 / j 0x48810 -> onu_lock_release, `move $2,$16' => rc propagated raw
++   It is BEFORE every other call in that body: before the `+0x10' phy_pwr_down_set jalr @0x48cd0,
++   before the `+0x14' leaf jalr @0x48b68, before all MDIO, before onu_lan_status_update @0x48bb4.
++
++   ⭐ WHAT `+0x34' IS, RESOLVED FROM OUR SIDE AS W275 §3.1 ASKED.  0xFDF0 + 0x34 = 0xFE24, and
++   lan_loop_ctrl's own mode dispatch reads exactly that word: `lw $2,-0x1dc($18)' @0x43764 with
++   $18 = ctrl+0x10000+pport*0x124, then `sltiu $3,$2,0x10' @0x43768 into the 16-entry jump table
++   at .rodata+0x1C030 (W271 §5.3).  Sixteen modes ⇒ it is `enum lan_mode_interface', i.e. OUR
++   `ctrl->lan_port_cfg[idx].mode', and LAN_MODE_OFF is 0 (drv_onu_types.h:409).  So the gate reads
++   "only if an interface has actually been configured on this port".
++   ⚠ Resolved by MEANING, not by carrying the displacement across: our onu_control is a set of
++   parallel per-port arrays, not the oracle's 0x124-stride struct, so there is no `+0x34' here to
++   look up with struct_offset.
++
++   WHY IT GOES IN A HELPER RATHER THAN FIVE COPIES: 7.5.1 has ONE `+0x18' body for all five modes;
++   our port split that role across five `*_port_enable' functions (they are what
++   `ctrl->lan_port_en_fct[]' holds, and lan_port_enable/lan_port_disable call them exactly as the
++   oracle `jalr's `+0x18').  🔴 W271 §5.2 called them the oracle's `+0x14' leaves and concluded the
++   host was unidentifiable; the SLOT says otherwise -- the oracle's `+0x14' leaves are
++   `*_hw_enable', reached FROM `anon@0x48720', while `lan_port_disable' @0x45ee4 reads `+0x18'
++   (`lw $2,-0x1f8($2)' @0x45f58) and that is our `lan_port_en_fct'. */
++STATIC enum onu_errorcode lan_port_loops_clear(struct onu_control *ctrl,
++					       const uint8_t idx)
++{
++	struct lan_loop_cfg clr;
++
++	if (ctrl->lan_port_cfg[idx].mode == LAN_MODE_OFF)
++		return ONU_STATUS_OK;		/* oracle @0x48c20 falls through to 0x48bdc */
++
++	ctrl->lan_force_link[idx] = false;	/* oracle sb $zero,0x84($fp) @0x4878c */
++
++	memset(&clr, 0, sizeof(clr));		/* oracle sw $zero,0x24..0x3c($sp) */
++	clr.index = idx;			/* oracle sw $18,0x20($sp) @0x487b8 */
++
++	return lan_loop_ctrl(ctrl, false, &clr);	/* oracle jal 0x436ac @0x487b4 */
++}
++
+ /** The LAN_LooptCfgSet function is used to enable a diagnostic loop.
+ */
+ 
+@@ -3085,9 +3212,7 @@
+ enum onu_errorcode lan_loop_cfg_set(struct onu_device *p_dev,
+ 				    const struct lan_loop_cfg *param)
+ {
+-	enum onu_errorcode ret = ONU_STATUS_OK;
+ 	struct onu_control *ctrl = p_dev->ctrl;
+-	bool phy = false, mii = false, sgmii = false, mac = false;
+ 
+ 	if (param->index >= ONU_GPE_MAX_ETH_UNI)
+ 		return ONU751_VALUE_RANGE_ERR;	/* #FAITHFUL D-wave3: oracle @0x47904 */
+@@ -3096,6 +3221,27 @@
+ 	    ctrl->lan_port_en_fct[param->index] == NULL)
+ 		return LAN_STATUS_NOT_INITIALIZED;
+ 
++	/* #FAITHFUL-999zzzzo4: the oracle wrapper ends here and TAIL-JUMPS into the body with
++	   arg1 = 1 (`j 0x436ac' @0x47998, `addiu $5,$zero,0x1' in the delay slot), i.e. the ABI
++	   path always DOES restart autonegotiation. */
++	return lan_loop_ctrl(ctrl, true, param);
++}
++
++/* #FAITHFUL-999zzzzo4 the un-merged body: oracle lan_loop_ctrl @0x436ac..0x43d1c. */
++STATIC enum onu_errorcode lan_loop_ctrl(struct onu_control *ctrl,
++					const bool restart_aneg,
++					const struct lan_loop_cfg *param)
++{
++	enum onu_errorcode ret = ONU_STATUS_OK;
++	bool phy = false, mii = false, sgmii = false, mac = false;
++
++	/* The body re-checks the index itself: `lwl/lwr $17,0x0($6)' @0x436d8, `sltiu $2,$17,0x4'
++	   @0x436e0, and on failure a level-2 print with __func__ = "lan_loop_ctrl" @0x4370c then
++	   `addiu $fp,$zero,-0x5' @0x43718.  It does NOT re-check mux / en_fct -- those two live
++	   only in the wrapper (@0x47964, @0x4798c), which is why they moved up and this did not. */
++	if (param->index >= ONU_GPE_MAX_ETH_UNI)
++		return ONU751_VALUE_RANGE_ERR;	/* oracle @0x436e0 -> @0x43718 */
++
+ 	/* #FAITHFUL-999zzzzm7 THE "NOTHING CHANGED" EARLY-OUT, WHICH OURS DID NOT HAVE.
+ 	   ORACLE lan_loop_ctrl: `ori $4,$zero,0xfe48' @0x43734 + `addu $4,$18,$4' (with
+ 	   $18 = pport*0x124, built by `sll $2,$17,0x6' / `sll $18,$17,0x3' / addu / addu /
+@@ -3154,8 +3300,14 @@
+ 				      param->index);
+ 			return LAN_STATUS_ERR;
+ 		}
+-		/* restart auto-negotiation */
+-		ret = lan_mdio_access(ctrl, phy_addr_get(ctrl, param->index),
++		/* restart auto-negotiation.
++		   #FAITHFUL-999zzzzo4: gated on arg1, which the loop-CLEAR caller passes as 0.
++		   Oracle `beqz $20,0x43a0c' @0x439a8, $20 = a1 saved by `move $20,$5' @0x4373c;
++		   0x43a0c is the sgmii test, i.e. the whole phy_mdio_access @0x43a00 is skipped
++		   and $fp keeps the value the phy_loop_enable_set arm left it. */
++		if (restart_aneg)
++			ret = lan_mdio_access(ctrl,
++				phy_addr_get(ctrl, param->index),
+ 				MDIO_PHY_MODE_CTRL,0,
+ 				MDIO_PHY_MODE_CONTROL_AUTONEG_RESTART, NULL);
+ 	}

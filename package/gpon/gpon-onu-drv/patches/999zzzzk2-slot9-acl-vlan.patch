@@ -1,0 +1,246 @@
+Lock CALL-GRAPH parity 3/8: slot 9 (+0xd8) in gpe_acl_init / gpe_acl_filter_cfg_set / gpe_vlan_mode_set / gpe_vinax_tag_cfg_set (task #348)
+
+Adds the oracle's slot-9 lock at four GPE config handlers, on the new `gpe_cfg_lock' object from
+999zzzzk0.  Positions and a3 literals are the oracle's, each verified at the instruction level:
+  gpe_acl_init            get @0x344e8  rel @0x34584 @0x345d0 @0x346dc  a3 .rodata+0x1a778
+  gpe_acl_filter_cfg_set  get @0x3479c  rel @0x34828                    a3 .rodata+0x1a760
+  gpe_vlan_mode_set       get @0x34038  rel @0x340b0 @0x3412c           a3 .rodata+0x1aa60
+  gpe_vinax_tag_cfg_set   get @0x341c4  rel @0x3425c                    a3 .rodata+0x1aa34
+In every one the get is AFTER the argument bounds and BEFORE the first table access, so no
+validation path passes through a release -- checked, not assumed.
+
+gpe_acl_init is DEVIATIONS B2 row 2; its "omitted" note is superseded by 999zzzzi0.
+
+ORACLE, and it is the same fact behind every patch in this series (W238 §2.1, re-read here against
+port_scoping/oracle_751/ko/mod_onu.ko): onu_spin_lock_get @0x4cc7c takes (lock, MODE, flags) and at
+MODE 1 the `beq $5,$2,0x4cca8' @0x4cc8c jumps STRAIGHT PAST `jal local_bh_disable' to `mfc0 $3,$9'
++ `sw $3,0x8($16)' + return 0.  It acquires nothing, disables nothing and calls nothing.  199 of
+the oracle's 201 spin sites are mode 1; the two that are not are cop_message (mode 4), which we
+already have.  Since 999zzzzi0 our primitive dispatches on the same mode and 999zzzzi9 made the
+object the oracle's 24-byte profiler slot, so an oracle lock call is now transcribable VERBATIM.
+
+HAZARD REVIEW (every added site): mode = ONU_LOCK_MODE_NONE at every one, zero at ONU_LOCK_MODE_BH.
+No exclusion is created, so no lock-order and no sleep-under-lock question arises; `lock_audit'
+cannot change verdict because there is no critical section to walk.  The one region with a real
+history (gpe_egress_queue_cfg_set, #69) is handled in its own later patch, with its own note.
+
+GATE (proposed, two-binary): the CALLER SET of onu_spin_lock_get on our unstripped mod_onu.ko must
+contain all four names, and the oracle's must too, computed in the same run with ./re_callees.py
+--callers.  ⛔ Do NOT gate the per-caller COUNT: GCC merges identical epilogues, so a function with
+four source-level exits can emit one release or four, and the oracle's own counts are the product
+of ITS merges (gpe_acl_rule_add: 8 exits, 1 release).  Assert the property (each named function
+calls both primitives), not the emission.
+BLAST RADIUS: caller_diff loses 4 MISSING rows; ko_audit gains 4 callee-set rows on our side;
+no MMIO change, so reg_effect is untouched; no ioctl, no struct, no wire layout.
+
+diff -urN a/src/drv_onu_gpe.c b/src/drv_onu_gpe.c
+--- a/src/drv_onu_gpe.c	2026-09-08 21:05:32.294069025 +0100
++++ b/src/drv_onu_gpe.c	2026-09-08 21:05:32.308032083 +0100
+@@ -141,6 +141,14 @@
+ /* #FAITHFUL-PORT (task #65, multicast engine): two more distinct oracle lock sites -- see the
+    MC engine block below (near gpe_mac_filter_set) for the full derivation. */
+ extern onu_lock_t ipv6_reduction_lock;		/* oracle global_onu_locks+0x150 */
++/* #FAITHFUL-999zzzzk2 (task #348): the oracle's slot 9 (global_onu_locks+0xd8), 32 sites -- GPE config
++   + LAN port: acl / vlan / ethertype / lan_exception / lan_port_*.  Defined in drv_onu_linux.c by
++   999zzzzk0 with NO initialiser, because 7.5.1 never calls onu_spin_lock_init on a global slot
++   (W238 §1: two init sites, onu_fifo_init @0x1f730 and psm_init @0x41698).  At ONU_LOCK_MODE_NONE
++   (the oracle's mode 1 at every one of these sites) the call EXCLUDES NOTHING -- @0x4cc8c the mode-1
++   arm branches straight past `jal local_bh_disable' to the CP0-Count stamp -- so nothing below
++   changes what runs, only which profiler slot is stamped and what the call graph looks like. */
++extern onu_lock_t gpe_cfg_lock;			/* oracle global_onu_locks+0xd8 */
+ /* ⛔⛔ mc_engine_lock IS A DUPLICATE OF `ctrl->gpe_fwd_lock`. ONE ORACLE OBJECT, TWO
+    REPRESENTATIONS IN OUR TREE -- and the second one was ours-only.
+    The comment on the old declaration already said `(ctrl+0x2d94)+0xe93c, $LC16`, and
+@@ -484,12 +492,19 @@
+ 	struct gpe_table in;
+ 	struct gpe_table_entry entry;
+ 	enum onu_errorcode ret;
++	unsigned long flags = 0;
+ 
+ 	if (port >= 4) {
+ 		ONU_DEBUG_ERR("gpe_acl_init: invalid LAN port %u", port);
+ 		return ONU751_VALUE_RANGE_ERR;
+ 	}
+ 
++	/* #FAITHFUL-999zzzzk2: ORACLE gpe_acl_init takes global_onu_locks+0xd8 at @0x344e8, AFTER the
++	   port bound and BEFORE the LAN_PORT read, and releases at @0x34584 / @0x345d0 / @0x346dc
++	   (a3 = "gpe_acl_init", .rodata+0x1a778 at all three).  This is one of the three calls
++	   DEVIATIONS B2 omitted because our primitive used to be spin_lock_irqsave; since
++	   999zzzzi0 mode 1 acquires nothing, so the omission has no remaining justification. */
++	onu_spin_lock_get(&gpe_cfg_lock, ONU_LOCK_MODE_NONE, &flags);
+ 	/* start = packed base index for this port = sum over the prior ports of
+ 	   (end_idx[p] + 2) (each port occupies rows 0..end_idx+1 = size rows). */
+ 	for (i = 0; i < port; i++)
+@@ -505,8 +520,11 @@
+ 	in.instance = ONU_GPE_ALL_PE_MASK;	/* 0x3F */
+ 	in.index = port;
+ 	ret = gpe_table_entry_get(p_dev, &in, &entry);
+-	if (ret != ONU_STATUS_OK)
++	if (ret != ONU_STATUS_OK) {
++		(onu_spin_lock_release)(&gpe_cfg_lock, ONU_LOCK_MODE_NONE, flags,
++					"gpe_acl_init");
+ 		return ret;
++	}
+ 
+ 	field = (start + end_idx - 1) & 0x7F;
+ 	v = entry.data.message.data[6];
+@@ -516,8 +534,11 @@
+ 	entry.data.message.data[6] = v;
+ 
+ 	ret = gpe_table_entry_set(p_dev, &entry);	/* COP_SET (oracle cmd 0) */
+-	if (ret != ONU_STATUS_OK)
++	if (ret != ONU_STATUS_OK) {
++		(onu_spin_lock_release)(&gpe_cfg_lock, ONU_LOCK_MODE_NONE, flags,
++					"gpe_acl_init");
+ 		return ret;
++	}
+ 
+ 	/* Phase 2: fill the 4 backing tables, `size` rows each. index = start+row.
+ 	   All 8 data words 0xFFFFFFFF except the top word (data[7]):
+@@ -534,11 +555,16 @@
+ 			entry.data.message.data[7] =
+ 				(row >= end_idx) ? 0x3FFFFFFF : 0xBFFFFFFF;
+ 			ret = gpe_table_entry_write(p_dev, &entry);	/* COP_WRITE (oracle cmd 4) */
+-			if (ret != ONU_STATUS_OK)
++			if (ret != ONU_STATUS_OK) {
++				(onu_spin_lock_release)(&gpe_cfg_lock, ONU_LOCK_MODE_NONE, flags,
++							"gpe_acl_init");
+ 				return ret;
++			}
+ 		}
+ 	}
+ 
++	(onu_spin_lock_release)(&gpe_cfg_lock, ONU_LOCK_MODE_NONE, flags,
++				"gpe_acl_init");
+ 	return ONU_STATUS_OK;
+ }
+ 
+@@ -884,6 +910,7 @@
+ 	struct gpe_table tbl;
+ 	struct gpe_table_entry entry;
+ 	enum onu_errorcode ret;
++	unsigned long flags = 0;
+ 
+ 	if (port >= 4) {
+ 		ONU_DEBUG_ERR("gpe_acl_filter_cfg_set: invalid port %u", port);
+@@ -891,18 +918,26 @@
+ 	}
+ 	if (gpe_acl_end_idx[port] == 0)		/* oracle: lane not ACL-initialized -> -0xbc3 */
+ 		return GPE_STATUS_NOT_AVAILABLE;	/* -3011 */
++	/* #FAITHFUL-999zzzzk2: ORACLE get @0x3479c / release @0x34828, a3 "gpe_acl_filter_cfg_set". */
++	onu_spin_lock_get(&gpe_cfg_lock, ONU_LOCK_MODE_NONE, &flags);
+ 	memset(&tbl, 0, sizeof(tbl));
+ 	tbl.id = ONU_GPE_LAN_PORT_TABLE_ID;
+ 	tbl.instance = ONU_GPE_ALL_PE_MASK;
+ 	tbl.index = port;
+ 	ret = gpe_table_entry_get(p_dev, &tbl, &entry);
+-	if (ret != ONU_STATUS_OK)
++	if (ret != ONU_STATUS_OK) {
++		(onu_spin_lock_release)(&gpe_cfg_lock, ONU_LOCK_MODE_NONE, flags,
++					"gpe_acl_filter_cfg_set");
+ 		return ret;
++	}
+ 	v = entry.data.message.data[6];
+ 	v = (v & ~(1u << 31)) | (in[1] ? (1u << 31) : 0);	/* bit31 = (in[1]!=0) */
+ 	v = (v & ~(1u << 23)) | (in[2] ? (1u << 23) : 0);	/* bit23 = (in[2]!=0) */
+ 	entry.data.message.data[6] = v;
+-	return gpe_table_entry_set(p_dev, &entry);	/* COP_SET (oracle intcmd cmd 0) */
++	ret = gpe_table_entry_set(p_dev, &entry);	/* COP_SET (oracle intcmd cmd 0) */
++	(onu_spin_lock_release)(&gpe_cfg_lock, ONU_LOCK_MODE_NONE, flags,
++				"gpe_acl_filter_cfg_set");
++	return ret;
+ }
+ 
+ /* #FAITHFUL-PORT (task #64/#66): thin enqueue-modify wrappers, personally verified vs mod_onu.ko.
+@@ -1129,6 +1164,7 @@
+ 	struct gpe_table_entry entry;
+ 	enum onu_errorcode ret;
+ 	uint32_t v;
++	unsigned long flags = 0;
+ 
+ 	if (lan_port >= 4) {			/* oracle @0x33fb0 */
+ 		ONU_DEBUG_ERR("gpe_vlan_mode_set: invalid lan port %u", lan_port);
+@@ -1138,31 +1174,46 @@
+ 		ONU_DEBUG_ERR("gpe_vlan_mode_set: invalid GEM index %u", gpix);
+ 		return ONU751_VALUE_RANGE_ERR;
+ 	}
++	/* #FAITHFUL-999zzzzk2: ORACLE get @0x34038 (after both bounds), releases @0x340b0 and @0x3412c,
++	   a3 "gpe_vlan_mode_set" (.rodata+0x1aa60) at both. */
++	onu_spin_lock_get(&gpe_cfg_lock, ONU_LOCK_MODE_NONE, &flags);
+ 	memset(&tbl, 0, sizeof(tbl));		/* LAN_PORT[lan_port] data[2] bit29 = enable */
+ 	tbl.id = ONU_GPE_LAN_PORT_TABLE_ID;
+ 	tbl.instance = ONU_GPE_ALL_PE_MASK;
+ 	tbl.index = lan_port;
+ 	ret = gpe_table_entry_get(p_dev, &tbl, &entry);
+-	if (ret != ONU_STATUS_OK)
++	if (ret != ONU_STATUS_OK) {
++		(onu_spin_lock_release)(&gpe_cfg_lock, ONU_LOCK_MODE_NONE, flags,
++					"gpe_vlan_mode_set");
+ 		return ret;
++	}
+ 	v = entry.data.message.data[2];
+ 	v = (v & ~(1u << 29)) | (enable ? (1u << 29) : 0);
+ 	entry.data.message.data[2] = v;
+ 	ret = gpe_table_entry_set(p_dev, &entry);
+-	if (ret != ONU_STATUS_OK)
++	if (ret != ONU_STATUS_OK) {
++		(onu_spin_lock_release)(&gpe_cfg_lock, ONU_LOCK_MODE_NONE, flags,
++					"gpe_vlan_mode_set");
+ 		return ret;
++	}
+ 
+ 	memset(&tbl, 0, sizeof(tbl));		/* DS_GEM_PORT[gpix] data[3] bit30 = enable */
+ 	tbl.id = ONU_GPE_DS_GEM_PORT_TABLE_ID;
+ 	tbl.instance = 0;
+ 	tbl.index = gpix;
+ 	ret = gpe_table_entry_get(p_dev, &tbl, &entry);
+-	if (ret != ONU_STATUS_OK)
++	if (ret != ONU_STATUS_OK) {
++		(onu_spin_lock_release)(&gpe_cfg_lock, ONU_LOCK_MODE_NONE, flags,
++					"gpe_vlan_mode_set");
+ 		return ret;
++	}
+ 	v = entry.data.message.data[3];
+ 	v = (v & ~(1u << 30)) | (enable ? (1u << 30) : 0);
+ 	entry.data.message.data[3] = v;
+-	return gpe_table_entry_set(p_dev, &entry);
++	ret = gpe_table_entry_set(p_dev, &entry);
++	(onu_spin_lock_release)(&gpe_cfg_lock, ONU_LOCK_MODE_NONE, flags,
++				"gpe_vlan_mode_set");
++	return ret;
+ }
+ 
+ /* #FAITHFUL-PORT (task #68): TOD NMEA config get/set — pure stored config (no HW). Personally
+@@ -1576,23 +1627,31 @@
+ 	struct gpe_table tbl;
+ 	struct gpe_table_entry entry;
+ 	enum onu_errorcode ret;
++	unsigned long flags = 0;
+ 
+ 	if (instance >= 4) {			/* oracle @0x3417c: instance < 4 */
+ 		ONU_DEBUG_ERR("gpe_vinax_tag_cfg_set: invalid instance %u", instance);
+ 		return ONU751_VALUE_RANGE_ERR;
+ 	}
++	/* #FAITHFUL-999zzzzk2: ORACLE get @0x341c4, release @0x3425c, a3 "gpe_vinax_tag_cfg_set". */
++	onu_spin_lock_get(&gpe_cfg_lock, ONU_LOCK_MODE_NONE, &flags);
+ 	memset(&tbl, 0, sizeof(tbl));
+ 	tbl.id = ONU_GPE_LAN_PORT_TABLE_ID;
+ 	tbl.instance = ONU_GPE_ALL_PE_MASK;
+ 	tbl.index = instance;
+ 	ret = gpe_table_entry_get(p_dev, &tbl, &entry);
+-	if (ret != ONU_STATUS_OK)		/* oracle @0x341f8: read error -> return, no shadow */
++	if (ret != ONU_STATUS_OK) {		/* oracle @0x341f8: read error -> return, no shadow */
++		(onu_spin_lock_release)(&gpe_cfg_lock, ONU_LOCK_MODE_NONE, flags,
++					"gpe_vinax_tag_cfg_set");
+ 		return ret;
++	}
+ 	v = entry.data.message.data[2];
+ 	v = (v & ~(1u << 30)) | (in[1] ? (1u << 30) : 0);	/* oracle @0x3421c: bit30 = (in[1]!=0) */
+ 	entry.data.message.data[2] = v;
+ 	ret = gpe_table_entry_set(p_dev, &entry);		/* oracle @0x34220: intcmd cmd 0 */
+ 	gpe_vinax_tag_shadow[instance] = (uint8_t)in[1];	/* oracle @0x34248: shadow (post-write) */
++	(onu_spin_lock_release)(&gpe_cfg_lock, ONU_LOCK_MODE_NONE, flags,
++				"gpe_vinax_tag_cfg_set");
+ 	return ret;
+ }
+ 

@@ -1,0 +1,166 @@
+The PE table-entry instance checks: restore the oracle's SECOND arm and its two
+missing operands.  Closes TASKS #303, whose headline was WRONG.
+
+#303 said "a rejection in our tree and a warning in 7.5.1".  The oracle has BOTH,
+back to back, in sce_pe_table_entry_write @0x314f8:
+
+    319e8  addiu $2,$zero,-0x40   ~0x3F
+    319ec  and   $2,$6,$2         instance & ~0x3F        ($6 IS the instance)
+    319f0  beqz  $2,0x31a0c       clean -> fall to the SECOND check
+    319fc  jal   onu_debug_print  $LC256 'Invalid table entry instance %d, table id %d'
+    31a04  j     0x31a74          and RETURN
+    31a08    addiu $2,$zero,-0x5  DELAY SLOT: -5
+    31a0c  addiu $2,$zero,0x3f
+    31a10  beq   $6,$2,0x31a24    == ALL_PE -> say nothing
+    31a1c  jal   onu_debug_print  $LC257 'Possible wrong table entry instance …'
+    31a24  ... and PROCEEDS with the write
+
+So our rejection predicate and its message already MATCHED (both `%d`, both
+"table id").  What was missing is the softer arm: a legal-subset instance that
+is not the all-PE value gets a level-2 warning and the write still happens.
+Added at both PE-side sites, as a warning with no return.
+
+TWO OPERANDS RESTORED:
+  · 'Invalid PE table entry ID %d' -> '… %d (max %d)'.  The oracle passes the
+    bound in the jal's DELAY SLOT (`addiu $7,$zero,0xf' @0x319dc) — we printed
+    the id without the limit it was measured against.  Both sites.
+
+ONE OURS-ONLY GUARD MADE HONEST rather than made to look faithful:
+  · Our three `cop_id >= ONU_GPE_NUMBER_OF_COPWMC' sites borrowed the PE-side
+    wording in three different spellings ("table_id %u" twice, "table_id=%u"
+    once).  That is a DIFFERENT check and the oracle does not announce it: its
+    nearest message, $LC225 @0x30a5c, is 'Invalid COP table entry ID, table_id:
+    %d, table_id max: %d, cop_id: %d' and guards `table_id >
+    gpe_hw_table_id_max[cop_id]', not the cop_id range.  Unified onto one
+    clearly ours-only literal so a future reader cannot mistake it for the
+    oracle's.
+
+⬜ RESIDUAL, MEASURED AND LEFT OPEN ON PURPOSE — the `instance != 0xff'
+   exemption.  The oracle's first check has none, and 0xFF & ~0x3F = 0xC0, so
+   7.5.1 REJECTS instance 0xFF with -5 where we accept it.  Our tree passes
+   exactly that value at three sites (drv_onu_gpe.c:376, :409,
+   drv_onu_gpe_tables.c:5264), so removing the exemption changes what our own
+   callers can do.  Those three paths must be traced before it moves; this
+   patch does not touch it.
+
+#FAITHFUL-999zzzzgt
+
+diff -urN a/src/drv_onu_gpe_tables.c b/src/drv_onu_gpe_tables.c
+--- a/src/drv_onu_gpe_tables.c	2026-09-06 04:57:40.067265342 +0100
++++ b/src/drv_onu_gpe_tables.c	2026-09-06 04:57:40.070868134 +0100
+@@ -1089,8 +1089,16 @@
+ 	entry.instance = cop_id;
+ 
+ 	if (cop_id >= ONU_GPE_NUMBER_OF_COPWMC) {
+-		ONU_DEBUG_ERR("Invalid table entry instance %u, "
+-				  "table_id %u", cop_id, table_id);
++		/* #FAITHFUL-999zzzzgt(ours-only) — this guard is `cop_id >= COPWMC', a
++		   DIFFERENT check from the PE-side instance one, and the oracle does not
++		   announce it at all (its nearest message, $LC225 @0x30a5c, is
++		   `Invalid COP table entry ID, table_id: %d, table_id max: %d, cop_id: %d'
++		   and guards `table_id > gpe_hw_table_id_max[cop_id]', not the cop_id
++		   range). Kept as OURS-ONLY, but the three sites spelled it three
++		   different ways (`table_id %u', `table_id=%u'); unified so a reader
++		   cannot mistake them for the oracle's PE-side literal. */
++		ONU_DEBUG_ERR("Invalid COP table entry instance %u, table_id %u",
++			      cop_id, table_id);
+ 		return ONU751_VALUE_RANGE_ERR;
+ 	}
+ 
+@@ -1441,7 +1449,12 @@
+ 		entry.instance = param->instance;
+ 
+ 		if (table_id > ONU_GPE_FW_TABLE_ID_MAX) {
+-			ONU_DEBUG_ERR("Invalid PE table entry ID %d", table_id);
++			/* #FAITHFUL-999zzzzgt oracle $LC255 @0x319d4, printed @0x319d8 at
++			   LEVEL 2 with a2 = table_id (`move $6,$7' @0x319cc) and a3 = the
++			   MAX in the jal's DELAY SLOT (`addiu $7,$zero,0xf' @0x319dc).
++			   We printed the id and not the bound it was measured against. */
++			ONU_DEBUG_ERR("Invalid PE table entry ID %d (max %d)",
++				      table_id, ONU_GPE_FW_TABLE_ID_MAX);
+ 			return ONU751_VALUE_RANGE_ERR;
+ 		}
+ 
+@@ -1453,6 +1466,27 @@
+ 			return ONU751_VALUE_RANGE_ERR;
+ 		}
+ 
++		/* #FAITHFUL-999zzzzgt THE ORACLE HAS A SECOND, SOFTER ARM AND WE HAD
++		   ONLY THE FIRST. sce_pe_table_entry_write @0x314f8, immediately after
++		   the rejection above:
++		     319e8  addiu $2,$zero,-0x40   ~0x3F
++		     319ec  and   $2,$6,$2         instance & ~0x3F
++		     319f0  beqz  $2,0x31a0c       clean -> fall to the SECOND check
++		     319fc  jal   onu_debug_print  $LC256, the rejection message
++		     31a04  j     0x31a74          and RETURN
++		     31a08    addiu $2,$zero,-0x5  DELAY SLOT: -5
++		     31a0c  addiu $2,$zero,0x3f
++		     31a10  beq   $6,$2,0x31a24    == ALL_PE -> say nothing
++		     31a1c  jal   onu_debug_print  $LC257, LEVEL 2
++		     31a24  ... and PROCEEDS with the write
++		   ⇒ any instance that is a legal subset but not the all-PE value gets a
++		   warning and the write still happens. Ours was silent on that case.
++		   ⚠ NOT A REJECTION — no return here, deliberately. */
++		if (entry.instance != ONU_GPE_ALL_PE_MASK)
++			ONU_DEBUG_ERR(	"Possible wrong table entry instance %d, "
++					"table id %d", 	entry.instance,
++							table_id);
++
+ 		onu_spin_lock_get(&mailbox_lock, &flags);
+ 		ret = sce_pe_table_entry_write(ctrl->pe_fw, ctrl->num_pe,
+ 					       &entry);
+@@ -1468,8 +1502,10 @@
+ 		entry.instance = cop_id;
+ 
+ 		if (cop_id >= ONU_GPE_NUMBER_OF_COPWMC) {
+-			ONU_DEBUG_ERR("Invalid table entry instance %u, "
+-				      "table_id %u", cop_id, table_id);
++			/* #FAITHFUL-999zzzzgt(ours-only) — see the note at the first of
++			   these three sites. */
++			ONU_DEBUG_ERR("Invalid COP table entry instance %u, table_id %u",
++				      cop_id, table_id);
+ 			return ONU751_VALUE_RANGE_ERR;
+ 		}
+ 
+@@ -1666,7 +1702,12 @@
+ 	if (GPE_IS_PE_TABLE(param->id)) {
+ 		/* PE table */
+ 		if (table_id > ONU_GPE_FW_TABLE_ID_MAX) {
+-			ONU_DEBUG_ERR("Invalid PE table entry ID %d", table_id);
++			/* #FAITHFUL-999zzzzgt oracle $LC255 @0x319d4, printed @0x319d8 at
++			   LEVEL 2 with a2 = table_id (`move $6,$7' @0x319cc) and a3 = the
++			   MAX in the jal's DELAY SLOT (`addiu $7,$zero,0xf' @0x319dc).
++			   We printed the id and not the bound it was measured against. */
++			ONU_DEBUG_ERR("Invalid PE table entry ID %d (max %d)",
++				      table_id, ONU_GPE_FW_TABLE_ID_MAX);
+ 			return ONU751_VALUE_RANGE_ERR;
+ 		}
+ 
+@@ -1678,6 +1719,13 @@
+ 			return ONU751_VALUE_RANGE_ERR;
+ 		}
+ 
++		/* #FAITHFUL-999zzzzgt the same second arm as above — see the decode
++		   there. $LC257 @0x31a14, LEVEL 2, WARNS and does not return. */
++		if (param->instance != ONU_GPE_ALL_PE_MASK)
++			ONU_DEBUG_ERR(	"Possible wrong table entry instance %d, "
++					"table id %d", 	param->instance,
++							table_id);
++
+ 		param->id = table_id;
+ 
+ 		onu_spin_lock_get(&mailbox_lock, &flags);
+@@ -1691,8 +1739,11 @@
+ 		return ret;
+ 	} else {
+ 		if (cop_id >= ONU_GPE_NUMBER_OF_COPWMC) {
+-			ONU_DEBUG_ERR("Invalid table entry instance %u, "
+-				      "table_id=%u", cop_id, table_id);
++			/* #FAITHFUL-999zzzzgt(ours-only) — see the note at the first of
++			   these three sites; this one also had `table_id=' where its two
++			   siblings had `table_id '. */
++			ONU_DEBUG_ERR("Invalid COP table entry instance %u, table_id %u",
++				      cop_id, table_id);
+ 			return ONU751_VALUE_RANGE_ERR;
+ 		}
+ 

@@ -1,0 +1,115 @@
+Faithful 7.5.1: optic_bosa_init (4 checked calls, UNSIGNED) + the two confirmed averaging divides in
+optic_mpd_regulation_get — and one site deliberately left unconverted
+
+⭐ optic_bosa_init's FORMULA WAS ALREADY EXACT. Oracle 0xf930-0xf988:
+    mult_u32(ibias, resetthreshold[OPTIC_BIAS])  /  div_round_u32(., 100)   [0xf948 `0x64`]
+    mult_u32(., 90)   [0xf968 `0x5a`]            /  div_round_u32(., 100)   [0xf984 `0x64`]
+Ours computed the same thing with raw multiplies and the SIGNED wrapper.
+
+⚠ UNSIGNED, NOT SIGNED — this is the substitution that mattered. All four oracle calls are `_u32`;
+we used `optic_int_div_rounded` (`_i32`), which carries a **-4702 `div sign loss`** arm the unsigned
+helper does not have. `ibias` is non-negative here, so the VALUE was already right; what differed is
+which error codes userland could ever see. Same class as the four signed-vs-unsigned divides in
+999zzzza8.
+
+⚠ ERROR HANDLING IS AN IMMEDIATE RETURN, MEASURED NOT ASSUMED. The oracle does
+`lw $2,0x20($sp)` / `bnez $2,0xf9fc` after every one of the four calls, with `lw $ra` in the delay
+slot, so 0xf9fc is an epilogue that returns the error in `$2`. Notably it does NOT route through
+anything resembling `ignore_error` — the oracle has no such mechanism anywhere (#197), and the
+surrounding arms in our copy that consult it are pre-existing 4.5.0 scaffolding this patch does not
+touch.
+
+🔴 ONE SITE DELIBERATELY NOT CONVERTED, AND THE ROW IS LEFT OPEN ON PURPOSE.
+`optic_mpd_regulation_get` has THREE wrapper calls; the oracle's sequence has exactly TWO, both
+`div_round_u32`, and they match our two averaging divides (`abias_sum/abias_index` and
+`amod_sum/amod_index`). The third — `optic_int_div_rounded (temp_low * 100, ibias)` — has no
+counterpart in that sequence. Either the computation is ours-only or its oracle form uses a helper
+not yet matched; unresolved either way.
+⇒ Converting it would have retired the row from `checked_arith_sweep --todo` and taken the reminder
+with it. Leaving it listed is the correct outcome: the sweep is the worklist, so an unanswered
+question belongs ON it, not hidden behind a green count. That is the same reasoning that keeps
+`optic_calc_lol_thresh` visible as OURS-EXTRA.
+
+diff -urN a/src/drv_optic_bosa.c b/src/drv_optic_bosa.c
+--- a/src/drv_optic_bosa.c	2026-08-22 13:55:03.784450204 +0100
++++ b/src/drv_optic_bosa.c	2026-08-22 13:55:03.784789862 +0100
+@@ -1184,9 +1184,39 @@
+ 				return OPTIC_STATUS_INIT_FAIL;
+ 		}
+ 		if (is_falcon_chip_a2x()){
+-			/*configure the bias low saturation, let choose 90% of the actual resetthreshold*/
+-			ibias = optic_int_div_rounded (ibias * (p_ctrl->config.bosa.resetthreshold[OPTIC_BIAS]), 100);
+-			ibias = optic_int_div_rounded (ibias * 90, 100);
++			/* configure the bias low saturation, 90% of the actual resetthreshold.
++			   #FAITHFUL: oracle 0xf930-0xf988 is
++			     mult_u32(ibias, resetthreshold) / div_round_u32(., 100)
++			     mult_u32(., 90)                 / div_round_u32(., 100)
++			   with `addiu $5,$zero,0x64` = 100 at 0xf948 and 0xf984 and
++			   `addiu $5,$zero,0x5a` = 90 at 0xf968 -- so our formula was already exact and
++			   only the call shapes differ.
++			   ⚠ UNSIGNED, not signed: all four oracle calls are the `_u32` helpers. We used
++			   `optic_int_div_rounded`, i.e. `_i32`, which has a -4702 `div sign loss` arm the
++			   unsigned helper does not -- so the substitution changed which codes are
++			   reachable, not the value (ibias is non-negative here).
++			   ⚠ ERROR HANDLING IS AN IMMEDIATE RETURN, and that is measured, not assumed: the
++			   oracle does `lw $2,0x20($sp)` / `bnez $2,0xf9fc` after EVERY one of the four
++			   calls, with `lw $ra` in the delay slot, so 0xf9fc is an epilogue returning the
++			   error in $2. Notably it does NOT route through anything like `ignore_error`
++			   (which the oracle does not have at all -- #197). */
++			ibias = optic_mult_u32 ( ibias,
++					p_ctrl->config.bosa.resetthreshold[OPTIC_BIAS],
++					&ret );
++			if (ret != OPTIC_STATUS_OK)
++				return ret;
++
++			ibias = optic_div_round_u32 ( ibias, 100, &ret );
++			if (ret != OPTIC_STATUS_OK)
++				return ret;
++
++			ibias = optic_mult_u32 ( ibias, 90, &ret );
++			if (ret != OPTIC_STATUS_OK)
++				return ret;
++
++			ibias = optic_div_round_u32 ( ibias, 100, &ret );
++			if (ret != OPTIC_STATUS_OK)
++				return ret;
+ 
+ 			ret = optic_mpd_biaslowsat_set ( p_ctrl, ibias );
+ 			if (ret != OPTIC_STATUS_OK) {
+diff -urN a/src/drv_optic_mpd.c b/src/drv_optic_mpd.c
+--- a/src/drv_optic_mpd.c	2026-08-22 13:55:03.784552613 +0100
++++ b/src/drv_optic_mpd.c	2026-08-22 13:55:03.786926132 +0100
+@@ -2360,7 +2360,11 @@
+ 			return OPTIC_STATUS_MPD_AVERAGE_NOT_COMPLETE;
+ 		}
+ 
+-		*average = (uint16_t) optic_uint_div_rounded ( abias_sum, abias_index );
++		/* #FAITHFUL: one of the oracle's two div_round_u32 calls in this function. */
++		*average = (uint16_t) optic_div_round_u32 ( abias_sum, abias_index,
++							    &ret );
++		if (ret != OPTIC_STATUS_OK)
++			return ret;
+ 
+ 		abias_average_old = *average;
+ 		abias_index = 0;
+@@ -2406,8 +2410,18 @@
+ 			return OPTIC_STATUS_MPD_AVERAGE_NOT_COMPLETE;
+ 		}
+ 
+-		*average = (uint16_t) optic_uint_div_rounded ( amod_sum,
+-							       amod_index );
++		/* #FAITHFUL: the second of the oracle's two div_round_u32 calls.
++		   ⚠ THE THIRD WRAPPER CALL IN THIS FUNCTION IS DELIBERATELY LEFT ALONE:
++		   `optic_int_div_rounded (temp_low * 100, ibias)` above has NO counterpart in the
++		   oracle's sequence, which is exactly two unsigned divides. Either that computation
++		   is ours-only or its oracle form uses a helper we have not matched -- unresolved, so
++		   it is not converted and this function therefore stays on
++		   `checked_arith_sweep --todo` until the question is settled. Leaving it listed is
++		   the point: converting it would remove the row and the reminder with it. */
++		*average = (uint16_t) optic_div_round_u32 ( amod_sum, amod_index,
++							    &ret );
++		if (ret != OPTIC_STATUS_OK)
++			return ret;
+ 
+ 		amod_average_old = *average;
+ 		amod_index = 0;

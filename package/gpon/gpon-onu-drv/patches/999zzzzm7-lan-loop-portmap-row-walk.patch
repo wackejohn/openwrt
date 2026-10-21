@@ -1,0 +1,213 @@
+lan_loop_cfg_set: walk the LAN-port-table rows the portmap names, return the raw callee code,
+and honour the "config unchanged" early-out (task #357, W266 §4 items 1 and 2)
+
+THE ORACLE.  FIO_LAN_LOOP_CFG_SET lands in lan_loop_cfg_set @0x47904 (164 B), which does the
+range check (`sltiu $3,$2,0x4' @0x47910, print $LC13 + `addiu $2,$zero,-0x5' @0x4794c), reads
+p_dev->ctrl (`lw $4,0x2d94($4)' @0x47918), rejects an unset mux (`lbu $5,-0x214($5)' @0x47964 =
+ctrl+0xFDEC) and an unset per-port enable fct (`lw $2,-0x1f8($3)' @0x4798c = ctrl+0xFE08 +
+pport*0x124) with -0x177c, and then TAIL-JUMPS (`j 0x436ac' @0x47998, `addiu $5,$zero,0x1' in the
+delay slot) into the unnamed 1648-byte body at .text+0x436ac..0x43D1C.  That body's own __func__
+is `lan_loop_ctrl' (.rodata+0x1c4cc, from `lui $6,0x2' @0x436f8 + `addiu $6,$6,-0x3b34' @0x43708)
+-- the same body 999zzzzl5 placed the six slot-9 lock sites in.  Its second caller is
+onu_lan_status_update @0x487b4, which passes a ZEROED param and $5 = 0 (`move $5,$zero' @0x48790);
+the ABI path always passes 1, which is why our handler has no $5 equivalent.
+
+THREE THINGS OURS DID DIFFERENTLY, all inside that body, all left open by 999zzzzl5 (W266 §4):
+
+1. THE ROW WALK.  Ours drove one LAN-port-table row, the physical port param->index.  The oracle
+   loops over the LOGICAL ports and drives EVERY row whose portmap entry names this physical port:
+     43a34  lbu   $4,-0x227($2)    $2 = ctrl+0x10000            bound = ctrl+0xFDD9
+     43a48  lui   $18,0x1                                       (0x10000, rebuilt per iteration)
+     43a50  lbu   $2,-0x226($2)    $2 = ctrl+0x10000+$17        map entry = ctrl+0xFDDA[i]
+     43a54  bne   $2,$3,0x43bac    $3 = param->pport            no match -> i++
+     43a94  sw    $17,0x20($sp)    DELAY SLOT of the intresp call: entry.index = i
+     43b84  lbu   $4,-0x227($18)   the bound RE-READ after the two calls
+     43bac  addiu $17,$17,0x1 / andi $17,$17,0xff
+     43bb4  sltu  $2,$17,$4 / bnez $2,0x43a48
+   There is no `break': a successful pair falls through to i++, so every matching row is driven.
+   ctrl+0xFDD9/0xFDDA IS THE PORTMAP, and that is DATA, not a guess: onu_portmap_set @0x1f2a8
+   writes exactly 12 unaligned bytes to ctrl+0xFDD9 (`ori $2,$zero,0xfdd9' @0x1f2c8, swl/swr x3
+   @0x1f2d8-0x1f2f0) and then clamps the first byte to 0xb (`addiu $2,$zero,0xb' @0x1f318 +
+   `sb $2,-0x227($16)' @0x1f31c) after printing $LC12 -- i.e. {u8 cnt_lport; u8 map[11];}, the
+   12-byte FIO_ONU_PORTMAP_GET/_SET payload.  OUR EQUIVALENT IS NOT AN onu_control MEMBER: our
+   layout diverges, and the port already models these bytes as the file-global onu_lport2pport
+   (drv_onu_abi751_stubs.c:266, default {4, 0,1,2,3} from the live unit's own `onu onupg'), which
+   is what drv_onu_gpe.c:1882/1988/2022/2057 and drv_onu_lan.c:3305 already read.  No oracle
+   displacement is carried across.  The declaration is MOVED up in this patch because
+   lan_loop_cfg_set precedes lan_cnt_update, where it currently lives.
+   ⚠ Under the default identity map the only match is i == param->index, so today this is
+   behaviourally identical.  It diverges after any FIO_ONU_PORTMAP_SET -- the same argument
+   999q already made for lan_cnt_update's `3 - map[index]'.
+
+2. THE RETURN CODE.  On a gpe_table_entry_intcmd failure the oracle keeps the callee's own code
+   (`move $fp,$2' @0x43ac8 and @0x43b60, returned by `move $2,$fp' @0x43cec) and ours substituted
+   LAN_STATUS_ERR (-6099).  Both helpers now return lret.  ⚠ The intresp-failure edge ALREADY
+   returned it raw and is unchanged, and the PHY branch's LAN_STATUS_ERR is CORRECT and is left
+   alone: the oracle really does hardcode it there (`addiu $fp,$zero,-0x17d3' @0x4399c after the
+   $LC14 print), and -0x17d3 == -6099 == LAN_STATUS_ERR.  So the function's LITERAL return set is
+   unchanged by this patch; only the pass-through set grows.
+
+3. THE "NOTHING CHANGED" EARLY-OUT, found while re-deriving the body and the reason ours emits no
+   memcmp.  Before the mode switch the oracle compares the incoming 32-byte param against the
+   stored copy at ctrl+0xFE48+pport*0x124 (`ori $4,$zero,0xfe48' @0x43734, `move $5,$6' @0x43744,
+   `addiu $6,$zero,0x20' @0x4374c, `jal memcmp' @0x43748) and, on equality, returns 0 having
+   touched NO hardware (`beqz $2,0x43ce8' @0x43750 with `move $fp,$zero' @0x43754 in the delay
+   slot).  That slot is the same one the trailing 32-byte swl/swr copy @0x43c20-0x43c60 writes,
+   which here is ctrl->lan_loop_cfg[index] -- the array our own trailing memcpy already fills.
+
+WHY THIS IS FAITHFUL: every behaviour above is read off the 7.5.1 body, and the only thing not
+carried across is the oracle's ctrl displacement, which cannot be (our onu_control differs and the
+bytes live in a global here).  Nothing is added that the oracle lacks.
+
+GATE CLAUSE PROPOSED (two-binary, emission-asserting; see W271 §3):
+  (a) callee multiset on the merged body -- _rc_sum "$FRESHKO" lan_loop_cfg_set <re> against
+      _rc_sum "$ORACLE_ONU" 0x436ac+0x670 <re> for gpe_table_entry_intresp (2), _intcmd (2),
+      onu_spin_lock_get (2), onu_spin_lock_release (4) and memcmp (1), plus onu_debug_print
+      ours 5 == oracle-anon 4 + 1 in the named oracle stub @0x47904.
+      ⛔ Do NOT put eim_mac_loop_enable in this clause: ours emits 2 for ONE source call (GCC
+      tail duplication, @0x41410 and @0x4157c at r492) against the oracle's 1.
+  (b) the bound must come from the portmap, not a literal: at least 2 relocations naming
+      onu_lport2pport inside lan_loop_cfg_set's span.  ⚠ There is NO literal loop bound to
+      assert -- the oracle's bound is a memory load -- so a literal clause would be vacuous here.
+
+BLAST RADIUS: ko_audit OURS-EXTRA-CALLEE row for lan_loop_cfg_set (memcmp arrives; a size/word
+delta on the function is expected) · reg_effect (a repeat-identical FIO_LAN_LOOP_CFG_SET now
+performs no GPE table access at all -- that is the oracle's own behaviour) · ret_set 6u: the
+literal set of lan_loop_cfg_set is UNCHANGED (-6099 still reachable via the PHY branch) but the
+pass-through set gains gpe_table_entry_intcmd's codes · lock_audit unaffected (no region moves;
+both helpers keep get/release in the same positions) · string_diff unaffected (no literal added or
+removed) · caller_diff unaffected.
+NOT touched: the six lock sites (999zzzzl5), the eim_mii port index (see W271 §4), the
+onu_lan_status_update -> lan_loop_ctrl(ctrl, 0, zeroed) caller, and the two helpers' bodies beyond
+their one return statement each.
+
+diff -urN a/src/drv_onu_lan.c b/src/drv_onu_lan.c
+--- a/src/drv_onu_lan.c	2026-09-09 07:55:08.569596472 +0100
++++ b/src/drv_onu_lan.c	2026-09-09 07:55:08.606517336 +0100
+@@ -2815,6 +2815,19 @@
+    the raw callee code ($fp @0x43ac8, `move $2,$fp' @0x43cec) where ours returns LAN_STATUS_ERR.
+    Both are handler-shape items with their own blast radius (reg_effect / ret_set), not lock
+    parity, and neither is touched by this patch. */
++/* #FAITHFUL-999zzzzm7 THE LOGICAL->PHYSICAL PORT MAP, MOVED UP FROM ITS lan_cnt_update
++   DECLARATION SO lan_loop_cfg_set CAN SEE IT (it sits ~250 lines below).  Same two lines,
++   verbatim, not a second copy -- the pair down there is deleted by this patch.
++   ORACLE: the map is ctrl+0xFDD9 (u8 count) + ctrl+0xFDDA[11] (u8 entries), written as ONE
++   12-byte unaligned blob by onu_portmap_set @0x1f2c8-0x1f2f0 (`ori $2,$zero,0xfdd9' /
++   `addu $2,$7,$2' with $7 = p_dev->ctrl from `lw $7,0x2d94($4)', then swl/swr x3) and the
++   count clamped to 0xb by `addiu $2,$zero,0xb' + `sb $2,-0x227($16)' @0x1f318/@0x1f31c.
++   Our onu_control layout diverges from 7.5.1's, so this is NOT an onu_control member here:
++   it is the file-global onu_lport2pport in drv_onu_abi751_stubs.c, which is what
++   FIO_ONU_PORTMAP_GET/_SET already read and write.  Same 12 bytes, same clamp. */
++struct onu_portmap { uint8_t cnt_lport; uint8_t map[11]; };
++extern struct onu_portmap onu_lport2pport;
++
+ STATIC enum onu_errorcode lan_port_ingress_loop_enable(struct onu_control *ctrl,
+ 						       const uint32_t index,
+ 						       const uint32_t en)
+@@ -2849,7 +2862,7 @@
+ 							/* oracle @0x43ad4, a3 __func__ */
+ 	if (lret != ONU_STATUS_OK) {
+ 		ONU_DEBUG_ERR("LAN(%d) port ingress loop set failed!", index);
+-		return LAN_STATUS_ERR;
++		return lret;		/* #FAITHFUL-999zzzzm7 oracle @0x43ac8/@0x43cec */
+ 	}
+ 
+ 	return ONU_STATUS_OK;
+@@ -2893,7 +2906,7 @@
+ 							/* oracle @0x43b70, a3 __func__ */
+ 	if (lret != ONU_STATUS_OK) {
+ 		ONU_DEBUG_ERR("LAN(%d) port MAC swapping set failed!", index);
+-		return LAN_STATUS_ERR;
++		return lret;		/* #FAITHFUL-999zzzzm7 oracle @0x43b60/@0x43cec */
+ 	}
+ 
+ 	return ONU_STATUS_OK;
+@@ -2926,6 +2939,23 @@
+ 	    ctrl->lan_port_en_fct[param->index] == NULL)
+ 		return LAN_STATUS_NOT_INITIALIZED;
+ 
++	/* #FAITHFUL-999zzzzm7 THE "NOTHING CHANGED" EARLY-OUT, WHICH OURS DID NOT HAVE.
++	   ORACLE lan_loop_ctrl: `ori $4,$zero,0xfe48' @0x43734 + `addu $4,$18,$4' (with
++	   $18 = pport*0x124, built by `sll $2,$17,0x6' / `sll $18,$17,0x3' / addu / addu /
++	   `sll $18,$18,0x2' @0x4371c-0x43730) + `addu $4,$19,$4' @0x43740 gives
++	   ctrl+0xFE48+pport*0x124 -- the SAME slot the trailing 32-byte swl/swr copy
++	   @0x43c20-0x43c60 writes.  `move $5,$6' @0x43744 = param, `addiu $6,$zero,0x20'
++	   @0x4374c = 32 = sizeof(struct lan_loop_cfg), then `jal memcmp' @0x43748 and
++	   `beqz $2,0x43ce8' @0x43750 with `move $fp,$zero' @0x43754 in the DELAY SLOT:
++	   identical config => return ONU_STATUS_OK, touching NO hardware at all.
++	   It sits AFTER the range/mux/en_fct rejections and BEFORE the mode switch, which is
++	   where it goes here.  Our storage for that slot is ctrl->lan_loop_cfg[index] (the
++	   array this function's own trailing memcpy already writes); the oracle displacement
++	   is NOT carried across -- our onu_control layout differs. */
++	if (memcmp(&ctrl->lan_loop_cfg[param->index], param,
++		   sizeof(struct lan_loop_cfg)) == 0)
++		return ONU_STATUS_OK;
++
+ 	ret = lan_loop_support_get(ctrl->lan_port_cfg[param->index].mode,
+ 				   &phy, &mac, &mii, &sgmii);
+ 	if (ret != ONU_STATUS_OK)
+@@ -3005,16 +3035,45 @@
+ 		   `move $2,$fp' @0x43cec).  Clobbering it here would silently swallow an
+ 		   auto-negotiation-restart failure. */
+ 		enum onu_errorcode lret;
++		uint8_t loop_lport;
+ 
+-		lret = lan_port_ingress_loop_enable(ctrl, param->index,
+-						    param->lan_port_ingress_loop_en);
+-		if (lret != ONU_STATUS_OK)
+-			return lret;
++		/* #FAITHFUL-999zzzzm7 THE ROW WALK.  Ours drove exactly one LAN-port-table
++		   row, the PHYSICAL port param->index.  The oracle walks the LOGICAL ports
++		   and drives every row whose map entry names this physical port:
++		     43a34  lbu $4,-0x227($2)   $2 = ctrl+0x10000  => bound  = cnt_lport
++		     43a50  lbu $2,-0x226($2)   $2 = ctrl+0x10000+$17 => map[i]
++		     43a54  bne $2,$3,0x43bac   $3 = param->pport (lwl/lwr @0x43a24/@0x43a38)
++		     43a94  sw  $17,0x20($sp)   DELAY SLOT: entry.index = i, NOT param->pport
++		     43bac  addiu $17,$17,0x1 / andi $17,$17,0xff      i++ (u8)
++		     43bb4  sltu  $2,$17,$4  / bnez $2,0x43a48         i < bound
++		   and it RE-READS the bound after the two calls (`lbu $4,-0x227($18)' @0x43b84,
++		   $18 = ctrl+0x10000 rebuilt @0x43b7c), i.e. the load is in the loop condition,
++		   not hoisted -- which is what a plain C `i < onu_lport2pport.cnt_lport' emits.
++		   No `break': the oracle falls through to i++ after a successful pair, so every
++		   matching row is driven.  Same reverse-portmap shape as drv_onu_gpe.c:2022
++		   (lan_port_mac_cfg_set) and :18351.
++		   ⚠ TODAY THIS IS BEHAVIOURALLY IDENTICAL and that is not a reason to skip it:
++		   the default map is the identity {cnt=4, 0,1,2,3} (live-unit `onu onupg'), where
++		   the only match is i == param->index.  It diverges after any FIO_ONU_PORTMAP_SET,
++		   which is exactly the argument already made for lan_cnt_update below.
++		   ⚠ The failure print now carries the LOGICAL index, as the oracle's does
++		   (`move $6,$17' @0x43af4 and @0x43ba0), not the physical one. */
++		for (loop_lport = 0;
++		     loop_lport < onu_lport2pport.cnt_lport;
++		     loop_lport++) {
++			if (onu_lport2pport.map[loop_lport] != param->index)
++				continue;
++
++			lret = lan_port_ingress_loop_enable(ctrl, loop_lport,
++						param->lan_port_ingress_loop_en);
++			if (lret != ONU_STATUS_OK)
++				return lret;
+ 
+-		lret = lan_port_mac_swap_enable(ctrl, param->index,
++			lret = lan_port_mac_swap_enable(ctrl, loop_lport,
+ 						param->mac_swap_en);
+-		if (lret != ONU_STATUS_OK)
+-			return lret;
++			if (lret != ONU_STATUS_OK)
++				return lret;
++		}
+ 	}
+ 
+ 	memcpy(	&ctrl->lan_loop_cfg[param->index], param,
+@@ -3266,8 +3325,9 @@
+    ⚠ THE ORACLE INDIRECTS, IT DOES NOT SUBTRACT FROM THE RAW INDEX. `3 - map[index]` and
+    `3 - index` coincide ONLY under the identity map and diverge after any PORTMAP_SET, so the
+    indirection is ported literally rather than folded to `3 - index`. */
+-struct onu_portmap { uint8_t cnt_lport; uint8_t map[11]; };
+-extern struct onu_portmap onu_lport2pport;
++/* #FAITHFUL-999zzzzm7: `struct onu_portmap' + `extern onu_lport2pport' MOVED UP, to just
++   above lan_port_ingress_loop_enable -- lan_loop_cfg_set needs them too and it comes first.
++   A C struct tag cannot be re-declared at file scope, so this is a move, not a copy. */
+ extern enum onu_errorcode lan_egress_discard_total(struct onu_control *ctrl, uint8_t uni,
+ 						   void *out8);
+ 

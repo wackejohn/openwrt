@@ -1,0 +1,399 @@
+# #153 part 3 of 4 -- tod_reload_update itself, plus the first of its three call sites.
+#
+# ORACLE tod_reload_update @0x66E3C, 864 B. ABSENT from our tree, and the single thing that
+# has been blocking PLOAM 0x17 Ranging_Adjustment and #152's D1 since patch 992.
+#
+# THE ARITHMETIC, from the instruction stream, cross-checked against the oracle's OWN debug
+# strings -- which name every intermediate (.rodata.str1.4+0x173E4 onward: "eqd_us_bits %llu,
+# resp_ds_bits %llu, SUM_ps(%llu)", "dlt_ds_bits %lld", "dlt_ds_bits2", "dlt_ds_bits3",
+# "dlt_ns %d (after adding offset)", "Skip ToD reload, sec=%d, nsec=%d"). Recovering the
+# author's own variable names is worth more than any inferred naming:
+#
+#     SUM_ps       = ((u64)eqd_us_bits + (u64)(pre << 8)) * 2 + resp        @0x66EB8-0x66EDC
+#     dlt_ds_bits  = SUM_ps * 500065 / 1000000                             @0x66F08-0x66F2C
+#     dlt_ds_bits2 = dlt_ds_bits - 2 * gtc_pma_dsdly_get()  (sign-extended) @0x66F58-0x66F6C
+#     dlt_ds_bits3 = dlt_ds_bits2 + ((DSDELSTAT & 0x1F) - 32)              @0x66F9C-0x66FA0
+#     dlt_ns       = dlt_ds_bits3 * 100000 / 248832 + pico/1000 - 19711    @0x66FCC-0x67018
+#     nsec         = tod_nano_seconds - dlt_ns, normalised into (sec, nsec) with a SIGNED
+#                    divide by 1e9 and a negative-remainder fixup                @0x67028-60
+#     if (sec < 0) -> return 1 "Skip ToD reload", registers untouched            @0x67064-84
+#     else RLDNS(tod+0x10), RLDS(tod+0x14), SFCC(tod+0x18) after tod_frm_enable(0) @0x670F4+
+#
+# 🔴 THE TRAP THAT SWAPS TWO INPUTS OF THE WHOLE FORMULA. `move $22,$2` @0x66EB0 is the DELAY
+# SLOT of `jal gtc_onu_resp_time_ds_bit_get` @0x66EAC, so $22 holds
+# gtc_preassigned_delay_get()'s result -- NOT the response time, which lands in $3 at
+# @0x66EB4. Reading these in address order swaps `pre` and `resp` and both terms are wrong.
+#
+# 🔴 A DEBUG PRINT WITH AN ARGUMENT THE ORACLE NEVER SETS. "Skip ToD reload, sec=%d, nsec=%d"
+# takes two, and @0x6706C-@0x6707C sets only a0/a1/a2 -- because $7 (a3) already holds the
+# remainder from @0x67050/@0x67060. Counting explicit argument setups concludes the print is
+# malformed. It is not.
+#
+# ⬜ TWO CONSTANTS ARE BYTE-VERIFIED AND UNEXPLAINED, and are left flagged rather than
+# rationalised:
+#   - 500065 (`lui $2,0x7` + `ori $2,$2,0xa161` = 0x0007A161, read off the raw encodings
+#     3c020007/3442a161 after two decoding passes disagreed about its value -- one of them
+#     quoted the correct hex and converted it wrongly). It is 1/2 trimmed by ~130 ppm, which
+#     READS like a clock-ratio correction; nothing in either module says so.
+#   - the -19711 ns bias (`addiu $18,$18,-0x4cff` @0x67014).
+# "It is 0.5-ish" is not a derivation. Ported verbatim; recorded as open.
+#
+# ⚠ NO LOCK, AND THAT IS THE FAITHFUL CHOICE -- the same reasoning tod_reload_hw_get already
+# carries in this file. The oracle brackets the body with onu_spin_lock_get(global_onu_locks
+# +0x78, 1, &hold), and per #124 the type-1 form acquires NO mutual exclusion: it only reads
+# CP0-Count to measure hold time. Ours is a real spin_lock_irqsave, so calling it would be
+# STRICTLY STRONGER than stock -- a gratuitous IRQs-off window on a box that has to meet
+# upstream burst timing.
+#
+# ⚠ THE REGISTER WRITE ORDER IS THE ORACLE'S (RLDNS, RLDS, SFCC) and is NOT the order the old
+# gpe_tod_sync_set used (SFCC first). Reordering a hardware sequence needs a reason.
+#
+# ⚠ THE SHADOW COMMENT IS UPDATED IN BOTH DIRECTIONS, not just softened. It used to say "this
+# shadow has NO PRODUCER IN OUR TREE, deliberately", and told task #137 to expect the object
+# in .rodata because the compiler could prove it constant. With the producer landed that
+# expectation INVERTS: a .rodata placement here is now a real finding -- it would mean the
+# memmove had been optimised away. A ledger entry that has quietly become wrong is worse than
+# no ledger entry.
+#
+# ---- the call site in this patch --------------------------------------------------------
+# gpe_tod_sync_set is REPLACED WHOLESALE, not adjusted. 4.5.0 computed the reload values
+# itself via tod_reload_get() and programmed three registers inline, knowing only about PSYNC
+# delay. 7.5.1 marshals the caller's wire fields into the 16-byte sync struct and delegates
+# the entire computation -- which folds in the preassigned delay, the ONU response time, the
+# PMA downstream delay and PSDEL. Different inputs, not a refactor.
+#
+# ⭐ THE FIFTH WIRE FIELD IS DROPPED ON PURPOSE, and the oracle's stack layout proves it:
+#     27cd4  lwl/lwr $7 <- param+0x04   tod_seconds           -> sp+0x1c
+#     27cd8  lwl/lwr $6 <- param+0x0C   tod_nano_seconds      -> sp+0x20
+#     27cdc  lwl/lwr $3 <- param+0x10   tod_offset_pico_secs  -> sp+0x24
+#     27d0c  sw      $2 -> sp+0x18      multiframe_count (param+0x00, in the delay slot)
+# param+0x08 (tod_extended_seconds) is never loaded. That is why the shadow is 16 bytes and
+# the wire struct is 20 -- the asymmetry patch 920 INFERRED from the two getters, now
+# confirmed independently from the setter side.
+#
+# ⚠ THE SECOND ARGUMENT IS ctrl+0xE9D4, VIA A BIASED BASE. `lui $8,0x1` + `addu` +
+# `lw $5,-0x162c($4)` @0x27CE0-@0x27CF4 reads ctrl+0x10000-0x162c because the displacement is
+# signed 16-bit -- exactly the addressing form CLAUDE.md warns a hand-grep will miss.
+# ./ctx_access.py resolves onu_control+0xE9D4 == ploam_context+0x34, the equalisation-delay
+# shadow both O5 handlers write. So all three call sites feed the same quantity.
+#
+# ⚠ THE RETURN IS REPRODUCED LITERALLY: `sra $2,$2,0x1f` @0x27D10 on a function that only
+# returns 0 or 1, so it ALWAYS yields ONU_STATUS_OK and a "Skip ToD reload" is never reported
+# to userland. Writing `return ONU_STATUS_OK;` would behave identically and would hide that.
+#
+# ⚠ The range check is unchanged and is the oracle's, written the other way round:
+# `lui $3,0x4000` + `sltu` @0x27C90/@0x27C98 rejects >= 0x40000000 with LITERAL -5;
+# ONU_TOD_SFRAME_CNT_MAX is 0x3FFFFFFF, so `> MAX` is the same predicate.
+--- a/src/drv_onu_ll_tod.c
++++ b/src/drv_onu_ll_tod.c
+@@ -13,6 +13,15 @@
+ #include "drv_onu_ll_tod.h"
+ #include "drv_onu_ll_tod_asc.h"
+ 
++/* #FAITHFUL-PORT (patch 999l, #153): the three GTC helpers tod_reload_update calls.
++   Declared here rather than by including drv_onu_ll_gtc.h, which is how this tree already
++   handles a cross-layer call (see the mod_optic import block at the top of
++   drv_onu_ll_gtc.c). The GTC *register* map needs no import: drv_onu_register.h, already
++   included above, pulls in drv_onu_reg_gtc.h and declares `extern struct onu_reg_gtc *gtc`. */
++uint32_t gtc_preassigned_delay_get(void);
++uint32_t gtc_onu_resp_time_ds_bit_get(void);
++int gtc_pma_dsdly_get(void);
++
+ /** \addtogroup ONU_MAPI_REFERENCE_INTERNAL
+    @{
+ */
+@@ -258,21 +267,21 @@
+     (swl/swr $zero at 0x24c44 and 0x24cb0). A 16-byte shadow is consistent with
+     exactly one reading of the code, which is the one transcribed here.
+ 
+-    ⚠⚠ THIS SHADOW HAS NO PRODUCER IN OUR TREE, DELIBERATELY, AND THAT IS FAITHFUL
+-    TODAY. In the oracle its ONLY writer is tod_reload_update (@0x66e3c, 864 B),
+-    which we have not ported. The access set was enumerated EXHAUSTIVELY rather
+-    than spot-checked — every instruction in the whole module carrying a .bss LO16
+-    relocation with operand -0x3120, which is 4 sites total:
+-        tod_sync_get       @0x66dec, @0x66df4   (reads — ported here)
+-        tod_reload_update  @0x66e80, @0x67140   (the writer — ABSENT from our tree)
+-    So "no producer" is a complete claim about every addressing form, not an
+-    absence of evidence. Until tod_reload_update lands (task #118 needs it anyway,
+-    for PLOAM 0x17 Ranging_Adjustment), every field read back through here is 0 —
+-    which is what stock would also report before its first successful sync.
+-    ⚠ CONSEQUENCE FOR TOOLING: because nothing writes it, the compiler can prove it
+-    constant and will place it in .rodata rather than .bss. That is correct, not a
+-    defect, but it WILL be flagged by the mutable-static-proved-constant detector
+-    (task #137) and must be ledgered there with this reason. */
++    ✅ THE PRODUCER NOW EXISTS (patch 999l, #153). Until then this shadow was
++    deliberately write-free, and the old comment here said so; tod_reload_update
++    below is the writer, exactly as in the oracle. The access set was enumerated
++    EXHAUSTIVELY rather than spot-checked — every instruction in the whole module
++    carrying a .bss LO16 relocation with operand -0x3120, which is 4 sites total,
++    and ALL FOUR are now ported:
++        tod_sync_get       @0x66dec, @0x66df4   (reads)
++        tod_reload_update  @0x66e80, @0x67140   (read-as-source, and the memmove writer)
++    So "these are all of them" is a complete claim about every addressing form, not
++    an absence of evidence.
++    ⚠ CONSEQUENCE FOR TOOLING, NOW INVERTED: while there was no writer the compiler
++    could prove this object constant and place it in .rodata, and task #137's
++    detector was told to expect exactly that. With the producer landed it must be
++    in .bss again — so a .rodata placement here is now a REAL finding (it would
++    mean the memmove below was optimised away), not a ledgered exemption. */
+ static struct tod_sync_shadow tod_sync_state;
+ 
+ /** Read back the TOD sync shadow.
+@@ -290,6 +299,152 @@
+ 	*out = tod_sync_state;
+ }
+ 
++/* ===== #FAITHFUL-PORT (patch 999l, #153): ORACLE tod_reload_update @0x66E3C, 864 B =====
++
++   The last missing piece of the equalisation-delay -> Time-of-Day chain, and the reason
++   PLOAM 0x17 Ranging_Adjustment could not be ported (see fsm_o5_rng_adj in drv_onu_ploam.c).
++   Three oracle call sites, all now wired: gpe_tod_sync_set @0x27D08, the O5 Ranging_Time
++   handler @0x688D0, and the O5 Ranging_Adjustment handler @0x695CC. That set is complete —
++   it is every R_MIPS_26 relocation in the module naming this symbol.
++
++   \param src            MAY BE NULL. NULL selects the module-private shadow above as the
++                         SOURCE of the four values (oracle @0x66E74 `bnez $4`); non-NULL is
++                         also copied INTO the shadow on the way out (@0x67148 memmove, len
++                         0x10 — which is what proves the shadow is 16 bytes and not 20).
++   \param eqd_us_bits    Equalisation delay in UPSTREAM bits.
++   \return 0  registers programmed
++   \return 1  "Skip ToD reload" — the computed second count came out negative (@0x67084).
++              THERE IS NO ERROR RETURN. Absence proven by scanning the whole 0x66E3C-0x67198
++              span for `addiu $2,$zero,-` / `addiu $18,$zero,-`: zero hits. Do not invent a
++              -5 path here to look consistent with the ABI layer; the oracle has none.
++
++   THE ARITHMETIC, taken from the instruction stream and cross-checked against the oracle's
++   OWN debug strings, which name every intermediate (.rodata.str1.4+0x173E4 onward):
++
++     SUM_ps       = ((u64)eqd_us_bits + (u64)(pre << 8)) * 2 + resp        @0x66EB8-0x66EDC
++     dlt_ds_bits  = SUM_ps * 500065 / 1000000                             @0x66F08-0x66F2C
++     dlt_ds_bits2 = dlt_ds_bits - 2 * gtc_pma_dsdly_get()   (sign-extended) @0x66F58-0x66F6C
++     dlt_ds_bits3 = dlt_ds_bits2 + ((DSDELSTAT & 0x1F) - 32)              @0x66F9C-0x66FA0
++     dlt_ns       = dlt_ds_bits3 * 100000 / 248832
++                    + tod_offset_pico_seconds / 1000
++                    - 19711                                              @0x66FCC-0x67018
++
++   TRAP -- A DELAY SLOT THAT SWAPS TWO INPUTS OF THE WHOLE FORMULA. `move $22,$2` @0x66EB0 is
++   the delay slot of `jal gtc_onu_resp_time_ds_bit_get` @0x66EAC, so $22 holds
++   gtc_preassigned_delay_get()'s result, NOT the response time; the response time lands in $3
++   at @0x66EB4. Reading these in address order swaps `pre` and `resp` and the formula is then
++   wrong in both terms at once.
++
++   ⬜ STILL UNDETERMINED, and deliberately not papered over. Both constants are byte-verified
++   and neither is traceable to any other site in either module:
++     - 500065 (`lui $2,0x7` + `ori $2,$2,0xa161` = 0x0007A161, read from the raw encodings
++       3c020007/3442a161 after two agents disagreed about its value). It is 1/2 trimmed by
++       ~130 ppm, so it reads like a clock-ratio correction, but nothing in the binary says so.
++     - the -19711 ns bias (`addiu $18,$18,-0x4cff` @0x67014).
++     - whether `RTIME_3 << 5` can overflow unmasked inside gtc_onu_resp_time_ds_bit_get.
++   Ported verbatim because the oracle is truth; flagged because "it is 0.5-ish" is not a
++   derivation.
++
++   ⚠ NO LOCK IS TAKEN, AND THAT IS THE FAITHFUL CHOICE — same reasoning as tod_reload_hw_get
++   above. The oracle brackets this body with onu_spin_lock_get(&global_onu_locks+0x78, 1,
++   &hold) / onu_spin_lock_release, and per task #124 its type-1 lock acquires NO mutual
++   exclusion whatsoever: with a1 == 1 it only reads CP0-Count to measure hold time. OUR
++   onu_spin_lock_get is a real spin_lock_irqsave, so calling it would be STRICTLY STRONGER
++   than stock — a gratuitous IRQs-off window on a box that has to meet upstream burst timing.
++
++   ⚠ THE REGISTER WRITE ORDER IS THE ORACLE'S: RLDNS (tod+0x10) @0x6710C, then RLDS
++   (tod+0x14) @0x67120, then SFCC (tod+0x18) @0x67130, all after tod_frm_enable(false)
++   @0x670F4. Note this is NOT the order gpe_tod_sync_set used to write them in (it did SFCC
++   first); the oracle's order is preserved because reordering a hardware sequence needs a
++   reason and "it looks tidier" is not one. */
++#define TOD_DLT_PS_NUM		(500065UL)	/* @0x66F08, origin UNDETERMINED */
++#define TOD_DLT_PS_DEN		(1000000UL)	/* @0x66F14, == TOD_USEC */
++#define TOD_DLT_NS_BIAS		(19711L)	/* @0x67014, origin UNDETERMINED */
++#define TOD_PICO_PER_NANO	(1000L)		/* @0x66FEC signed magic 0x10624DD3 >> 6 */
++
++int tod_reload_update(const struct tod_sync_shadow *src, const uint32_t eqd_us_bits)
++{
++	struct tod_sync_shadow s;
++	uint32_t pre, resp, psdel, nsec_h, nsec_l;
++	uint64_t sum_ps;
++	int64_t dlt;
++	int32_t dlt_ns, nsec_val, sec_val, q, rem;
++	int ret = 0;
++
++	/* oracle @0x66E74: a NULL source means "reuse the last values" */
++	s = src ? *src : tod_sync_state;
++
++	pre  = gtc_preassigned_delay_get();		/* oracle @0x66EA4 -> $22 (delay slot) */
++	resp = gtc_onu_resp_time_ds_bit_get();		/* oracle @0x66EAC -> $3  */
++
++	sum_ps = ((uint64_t)eqd_us_bits + (uint64_t)(pre << 8)) * 2 + resp;
++	ONU_DEBUG_WRN("eqd_us_bits %llu, resp_ds_bits %llu, SUM_ps(%llu)",
++		      (unsigned long long)eqd_us_bits,
++		      (unsigned long long)resp,
++		      (unsigned long long)sum_ps);
++
++	dlt = onu_i64div((int64_t)(sum_ps * TOD_DLT_PS_NUM), TOD_DLT_PS_DEN);
++	ONU_DEBUG_WRN("dlt_ds_bits %lld", (long long)dlt);
++
++	/* oracle @0x66F50-@0x66F6C: subtract twice the PMA downstream delay, SIGN-EXTENDED
++	   (`sra $2,$2,0x1f` @0x66F60) -- gtc_pma_dsdly_get legitimately returns -4. */
++	dlt -= 2 * (int64_t)gtc_pma_dsdly_get();
++	ONU_DEBUG_WRN("dlt_ds_bits2 %lld", (long long)dlt);
++
++	/* oracle @0x66F8C-@0x66FA0: + ((gtc+0x004 & 0x1f) - 32), i.e. always in [-32,-1] */
++	psdel = gtc_r32(downstr_gtc_dsdelstat) & GTC_DSDELSTAT_PSDEL_MASK;
++	dlt += (int32_t)psdel - 32;
++	ONU_DEBUG_WRN("dlt_ds_bits3 %lld", (long long)dlt);
++
++	/* oracle @0x66FCC-@0x66FE8: downstream bits -> ns, then @0x66FEC-@0x67018 the
++	   picosecond offset and the fixed bias, both folded in 32-BIT (`$18 = $3 + $18`
++	   @0x67018 uses only the LOW word of the quotient). */
++	dlt = onu_i64div(dlt * TOD_GTC_DS_DEL_SCALE, TOD_GTC_DS_DEL_DIV);
++	dlt_ns = (int32_t)dlt
++	       + s.tod_offset_pico_seconds / TOD_PICO_PER_NANO
++	       - TOD_DLT_NS_BIAS;
++	ONU_DEBUG_WRN("dlt_ns %d (after adding offset)", dlt_ns);
++
++	/* oracle @0x67028-@0x67060. SIGNED division by 1e9 with the negative-remainder
++	   correction; `addu $19,$19,$2` @0x67058 sits in the DELAY SLOT of `bgez $7`, so the
++	   seconds carry is applied UNCONDITIONALLY and only the -1 fixup is conditional. */
++	nsec_val = (int32_t)s.tod_nano_seconds - dlt_ns;
++	q        = nsec_val / (int32_t)TOD_NSEC;
++	rem      = nsec_val - q * (int32_t)TOD_NSEC;
++	sec_val  = (int32_t)s.tod_seconds + q;
++	if (rem < 0) {
++		sec_val -= 1;
++		rem += (int32_t)TOD_NSEC;
++	}
++
++	if (sec_val < 0) {
++		/* oracle @0x67064 `bgez $19` -> @0x67078. ⚠ THE SECOND ARGUMENT IS NOT SET
++		   BY THIS BLOCK: $7 already holds the remainder, so the oracle passes it
++		   without a `move`. A reader counting explicit argument setups sees one
++		   argument for a two-%d format and concludes the print is malformed. */
++		ONU_DEBUG_WRN("Skip ToD reload, sec=%d, nsec=%d", sec_val, rem);
++		ret = 1;				/* oracle @0x67084 */
++	} else {
++		/* oracle @0x67068-@0x670EC: the same ns -> (hi, lo) split our 4.5.0
++		   tod_reload_get() does, constant for constant. */
++		nsec_h = (uint32_t)rem / TOD_RLDNS_HI_STEP;
++		nsec_l = onu_round_div(((uint32_t)rem % TOD_RLDNS_HI_STEP)
++						* TOD_RLDNS_LO_FREQ,
++				       TOD_RLDNS_LO_FREQ_SCALE);
++
++		tod_frm_enable(false);			/* oracle @0x670F4 */
++		tod_rldns_set((uint16_t)nsec_h, (uint16_t)nsec_l);	/* @0x6710C */
++		tod_rlds_set((uint32_t)sec_val);			/* @0x67120 */
++		tod_sfcc_set(s.multiframe_count);			/* @0x67130 */
++	}
++
++	/* oracle @0x67138: the shadow is refreshed on BOTH exits, skip-reload included. */
++	if (src)
++		memmove(&tod_sync_state, src, sizeof(tod_sync_state));
++
++	return ret;
++}
++
+ uint32_t tod_pps_get(void)
+ {
+ 	return tod_r32(ppssec);
+--- a/src/drv_onu_ll_tod.h
++++ b/src/drv_onu_ll_tod.h
+@@ -206,6 +206,18 @@
+ */
+ void tod_sync_get(struct tod_sync_shadow *out);
+ 
++/** Recompute and reprogram the TOD reload registers from an equalisation delay.
++
++    #FAITHFUL-PORT (patch 999l, #153): oracle tod_reload_update@0x66E3C (864 B).
++
++    \param src          Sync values to use. MAY BE NULL, which means "reuse the last ones"
++                        (the module-private shadow). A non-NULL src is ALSO stored into that
++                        shadow before returning, so tod_sync_get() sees it afterwards.
++    \param eqd_us_bits  Equalisation delay in upstream bits.
++    \return 0 registers programmed, 1 "Skip ToD reload" (computed seconds went negative).
++            There is no error return -- see the body. */
++int tod_reload_update(const struct tod_sync_shadow *src, const uint32_t eqd_us_bits);
++
+ /** Get Reload structure
+ 
+     \param sec		input seconds
+--- a/src/drv_onu_gpe.c
++++ b/src/drv_onu_gpe.c
+@@ -9598,34 +9598,59 @@
+                             SBS2.TOD.RLDNS.RLDNSLO(14:0), bit 15 = 0b0
+ 
+ */
++/* #FAITHFUL-PORT (patch 999l, #153): ORACLE gpe_tod_sync_set @0x27C84, 156 B. This body is
++   REPLACED WHOLESALE, not adjusted: 4.5.0 computed the reload values itself with
++   tod_reload_get() and programmed three registers inline. 7.5.1 does none of that — it
++   marshals the caller's five wire fields into the 16-byte sync struct and hands the whole job
++   to tod_reload_update(), which is a materially different computation (it folds in the
++   preassigned delay, the ONU response time, the PMA downstream delay and PSDEL; 4.5.0's
++   version knew only about PSYNC delay).
++
++   ⭐ THE FIFTH WIRE FIELD IS DROPPED ON PURPOSE, and the oracle's own stack layout proves it:
++       27cd4  lwl/lwr $7 <- param+0x04   tod_seconds           -> sp+0x1c
++       27cd8  lwl/lwr $6 <- param+0x0C   tod_nano_seconds      -> sp+0x20
++       27cdc  lwl/lwr $3 <- param+0x10   tod_offset_pico_secs  -> sp+0x24
++       27d0c  sw      $2 -> sp+0x18      multiframe_count (param+0x00, the delay slot)
++   param+0x08 (tod_extended_seconds) is never loaded. That is why the shadow is 16 bytes and
++   the wire struct is 20 — the same asymmetry patch 920 inferred from the getters, now
++   confirmed from the setter side.
++
++   ⚠ THE RANGE CHECK IS THE ORACLE'S, EXPRESSED THE OTHER WAY ROUND: `lui $3,0x4000` +
++   `sltu $3,$2,$3` @0x27C90/@0x27C98 rejects multiframe_count >= 0x40000000 with LITERAL -5
++   (@0x27CD0 `addiu $2,$zero,-0x5` = ONU751_VALUE_RANGE_ERR). ONU_TOD_SFRAME_CNT_MAX is
++   TOD_SFCC_SFCC_MASK >> 0 = 0x3FFFFFFF, so `> MAX` and `>= 0x40000000` are the same predicate
++   and the existing line is kept.
++
++   ⚠ THE SECOND ARGUMENT IS ctrl+0xE9D4, WHICH IS ploam_ctx.ranged_delay. `lw $4,0x2d94($4)`
++   @0x27CA0 takes ctrl off the device, then `lui $8,0x1` + `addu` + `lw $5,-0x162c($4)`
++   @0x27CE0-@0x27CF4 biases the base past the signed-16-bit displacement limit and reads
++   ctrl+0x10000-0x162c = ctrl+0xE9D4. ./ctx_access.py confirms onu_control+0xE9D4 ==
++   ploam_context+0x34, and ploam_context+0x34 is the equalisation-delay shadow that both O5
++   handlers write (`sw $18,0x34($17)` @0x695D0, `sw $2,0x34($16)` @0x6889C). So all three
++   call sites feed tod_reload_update the SAME quantity. */
+ enum onu_errorcode gpe_tod_sync_set(struct onu_device *p_dev,
+ 				    const struct gpe_tod_sync *param)
+ {
+-	struct tod_reload rld;
+-	struct tod_corr corr;
+-
+-	UNUSED_PARAM_DEV;
++	struct onu_control *ctrl = (struct onu_control *)p_dev->ctrl;
++	struct tod_sync_shadow sync;
++	int ret;
+ 
+ 	if (param->multiframe_count > ONU_TOD_SFRAME_CNT_MAX)
+-		return ONU751_VALUE_RANGE_ERR;
+-
+-	corr.gtc_ds_delay = gtc_psync_delay_get();
+-
+-	/* Get reload values*/
+-	tod_reload_get(param->tod_seconds, param->tod_nano_seconds,
+-		       &corr, &rld);
+-
+-	/* disable the Free Running mode */
+-	tod_frm_enable(false);
+-
+-	/* set superframe counter*/
+-	tod_sfcc_set(param->multiframe_count);
+-	/* set seconds in the reload register*/
+-	tod_rlds_set(rld.sec);
+-	/* set nano seconds in the reload register*/
+-	tod_rldns_set(rld.nsec_high, rld.nsec_low);
++		return ONU751_VALUE_RANGE_ERR;		/* oracle @0x27CD0: literal -5 */
+ 
+-	return ONU_STATUS_OK;
++	sync.multiframe_count       = param->multiframe_count;
++	sync.tod_seconds            = param->tod_seconds;
++	sync.tod_nano_seconds       = param->tod_nano_seconds;
++	sync.tod_offset_pico_seconds = param->tod_offset_pico_seconds;
++
++	ret = tod_reload_update(&sync, ctrl->ploam_ctx.ranged_delay);
++
++	/* ⚠ REPRODUCED LITERALLY, NOT SIMPLIFIED. The oracle's epilogue is
++	   `sra $2,$2,0x1f` @0x27D10 on tod_reload_update's return, and that function only
++	   ever returns 0 or 1, so this arm ALWAYS yields ONU_STATUS_OK — a "Skip ToD reload"
++	   is NOT reported to userland. Writing `return ONU_STATUS_OK;` would have the same
++	   observable behaviour and would hide the fact that stock swallows the skip. */
++	return (enum onu_errorcode)(ret >> 31);
+ }
+ 
+ /** The gpe_tod_get function is used to read back the Time of Day from the

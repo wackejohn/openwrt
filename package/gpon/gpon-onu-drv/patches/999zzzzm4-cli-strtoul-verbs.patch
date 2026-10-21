@@ -1,0 +1,457 @@
+mod_onu CLI: the last three oracle-only verbs — onudea, gpevtfc, gpevtfs (hand-rolled onu_strtoul parsers)
+
+TASK #359 / W264 §4.1.  These are the 3 of 66 that 999zzzzl0-l2 could not take: their oracle
+handlers tokenise with onu_strsep + onu_strtoul instead of calling onu_cli_sscanf, so there is no
+format literal to copy and the parse had to be decoded instruction by instruction.  After this the
+oracle-only verb set for mod_onu is EMPTY.
+
+WHAT THE ORACLE HAS (port_scoping/oracle_751/ko/mod_onu.ko; llvm-objdump-18 -d -r, every boundary
+taken from a `jr $ra` / prologue census over 0x1dfb0..0x1e700, not from a symbol):
+
+  onu_dbg_event_add               0x1dfb0  444 B  (one body)
+  gpe_vlan_tagging_filter_create  0x1e358  128 B  -> `j 0x1e16c` (parse, 492 B)
+  gpe_vlan_tagging_filter_set     0x1e5bc  128 B  -> `j 0x1e3d8` (parse, 484 B)
+  shared token helper             0x1cca8   72 B  (25 call sites across five handlers)
+
+  Registration: onu_cli_misc_register @0x1e63c, positions 24/25/26 of 31, from the
+  onu_cli_command_add triples at 0x1e8e4/0x1e900/0x1e91c —
+  ($LC101 "onudea",  $LC102 "onu_dbg_event_add",              $6 = .text+0x1dfb0)
+  ($LC103 "gpevtfc", $LC104 "gpe_vlan_tagging_filter_create", $6 = .text+0x1e358)
+  ($LC105 "gpevtfs", $LC106 "gpe_vlan_tagging_filter_set",    $6 = .text+0x1e5bc)
+
+  THE TOKEN HELPER @0x1cca8:  onu_strsep(pp, $LC31 = " ");  NULL -> NULL;  strlen(tok)==0 -> NULL.
+  The empty-token rejection is the reason it exists.
+
+  THE COMMAND COPY:  each handler copies p_cmd into p_out bounded by bufsize_max and points the
+  strsep cursor at p_out (@0x1e1b0-0x1e1e0 / @0x1e420-0x1e448 / @0x1e054-0x1e07c).  The loop stops
+  at the NUL and does NOT pad, so it is not strncpy.  Reproduced as written: the truncation bound
+  of an over-long command is bufsize_max on stock, not sizeof(a local).
+
+  onudea @0x1dfb0 — IFXOS_MemAlloc(0x7c8) FIRST; NULL -> sprintf($LC52 "errorcode=-1\n") and out.
+  Then onu_cli_check_help; >= 0 -> MemFree + return.  memset(buf,0,0x7c8).  Buffer layout from the
+  stores: id +0 (swl/swr @0x1e0c0, BASE 10), count +4 (@0x1e0d0), data bytes from +8 (sb @0x1e0dc,
+  dst = base+8+count @0x1e10c, BASE 16 — $6 = 0x10 @0x1e0f4).  Loop ends on the first absent token
+  or on `sltiu $8,$7,0x7c0` failing (count == 1984); 8 + 1984 == 0x7c8 exactly.  Then
+  event_add($4 = *(p_dev+0x2d94) = p_dev->ctrl @0x1e114, $5 = id, $6 = base+8, $7 = count),
+  MemFree, sprintf($LC25 "errorcode=%d\n" — NO trailing space).
+
+  gpevtfc/gpevtfs — 280-byte payload, memset $6 = 0x118 @0x1e190/@0x1e3fc, offsets index +0,
+  vlan_count +4, vlan[64] +8, vlan_mask +0x108, pass_on_match_enable +0x10c, tagged_drop_enable
+  +0x110, tagged_pass_enable +0x114.  Every scalar is BASE 10.  TWO behaviours worth naming:
+    · `sltiu $3,$2,0x40` @0x1e218 / @0x1e484 — vlan_count == 64 is REJECTED (usage text answered),
+      even though the array holds 64.
+    · `andi $2,$2,0xff` @0x1e250 / @0x1e4bc — each vlan entry is TRUNCATED TO 8 BITS before the
+      32-bit store.  On both handlers.  It is stock's behaviour and it is reproduced.
+  Missing token anywhere -> onu_cli_check_help("-h", usage, ...) @0x1e2dc / @0x1e548.
+  gpevtfc calls gpe_vlan_tagging_filter_create($4 = p_dev, $5 = &in, $6 = &out) and replies
+  $LC53 "errorcode=%d val=%u \n"; gpevtfs calls gpe_vlan_tagging_filter_set($4, $5 = &in) and
+  replies $LC28 "errorcode=%d \n".  out.val is zeroed up front (sw $zero,0x12c($sp) @0x1e1ac).
+
+TWO CORRECTIONS TO W264 §4.1 (its addresses are right; its structure claims are not):
+  · "gpevtfs tail-calls the shared parser @0x1e3d8 inside gpevtfc's span" — REFUTED.  0x1e3d8 is
+    gpevtfs's OWN parse body.  There is no shared parser: gpevtfc's outer @0x1e358 jumps to
+    0x1e16c and gpevtfs's outer @0x1e5bc jumps to 0x1e3d8, two separate near-identical bodies.
+  · the spans (612 / 128 / 936 B) were "distance to the next registered handler" and overshoot.
+    Measured: 128+492, 128+484, 444.
+
+WHERE THIS DIFFERS FROM THE ORACLE, ON PURPOSE, AND BOTH ARE DECOMPOSITION ONLY:
+  · one `cli_gpe_vlan_tagging_filter_parse()` serves both verbs where the oracle emitted the parse
+    twice.  Every branch and bound in it was read from BOTH bodies and they agree.
+  · the outer/inner split the oracle shows (a 128-byte help-check stub tail-jumping into the parse)
+    is GCC partial inlining, not source structure; ours is one function per verb and the compiler
+    may or may not split it.  Do not gate on the split.
+NOT a deviation, and it is the one thing to watch: cli_next_token() reproduces the oracle's helper
+INCLUDING the empty-token rejection, but our two OTHER users of the same token shape —
+cli_gpe_table_op and cli_gpe_tr181_counter_get — still call onu_strsep directly and so accept an
+empty token where stock ends the input.  The oracle routes all five through 0x1cca8.  Converting
+those two is a behaviour change to already-gated functions; filed as a follow-up (W269 §4), not
+folded in here.
+
+GATE (proposed).  The ceiling this closes is W264 §3.5's: with these three landed, a mod_onu verb
+ratchet must read ORACLE-ONLY == 0 and OURS-ONLY == 0.
+  ⛔ Do NOT write it as `strings | grep 'Short Form:'`, which is how gate 2fd does it for mod_optic:
+  that proxy is blind to all 28 CLI_EMPTY_CMD registrations and it scored gpeptg as missing when we
+  have it (W264 §3.5).  There is no mod_onu counterpart of 2fd today — measured, `grep -in
+  'oracle-only' build_verify.sh` has no mod_onu verb clause — so this is a NEW clause, not an edit.
+  Write it against the REGISTRATION: decode onu_cli_command_add's (short, long, handler) triples
+  out of `.rel.text` in both modules (HI16/LO16 pairs for args 1 and 2, the third for the handler)
+  and assert set(ours.long) - set(oracle.long) EMPTY, set(ours.short) - set(oracle.short) EMPTY,
+  and |set(oracle.long) - set(ours.long)| == 0 with a BROKEN-PROBE floor of >= 300 triples a side.
+  Plus: `./cli_fmt_check.py --module=onu` stays 0 MISMATCH / 0 unresolved (it will now see three
+  new struct declarations and NO new onu_cli_sscanf sites — these three parse by hand), and
+  `./cli_usage_check.py` stays clean (the three "Short Form:" lines are byte-copies of the oracle's).
+
+BLAST RADIUS.  drv_onu_cli_misc.c only.  +3 registrations (mod_onu's verb count 285 -> 288), +5
+function symbols (cli_next_token, cli_onu_dbg_event_add, cli_gpe_vlan_tagging_filter_parse,
+cli_gpe_vlan_tagging_filter_create, cli_gpe_vlan_tagging_filter_set — the first is the oracle's own
+@0x1cca8, the middle one is ours-only decomposition), +1 import edge (IFXOS_MemAlloc/MemFree from
+this translation unit; both already imported by mod_onu via drv_onu_cli_core.c, so the module's
+import SET is unchanged — `import_census` 6ag should not move).  +3 usage[] literals and 4 reply
+literals in .rodata; string_diff (6ao) sees them as SHARED, since all seven are the oracle's own.
+No MMIO (reg_effect 6t unchanged), no ioctl row added or changed (ioc_size_check 6z, wire_layout
+6p unchanged — both payloads already exist as rows 91 and 100 in drv_onu_abi751_tables.c and that
+is the second, independent derivation of 280/4 and 280/0).  ret_set (6u): the new sprintf returns
+are byte counts, not error codes; no new error value is produced.  caller_diff (6af) gains three
+edges into gpe_vlan_tagging_filter_create/_set/event_add — create and set had ZERO callers before
+(already_done), so this is the edge the oracle has and we lacked.  byte_account: +5 ours rows.
+⚠ The one thing to check at build: `strlen` and `IFXOS_MemAlloc` in this translation unit — the
+include is added by hunk 1 and cli_gpe_table_op above already uses strncpy from the same header.
+
+diff -urN a/src/drv_onu_cli_misc.c b/src/drv_onu_cli_misc.c
+--- a/src/drv_onu_cli_misc.c	2026-09-09 08:03:16.467482744 +0100
++++ b/src/drv_onu_cli_misc.c	2026-09-09 08:03:16.470377511 +0100
+@@ -28,6 +28,9 @@
+ #include "drv_onu_event_api.h"
+ #include "drv_onu_tse_config.h"
+ #include "drv_onu_ll_sce.h"
++/* #FAITHFUL-999zzzzm4: onu_dbg_event_add's oracle handler @0x1dfb0 allocates its 1992-byte
++   input off the heap (jal IFXOS_MemAlloc @0x1dfe4) instead of putting it on the stack. */
++#include "ifxos_memory_alloc.h"
+ /* #164 (patch 999t): the 8 CLI verbs stock's init scripts call are declared here, not in
+    the per-subsystem *_api.h headers this file already pulls in. Without it every wrapper
+    compiles as an implicit declaration -- which on this toolchain is a hard error, and on a
+@@ -1605,6 +1608,329 @@
+ 		       (int)fct_ret, out.index, out.vlan_count, out.vlan[0], out.vlan[1], out.vlan[2], out.vlan[3], out.vlan[4], out.vlan[5], out.vlan[6], out.vlan[7], out.vlan[8], out.vlan[9], out.vlan[10], out.vlan[11], out.vlan[12], out.vlan[13], out.vlan[14], out.vlan[15], out.vlan[16], out.vlan[17], out.vlan[18], out.vlan[19], out.vlan[20], out.vlan[21], out.vlan[22], out.vlan[23], out.vlan[24], out.vlan[25], out.vlan[26], out.vlan[27], out.vlan[28], out.vlan[29], out.vlan[30], out.vlan[31], out.vlan[32], out.vlan[33], out.vlan[34], out.vlan[35], out.vlan[36], out.vlan[37], out.vlan[38], out.vlan[39], out.vlan[40], out.vlan[41], out.vlan[42], out.vlan[43], out.vlan[44], out.vlan[45], out.vlan[46], out.vlan[47], out.vlan[48], out.vlan[49], out.vlan[50], out.vlan[51], out.vlan[52], out.vlan[53], out.vlan[54], out.vlan[55], out.vlan[56], out.vlan[57], out.vlan[58], out.vlan[59], out.vlan[60], out.vlan[61], out.vlan[62], out.vlan[63], out.vlan_mask, out.pass_on_match_enable, out.tagged_drop_enable, out.tagged_pass_enable);
+ }
+ 
++/* ==== #FAITHFUL-999zzzzm4 — the last THREE oracle-only mod_onu CLI verbs (task #359, W264 §4.1).
++   Their oracle handlers parse with onu_strtoul over a hand-rolled token loop, not onu_cli_sscanf,
++   which is why cli_wrapper_gen.py could not emit them and why they were held back from
++   999zzzzl0-l2.  Oracle addresses (port_scoping/oracle_751/ko/mod_onu.ko, llvm-objdump-18 -d -r):
++
++     onu_dbg_event_add            0x1dfb0  444 B   (one function, no split)
++     gpe_vlan_tagging_filter_create  outer 0x1e358  128 B  ->  j 0x1e16c  parse 492 B
++     gpe_vlan_tagging_filter_set     outer 0x1e5bc  128 B  ->  j 0x1e3d8  parse 484 B
++     shared token helper          0x1cca8   72 B   (25 call sites in five handlers)
++
++   All three are registered from onu_cli_misc_register (0x1e63c) at its positions 24, 25 and 26 —
++   between gpeptg (23) and gpevtfg (27) — read off its onu_cli_command_add argument triples.  */
++
++/** One CLI token, the ORACLE's way.
++
++    Oracle @0x1cca8: `tok = onu_strsep(pp, " "); if (!tok) return NULL;
++    if (strlen(tok) == 0) return NULL; return tok;` — the empty-token rejection is the whole point
++    of the helper existing (an onu_strsep run over "1  2" yields an empty middle token, and stock
++    treats that as END OF INPUT rather than as a zero).
++    ⚠ Our two OTHER users of this token shape — cli_gpe_table_op and cli_gpe_tr181_counter_get —
++    call onu_strsep directly and therefore accept the empty token.  The oracle routes all five
++    handlers through this one helper (25 `jal 0x1cca8` sites: 5 from its cli_gpe_table_op @0x1ccf4,
++    4 from its cli_gpe_tr181_counter_get @0x1dcd0, 16 from the three below).  Converting those two
++    is a behaviour change to already-gated functions and is filed as a follow-up, not smuggled in
++    here. */
++static char *cli_next_token(char **pp)
++{
++	char *tok = onu_strsep(pp, " ");
++
++	if (tok == NULL)
++		return NULL;
++	if (strlen(tok) == 0)
++		return NULL;
++
++	return tok;
++}
++
++/* The oracle tokenises IN PLACE inside the REPLY buffer: it copies p_cmd into p_out bounded by
++   bufsize_max and points the strsep cursor at p_out (gpevtfc @0x1e1b0-0x1e1e0, gpevtfs
++   @0x1e420-0x1e448, onudea @0x1e054-0x1e07c — the same eight-instruction loop each time, and it
++   stops at the NUL WITHOUT padding, so it is not strncpy).  Reproduced rather than replaced by a
++   stack copybuf: the bound, and therefore the truncation point of an over-long command, is
++   bufsize_max on stock, not sizeof(some local).
++   ⚠ RESIDUAL, and it is the oracle's: with bufsize_max == 0 nothing is copied and the cursor still
++   points at p_out, so the tokeniser reads whatever the reply buffer held.  The CLI never passes 0
++   (drv_onu_cli_core.c sizes the buffer), and diverging here would be an ours-only bound. */
++#define CLI_CMD_TO_OUT(p_out, p_cmd, bufsize_max, str)			\
++	do {								\
++		uint32_t _i;						\
++		for (_i = 0; _i < (bufsize_max); _i++)			\
++			if (((p_out)[_i] = (p_cmd)[_i]) == '\0')	\
++				break;					\
++		(str) = (p_out);					\
++	} while (0)
++
++/* onu_dbg_event_add's input, allocated with IFXOS_MemAlloc(0x7c8) by the oracle @0x1dfe4.
++   Layout read off the stores: id at +0 (swl/swr @0x1e0c0), count at +4 (swl/swr @0x1e0d0),
++   data bytes from +8 (sb @0x1e0dc, dst = base+8+count set @0x1e10c).  1984 = 0x7c0 is the
++   oracle's own loop bound (sltiu $8,$7,0x7c0 @0x1e100) and 8 + 1984 == 0x7c8 exactly. */
++#define CLI_ONU_DBG_EVENT_DATA_MAX 1984
++
++struct cli_onu_dbg_event_add_in {
++	uint32_t id;
++	uint32_t data_count;
++	uint8_t data[CLI_ONU_DBG_EVENT_DATA_MAX];
++} __attribute__((packed));
++typedef char cli_onu_dbg_event_add_in_is_1992[(sizeof(struct cli_onu_dbg_event_add_in) == 1992) ? 1 : -1];
++
++static int cli_onu_dbg_event_add(
++	struct onu_device *p_dev,
++	const char *p_cmd,
++	const uint32_t bufsize_max,
++	char *p_out)
++{
++	int ret = 0;
++	enum onu_errorcode fct_ret = (enum onu_errorcode) 0;
++	struct cli_onu_dbg_event_add_in *in;
++	char *str;
++	char *tok;
++
++#ifndef ONU_DEBUG_DISABLE
++	static const char usage[] =
++		"Long Form: onu_dbg_event_add" ONU_CRLF
++		"Short Form: onudea" ONU_CRLF
++		ONU_CRLF
++		"Input Parameter" ONU_CRLF
++		"- uint32_t id" ONU_CRLF
++		"- uint8_t data[] (hex)" ONU_CRLF
++		ONU_CRLF
++		"Output Parameter" ONU_CRLF
++		"- enum onu_errorcode errorcode" ONU_CRLF
++		ONU_CRLF;
++#else
++#undef usage
++#define usage ""
++#endif
++
++	/* the allocation comes FIRST and its failure reply is a bare -1, before the help check
++	   (@0x1dfe4 -> bnez $2 -> sprintf $LC52 "errorcode=-1\n" @0x1dffc) */
++	in = (struct cli_onu_dbg_event_add_in *)
++		IFXOS_MemAlloc(sizeof(struct cli_onu_dbg_event_add_in));
++	if (in == NULL)
++		return sprintf(p_out, "errorcode=-1" ONU_CRLF);
++
++	if ((ret = onu_cli_check_help(p_cmd, usage, bufsize_max, p_out)) >= 0) {
++		IFXOS_MemFree(in);
++		return ret;
++	}
++	memset(in, 0, sizeof(struct cli_onu_dbg_event_add_in));
++
++	CLI_CMD_TO_OUT(p_out, p_cmd, bufsize_max, str);
++
++	tok = cli_next_token(&str);
++	if (tok == NULL) {
++		IFXOS_MemFree(in);
++		return onu_cli_check_help("-h", usage, bufsize_max, p_out);
++	}
++	in->id = onu_strtoul(tok, NULL, 10);
++
++	/* the data bytes are BASE 16 ($6 = 0x10 @0x1e0f4) — the usage line says so — and the loop
++	   ends on the first absent token OR on count == 1984, whichever comes first; a 1985th token
++	   is silently dropped, it is not an error (@0x1e100/0x1e108 fall through to the call) */
++	while ((tok = cli_next_token(&str)) != NULL) {
++		if (in->data_count >= CLI_ONU_DBG_EVENT_DATA_MAX)
++			break;
++		in->data[in->data_count] = (uint8_t) onu_strtoul(tok, NULL, 16);
++		in->data_count++;
++	}
++
++	/* event_add(ctrl, id, data, count): $4 = *(p_dev + 0x2d94) = p_dev->ctrl (@0x1e114),
++	   $5 = id, $6 = base+8, $7 = the count still live from @0x1e0e8/0x1e0fc */
++	fct_ret = event_add((struct onu_control *)p_dev->ctrl, in->id,
++			    in->data, in->data_count);
++	IFXOS_MemFree(in);
++
++	/* $LC25 has NO space before the newline — unlike the two gpevtf* replies below */
++	return sprintf(p_out, "errorcode=%d" ONU_CRLF, (int)fct_ret);
++}
++
++/* The 280-byte payload both gpevtfc and gpevtfs take.  Offsets read off the parse stores
++   (gpevtfc @0x1e200/0x1e220/0x1e254/0x1e290/0x1e2b0/0x1e2d0/0x1e31c, gpevtfs @0x1e46c/0x1e48c/
++   .../0x1e584): index +0, vlan_count +4, vlan[64] +8, vlan_mask +0x108, pass_on_match_enable
++   +0x10c, tagged_drop_enable +0x110, tagged_pass_enable +0x114; 0x118 == 280 == the memset size
++   ($6 = 0x118 @0x1e190) and the in-size of both ioctl rows.  Same shape as
++   struct cli_gpe_vlan_tagging_filter_get_out above. */
++struct cli_gpe_vlan_tagging_filter_create_in {
++	uint32_t index;
++	uint32_t vlan_count;
++	uint32_t vlan[64];
++	uint32_t vlan_mask;
++	uint32_t pass_on_match_enable;
++	uint32_t tagged_drop_enable;
++	uint32_t tagged_pass_enable;
++} __attribute__((packed));
++typedef char cli_gpe_vlan_tagging_filter_create_in_is_280[(sizeof(struct cli_gpe_vlan_tagging_filter_create_in) == 280) ? 1 : -1];
++
++struct cli_gpe_vlan_tagging_filter_create_out {
++	uint32_t val;
++} __attribute__((packed));
++typedef char cli_gpe_vlan_tagging_filter_create_out_is_4[(sizeof(struct cli_gpe_vlan_tagging_filter_create_out) == 4) ? 1 : -1];
++
++/** The shared parse for gpevtfc/gpevtfs.  The oracle does NOT share it — it emitted two
++    near-identical bodies (0x1e16c 492 B and 0x1e3d8 484 B) that differ only in the call and the
++    reply — so this is a decomposition difference, not a behaviour one; every branch, bound and
++    base below is taken from both bodies and they agree.
++    Returns 0 on a complete parse, -1 when a token is missing or vlan_count is out of range (the
++    caller then answers with the usage text, which is what both oracle bodies do @0x1e2dc /
++    @0x1e548). */
++static int cli_gpe_vlan_tagging_filter_parse(
++	char *str,
++	struct cli_gpe_vlan_tagging_filter_create_in *in)
++{
++	char *tok;
++	uint32_t i;
++
++	tok = cli_next_token(&str);
++	if (tok == NULL)
++		return -1;
++	in->index = onu_strtoul(tok, NULL, 10);
++
++	tok = cli_next_token(&str);
++	if (tok == NULL)
++		return -1;
++	in->vlan_count = onu_strtoul(tok, NULL, 10);
++	/* sltiu $3,$2,0x40 @0x1e218 / @0x1e484 — 64 is REJECTED even though vlan[] holds 64 */
++	if (in->vlan_count >= sizeof(in->vlan) / sizeof(in->vlan[0]))
++		return -1;
++
++	for (i = 0; i < in->vlan_count; i++) {
++		tok = cli_next_token(&str);
++		if (tok == NULL)
++			return -1;
++		/* ⚠ andi $2,$2,0xff @0x1e250 / @0x1e4bc — the ORACLE TRUNCATES each vlan entry to
++		   8 bits before storing it into the 32-bit slot, so `4095` arrives as 255.  The
++		   usage text says uint32_t and the wire field is 32 bits; the truncation is real
++		   and it is stock's, on BOTH handlers.  Do not "fix" it. */
++		in->vlan[i] = onu_strtoul(tok, NULL, 10) & 0xff;
++	}
++
++	tok = cli_next_token(&str);
++	if (tok == NULL)
++		return -1;
++	in->vlan_mask = onu_strtoul(tok, NULL, 10);
++
++	tok = cli_next_token(&str);
++	if (tok == NULL)
++		return -1;
++	in->pass_on_match_enable = onu_strtoul(tok, NULL, 10);
++
++	tok = cli_next_token(&str);
++	if (tok == NULL)
++		return -1;
++	in->tagged_drop_enable = onu_strtoul(tok, NULL, 10);
++
++	tok = cli_next_token(&str);
++	if (tok == NULL)
++		return -1;
++	in->tagged_pass_enable = onu_strtoul(tok, NULL, 10);
++
++	return 0;
++}
++
++static int cli_gpe_vlan_tagging_filter_create(
++	struct onu_device *p_dev,
++	const char *p_cmd,
++	const uint32_t bufsize_max,
++	char *p_out)
++{
++	int ret = 0;
++	enum onu_errorcode fct_ret = (enum onu_errorcode) 0;
++	struct cli_gpe_vlan_tagging_filter_create_in in;
++	struct cli_gpe_vlan_tagging_filter_create_out out;
++	char *str;
++
++#ifndef ONU_DEBUG_DISABLE
++	static const char usage[] =
++		"Long Form: gpe_vlan_tagging_filter_create" ONU_CRLF
++		"Short Form: gpevtfc" ONU_CRLF
++		ONU_CRLF
++		"Input Parameter" ONU_CRLF
++		"- uint32_t index" ONU_CRLF
++		"- uint32_t vlan_count" ONU_CRLF
++		"- uint32_t vlan[64]" ONU_CRLF
++		"- uint32_t vlan_mask" ONU_CRLF
++		"- uint32_t pass_on_match_enable" ONU_CRLF
++		"- uint32_t tagged_drop_enable" ONU_CRLF
++		"- uint32_t tagged_pass_enable" ONU_CRLF
++		ONU_CRLF
++		"Output Parameter" ONU_CRLF
++		"- enum onu_errorcode errorcode" ONU_CRLF
++		"- uint32_t val" ONU_CRLF
++		ONU_CRLF;
++#else
++#undef usage
++#define usage ""
++#endif
++
++	if ((ret = onu_cli_check_help(p_cmd, usage, bufsize_max, p_out)) >= 0)
++		return ret;
++
++	memset(&in, 0, sizeof(in));
++	memset(&out, 0, sizeof(out));	/* sw $zero,0x12c($sp) @0x1e1ac */
++
++	CLI_CMD_TO_OUT(p_out, p_cmd, bufsize_max, str);
++
++	if (cli_gpe_vlan_tagging_filter_parse(str, &in) != 0)
++		return onu_cli_check_help("-h", usage, bufsize_max, p_out);
++
++	fct_ret = gpe_vlan_tagging_filter_create(p_dev, &in, &out);
++
++	return sprintf(p_out, "errorcode=%d val=%u " ONU_CRLF,
++		       (int)fct_ret, out.val);
++}
++
++static int cli_gpe_vlan_tagging_filter_set(
++	struct onu_device *p_dev,
++	const char *p_cmd,
++	const uint32_t bufsize_max,
++	char *p_out)
++{
++	int ret = 0;
++	enum onu_errorcode fct_ret = (enum onu_errorcode) 0;
++	struct cli_gpe_vlan_tagging_filter_create_in in;
++	char *str;
++
++#ifndef ONU_DEBUG_DISABLE
++	static const char usage[] =
++		"Long Form: gpe_vlan_tagging_filter_set" ONU_CRLF
++		"Short Form: gpevtfs" ONU_CRLF
++		ONU_CRLF
++		"Input Parameter" ONU_CRLF
++		"- uint32_t index" ONU_CRLF
++		"- uint32_t vlan_count" ONU_CRLF
++		"- uint32_t vlan[64]" ONU_CRLF
++		"- uint32_t vlan_mask" ONU_CRLF
++		"- uint32_t pass_on_match_enable" ONU_CRLF
++		"- uint32_t tagged_drop_enable" ONU_CRLF
++		"- uint32_t tagged_pass_enable" ONU_CRLF
++		ONU_CRLF
++		"Output Parameter" ONU_CRLF
++		"- enum onu_errorcode errorcode" ONU_CRLF
++		ONU_CRLF;
++#else
++#undef usage
++#define usage ""
++#endif
++
++	if ((ret = onu_cli_check_help(p_cmd, usage, bufsize_max, p_out)) >= 0)
++		return ret;
++
++	memset(&in, 0, sizeof(in));
++
++	CLI_CMD_TO_OUT(p_out, p_cmd, bufsize_max, str);
++
++	if (cli_gpe_vlan_tagging_filter_parse(str, &in) != 0)
++		return onu_cli_check_help("-h", usage, bufsize_max, p_out);
++
++	fct_ret = gpe_vlan_tagging_filter_set(p_dev, &in);
++
++	/* $LC28 "errorcode=%d \n" — WITH the trailing space, unlike onudea's $LC25 */
++	return sprintf(p_out, "errorcode=%d " ONU_CRLF, (int)fct_ret);
++}
++
+ /** Register misc commands */
+ void onu_cli_misc_register(
+ 	void)
+@@ -1643,6 +1969,14 @@
+ onu_cli_command_add("scebc", "sce_break_check", cli_sce_break_check);
+ onu_cli_command_add("gpepts", "gpe_pe_table_set", cli_gpe_pe_table_set);
+ onu_cli_command_add("gpeptg", "gpe_pe_table_get", cli_gpe_pe_table_get);
++/* #FAITHFUL-999zzzzm4 (#359): the oracle's onu_cli_misc_register registers these three HERE, at
++   its positions 24/25/26, immediately after gpeptg (23) and before gpevtfg (27) — read off the
++   onu_cli_command_add argument triples at 0x1e8e4/0x1e900/0x1e91c ($LC101..$LC106) with the
++   handler addresses 0x1dfb0 / 0x1e358 / 0x1e5bc in $6.  (gpevtfg sits at OUR position 0 rather
++   than 27; onu_cli_key_insert is keyed, not ordered, so that is cosmetic and left alone.) */
++onu_cli_command_add("onudea", "onu_dbg_event_add", cli_onu_dbg_event_add);
++onu_cli_command_add("gpevtfc", "gpe_vlan_tagging_filter_create", cli_gpe_vlan_tagging_filter_create);
++onu_cli_command_add("gpevtfs", "gpe_vlan_tagging_filter_set", cli_gpe_vlan_tagging_filter_set);
+ /* #164 (patch 999t): the oracle registers these three from misc too — onurarg is its 31st and
+    LAST registration, emitted as a TAIL CALL (`j onu_cli_command_add` @0x1e9a8). */
+ onu_cli_command_add("onusc", "onu_ssb_check", cli_onu_ssb_check);

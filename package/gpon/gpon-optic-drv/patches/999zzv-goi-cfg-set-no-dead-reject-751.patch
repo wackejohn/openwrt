@@ -1,0 +1,91 @@
+#250 / A4 — goi_cfg_set rejected a configuration 7.5.1 ACCEPTS, from a check that could never fire
+
+This is the REVERSE direction of the other two A4 patches in this bundle: not a missing reject, an
+EXTRA one. The oracle's `goi_cfg_set` @0x70cc (300 B) returns exactly **{0, -1}** — the -1 is a NULL
+check, and **-4001 is provably ABSENT**: a byte scan for `f0 5f` across all 300 bytes finds none, which
+covers every destination register, and the only immediate reaching the return is
+`0x71e0 addiu $16,$zero,-0x1`. The function performs **zero field validation** — it is a straight-line
+unpack of all 50 payload bytes — and it returns 0 even when `optic_state_set` fails
+(`0x71e8 move $2,$16` discards that rc; ours discards it too, so that half already matched).
+
+TWO INDEPENDENT REASONS THE CHECK GOES, and the second is the more interesting one:
+
+ 1. ⛔ **THE ORACLE HAS NO SUCH REJECT** (above). We were refusing input stock accepts.
+
+ 2. ⭐ **IT WAS UNREACHABLE ANYWAY — it tested a value THIS FUNCTION ASSIGNS ITSELF**, twenty lines
+    earlier, never the payload. With `is_falcon_chip_a1x()` = `chip_version <= OPTIC_CHIP_A12` and
+    `is_falcon_chip_a2x()` = `chip_version >= OPTIC_CHIP_A21`, exhaustively:
+      · a2x TRUE  → `delay_tx_disable = 0`, and a1x cannot also hold → the check is SKIPPED;
+      · a2x FALSE → `delay_tx_disable = 40`, so if a1x holds `40 < 28` is FALSE, and if a1x does not
+        hold either, the check is skipped.
+    There is no `chip_version` for which the body runs. GCC cannot fold it (`chip_version` is a
+    runtime global), which is precisely why it was still EMITTED — and why A4 saw the constant at all.
+    The `config->delay_tx_disable = 28;` inside it was a write that could never happen.
+
+⚠ **THIS IS NOT "REMOVING A SAFETY CHECK", AND THE DISTINCTION IS THE WHOLE POINT.** It validated a
+constant we had just assigned, not an input, and 28/40 is a hardware burst-timing parameter rather
+than an array index — nothing was being bounded. The genuine input-validation gaps the same A4 wave
+found went the OTHER way and were ADDED in this same bundle (999zzt: a raw 32-bit loop mode; 999zzu:
+an unbounded ioctl index). Adding those and removing this are the same discipline, not opposite ones.
+
+⚠ ALSO CONFIRMED BY AN INDEPENDENT OBSERVATION: our own boot log shows the driver requesting
+`a2x/phy11g.bin`, i.e. this hardware is A2x — so on the bench `delay_tx_disable` is 0 and the a1x arm
+is not even entered. That is corroboration, not the argument; the argument above holds for every
+`chip_version`.
+
+EVIDENCE: row found by A4 (`./ret_set.py`: OURS-ONLY `const:-4001`), the oracle's absence proven by a
+starved oracle-RE agent's exhaustive byte scan over the bounded span, and the unreachability derived
+from our own two chip predicates read from `drv_optic_common.h:1641-1648`. Spec:
+port_scoping/a4_specs/W1_BOSA_GOI_RETURNS.md · adjudication:
+port_scoping/A4_RETURN_SET_RESULTS_2026-08-18.md §6.2
+
+VERIFICATION, stated before the build: `./ret_set.py --diff --fn goi_cfg_set` must stop reporting an
+OURS-ONLY `const:-4001`, leaving the sets equal at `{0, -1}`. ⚠ NOT in the boot-validated r182 — this
+and 999zzu both owe the next boot.
+diff -urN a/src/drv_optic_goi.c b/src/drv_optic_goi.c
+--- a/src/drv_optic_goi.c	2026-08-18 17:12:18.483683580 +0100
++++ b/src/drv_optic_goi.c	2026-08-18 17:12:18.483864879 +0100
+@@ -104,14 +104,36 @@
+ 	p_ctrl->state.config_read[OPTIC_CONFIGTYPE_GOI] = true;
+ 	optic_state_set ( p_ctrl, OPTIC_STATE_CONFIG );
+ 
+-	/* range check */
+-	if (is_falcon_chip_a1x()) {
+-		if (config->delay_tx_disable < 28) {
+-			config->delay_tx_disable = 28;
+-			return OPTIC_STATUS_POOR;
+-		}
+-	}
++	/* ⬜ NO "range check" HERE, AND THE ONE THAT USED TO BE IS GONE FOR TWO REASONS (#250 / 999zzv).
++	   It read:
++	       if (is_falcon_chip_a1x()) {
++	               if (config->delay_tx_disable < 28) {
++	                       config->delay_tx_disable = 28;
++	                       return OPTIC_STATUS_POOR;      (that is -4001)
++	               }
++	       }
+ 
++	   1. ⛔ THE ORACLE HAS NO SUCH REJECT. `goi_cfg_set` @0x70cc (300 B) returns exactly `{0, -1}`:
++	      the -1 is a NULL check and there is NO `-0xfa1` anywhere in the span (byte scan for `f0 5f`
++	      over all 300 bytes = 0, which covers every destination register). It performs **zero field
++	      validation** — a straight-line unpack of all 50 payload bytes — and it returns 0 even when
++	      `optic_state_set` fails (`0x71e8 move $2,$16` discards that rc, which ours also does).
++	      ⇒ we were rejecting a configuration 7.5.1 accepts.
++
++	   2. ⭐ AND IT WAS UNREACHABLE ANYWAY — it tested a value THIS FUNCTION ASSIGNS ITSELF twenty
++	      lines earlier, never the payload. Exhaustively, with `is_falcon_chip_a1x()` =
++	      `chip_version <= OPTIC_CHIP_A12` and `is_falcon_chip_a2x()` = `chip_version >= OPTIC_CHIP_A21`:
++	        · a2x TRUE  -> `delay_tx_disable = 0`, and a1x cannot also be true -> the check is SKIPPED;
++	        · a2x FALSE -> `delay_tx_disable = 40`, so if a1x is true `40 < 28` is FALSE, and if a1x is
++	          also false the check is skipped.
++	      There is no chip_version for which the body runs. GCC cannot fold it away (chip_version is a
++	      runtime global), which is exactly why it was still EMITTED and why A4 saw the constant.
++	      ⇒ The `config->delay_tx_disable = 28;` inside it was a write that could never happen.
++
++	   ⚠ THIS IS NOT "REMOVING A SAFETY CHECK". It validated a constant we had just assigned, not an
++	     input, and 28/40 is a hardware burst-timing parameter rather than an index — nothing was
++	     being bounded. The genuine input-validation gaps found in the same A4 wave went the OTHER
++	     way and were ADDED (999zzt, 999zzu). */
+ 	return OPTIC_STATUS_OK;
+ }
+ 

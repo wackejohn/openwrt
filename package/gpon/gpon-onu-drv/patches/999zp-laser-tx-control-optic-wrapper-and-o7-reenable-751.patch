@@ -1,0 +1,160 @@
+#106/#147 LASER: port gtc_tx_control_optic + restore the O7 Disable_SN re-enable
+================================================================================
+⭐ THIS PATCH EXISTS BECAUSE THE SEQUENCING RULE CHANGED (user, 2026-08-07). The old rule was
+"non-laser FIRST, laser LAST"; it is now **author freely, gate ACTIVATION** (CLAUDE.md §LASER).
+The user's question was the right one — *"it will have to be done no matter what, so is there any
+case why we should stop every time something hits the laser?"* — and the old rule did not survive
+it: its stated reason was bench-verifiability, while its own next line admitted the LABEL does not
+track that (the PON handlers and ranging are non-laser and equally untestable fiber-less).
+
+⛔ WHAT IS STILL GATED, AND IT IS NOT THIS: booting an image where an arming path can actually
+execute. `laser_gate.sh` (./laser_gate.sh (build_verify 6m selftests it; LIVE check post-boot)) asserts pma_tx/pma_rx stay ABSENT from
+/proc/interrupts — those IRQs appear only once `optic_irq_set(...,ENABLE)` runs. Measured 0 on
+r112, before and after this patch. Fiber remains separately and fully gated.
+
+🔴 THE REAL FINDING — WE WERE ALREADY SHIPPING LASER CODE, IN THE WRONG SHAPE, WITH A HOLE.
+`./re_callees.py --callers optic_tx_enable` on both sides (the tool learned to answer for UND
+imports while doing this):
+    ORACLE : gtc_tx_control_optic x2  +  4 unnamed .text call sites
+    OURS   : ploam_fsm_state_set  x1
+So the question was never "should we start touching the laser" — we already call it. Ours is the
+O7-entry DISABLE. What was MISSING is the matching ENABLE, and our own source said so:
+    "Consequence meanwhile: on an OLT re-enable the ONU returns to O2 with its transmitter
+     still off."
+That is a real functional defect, fiber-only: after an OLT-commanded Disable_Serial_Number, the
+ONU never comes back. It was deferred solely by the old rule.
+
+WHAT LANDS
+  1. `gtc_tx_control_optic()` — oracle @0x55ff8, 52 B, decoded instruction by instruction:
+         beqz $4,.disable @0x55ffc
+         jal optic_tx_enable @0x56004  DELAY SLOT `addiu $4,$zero,1`  -> arg forced to exactly 1
+         j .end @0x5600c
+       .disable:
+         jal optic_tx_enable @0x56014  DELAY SLOT `nop` -> $4 unchanged, known 0 from the beqz
+       .end:
+         move $2,$zero @0x56020        -> ALWAYS returns 0
+     ⚠ The TWO optic_tx_enable calls are the two BRANCHES, not two sequential calls, and the
+     normalisation lives entirely in the delay slots. Reading it as "calls it twice" would have
+     produced a double-enable.
+  2. the O7 Disable_SN re-enable: `gtc_tx_control_optic(1)` immediately BEFORE the O2 transition,
+     matching @0x6a148 -> @0x6a150 -> @0x6a15c..@0x6a16c (the DIS clear, already ours). Order is
+     load-bearing and unchanged: the DIS read-modify-write stays BELOW the transition, because O2
+     entry sets SUF and computing the mask earlier would clobber it.
+  3. the O7-entry disable rerouted through the wrapper (`gtc_tx_control_optic(0)` rather than a
+     bare `optic_tx_enable(false)`), matching @0x6a03c. Transitively identical — the wrapper's
+     disable arm IS optic_tx_enable(0) — but it makes the call SHAPE match, so the callee-set
+     diff stops reporting a divergence.
+
+⛔ SAFETY PROPERTY WORTH STATING: this adds exactly ONE laser ENABLE to the tree, and it is gated
+on the OLT's own Disable_Serial_Number(enable) message — never on a bare state transition. That is
+strictly NARROWER than what we shipped before patch 998, which could be triggered by any caller of
+ploam_fsm_state_set (including the userspace ploam_state_set ioctl).
+--- a/src/drv_onu_ll_gtc.h	2026-08-07 23:49:15.928880089 +0100
++++ b/src/drv_onu_ll_gtc.h	2026-08-07 23:49:55.301076484 +0100
+@@ -288,6 +288,27 @@
+     \return literal 0, always -- the oracle has no error path. */
+ int gtc_tx_control(const uint32_t enable, const uint32_t ploam_request_only);
+ 
++/**
++   Drive the transmit OPTIC (the laser), normalising the argument.
++
++   #FAITHFUL-PORT (patch 999zp, #106/#147): oracle `gtc_tx_control_optic` @0x55ff8, 52 B.
++   Body is exactly a normalise-and-forward:
++       beqz $4, .disable          ; @0x55ffc
++       jal  optic_tx_enable       ; @0x56004, DELAY SLOT `addiu $4,$zero,1`  -> arg forced to 1
++       j    .end                  ; @0x5600c
++     .disable:
++       jal  optic_tx_enable       ; @0x56014, DELAY SLOT `nop` -> $4 unchanged, known 0 via beqz
++     .end:
++       move $2,$zero              ; @0x56020 -> ALWAYS returns 0
++   ⚠ The two `optic_tx_enable` calls are the two BRANCHES, not two sequential calls; the
++   argument normalisation lives entirely in the delay slots (a store/immediate in a MIPS
++   delay slot executes unconditionally — the branch decides which one you arrive at).
++   ⛔ This is a LASER-ARMING call. Per CLAUDE.md §LASER the rule is author freely / gate
++   ACTIVATION: writing it is fine, but any boot where it can actually fire is a per-action
++   confirmation. `laser_gate.sh` (./laser_gate.sh — build_verify 6m selftests it, LIVE check post-boot) asserts pma_tx/pma_rx stay absent.
++*/
++int gtc_tx_control_optic(const uint32_t enable);
++
+ /** Request upstream mode
+ 
+    \return true If upstream is enabled
+--- a/src/drv_onu_ll_gtc.c	2026-08-07 23:49:15.927040341 +0100
++++ b/src/drv_onu_ll_gtc.c	2026-08-07 23:49:55.301542900 +0100
+@@ -1177,6 +1177,23 @@
+    ⚠ The disable arm IGNORES ploam_request_only (`beqz $4,0x56E9C` @0x56E48 skips the
+    forward). Every oracle disable site nevertheless passes 1, and so do ours — matching the
+    call shape costs nothing and keeps the sites diffable against the binary. */
++/* the laser driver lives in mod_optic; mod_onu already imports this symbol (verified in the
++   symtab -- it is the ONE optic call our ploam layer already makes). */
++extern void optic_tx_enable(bool enable);
++
++/** Drive the transmit optic. Oracle gtc_tx_control_optic @0x55ff8 (52 B) -- see the header
++    for the instruction-level decode. Normalises to exactly 0/1 and always returns 0. */
++int gtc_tx_control_optic(const uint32_t enable)
++{
++	/* ⚠ NORMALISED, not forwarded: the oracle's enable arm puts `addiu $4,$zero,1` in the
++	   jal delay slot, so a caller passing 2 still reaches optic_tx_enable(1). Reproduce
++	   that rather than passing `enable` through -- the values are not observably different
++	   for a bool caller today, but the oracle's contract is 0/1 and the ONE caller that
++	   matters (#106) may not stay a bool. */
++	optic_tx_enable(enable ? true : false);
++	return 0;
++}
++
+ int gtc_tx_control(const uint32_t enable, const uint32_t ploam_request_only)
+ {
+ 	ONU_DEBUG_MSG("TxEnable - %s", enable ? "on" : "off");
+--- a/src/drv_onu_ploam.c	2026-08-07 23:49:15.931032135 +0100
++++ b/src/drv_onu_ploam.c	2026-08-07 23:49:55.302104676 +0100
+@@ -1887,6 +1887,8 @@
+ 	     onu_sn_equal(ploam_ctx->vendor_sn,
+ 				      msg->disable_sn.serial_number) == true)
+ 	    || (msg->disable_sn.ctrl == PLOAM_DSN_ENABLE_ALL)) {
++		/* oracle @0x6a148, BEFORE the transition -- see the note below. */
++		gtc_tx_control_optic(1);
+ 		ploam_fsm_state_set(ploam_ctx, PLOAM_STATE_O2);
+ 
+ 		/* #FAITHFUL-PORT (#152 BUNDLE A, patch 996): CLEAR the DIS alarm.
+@@ -1901,13 +1903,20 @@
+ 		   entry action SETS SUF. Computing `alarm & ~DIS` before that call
+ 		   and storing it after would clobber the freshly-set SUF bit. Keep
+ 		   this read-modify-write below the transition.
+-		   ⬜ NOT PORTED HERE, deliberately: the oracle also calls
+-		   `gtc_tx_control_optic(1)` @0x6a148 immediately BEFORE the
+-		   transition — a 52-byte wrapper on `optic_tx_enable(1)`. That is
+-		   the laser, and the binding rule sequences laser work LAST
+-		   (#147/#106). Consequence meanwhile: on an OLT re-enable the ONU
+-		   returns to O2 with its transmitter still off. Full note in
+-		   port_scoping/PLOAM_FSM_DECODE_2026-08-05.md §3a. */
++		   ✅ THE LASER RE-ENABLE IS NOW PORTED (patch 999zp). It sits
++		   ABOVE the transition, matching the oracle's order at @0x6a148
++		   (gtc_tx_control_optic(1)) -> @0x6a150 (ploam_fsm_state_set O2)
++		   -> @0x6a15c..@0x6a16c (the DIS clear below). Until 999zp this was
++		   deferred under the old "laser LAST" rule, and the recorded
++		   consequence was real: on an OLT re-enable the ONU returned to O2
++		   with its transmitter still off, i.e. it never came back after an
++		   OLT-commanded disable. The rule is now author-freely/gate-
++		   ACTIVATION (CLAUDE.md §LASER), so the half that was missing has
++		   landed with the half that was already here.
++		   ⛔ This is the ONLY unconditional laser ENABLE in our tree, and it
++		   is correctly gated on the OLT's own Disable_Serial_Number(enable)
++		   message -- never on a bare state transition. Do not hoist it out
++		   of this `if`. Full note: PLOAM_FSM_DECODE_2026-08-05.md §3a. */
+ 		ploam_ctx->alarm &= ~PLOAM_ALARM_DIS;
+ 		return 0;
+ 	}
+@@ -3224,7 +3233,12 @@
+ 		   binary and the note stands — see gtc_tx_control's body comment for
+ 		   why the disable arm was equivalent all along. The call is now the
+ 		   real two-argument function, so the question cannot recur. */
+-		optic_tx_enable(false);
++		/* #FAITHFUL-PORT (999zp): through the wrapper now, as the oracle
++		   does at @0x6a03c -- gtc_tx_control_optic(0), not a bare
++		   optic_tx_enable(0). Transitively identical (the wrapper's disable
++		   arm IS optic_tx_enable(0)); this makes the call SHAPE match too,
++		   so the callee-set diff stops reporting a divergence here. */
++		gtc_tx_control_optic(0);
+ 		gtc_tx_control(false, 1);
+ 		ploam_ctx->sn_mode = false;
+ 		gtc_ploam_flush();

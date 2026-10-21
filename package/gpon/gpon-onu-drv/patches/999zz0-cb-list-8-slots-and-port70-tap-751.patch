@@ -1,0 +1,119 @@
+--- a/src/drv_onu_lan_api_intern.h
++++ b/src/drv_onu_lan_api_intern.h
+@@ -39,9 +39,27 @@
+ #define ONU_NET_NETDEV_LAN3_PORT	4
+ /** WAN/LAN Exception Port Number*/
+ #define ONU_NET_NETDEV_EXC_PORT		5
+-/** Maximum netdev ports*/
++/** Maximum netdev ports — the number of NET DEVICES the netdev module creates.
++    ⛔ DO NOT RAISE THIS TO 8. It is NOT the callback-table size; see below. */
+ #define ONU_NET_MAX_NETDEV_PORT		6
+ 
++/** #FAITHFUL-PORT (#180, patch 999zz) — the CALLBACK-SLOT count, which is NOT the netdev count.
++    ORACLE `net_cb_list_register` @0x679c8 bounds the index with `slti $2,$4,0x8` and returns -1
++    above it, so the callback table has EIGHT slots. Only 0..5 are net DEVICES; slot 6 is the
++    port-70 TAP/CLONE target and slot 7 is the class-2 (pdu[2]==0xFE) sink — neither is a netdev.
++
++    🔴 THIS SEPARATION EXISTS BECAUSE CONFLATING THEM BROKE r123. The first cut simply raised
++    ONU_NET_MAX_NETDEV_PORT 6 -> 8. That constant ALSO drives `onu_netdev_probe`, which loops
++    `for (i = 0; i < ONU_NET_MAX_NETDEV_PORT; i++)` CREATING A NETDEV PER INDEX — so it tried to
++    create two devices that have no name or config, `[onu_netdev] init failed`, probe returned
++    -1, lct0 never appeared, and the cleanup path then `unregister_netdev`'d a device that was
++    never registered (WARNING at net/core/dev.c:11499). The bench came up with NO management
++    interface. ⇒ **Before widening a constant, enumerate its consumers.** The oracle's 8 bounds
++    REGISTRATION; nothing in it says there are 8 netdevs. */
++#define ONU_NET_NETDEV_TAP_PORT		6
++#define ONU_NET_NETDEV_FE_PORT		7
++#define ONU_NET_MAX_CB_SLOT		8
++
+ enum net_cb_type {
+ 	NET_CB_NA = -1,
+ 	/**
+--- a/src/drv_onu_api.h
++++ b/src/drv_onu_api.h
+@@ -657,7 +657,8 @@
+ 	   autonomous */
+ 	bool ploam_fsm_enable;
+ 	/** NET callbacks*/
+-	struct net_cb net_cb_list[ONU_NET_MAX_NETDEV_PORT];
++	struct net_cb net_cb_list[ONU_NET_MAX_CB_SLOT];	/* 999zz: 8 slots, oracle `slti 0x8`;
++						   only 0..5 are netdevs */
+ 	/** NET device*/
+ 	struct net_dev net_dev;
+ 	/** LAN port enable/disable status */
+--- a/src/drv_onu_lan.c
++++ b/src/drv_onu_lan.c
+@@ -4110,7 +4110,9 @@
+ 
+ int net_cb_list_register(const uint8_t netdev_port, struct net_cb *list)
+ {
+-	if (netdev_port >= ONU_NET_MAX_NETDEV_PORT)
++	/* 999zz: ORACLE @0x679c8 `slti $2,$4,0x8` -> -1. Slots 6/7 are the tap and the
++	   class-2 sink; they are registerable but are NOT netdevs. */
++	if (netdev_port >= ONU_NET_MAX_CB_SLOT)
+ 		return -1;
+ 	memcpy(	&(onu_control[0].net_cb_list[netdev_port]),
+ 		list, sizeof(struct net_cb));
+--- a/src/drv_onu_gpe.c
++++ b/src/drv_onu_gpe.c
+@@ -11409,6 +11409,60 @@
+ 			/* WAN: no exception header, delivered as received */
+ 			netdev_port = ONU_NET_NETDEV_WAN_PORT;
+ 		} else if (port == 2) {
++			/* #FAITHFUL-PORT (#180, patch 999zz) — the TAP/CLONE to slot 6.
++			   ORACLE 0x682b8-0x68308 (gate + memcpy) and 0x68590-0x685bc (the
++			   second alloc + the delivery), on cpu-egress port 70 ONLY, and
++			   BEFORE any classification — so the tap sees the frame exactly as
++			   it came off SSB, exception header and all.
++
++			   0x682b8  gate: buf alloc op present
++			   0x682c4  gate: cb_list[6].ops present
++			   0x682d0  gate: cb_list[6].ops->fn0 present
++			   0x68590  alloc(nb.len, &nb2)      ; a0 = *(sp+0x50) = nb.len
++			   0x682e8  memcpy(nb2.data, nb.data, nb.len)
++			   0x682f0  RE-CHECK cb_list[6].ops        <-- deliberately re-read
++			   0x682fc  RE-CHECK ops->fn0
++			   0x685ac  fn0(cb_list[6].arg, &nb2)
++
++			   ⚠ THE RE-CHECK AFTER THE ALLOC IS NOT REDUNDANT and is kept: the
++			   allocator is a foreign callback, so the oracle re-reads the slot
++			   rather than trusting the pointer it tested before calling out.
++
++			   🔴 OWNERSHIP IS ASYMMETRIC WITH THE MAIN PATH, VERIFIED BY HAND:
++			   at 0x685ac the callback's return value is IGNORED and 0x685b4 is a
++			   bare `j` to the classify — there is NO free of nb2 on any path. The
++			   main delivery frees on a negative return (0x6862c); the tap never
++			   does. That is stock's behaviour, so it is what we do; it is only
++			   safe because nothing registers slot 6, which is also why this whole
++			   block is INERT today (same shape as the 999zy LCT filter).
++			   ⚠ If anything ever registers slot 6, revisit this: a tap that
++			   rejects a frame would leak the clone.
++
++			   ⚠ STRUCTURAL DIFFERENCE, stated so it is not read as a divergence:
++			   the oracle stores an ops TABLE per slot and tests `ops` then
++			   `ops->fn0`; our `struct net_cb` stores the callback directly, so the
++			   two-level test collapses to one. The behaviourally meaningful part —
++			   testing again after the alloc — is preserved. */
++			if (net_buf_get != NULL &&
++			    ctrl->net_cb_list[ONU_NET_NETDEV_TAP_PORT].cb[NET_CB_RX] != NULL) {
++				struct net_buf tap_buf;
++
++				if (net_buf_get(net_buf.len, &tap_buf) == 0) {
++					onu_net_rx_cb_t tap_cb;
++					void *tap_dev;
++
++					memcpy(tap_buf.data, net_buf.data, net_buf.len);
++					/* 0x682f0/0x682fc: re-read, do not cache */
++					tap_cb = ctrl->net_cb_list[ONU_NET_NETDEV_TAP_PORT]
++							.cb[NET_CB_RX];
++					tap_dev = ctrl->net_cb_list[ONU_NET_NETDEV_TAP_PORT]
++							.net_dev;
++					if (tap_cb != NULL)
++						(void)tap_cb(tap_dev, &tap_buf);
++					/* no free: 0x685b4 is a bare `j`, ownership passes on */
++				}
++			}
++
+ 			/* LAN / LCT / exception punt path */
+ 			netdev_port = onu_gpe_lan_exception_handle(ctrl, &net_buf);
+ 			if (netdev_port < 0) {

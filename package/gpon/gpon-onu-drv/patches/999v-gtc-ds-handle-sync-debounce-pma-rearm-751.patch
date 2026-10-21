@@ -1,0 +1,256 @@
+#110 D7 Part A: onu_gtc_ds_handle — the frame-sync debounce, 3 PMA re-arms, and the ring gate
+=============================================================================================
+ORACLE `onu_gtc_ds_handle` @0x21544..0x2191c (984 B), decoded end to end and re-verified against
+the `.ko` before writing a line. Four divergences, all PON-side and none testable fiber-less.
+
+⚠ SCOPE IS DELIBERATELY PART A. The oracle's LOS-pin/SyncE leg and its GTCLOF restructure are
+NOT here — see "WHAT IS NOT IN THIS PATCH" at the end. Bisection beats a big landing.
+
+1. THE POLL EARLY-OUT MASK, and the ring gate it exists to reach
+   ORACLE @0x215b4 `andi $2,$2,0x98c0`. Ours ORed RXDAT(0x1) in as well → 0x98C1.
+   ⭐ The oracle EXCLUDES RXDAT ON PURPOSE: on the timer-poll path it falls through to compare
+   the DS PLOAM ring indices (@0x215c0 ctrl+0xF05B = cons, @0x215c4 ctrl+0xF05A = prod, the
+   producer being the byte patch 991 already identified from `sb $17,-0xfa6($16)` @0x1fd4c) and
+   returns 0 only when the ring is EMPTY. The question is "is a message QUEUED", not "did the
+   RXDAT bit latch". Ours asked neither: we ran the whole handler whenever RXDAT was set even
+   with an empty ring, and never consulted the indices at all.
+   ⚠ The oracle's @0x215f0 `beqz $2` tests a computed ADDRESS (ring base + slot*0x3a) and can
+   never be zero. Dead branch, deliberately not reproduced.
+
+2. 🔴 THE SYNC CONDITION WAS WRONG TWICE IN ONE LINE
+   ORACLE @0x21618 / @0x21700: `andi $3,$3,0x780 ; bne $3,0x780`.
+   **0x780 == GTC_DSSTAT_1_SFSTATE_SF_SYNC(0x600) | GTC_DSSTAT_1_STATE_SYNC(0x180)** — BOTH the
+   frame-sync and the SUPERFRAME state machines must read SYNC. Ours was
+       `if (downstr_gtc_dsstat_1 & GTC_DSSTAT_1_STATE_SYNC)`
+   which (a) ignored SFSTATE entirely, and (b) is a TRUTHINESS test on a two-bit FIELD —
+   STATE_SYNC is 0x180, so PSYNC(0x080) and RES(0x100) each make it true. We declared frame
+   sync in two states where the hardware says it is still hunting. Only an equality test on the
+   masked field is correct; the new GTC_DS_IN_SYNC() macro is spelled from the named bits and
+   compiles to the oracle's own two instructions.
+
+3. ⭐ SYNC IS A TWO-OBSERVATION EVENT — the debounce latch ctrl+0xF0D8 was entirely absent
+   ORACLE O1 @0x21608-0x216d8. On the FIRST poll that reports sync the oracle does NOT raise
+   PLOAM_GTC_FRAME_SYNC. It calls `optic_rx_pma_rx_data_reset()` @0x21630, sets the latch
+   @0x21638, and restarts TO0 at 1000 ms. Only the SECOND sighting clears the latch @0x2165c
+   and raises the event @0x21660. On loss of sync it stops/restarts TO0 and re-arms the PMA
+   again @0x216d4. Ours raised the event on the first sighting and never re-armed the PMA at
+   all — on fiber that is the difference between recovering the receiver and sitting in O1
+   asserting a sync the hardware has not achieved.
+   ⚠ ONU_TIMER_SYNC_VALUE is already 1000, matching the oracle's `0x3e8`. Checked, not assumed.
+
+4. THE O6 RE-SYNC LEG DID NOT EXIST AT ALL
+   ORACLE @0x216dc-0x21748, entered only from the TO0 tick (`bnez $17` @0x216dc skips it for
+   every other timer; ONU_TIMER_TO0 == 0). Same latch, same PMA re-arm, but a **10 ms** retry
+   (`addiu $5,$zero,0xa` @0x2172c/@0x21744) — not the O1 leg's 1000 ms. After a downstream
+   outage in O6 we never re-armed the receiver and never ran the fast retry.
+   ⚠ TWO DELAY SLOTS decide readings here and both are reproduced as UNCONDITIONAL:
+   `sb $zero,-0xf28($18)` @0x21740 is the slot of the `j` at @0x2173c (the latch clear), and
+   `move $4,$zero` @0x21708 is the slot of the `bne` that reaches the not-synced arm (the
+   argument is set up before the branch resolves).
+
+5. A QUEUED MESSAGE WITH NO EVENT FLAG WAS STRANDED
+   ORACLE @0x21838-0x218ac: after `event == 0` the oracle ALSO compares the ring indices
+   (@0x2186c/@0x21870) and returns -1 only when cons == prod. A queued downstream PLOAM with no
+   event bit still reaches ploam_fsm. Ours returned -1 unconditionally, so such a message sat
+   in the ring until some later interrupt happened to set an event.
+
+CROSS-MODULE: NOTHING TO PACKAGE
+--------------------------------
+`optic_rx_pma_rx_data_reset` is already GLOBAL **and** `EXPORT_SYMBOL()`-ed by our mod_optic
+(drv_optic_linux.c:2101 — its own comment reads "cross-module callee for onu-drv D7 (deferred
+wiring)"), and it is present in `symvers/gpon_optic_drv.symvers`. Only the prototype was
+missing on the onu side; it is declared here in the same style as drv_onu_ll_gtc.c's optic_ll_*
+imports. ⚠ GLOBAL alone would NOT have been enough — cross-module linkage needs the ksymtab
+entry, so that was checked separately rather than inferred from the symbol binding.
+
+WHAT IS NOT IN THIS PATCH, AND WHY
+----------------------------------
+· **The LOS-pin / SyncE leg** (oracle @0x21668-0x216bc): anon@0x1e9b0 predicate,
+  `onu_los_pin_update(0)` @0x21698, `synce_b13511 = 5` @0x216ac, SyncE GTC-LOF flag
+  ctrl+0x1364E = 0 @0x216bc. Needs `onu_los_pin_update` (48 B) and `onu_gpio_val_set` (40 B),
+  which exist in our tree only as a comment. ⚠ #110 records this as "blocked by #135" — that is
+  STALE: **#135 resolved as NOT a blocker** (the kernel gpio API is present and enabled; the
+  oracle's whole gpio layer is 6 wrappers totalling 468 B). It is unported work, not a blocker.
+· **ctrl+0x1364E** is the SyncE GTC-LOF flag — `ctx_access.py` shows its other users are
+  `onu_synce_gtc_lof_handle` (3 sites) and `gtc_init`. We have NEITHER. Writing it today would
+  create a never-READ static, which GCC deletes along with every store — invisible, not merely
+  inert (the static_audit lesson). It lands with its consumer or not at all.
+· **The GTCLOF restructure** (oracle @0x21750-0x21780): the oracle's leg is GTCLOF(0x40) ONLY,
+  gated on `curr_state != O1`, and sets **0x60 == PLOAM_LOS|PLOAM_LOF**. Ours tests DLOS and
+  GTCLSF as well, has no state gate, and sets only PLOAM_LOS in both legs — the "LOF" branch
+  assigning PLOAM_LOS looks like a carried 4.5.0 bug. Held back deliberately: it REMOVES
+  behaviour, it touches the same SyncE flag, and DLOS is asserted continuously on a fiber-less
+  bench, so unlike the rest of this patch it is plausibly bench-observable and deserves its own
+  change with its own probe.
+· One more divergence found and left for that patch: the final ACK @0x218f0 writes
+  `dsistat & ploam_ctx->dsimask` (the SHADOW at ctrl+0xF074), while ours writes
+  `dsistat & <dsimask read fresh from the register>`. Same source as the BER test, which we
+  already take from the shadow — so ours is internally inconsistent too.
+
+NOT BENCH-TESTABLE FIBER-LESS. Every path above needs downstream light: O1/O6 sync transitions,
+a populated DS PLOAM ring, GTCLOF. Per the boot-cadence rule this rides in the next PON bundle;
+`build_verify` gate 2bk is what actually checks it.
+--- a/src/drv_onu_common.c
++++ b/src/drv_onu_common.c
+@@ -416,6 +416,47 @@
+ 			true : false);
+ }
+ 
++/* #FAITHFUL-PORT (#110 D7, patch 999v) — prologue for onu_gtc_ds_handle.
++   ORACLE onu_gtc_ds_handle @0x21544..0x2191c (984 B). */
++
++/* 7.5.1 parity: mod_optic `optic_rx_pma_rx_data_reset` @0xe588 (72 B) re-arms the PMA receive
++   data path (tx_path_bert_get -> if BERT active return; else rx_afectrl_set(0,0),
++   sys_gpon_gtc_rx_reset(), rx_afectrl_set(1,0)). Our mod_optic already defines it AND
++   EXPORT_SYMBOL()s it — drv_optic_linux.c:2101, whose own comment reads "cross-module callee
++   for onu-drv D7 (deferred wiring)" — and it is present in symvers/gpon_optic_drv.symvers, so
++   no packaging change is needed. Declared here because the onu tree has no optic header; same
++   pattern as drv_onu_ll_gtc.c's optic_ll_* prototypes. */
++void optic_rx_pma_rx_data_reset(void);
++
++/* ORACLE ctrl+0xF0D8, uint8_t — the frame-sync DEBOUNCE latch, shared by the O1 leg
++   (@0x21624/@0x21638/@0x2165c) and the O6 re-sync leg (@0x2170c/@0x21724/@0x21740).
++   ⭐ IT IS WHAT MAKES SYNC A TWO-OBSERVATION EVENT: the FIRST time the receiver reports sync
++   the oracle only re-arms the PMA and starts a timer; PLOAM_GTC_FRAME_SYNC is raised on the
++   SECOND observation. Ours raised it on the first, with no PMA re-arm at all.
++   Divergent ctrl+0x1xxxx offset ⇒ file-static, per the DURABLE RULES. It is both read and
++   written here, so static_audit will not see it as inert. */
++static uint8_t gtc_sync_latch;
++
++/* ORACLE @0x21618 / @0x21700: `andi $3,$3,0x780; bne $3,0x780`.
++   0x780 == GTC_DSSTAT_1_SFSTATE_SF_SYNC(0x600) | GTC_DSSTAT_1_STATE_SYNC(0x180), i.e. BOTH the
++   frame-sync and the SUPERFRAME state machines must read SYNC.
++   🔴 TWO defects in the one line this replaces. It was
++       `if (downstr_gtc_dsstat_1 & GTC_DSSTAT_1_STATE_SYNC)`
++   which (a) ignored SFSTATE entirely and (b) is a TRUTHINESS test on a 2-bit FIELD: STATE_SYNC
++   is 0x180, so PSYNC (0x080) and RES (0x100) both make it true. We declared frame sync in two
++   states where the hardware says we are still hunting. An equality test on the masked field is
++   the only correct shape. */
++#define GTC_DSSTAT_1_SYNC_MASK \
++	(GTC_DSSTAT_1_STATE_MASK | GTC_DSSTAT_1_SFSTATE_MASK)
++#define GTC_DSSTAT_1_SYNC_BOTH \
++	(GTC_DSSTAT_1_STATE_SYNC | GTC_DSSTAT_1_SFSTATE_SF_SYNC)
++#define GTC_DS_IN_SYNC(stat) \
++	(((stat) & GTC_DSSTAT_1_SYNC_MASK) == GTC_DSSTAT_1_SYNC_BOTH)
++
++/* ORACLE @0x2172c / @0x21744: `addiu $5,$zero,0xa` — the O6 re-sync poll is 10 ms, NOT the
++   1000 ms ONU_TIMER_SYNC_VALUE the O1 leg uses. */
++#define ONU_TIMER_O6_RESYNC_VALUE	(10)
++
+ enum onu_errorcode onu_gtc_ds_handle(struct onu_control *ctrl,
+ 				     uint32_t timer_no)
+ {
+@@ -438,21 +479,90 @@
+ 	downstr_gtc_dsimask_1 = gtc_r32(downstr_gtc_dsimask_1);
+ 
+ 	if (timer_no == ONU_MAX_TIMER) {
++		/* #FAITHFUL-PORT (#110 D7, patch 999v). ORACLE @0x215b4: `andi $2,$2,0x98c0`.
++		   Ours ORed in GTC_DSISTAT_1_RXDAT (0x1) as well, making the mask 0x98C1.
++		   ⭐ THE ORACLE EXCLUDES RXDAT ON PURPOSE. On the timer-poll path a pending
++		   RXDAT is not by itself work: the oracle falls through to compare the DS
++		   PLOAM ring indices (@0x215c0 ctrl+0xF05B = cons, @0x215c4 ctrl+0xF05A =
++		   prod) and returns 0 when the ring is EMPTY. So the question it asks is
++		   "is there a message QUEUED", not "did the RXDAT bit latch".
++		   Ours asked neither: with RXDAT in the mask we ran the whole handler on
++		   every poll where the bit was set even with an empty ring, and — because
++		   we never looked at the indices — we could also early-return with a NON-empty
++		   ring when no istat bit happened to be set.
++		   ⚠ The oracle's @0x215f0 `beqz $2` after the index arithmetic tests a
++		   computed ADDRESS (ring base + slot*0x3a), which is never 0. Dead branch;
++		   deliberately not reproduced. */
+ 		if ((downstr_gtc_dsistat_1 &
+-		     (GTC_DSISTAT_1_RXDAT | GTC_DSISTAT_1_GTCLSF |
++		     (GTC_DSISTAT_1_GTCLSF |
+ 		      GTC_DSISTAT_1_GTCLOF | GTC_DSISTAT_1_DLOS |
+ 		      GTC_DSISTAT_1_BERINTV | GTC_DSISTAT_1_SF)) == 0) {
+-			return ret;
++			if (ploam_ctx->ds_ring_cons == ploam_ctx->ds_ring_prod)
++				return ret;
+ 		}
+ 	}
+ 
+-	/* PSync */
++	/* PSync — #FAITHFUL-PORT (#110 D7, patch 999v). ORACLE @0x21608-0x216d8.
++	   The old body was two lines and diverged three ways: the condition (see
++	   GTC_DS_IN_SYNC above), the missing debounce latch, and three absent
++	   optic_rx_pma_rx_data_reset() calls. On fiber, failing to re-arm the PMA on a
++	   sync transition is the difference between recovering the receiver and sitting
++	   in O1 declaring a sync the hardware has not actually achieved. */
+ 	if (ploam_ctx->curr_state == PLOAM_STATE_O1) {
+-		if (downstr_gtc_dsstat_1 & GTC_DSSTAT_1_STATE_SYNC) {
+-			ploam_ctx->event |= PLOAM_GTC_FRAME_SYNC;
++		if (GTC_DS_IN_SYNC(downstr_gtc_dsstat_1)) {
++			if (gtc_sync_latch == 0) {
++				/* FIRST sighting: re-arm the PMA, latch, restart TO0. */
++				optic_rx_pma_rx_data_reset();		/* @0x21630 */
++				gtc_sync_latch = 1;			/* @0x21638 */
++				onu_timer_stop(ONU_TIMER_TO0);		/* @0x2163c */
++				onu_timer_start(ONU_TIMER_TO0,
++						ONU_TIMER_SYNC_VALUE);	/* @0x21648 */
++			} else {
++				/* SECOND sighting: now it counts. */
++				gtc_sync_latch = 0;			/* @0x2165c */
++				ploam_ctx->event |= PLOAM_GTC_FRAME_SYNC; /* @0x21660 */
++				/* ⬜ Part B, deliberately NOT here: the oracle also runs a
++				   LOS-pin / SyncE leg @0x21668-0x216bc — anon@0x1e9b0 (a
++				   predicate), onu_los_pin_update(0) @0x21698, synce_b13511 = 5
++				   @0x216ac and the SyncE GTC-LOF flag ctrl+0x1364E = 0 @0x216bc.
++				   It needs onu_los_pin_update (48 B) + onu_gpio_val_set (40 B),
++				   neither of which exists in our tree yet, and the LOF flag has
++				   no consumer here until onu_synce_gtc_lof_handle is ported —
++				   a store to it would be a never-READ static that GCC deletes
++				   outright (the static_audit trap), i.e. invisible, not merely
++				   inert. Tracked on #110. */
++			}
++		} else {
++			onu_timer_stop(ONU_TIMER_TO0);			/* @0x216c0 */
++			onu_timer_start(ONU_TIMER_TO0,
++					ONU_TIMER_SYNC_VALUE);		/* @0x216cc */
++			optic_rx_pma_rx_data_reset();			/* @0x216d4 */
++		}
++	}
++
++	/* O6 re-sync poll — #FAITHFUL-PORT (#110 D7, patch 999v). ORACLE @0x216dc-0x21748,
++	   entered only from the TO0 tick (`bnez $17` @0x216dc skips it for every other
++	   timer, and ONU_TIMER_TO0 == 0). We had no O6 leg at all: after a downstream
++	   outage in O6 the receiver was never re-armed and the 10 ms retry never ran. */
++	if (timer_no == ONU_TIMER_TO0 &&
++	    ploam_ctx->curr_state == PLOAM_STATE_O6) {		/* @0x216f0 */
++		if (GTC_DS_IN_SYNC(downstr_gtc_dsstat_1)) {	/* @0x21700 */
++			if (gtc_sync_latch == 0) {
++				optic_rx_pma_rx_data_reset();	/* @0x21718 */
++				gtc_sync_latch = 1;		/* @0x21724 */
++				onu_timer_start(ONU_TIMER_TO0,
++					ONU_TIMER_O6_RESYNC_VALUE); /* @0x2172c */
++			} else {
++				/* ⚠ @0x21740 is the DELAY SLOT of the `j` at @0x2173c, so this
++				   store is UNCONDITIONAL on that path — it is the latch clear,
++				   not a conditional one. */
++				gtc_sync_latch = 0;
++			}
+ 		} else {
+-			onu_timer_stop(ONU_TIMER_TO0);
+-			onu_timer_start(ONU_TIMER_TO0, ONU_TIMER_SYNC_VALUE);
++			/* ⚠ a0 was zeroed at @0x21708, the delay slot of the `bne` that got
++			   us here — the argument is set up before the branch resolves. */
++			onu_timer_start(ONU_TIMER_TO0,
++					ONU_TIMER_O6_RESYNC_VALUE);	/* @0x21744 */
+ 		}
+ 	}
+ 
+@@ -548,7 +658,14 @@
+ 		break;
+ 	}
+ 
+-	if (timer_no != ONU_TIMER_TO0 && ploam_ctx->event == 0) {
++	/* #FAITHFUL-PORT (#110 D7, patch 999v). ORACLE @0x21838-0x218ac.
++	   The oracle bails out here ONLY when there is also nothing queued: after
++	   `event == 0` it compares the DS PLOAM ring indices (@0x2186c/@0x21870) and
++	   returns -1 only if cons == prod. A queued downstream message with no event
++	   flag set still reaches ploam_fsm. Ours returned -1 unconditionally, so such a
++	   message sat in the ring until some later interrupt happened to set an event. */
++	if (timer_no != ONU_TIMER_TO0 && ploam_ctx->event == 0 &&
++	    ploam_ctx->ds_ring_cons == ploam_ctx->ds_ring_prod) {
+ 		ret = ONU_STATUS_ERR;
+ 		goto err;
+ 	}

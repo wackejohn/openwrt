@@ -1,0 +1,155 @@
+Faithful 7.5.1: optic_calc_temperature_ext is ARITY FIVE and its V(0K) reference is the
+per-unit config.measurement.v0k_tref — closing #200's open half. The 1200 is gone.
+
+⭐ WHAT THIS FINISHES. Patch 999b fixed #200's sign inversion and wrote, in the code, that the
+`1200` was "a separate defect and an arity change; it needs the field identified on our side".
+The field is identified. That paragraph is REPLACED, not appended to.
+
+⭐ ARITY FIVE IS PROVEN BY THE FRAME, not by counting registers:
+    6378  addiu $sp, $sp, -0x30
+    6380  lw    $16, 0x40($sp)     ; 0x30 + 0x10 = the FIRST incoming stack argument
+    63a4  beqz  $16, 0x6428        ; ...and it is the pointer the NULL check tests -> arg 5
+    63a0  andi  $7, $7, 0xffff     ; arg 4 is SIXTEEN bits, like args 1-3
+    63ac  sll   $4, $7, 0xe        ; X = arg4 << OPTIC_FLOAT2INTSHIFT_VOLTAGE_FINE
+    63b0  addiu $5, $zero, 0x3e8   ; /1000
+So $4..$7 are all four register arguments and none of them is the output. Ours was arity-4 with
+the fourth register holding the out pointer and the reference nailed shut at 1200.
+
+⭐ THE FIFTH ARGUMENT'S SOURCE, at the sole oracle call site @0x9f34-0x9f4c:
+    9f34  lhu   $4, 0x170($16)     ; voltage_offset_pn
+    9f38  lhu   $5, 0x658($16)     ; config.measurement.tscal_ref
+    9f40  lhu   $6, 0x26($sp)      ; u_corr — the freshly measured voltage
+    9f3c  lhu   $7, 0x68e($16)     ; <<< v0k_tref
+    9f44  addiu $2, $sp, 0x24      ; &t_nom ...
+    9f4c  sw    $2, 0x10($sp)      ; ... in the jal's DELAY SLOT, so it IS the stack argument
+
+⭐ WHY 0x68e IS v0k_tref, BY A ROUTE W40 §10.1 DID NOT HAVE. That spec had to leave this an
+INFERENCE because nothing could measure the OURS side. Our modules carry full DWARF, so
+`struct_offset.py` now reads our own layout out of the binary instead of off the header by eye:
+tscal_ref +0x30 = t_src (4 B), +0x34 = vdd_scal (2 B), +0x36 = v0k_tref (2 B) — the SAME three
+relative offsets, widths and order as the oracle's 0x688 / 0x68c / 0x68e from its 0x658 anchor.
+⚠ RELATIVE, NEVER ABSOLUTE: `optic_control` is kernel-private and our absolute offsets run a
+uniform +0x1f8 higher. An absolute-offset assertion would FAIL on a correct port, so none is added.
+
+⭐ AND THE VALUE IS NOT 1200 ON THIS UNIT — IT IS 1255. Read back by our own clone at r140:
+`optic mmcg` -> `t_src=1 vdd_scal=1024 v0k_tref=1255`, all 19 fields byte-identical to stock
+(port_scoping/stock_bench_baseline/clone_r140_optic_state.txt). So the hardcode was wrong by
+55 mV = 901 fine-volt units on the one unit we test on, and would be wrong by a DIFFERENT amount
+on any other unit — this is per-unit calibration data out of mtd1. A constant cannot be right
+here even in principle, which is the real reason to fix it rather than the 55 mV.
+
+⚠ SIGN, so nobody "fixes" this back: v0k_tref enters with a PLUS and the other two terms with a
+MINUS (`X - voltage - offset`, the two consecutive `subu` at 0x63c8/0x63cc). RAISING v0k_tref
+RAISES the reported temperature: +901 units in the bracket is +901 * 0.478745 = +431 in K×16
+= +27 K at this unit's tscal_ref of 1004.
+
+⚠ THAT IS THE OPPOSITE DIRECTION FROM 999zzzz (W40 D4, −245 K), AND THAT IS THE POINT. Either
+defect alone leaves the reading out of range; only both together land it. Neither was diagnosable
+from the reported number while the other stood, so they are landed and predicted TOGETHER rather
+than one per boot. The prediction is arithmetic, not a hope — see the r199 prediction file.
+
+diff -urN a/src/drv_optic_calc.c b/src/drv_optic_calc.c
+--- a/src/drv_optic_calc.c	2026-08-21 14:01:18.012963381 +0100
++++ b/src/drv_optic_calc.c	2026-08-21 14:01:18.014589734 +0100
+@@ -2640,6 +2640,7 @@
+ 						  voltage_offset_pn,
+ 					          const uint16_t tscal_ref,
+ 						  const uint16_t voltage,
++						  const uint16_t v0k_tref,
+ 						  uint16_t *t_nom )
+ {
+ 	int32_t temp;
+@@ -2650,8 +2651,8 @@
+ 		return OPTIC_STATUS_ERR;
+ 
+ 	/**
+-	temperature(nominal) = (1200 [mV] - (U_corr [mv] - offset[mV])) * tscal_ref [K/mV] >> OPTIC_FLOAT2INTSHIFT_TSCALREF
+-	V = (1200 [mV] - (U_corr [mv] - offset[mV])) / 1000 << OPTIC_FLOAT2INTSHIFT_VOLTAGE_FINE
++	temperature(nominal) = (v0k_tref [mV] - (U_corr [mv] - offset[mV])) * tscal_ref [K/mV] >> OPTIC_FLOAT2INTSHIFT_TSCALREF
++	V = (v0k_tref [mV] - (U_corr [mv] - offset[mV])) / 1000 << OPTIC_FLOAT2INTSHIFT_VOLTAGE_FINE
+ 	temperature(nominal) = V >> OPTIC_FLOAT2INTSHIFT_VOLTAGE_FINE * tscal_ref [K/mV] *1000 >> OPTIC_FLOAT2INTSHIFT_TSCALREF
+ 
+ 	temperature stored as << OPTIC_FLOAT2INTSHIFT_TEMPERATURE
+@@ -2707,12 +2708,45 @@
+ 	     The oracle keeps everything in the 32-bit `subu` chain and lets the final abs() deal
+ 	     with a negative, which is what we now do. (This is why the local is deleted rather
+ 	     than just re-signed: there is nothing left for it to hold.)
+-	   ⬜ NOT FIXED HERE, on purpose: the `1200` below is HARDCODED where the oracle reads its
+-	     reference from `ctrl+0x68e` and passes it as a FIFTH argument (the oracle is arity-5,
+-	     we are arity-4). That is a separate defect and an arity change; it needs the field
+-	     identified on our side and must not ride along with a sign fix that has to be
+-	     attributable on its own boot. Tracked in #200. */
+-	temp = (1200 << OPTIC_FLOAT2INTSHIFT_VOLTAGE_FINE);
++	   ✅ #200's OPEN HALF IS NOW CLOSED -- W40 D6, and the `1200` is GONE. This block used to
++	     say the arity-5 fifth argument was "a separate defect" that "needs the field identified
++	     on our side"; the field is identified and it is `config.measurement.v0k_tref'.
++	       ORACLE optic_calc_temperature_ext @0x6378, prologue and first step:
++	         63a0  andi  $7, $7, 0xffff     ; arg 4 is SIXTEEN bits, like args 1-3
++	         6380  lw    $16, 0x40($sp)     ; frame is -0x30, so 0x30+0x10 = arg 5 = the out ptr
++	         63a4  beqz  $16, 0x6428        ; out == NULL -> -1
++	         63ac  sll   $4, $7, 0xe        ; X = arg4 << OPTIC_FLOAT2INTSHIFT_VOLTAGE_FINE
++	         63b0  addiu $5, $zero, 0x3e8   ; /1000
++	     ⇒ ARITY IS FIVE, PROVEN BY THE FRAME, not by counting registers: with a -0x30 frame the
++	     first incoming STACK argument sits at 0x40($sp), and that is the pointer the NULL check
++	     tests. $4..$7 are therefore all four register arguments, none of them the output.
++	       ORACLE call site, optic_mm_temp_ext_get @0x9f34-0x9f4c:
++	         9f34  lhu   $4, 0x170($16)     ; voltage_offset_pn
++	         9f38  lhu   $5, 0x658($16)     ; config.measurement.tscal_ref
++	         9f40  lhu   $6, 0x26($sp)      ; u_corr, the freshly measured voltage
++	         9f3c  lhu   $7, 0x68e($16)     ; <<< THE FIFTH ARGUMENT'S SOURCE
++	         9f44  addiu $2, $sp, 0x24      ; &t_nom ...
++	         9f4c  sw    $2, 0x10($sp)      ; ... DELAY SLOT of the jal -> stack arg
++	     ⭐ WHY 0x68e IS `v0k_tref' AND NOT A GUESS: it is a 16-bit load at tscal_ref's anchor
++	     +0x36, and struct_offset.py reads OUR OWN kernel struct (from the module's DWARF, not
++	     from the header by eye) as tscal_ref+0x30 = t_src, +0x34 = vdd_scal, +0x36 = v0k_tref --
++	     the SAME three relative offsets as the oracle's 0x688 / 0x68c / 0x68e from 0x658. Three
++	     consecutive fields, matching widths (4/2/2), matching order. Relative and not absolute
++	     because optic_control is kernel-private: our absolute offsets run +0x1f8 higher, so an
++	     absolute assertion here would FAIL for a correct port.
++	     ⭐ AND THE VALUE IS NOT 1200 ON THIS UNIT -- it is 1255, read back by our own clone at
++	     r140 (`optic mmcg' -> `t_src=1 vdd_scal=1024 v0k_tref=1255', all 19 fields byte-identical
++	     to stock: port_scoping/stock_bench_baseline/clone_r140_optic_state.txt). So the hardcoded
++	     1200 was wrong by 55 mV = 901 fine-volt units on the very unit we test on, and it would
++	     be wrong by a DIFFERENT amount on any other unit, because this is per-unit calibration
++	     data out of mtd1. A hardcoded constant cannot be right here even in principle.
++	     ⚠ Sign check, so nobody "fixes" this back: v0k_tref enters with a PLUS and the other two
++	     terms with a MINUS (`X - voltage - offset', the two consecutive subu at 0x63c8/0x63cc),
++	     so RAISING v0k_tref RAISES the reported temperature. 1255 vs 1200 is +901 units in the
++	     bracket, which at this unit's tscal_ref == 1004 is +901 * 0.478745 = +431 in K x 16,
++	     i.e. +27 K. That is the OPPOSITE direction from W40 D4's -245 K, which is why neither
++	     defect could be diagnosed from the reported value alone while the other stood. */
++	temp = (v0k_tref << OPTIC_FLOAT2INTSHIFT_VOLTAGE_FINE);
+ 	temp = optic_int_div_rounded ( temp, 1000 );
+ 
+ 	temp = (temp - voltage - voltage_offset_pn) * tscal_ref;
+diff -urN a/src/drv_optic_calc.h b/src/drv_optic_calc.h
+--- a/src/drv_optic_calc.h	2026-08-21 14:01:18.013143991 +0100
++++ b/src/drv_optic_calc.h	2026-08-21 14:01:18.013408820 +0100
+@@ -187,6 +187,7 @@
+ 						  voltage_offset_pn,
+ 					          const uint16_t tscal_ref,
+ 						  const uint16_t voltage,
++						  const uint16_t v0k_tref,
+ 						  uint16_t *t_nom );
+ enum optic_errorcode optic_calc_voltage_digitword ( struct optic_control
+ 						    *p_ctrl,
+diff -urN a/src/drv_optic_mm.c b/src/drv_optic_mm.c
+--- a/src/drv_optic_mm.c	2026-08-21 14:01:18.013213993 +0100
++++ b/src/drv_optic_mm.c	2026-08-21 14:01:18.014924374 +0100
+@@ -1610,9 +1610,15 @@
+ 	if (ret != OPTIC_STATUS_OK)
+ 		return ret;
+ 
++	/* #FAITHFUL (W40 D6): arg 4 is the oracle's `lhu $7, 0x68e($16)' at 0x9f3c -- the
++	   per-unit V(0K) reference out of the mm config, NOT the 1200 we used to hardcode.
++	   Kept in the oracle's argument ORDER (offset, tscal_ref, voltage, v0k_tref, out) so the
++	   call is comparable to 0x9f34-0x9f4c register for register. */
+ 	ret = optic_calc_temperature_ext ( meas->voltage_offset_pn,
+ 						 config->measurement.tscal_ref,
+-						 u_corr, &t_nom );
++						 u_corr,
++						 config->measurement.v0k_tref,
++						 &t_nom );
+ 	if (ret != OPTIC_STATUS_OK)
+ 		return ret;
+ 

@@ -1,0 +1,123 @@
+#250 / A4 — bosa_tx_cfg_set stored an integration coefficient 7.5.1 REFUSES with -4001
+
+The last of #250's two owed A4 rows that had a mechanism but no patch. It was held back because
+two PAYLOAD BYTE OFFSETS had to be mapped onto our C structs first, and mapping a payload offset
+by eye is exactly how four cal payload-size defects shipped (#211). So it was measured, three ways.
+
+THE ORACLE (bosa_tx_cfg_set @0xed94, 0x16c B) — two separate branches, one shared reject block:
+
+    eda4  lw    $17, 0x1460($4)      ; the optic_control pointer out of p_dev
+    eda8  lbu   $3, 0x4($5)          ; payload[0x04]
+    edac  lbu   $2, 0x628($17)       ; optic_control+0x628
+    edb0  sltu  $2, $3, $2           ; ACCEPT predicate: payload < limit
+    edb4  beqz  $2, 0xeee4           ; so REJECT iff payload >= limit
+    edb8  move  $16, $5              ; DELAY SLOT -- register only
+    edbc  lbu   $3, 0x5($5)          ; payload[0x05] against ctrl+0x629, same shape
+    edc8  beqz  $2, 0xeee4
+    eee4  addiu $16, $zero, -0xfa1   ; -4001
+
+Both operands are `lbu` on both sides, so the compare is over 0..255 and signedness is
+immaterial — the property is `>=`, not the mnemonic. Two branches rather than one fused test, so
+the return value cannot say which of the two fields failed.
+
+⭐ THE MAPPING, WHICH IS THE ACTUAL DELIVERABLE — THREE INDEPENDENT WITNESSES:
+ 1. OFFSET ARITHMETIC on our own `__PACKED__` structs. `struct optic_bosa_tx_config` is
+    loop_mode(4) at 0x00, then `uint8_t intcoeff_init[2]` at **0x04/0x05** — the two compared
+    bytes. `struct optic_range_config` reaches `uint8_t intcoeff_max[2]` at **0x18/0x19** — the
+    two bytes the oracle's `goi_range_cfg_set` stores from (`lbu 0x18($5)` / `sb 0x628($16)` at
+    0x76a4, and 0x19 -> 0x629 at 0x76ac; both `sb`, so they are two uint8_t and not one uint16).
+ 2. THE TOTALS AGREE, so no offset skew can hide inside them: `optic_table_dump` reports
+    `FIO_BOSA_TX_CFG_SET 34/0` and `FIO_GOI_RANGE_CFG_SET 40/0` for the ORACLE *and* for ours.
+    A per-field offset claim is only ever as good as the total it sits in — that is what makes
+    this different from #211, where the totals disagreed and nobody had checked.
+ 3. THE FIELD NAMES SAY THE SAME THING: "Bias/Modulation integration coefficient (initial
+    value)" bounded by "Bias/Modulation integration coefficient maximum value" — and our own
+    `optic_mpd_integration` ALREADY compares `calibrate.intcoeff[i]` against
+    `config.range.intcoeff_max[i]`, which is the same pairing the oracle reads at 0xdb04.
+    A semantic witness is worth having: arithmetic that lands on a field whose name is unrelated
+    is the shape of an off-by-N.
+
+⚠ -4001 IS STOCK'S ANSWER UNTIL `FIO_GOI_RANGE_CFG_SET` HAS RUN, AND THAT IS FAITHFUL, not a
+regression. `optic_control` is `.bss` with no init default and `goi_range_cfg_set` is the ONLY
+writer of ctrl+0x628/0x629 anywhere in the oracle module (`ctx_access.py 0x628 --optic` -> 4
+sites, one store; `0x629` -> 3 sites, one store), so before range config both limits are 0 and
+every `intcoeff_init >= 0` is refused. We run the byte-identical stock userland, so it issues the
+same ioctls in the same order and gets the same answer it gets on stock.
+⚠ THE TEST GOES BEFORE THE FIRST STORE, and that is load-bearing for the same reason it is in
+999zzu: the real dispatcher is `optic_ll_copy` @0x1aa34 calling `handler(base, base+8)`, so in and
+out ALIAS. The oracle performs NO store on the reject path — verified across its whole 0x16c span,
+no `sb`/`sh`/`sw` uses the payload pointer as a base — so a rejected request leaves the caller's
+buffer byte-identical. Our version wrote `bosa->loop_mode` as its very first statement.
+
+⛔ THE loop_mode ASYMMETRY SURVIVES UNCHANGED — DO NOT "MAKE THEM CONSISTENT". This function still
+stores `loop_mode` with no 0..3 test, exactly as the oracle does; 999zzt validates it in
+`bosa_loopmode_set` and this one does not. ⚠ 999zzt's own header calls this function "a
+straight-line unpack of all 50 bytes" and BOTH halves of that phrase are wrong: the payload is 34
+bytes (50 is FIO_GOI_CFG_SET's), and it is not straight-line — it carries these two rejects. The
+claim 999zzt actually needed, that there is no `< 4` check on loop_mode, is still true and is
+re-verified here. That header has been corrected rather than left to contradict this one.
+
+EVIDENCE: A4 row (`./ret_set.py --diff`: ORACLE-ONLY `const:-4001`), mechanism decoded by a
+starved oracle-RE agent reading only the oracle `.ko`, spec
+port_scoping/a4_specs/W6_BOSA_TX_CFG_SET_PAYLOAD.md items 2/3/6 (each marked VERIFIED there), and
+the payload mapping re-derived here from our own headers plus `optic_table_dump`.
+diff -urN a/src/drv_optic_bosa.c b/src/drv_optic_bosa.c
+--- a/src/drv_optic_bosa.c	2026-08-18 22:48:14.396791719 +0100
++++ b/src/drv_optic_bosa.c	2026-08-18 22:48:14.397013451 +0100
+@@ -119,6 +119,56 @@
+ 	enum optic_errorcode ret = OPTIC_STATUS_OK;
+ 	uint8_t i;
+ 
++	/* #FAITHFUL-999zzx: 7.5.1 REJECTS an integration coefficient that is at or above the
++	   configured maximum, with -4001, and it does so BEFORE touching anything. We accepted
++	   every value and stored it.
++
++	   ORACLE bosa_tx_cfg_set @0xed94 (0x16c B) -- two separate branches, both to the same
++	   reject block at 0xeee4, both unsigned BYTE compares:
++	       eda8  lbu  $3, 0x4($5)        payload[0x04]
++	       edac  lbu  $2, 0x628($17)     optic_control+0x628
++	       edb0  sltu $2, $3, $2         accept iff payload < limit
++	       edb4  beqz $2, 0xeee4         so reject iff payload >= limit
++	       edbc  lbu  $3, 0x5($5)        payload[0x05]  \  same shape against
++	       edc0  lbu  $2, 0x629($17)     ctrl+0x629     /  ctrl+0x629
++	       eee4  addiu $16, $zero, -0xfa1     -4001
++	   Two branches, not one fused test, so the return cannot say WHICH field failed.
++
++	   ⭐ THE PAYLOAD MAPPING IS THE PART THAT HAD TO BE MEASURED, NOT EYEBALLED -- mapping a
++	   payload offset by eye is how four cal payload-size defects shipped (#211). THREE
++	   independent witnesses agree:
++	     1. offset arithmetic on our own __PACKED__ struct optic_bosa_tx_config puts
++	        loop_mode at 0x00-0x03 and intcoeff_init[2] at 0x04/0x05 -- the compared bytes;
++	        and on struct optic_range_config, intcoeff_max[2] lands at 0x18/0x19 -- exactly
++	        the bytes the oracle's goi_range_cfg_set stores from (0x76a4/0x76ac, both `sb`).
++	     2. the SIZES AGREE on both sides, so no offset skew can be hiding: optic_table_dump
++	        reports FIO_BOSA_TX_CFG_SET 34/0 and FIO_GOI_RANGE_CFG_SET 40/0 for oracle AND
++	        ours. A per-field offset claim is only as good as the total it sits in.
++	     3. the FIELD NAMES say the same thing: "integration coefficient (initial value)"
++	        bounded by "integration coefficient maximum value" -- and our own
++	        optic_mpd_integration already compares calibrate.intcoeff[i] against
++	        config.range.intcoeff_max[i], the same pairing the oracle reads at 0xdb04.
++
++	   ⚠ -4001 IS STOCK'S ANSWER UNTIL FIO_GOI_RANGE_CFG_SET HAS RUN, and that is faithful,
++	   not a regression: optic_control is .bss, goi_range_cfg_set is the ONLY writer of
++	   ctrl+0x628/0x629 in the whole oracle module (ctx_access: 4 and 3 sites, one store
++	   each), so before range config both limits are 0 and every intcoeff_init >= 0 is
++	   refused. We run the byte-identical stock userland, so it issues the same ioctls in the
++	   same order and sees the same answer it sees on stock.
++	   ⚠ The test goes BEFORE the first store for the same reason 999zzu's does: the real
++	   dispatcher is optic_ll_copy @0x1aa34 and it calls handler(base, base+8), so in and out
++	   ALIAS. The oracle performs NO store on the reject path -- verified over its full span,
++	   no sb/sh/sw uses the payload pointer as a base -- so a rejected request leaves the
++	   caller's buffer byte-identical.
++	   ⚠ AND THE ASYMMETRY WITH loop_mode SURVIVES UNCHANGED: this function still stores
++	   loop_mode with no 0..3 test, exactly as the oracle does. 999zzt validates it in
++	   bosa_loopmode_set and this one does not; that is the faithful shape. */
++	if ((param->intcoeff_init[OPTIC_BIAS] >=
++	     p_ctrl->config.range.intcoeff_max[OPTIC_BIAS]) ||
++	    (param->intcoeff_init[OPTIC_MOD] >=
++	     p_ctrl->config.range.intcoeff_max[OPTIC_MOD]))
++		return OPTIC_STATUS_POOR;
++
+ 	bosa->loop_mode = param->loop_mode;
+ 
+ 	for (i=OPTIC_BIAS; i<=OPTIC_MOD; i++) {

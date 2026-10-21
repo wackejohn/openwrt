@@ -1,0 +1,294 @@
+diff -urN a/src/drv_optic_calc.c b/src/drv_optic_calc.c
+--- a/src/drv_optic_calc.c	2026-08-26 17:41:58.460921783 +0100
++++ b/src/drv_optic_calc.c	2026-08-26 17:41:58.461503557 +0100
+@@ -1356,98 +1356,150 @@
+ 
+ enum optic_errorcode optic_calc_ibiasimod ( struct optic_control *p_ctrl )
+ {
+-	int32_t p0[OPTIC_POWERLEVEL_MAX], p1[OPTIC_POWERLEVEL_MAX], pth,
+-	         pth_ref, temp;
++	uint32_t p0[OPTIC_POWERLEVEL_MAX] = {0};
++	uint32_t p1[OPTIC_POWERLEVEL_MAX] = {0};
++	uint32_t temp;
+ 	uint16_t i, tabletemp_min, tabletemp_max, temp_index;
+ 	uint8_t pl;
++	bool valid = true;
++	enum optic_errorcode ret = OPTIC_STATUS_OK;
+ 	uint8_t shift = OPTIC_FLOAT2INTSHIFT_SLOPEEFFICIENCY +
+ 	                OPTIC_FLOAT2INTSHIFT_CURRENT;
+ 	uint8_t t = OPTIC_TABLETYPE_IBIASIMOD -
+ 	            OPTIC_TABLETYPE_TEMP_CORR_MIN;
+ 	struct optic_ibiasimod *p_ibiasimod;
+ 	struct optic_laserref *p_laserref;
+-	struct optic_factor *p_factor;
+ 	struct optic_config_range *range = &(p_ctrl->config.range);
+ 	struct optic_table_temperature_corr *table =
+ 						p_ctrl->table_temperature_corr;
+ 
+-   	tabletemp_min = range->tabletemp_extcorr_min;
+-    	tabletemp_max = range->tabletemp_extcorr_max;
++	tabletemp_min = range->tabletemp_extcorr_min;
++	tabletemp_max = range->tabletemp_extcorr_max;
++
++	/* ⭐⭐ 999zzzzzzz1 (W99 re-derived from the binary) — THIS FUNCTION HAS NO `pth' TERM.
++	   The formulas are, verbatim from the oracle `optic_calc_ibiasimod' @0x5060 (612 B):
++
++	       ibias[pl] = optic_div_round_u32 ( p0[pl], se ) + ith
++	       imod[pl]  = optic_div_round_u32 ( p1[pl] - p0[pl], se )
++
++	   🔴 WE SUBTRACTED A `pth' THE ORACLE NEVER COMPUTES, and the whole
++	     pth / pth_ref / p_factor / corr_factor apparatus here was 4.5.0 SCAFFOLDING
++	     (METHOD 1). Established two independent mechanical ways over the full 612 B:
++	       (a) NO MULTIPLY EXISTS in the function. Its only `sll' is `$18 << 5', the
++	           32-byte table stride; there is no `mult'/`mul' at all, so
++	           `pth = pth_ref * corr_factor' cannot happen. Its three `subu' are
++	           @0x5230 (`p1 - p0', the imod numerator), @0x5264 (the ibiasimod_max
++	           clamp) and @0x5288 (tail bookkeeping) -- none is `p0 - pth'.
++	       (b) THE LOAD CENSUS HAS NO pth AND NO factor[]. Every memory operand in the
++	           function: p0 `lh 0x76c($17)', p1 `lh 0x772($17)', se `lhu 0x6($18)',
++	           ith `lhu 0x4($18)', quality `lbu 0x1d($18)'/`sb 0x1c($18)', the three
++	           maxima `lhu 0x620/0x622/0x626($19)', the two tabletemp bounds
++	           `lhu 0x610/0x612($4)', the table pointer `lw 0x784($4)', and the two
++	           result stores `sh -0x6($16)'/`sh 0x0($16)'. `config.bosa.pth' is never
++	           read and `table[].factor[]' is never touched.
++	     The dividend is passed straight through: @0x51e0 `lw $21,0x0($2)' loads
++	     `p0[pl]' and @0x51f0 `move $4,$21' is the DELAY SLOT of the div call.
++
++	   ⭐ THE VALIDITY FLAG IS ONE `bool' FOR ALL THREE POWERLEVELS -- register $23,
++	     seeded `addiu $23,$zero,0x1' @0x50b8 BEFORE the powerlevel loop and cleared at
++	     exactly two sites, each with its own level-2 print:
++	       @0x50c8  bgez $4      p0 >= 0        else print $LC15, `move $23,$zero' @0x50dc
++	       @0x5120  slt  $4,$4,$2  p0 < p1      else print $LC16, `move $23,$zero' @0x5138
++	     Neither failure exits: both fall through and the loop runs all three
++	     powerlevels (`bne $16,$2,0x50c4' @0x5178 with $2 = 12, i.e. 3 x 4 bytes).
++	     The flag is then tested ONCE PER TEMPERATURE, `bnez $23,0x51a4' @0x518c: clear
++	     means `quality[t] = 0' (`sb $zero,0x1c($18)' @0x51a0, the delay slot of
++	     `j 0x5274') and the ENTIRE per-temperature computation is skipped.
++	   ⇒ A single bad powerlevel invalidates the whole table. We previously marked
++	     quality UNKNOWN per (temperature, powerlevel) and still wrote ibias/imod for
++	     the failing powerlevel -- a different, more permissive behaviour.
++
++	   ⭐⭐ WHY THE UNSIGNED DIVIDE IS NOW THE CORRECT PAIRING, which is the part a
++	     ratchet rejection forced me to work out. The oracle divides with
++	     `optic_div_round_u32' at BOTH sites (@0x51ec, @0x522c) -- UNSIGNED -- and that
++	     is sound only because the flag proves, for every powerlevel that reaches the
++	     temperature loop, `0 <= p0[pl] < p1[pl]'. Our old per-powerlevel gate
++	     (`p0[pl] > pth || p0[pl] < 0') deliberately ADMITTED a negative p0, which is
++	     why our divide had to be the signed `optic_int_div_rounded'. The gate and the
++	     divide are ONE decision: adopting the oracle's gate is what makes the oracle's
++	     divide correct, and the `p1[pl] - p0[pl]' unsigned subtraction safe.
++
++	   🔴🔴 AND THE p1 MASK WAS MY OWN BUG, INTRODUCED BY 999zzzzzz8 -- the same
++	     "changed what a producer emits without changing the consumer that reads it"
++	     shape CLAUDE.md warns about. The oracle compares the RAW sign-extended int16
++	     values (`lh' @0x511c then `slt' @0x5120) and only masks p1 AFTERWARDS
++	     (`andi $4,$2,0xffff' @0x513c) for the shift. 999zzzzzz8 masked p1 in the
++	     pre-loop and left the comparison on the SHIFTED values, so a negative raw p1
++	     became a large positive and PASSED a test the oracle FAILS -- computing a
++	     garbage imod where stock invalidates the table.
++	   ⭐ The mask is in fact provably a NO-OP: `p0 >= 0' and `p0 < p1' together force
++	     `p1 > 0', so the masked and unmasked values are equal on every path that
++	     reaches the shift. It is the oracle's own dead defensiveness, kept here for
++	     shape. What mattered was never the mask -- it was doing the comparison on the
++	     RAW values BEFORE it.
++
++	   ⚠ Both shift sites and both divide sites EARLY-RETURN their checked-helper
++	     status, and the oracle does the same: `bnez $4,0x5290' @0x5110 and @0x5168
++	     (shift) and `bnez $4,0x5290'/`bnez $4,0x5294' @0x5204/@0x5238 (divide) all
++	     land in the epilogue, which returns that status via `move $2,$4' @0x52b8. The
++	     0x5294 target is not a second epilogue -- it is 0x5290 with `lw $ra,0x5c($sp)'
++	     hoisted into the branch's delay slot @0x523c.
++	     ⇒ This CORRECTS the note 999zzzzzz8 left here, which claimed the oracle has no
++	     such early return. It has four. Our old `optic_int_div_rounded' had no error
++	     out-param at all, so a zero `se' silently produced a value where stock returns
++	     -4701.
++	   ⚠ The arrays are zero-initialised where the oracle leaves the failing slots
++	     UNWRITTEN. The flag makes them unreachable on those paths, so this changes no
++	     behaviour; it removes an uninitialised-stack read rather than adding one.
++	   ⚠ `OPTIC_DBG_ERR' is 2, matching `addiu $4,$zero,0x2' at both print sites, and
++	     $LC16's text really does name the wrong function -- the oracle prints
++	     "optic_calc_ith_se: p1 <= p0" from inside optic_calc_ibiasimod (a pooled
++	     literal shared with optic_calc_ith_se). Reproduced verbatim. */
+ 
+-	/**
+-		p0, p1: [<<0}
+-		pth = pth_ref * corr_factor [<<OPTIC_FLOAT2INTSHIFT_CORRFACTOR]
+-		SE: [<<OPTIC_FLOAT2INTSHIFT_SLOPEEFFICIENCY]
+-		ibias, imod, ith; [<<OPTIC_FLOAT2INTSHIFT_CURRENT]
+-
+-		shift = OPTIC_FLOAT2INTSHIFT_SLOPEEFFICIENCY + OPTIC_FLOAT2INTSHIFT_CURRENT
+-
+-	                      ((p0 << shift) - (pth << (shift - OPTIC_FLOAT2INTSHIFT_CORRFACTOR)))
+-		ibias = ith + --------------------------------------------------------------------
+-				                        SE
+-
+-			(p1 << shift) - (p0 << shift)
+-		imod = -------------------------------
+-                                     SE
+-	*/
+-
+-	/* pth [ << shift - OPTIC_FLOAT2INTSHIFT_CORRFACTOR] */
+-	pth_ref = p_ctrl->config.bosa.pth <<
+-		(shift - OPTIC_FLOAT2INTSHIFT_CORRFACTOR);
+-
+-	/* ⭐⭐ 999zzzzzz8 (W99 §4) — THE ORACLE MASKS p1 AND DOES NOT MASK p0, AND IT SHIFTS THROUGH
+-	   THE CHECKED HELPER. Both differences are here; the first is behavioural.
+-	   ORACLE, `optic_calc_ibiasimod' @0x5060 — the two shift sites in full:
+-	       50c4  lh    $4, 0x76c($17)      p0: SIGN-extended 16-bit, **NO andi mask**
+-	       50c8  bgez  $4, …               and then proven >= 0
+-	       50fc  addiu $5, $zero, 0xe      count = 14
+-	       5100  jal   0x3e14              = optic_shift_u32's shared BODY (section reloc)
+-	       5104  addiu $6, $sp, 0x28       DELAY SLOT: &err
+-	       511c  lh    $2, 0x772($17)      p1: loaded SIGN-extended …
+-	       513c  andi  $4, $2, 0xffff      … then MASKED to 16 bits, i.e. ZERO-extended
+-	       5154  addiu $5, $zero, 0xe      count = 14
+-	       5158  jal   0x3e14
+-	   ⭐ THE SCALE WAS ALREADY RIGHT AND THIS IS WORTH RECORDING, because it was the thing most
+-	     likely to be wrong: the oracle's count is the literal **14**, and ours is
+-	     `OPTIC_FLOAT2INTSHIFT_SLOPEEFFICIENCY + OPTIC_FLOAT2INTSHIFT_CURRENT` = 6 + 8 = **14**,
+-	     with the divisor `laserref->se` on both sides (the oracle reads it as `entry[0x6]`).
+-	     ⇒ `optic_calc_ibiasimod` was NEVER a scale defect. An earlier note framed this row as
+-	     "two missing shifts and a signedness swap"; the shifts were present as inline `<<` and
+-	     the scale matched exactly.
+-	   🔴 WHAT WAS ACTUALLY WRONG — THE p1 MASK. Our `config.bosa.p1[]` is `int16_t`, so
+-	     `p1[pl] << shift` SIGN-EXTENDS. For a negative `p1` the oracle computes
+-	     `(p1 & 0xffff) << 14` (a large POSITIVE) and we computed a NEGATIVE numerator — a
+-	     different value, not a different spelling. `p0` must stay unmasked: the asymmetry is the
+-	     oracle's, it is deliberate there (p0 is range-checked against `pth` and may legitimately
+-	     be negative), and W99 flags "a port will normalise away" exactly this.
+-	   ⚠ The checked helper is used for BOTH shifts because the oracle does, so an overflow is
+-	     REPORTED (-4707) instead of wrapping silently. Its status is deliberately NOT turned into
+-	     an early return: the oracle has no such return here, and inventing one would add an
+-	     ours-only code on a userland-reachable path (FINISH_PLAN §0 row 3). W99 §4 also shows
+-	     overflow is unreachable at these two sites, so the conversion changes no value — it adds
+-	     the reporting the oracle has and closes `checked_arith_sweep`'s last ACTIONABLE row. */
+ 	for (pl=OPTIC_POWERLEVEL_0; pl<OPTIC_POWERLEVEL_MAX; pl++) {
+-		enum optic_errorcode sret = OPTIC_STATUS_OK;
++		int16_t raw_p0 = p_ctrl->config.bosa.p0[pl];
++		int16_t raw_p1 = p_ctrl->config.bosa.p1[pl];
+ 
+-		/* p0 [ << shift] — sign-extended, UNMASKED (oracle @0x50c4/@0x5100) */
+-		p0[pl] = (int32_t) optic_shift_u32 (
+-				(uint32_t) (int32_t) p_ctrl->config.bosa.p0[pl],
+-				(int8_t) shift, &sret );
+-		/* p1 [ << shift] — MASKED to 16 bits first (oracle @0x513c/@0x5158) */
+-		p1[pl] = (int32_t) optic_shift_u32 (
+-				(uint32_t) (p_ctrl->config.bosa.p1[pl] & 0xffff),
+-				(int8_t) shift, &sret );
+-		(void) sret;
++		/* @0x50c8 bgez -- RAW, sign-extended, UNMASKED */
++		if (raw_p0 < 0) {
++			OPTIC_DEBUG_ERR("optic_calc_ibiasimod(): p0 < 0");
++			valid = false;
++		} else if (raw_p0 == 0) {
++			/* @0x50e8 bnez / @0x50f8 sw $zero: no shift call */
++			p0[pl] = 0;
++		} else {
++			p0[pl] = optic_shift_u32 ( (uint32_t) (int32_t) raw_p0,
++						   (int8_t) shift, &ret );
++			if (ret != OPTIC_STATUS_OK)
++				return ret;
++		}
++
++		/* @0x5120 slt on the RAW values -- BEFORE the p1 mask */
++		if (raw_p0 >= raw_p1) {
++			OPTIC_DEBUG_ERR("optic_calc_ith_se: p1 <= p0");
++			valid = false;
++		} else if ((uint16_t) raw_p1 == 0) {
++			/* @0x5140 bnez / @0x5150 sw $zero */
++			p1[pl] = 0;
++		} else {
++			p1[pl] = optic_shift_u32 ( (uint32_t) (uint16_t) raw_p1,
++						   (int8_t) shift, &ret );
++			if (ret != OPTIC_STATUS_OK)
++				return ret;
++		}
+ 	}
+ 
+ 	for (i=tabletemp_min; i<=tabletemp_max; i++) {
+ 		temp_index = i - tabletemp_min;
+ 
++		/* @0x518c bnez $23 -- one test, whole-table invalidation */
++		if (!valid) {
++			table[temp_index].quality[t] = OPTIC_TABLEQUAL_UNKNOWN;
++			continue;
++		}
++
+ 		p_ibiasimod = &(table[temp_index].ibiasimod);
+ 		p_laserref = &(table[temp_index].laserref);
+-		p_factor = &(table[temp_index].factor[OPTIC_CFACTOR_PTH]);
+-
+-		pth = pth_ref * p_factor->corr_factor;
+ 
+ 		if (table[temp_index].quality[OPTIC_TABLETYPE_LASERREF -
+ 	            OPTIC_TABLETYPE_TEMP_CORR_MIN] == OPTIC_TABLEQUAL_MEAS)
+@@ -1456,43 +1508,33 @@
+ 			table[temp_index].quality[t] = OPTIC_TABLEQUAL_CALC;
+ 
+ 		for (pl=OPTIC_POWERLEVEL_0; pl<OPTIC_POWERLEVEL_MAX; pl++) {
+-			if (p0[pl] > pth || p0[pl] < 0) {
+-				/* ibias = ith + (p0-pth)/SE */
+-				temp = p0[pl] - pth;
+-				temp = optic_int_div_rounded
+-						( temp, p_laserref->se );
+-				temp += p_laserref->ith;
+-
+-				if (temp > range->ibias_max)
+-					temp = range->ibias_max;
+-
+-				if(temp < 0)
+-					p_ibiasimod->ibias[pl] = 0;
+-				else
+-					p_ibiasimod->ibias[pl] = (uint16_t) (temp);
+-			} else
+-				table[temp_index].quality[t] =
+-							OPTIC_TABLEQUAL_UNKNOWN;
+-
+-			if (p1[pl] > p0[pl]) {
+-				/* imod = (p1-p0)/SE */
+-				temp = p1[pl] - p0[pl];
+-
+-				temp = optic_int_div_rounded
+-						( temp, p_laserref->se );
+-
+-				if (temp > range->imod_max)
+-					temp = range->imod_max;
+-
+-				if(temp < 0)
+-					p_ibiasimod->imod[pl] = 0;
+-				else
+-					p_ibiasimod->imod[pl] = (uint16_t) (temp);
+-
+-			} else
+-				table[temp_index].quality[t] =
+-							OPTIC_TABLEQUAL_UNKNOWN;
++			/* ibias = p0/SE + ith   (@0x51ec div, @0x5218 addu ith) */
++			temp = optic_div_round_u32 ( p0[pl], p_laserref->se,
++						     &ret );
++			if (ret != OPTIC_STATUS_OK)
++				return ret;
++			temp += p_laserref->ith;
++
++			/* @0x521c sltu / @0x5220 movz = min(ibias, ibias_max) */
++			if (temp > range->ibias_max)
++				temp = range->ibias_max;
++			p_ibiasimod->ibias[pl] = (uint16_t) temp;
++
++			/* imod = (p1-p0)/SE  (@0x5230 subu in the delay slot).
++			   The flag proves p1[pl] > p0[pl] here, so the unsigned
++			   subtraction cannot wrap. */
++			temp = optic_div_round_u32 ( p1[pl] - p0[pl],
++						     p_laserref->se, &ret );
++			if (ret != OPTIC_STATUS_OK)
++				return ret;
++
++			/* @0x5248 sltu / @0x524c movn = min(imod, imod_max) */
++			if (temp > range->imod_max)
++				temp = range->imod_max;
++			p_ibiasimod->imod[pl] = (uint16_t) temp;
+ 
++			/* @0x525c slt (SIGNED) against the STORED, clamped ibias
++			   reloaded @0x5244 -- ours reads the same member. */
+ 			if ((p_ibiasimod->ibias[pl] + p_ibiasimod->imod[pl]) >
+ 			     range->ibiasimod_max) {
+ 				p_ibiasimod->imod[pl] = range->ibiasimod_max -

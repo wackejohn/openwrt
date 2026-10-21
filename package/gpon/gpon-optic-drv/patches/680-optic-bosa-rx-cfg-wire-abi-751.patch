@@ -1,0 +1,297 @@
+#108 item 1 / bosa_rx_cfg_set: our RX config was a 7-byte 4.5.0 struct, stock's is 22
+
+The BOSA receiver config is a userland-visible ioctl payload and ours had the WRONG SHAPE — not
+merely missing fields, but a different width, a different type for field 1, and a single
+threshold where 7.5.1 carries a hysteresis PAIR. It also blocks #108 item 2: optic_check_rx_alarm
+compares against four thresholds our config has no field for.
+
+THE LAYOUT IS CONFIRMED THREE INDEPENDENT WAYS, which is why it is safe to change an ABI on it:
+  (a) the ORACLE'S OWN usage[] block, which lists every field in WIRE ORDER with its C type:
+        uint32_t dead_zone_elimination · uint8_t lol_threshold_set · uint8_t lol_threshold_clear
+        uint16_t los_threshold_set · uint16_t los_threshold_clear · uint32_t rx_overload_threshold
+        uint32_t power_threshold_high · uint32_t power_threshold_low          => 4+1+1+2+2+4+4+4 = 22
+  (b) a byte-offset decode of the oracle's handler: los pair at +0x6/+0x8, rx_overload via
+      lwl/lwr +0xa..0xd, power_high +0xe..0x11, power_low +0x12..0x15;
+  (c) ./optic_wire_check.py, reading the size out of the ORACLE'S OWN IOCTL ID —
+      bosa_function_table[00] id=0x8016cf00 => 22 in, against our 0x8007cf00 => 7.
+
+⭐ (c) also settles a caveat the oracle-RE flagged as its one inferred link: the GET direction is
+22 too, NOT 26, so `errorcode` in the usage text is the CLI's return-value pseudo-field and NOT a
+struct member. Every field name in this patch is `abi_string` from the oracle's own help; every
+OFFSET is verified independently of the names.
+
+🔴 THREE SHAPE CHANGES, each a real ABI difference and none of them just an added field:
+  · `dead_zone_elimination` is uint32_t in 7.5.1; ours was a `bool` = 1 packed byte;
+  · the single `threshold_los` becomes SET/CLEAR — 7.5.1 gives LOS real hysteresis;
+  · `threshold_rx_overload` widens 16 -> 32 bits.
+7.5.1 also swaps the word order of the lol names (`threshold_lol_set` -> `lol_threshold_set`).
+Cosmetic on the wire, but `cli_usage_check` (6k) and `cli_field_parity` compare the TEXT, so the
+usage[] blocks carry the 7.5.1 spelling — and the CLI output text is produced driver-side, so
+this is what an operator actually sees from `optic bosarcg`.
+
+⚠⚠ CORRECTING MY OWN CLAIM FROM THE r126 RESUME BOX. I wrote that "stock userland's call is being
+REJECTED today" because the payload size is encoded in the ioctl number. The MECHANISM is right
+and the mismatch is real, but the IMPACT was overstated, and measuring on the running clone is
+what showed it:
+    optic bosarcg  ->  errorcode=0 ... threshold_los=20 threshold_rx_overload=5120
+i.e. the call SUCCEEDS. The reason is that `/opt/lantiq/bin/optic` (the genuine stock 7.5.1
+binary, "GPON Optic Control, version 7.5.1.0 (c) 2015 Lantiq") reaches this verb over the
+driver's TEXT CLI, which is parsed and formatted entirely driver-side and never builds the ioctl
+struct. The ioctl path belongs to omcid/ocal, and nothing on the fiber-less bench issues this one.
+⇒ The defect is REAL but LATENT, not live. Ninth consecutive task whose record overstated it —
+this time the record was mine, one turn old.
+
+⚠ MAPPING DECISION, stated because it is a judgement call: `threshold_los` becomes
+`los_threshold_set`. The pre-existing consumer is optic_bosa_init's
+`optic_calc_thresh_current(..., threshold_los, &thresh_current_los)`, which programs the HARDWARE
+LOS comparator — a different mechanism from the software hysteresis optic_check_rx_alarm will
+use. The ASSERT threshold is the semantically correct input for it, and the mapping is
+behaviour-preserving for any config that supplied a single value. `los_threshold_clear`,
+`power_threshold_high` and `power_threshold_low` are carried faithfully but have NO consumer until
+optic_check_rx_alarm lands (#108 item 2) — deliberately, so the ABI and the logic land separately.
+
+⚠ Range checks reproduce the oracle exactly: it validates ONLY the two lol bytes against 0x65
+(@0xec2c / @0xec3c) and does NOT require los_clear >= los_set. Its two LOS tests are independent
+`if`s, so an inverted config makes both fire in one pass. We do not add a check stock lacks.
+
+⭐ A compile-time assert pins sizeof(struct optic_bosa_rx_config) == 22, because the size IS the
+ioctl number: a future field edit that changes it would silently re-break the wire ABI.
+
+--- a/src/include/drv_optic_bosa_interface.h
++++ b/src/include/drv_optic_bosa_interface.h
+@@ -64,21 +64,47 @@
+     Used by \ref FIO_BOSA_RX_CFG_SET and \ref FIO_BOSA_RX_CFG_GET.
+     The parameters are application-specific and may be changed during operation.
+ */
++/* #FAITHFUL-PORT 7.5.1 wire layout, 22 bytes (0x16). CONFIRMED THREE INDEPENDENT WAYS:
++     (a) the oracle's own usage[] block, which lists the fields IN WIRE ORDER with C types:
++           uint32_t dead_zone_elimination · uint8_t lol_threshold_set · uint8_t lol_threshold_clear
++           uint16_t los_threshold_set · uint16_t los_threshold_clear · uint32_t rx_overload_threshold
++           uint32_t power_threshold_high · uint32_t power_threshold_low
++     (b) a byte-offset decode of the oracle's handler: los pair at +0x6/+0x8, rx_overload from
++         lwl/lwr +0xa..0xd, power_high +0xe..0x11, power_low +0x12..0x15;
++     (c) ./optic_wire_check.py, which reads the size out of the oracle's OWN ioctl id:
++         bosa_function_table[00] id=0x8016cf00 => 22, against our old 0x8007cf00 => 7.
++   4+1+1+2+2+4+4+4 = 22, and all three agree.
++   ⚠ The GET direction is 22 as well, NOT 26 — so `errorcode` in the usage text is the CLI's
++     return-value pseudo-field, not a struct member. That had been the one inferred link in the
++     oracle-RE chain; the ioctl size settles it.
++   🔴 THREE SHAPE CHANGES, not just added fields, and each is a real ABI difference:
++     · `dead_zone_elimination` is uint32_t in 7.5.1, `bool` (1 byte packed) here before;
++     · the single `threshold_los` becomes a SET/CLEAR PAIR -- 7.5.1 has LOS hysteresis;
++     · `threshold_rx_overload` widens 16 -> 32 bits.
++   ⚠ 7.5.1 also REORDERS the words of the lol names (`threshold_lol_set` -> `lol_threshold_set`).
++     Cosmetic on the wire, but `cli_usage_check` (6k) and `cli_field_parity` compare the text, so
++     the usage[] block must carry the 7.5.1 spelling. */
+ struct optic_bosa_rx_config {
+-	/** CDR dead zone elimination mode.
+-		- false: off
+-		- true:  on */
+-	bool dead_zone_elimination;
++	/** CDR dead zone elimination mode (0 = off, 1 = on). */
++	uint32_t dead_zone_elimination;
+ 	/** Loss of lock alarm threshold 1 (set alarm), in % */
+-	uint8_t threshold_lol_set;
++	uint8_t lol_threshold_set;
+ 	/** Loss of lock alarm threshold 2 (clear alarm), in % */
+-	uint8_t threshold_lol_clear;
+-	/** Loss of signal threshold: [mW]
+-	    << OPTIC_FLOAT2INTSHIFT_POWER */
+-	uint16_t threshold_los;
+-	/** Receiver overload threshold: [mW]
+-	    << OPTIC_FLOAT2INTSHIFT_POWER */
+-	uint16_t threshold_rx_overload;
++	uint8_t lol_threshold_clear;
++	/** Loss of signal ASSERT threshold: [mW] << OPTIC_FLOAT2INTSHIFT_POWER.
++	    Oracle optic_check_rx_alarm reads this as ctrl+0x740: LOS is raised when the
++	    measured power falls BELOW it. */
++	uint16_t los_threshold_set;
++	/** Loss of signal DEASSERT threshold (ctrl+0x744). LOS is cleared when the measured
++	    power rises ABOVE it. ⚠ The oracle does NOT validate clear >= set, and its two
++	    tests are INDEPENDENT `if`s -- with an inverted config both fire in one pass. */
++	uint16_t los_threshold_clear;
++	/** Receiver overload threshold (ctrl+0x748), 32-bit in 7.5.1. */
++	uint32_t rx_overload_threshold;
++	/** RX power upper alarm threshold (ctrl+0x74c) -> alarm code 10. */
++	uint32_t power_threshold_high;
++	/** RX power lower alarm threshold (ctrl+0x750) -> alarm code 11. */
++	uint32_t power_threshold_low;
+ } __PACKED__;
+ 
+ /** GPON optical layer hardware transmitter configuration.
+--- a/src/drv_optic_common.h
++++ b/src/drv_optic_common.h
+@@ -794,10 +794,25 @@
+ 	uint8_t threshold_lol_set;
+ 	/** Loss of lock alarm threshold 2 (clear alarm), in % */
+ 	uint8_t threshold_lol_clear;
+-	/** Loss of signal threshold [mW] << OPTIC_FLOAT2INTSHIFT_POWER */
+-	uint16_t threshold_los;
+-	/** Receiver overload threshold [mW] << OPTIC_FLOAT2INTSHIFT_POWER */
+-	uint16_t threshold_rx_overload;
++	/** Loss of signal ASSERT threshold [mW] << OPTIC_FLOAT2INTSHIFT_POWER.
++	    ⚠ RENAMED from `threshold_los` by patch 680: 7.5.1 has a SET/CLEAR pair (oracle
++	    ctrl+0x740 / +0x744) where 4.5.0 had one value. The old single-threshold consumer
++	    (optic_calc_thresh_current, the HARDWARE comparator path) keeps reading this one --
++	    that is the ASSERT threshold, so the mapping is behaviour-preserving whenever a
++	    config supplies set == clear, which is what a 4.5.0-shaped config effectively did. */
++	uint16_t los_threshold_set;
++	/** Loss of signal DEASSERT threshold (oracle ctrl+0x744). NEW in the 7.5.1 layout.
++	    Read only by optic_check_rx_alarm, which is not ported yet (#108 item 2), so today
++	    this is carried faithfully across the wire and not yet consumed. */
++	uint16_t los_threshold_clear;
++	/** Receiver overload threshold [mW] << OPTIC_FLOAT2INTSHIFT_POWER.
++	    ⚠ WIDENED 16 -> 32 bits by patch 680 to match the 7.5.1 wire layout. */
++	uint32_t rx_overload_threshold;
++	/** RX power upper alarm threshold (oracle ctrl+0x74c) -> alarm code 10. NEW; consumer
++	    (optic_check_rx_alarm) not ported yet. */
++	uint32_t power_threshold_high;
++	/** RX power lower alarm threshold (oracle ctrl+0x750) -> alarm code 11. NEW; same. */
++	uint32_t power_threshold_low;
+ 
+ 	/** Bias/Modulation integration coefficient (initial value) */
+ 	uint8_t intcoeff_init[2];
+--- a/src/drv_optic_bosa.c
++++ b/src/drv_optic_bosa.c
+@@ -41,6 +41,12 @@
+ #include "drv_optic_ll_int.h"
+ #include "drv_optic_ll_dcdc_apd.h"
+ 
++/* Pin the recovered 7.5.1 wire size so a future field edit cannot silently re-break the ioctl
++   number (the size is encoded in it). 22 = 0x16, confirmed by the oracle's usage[] block, a
++   byte-offset decode of its handler, and the oracle's own ioctl id 0x8016cf00. */
++typedef char optic_bosa_rx_config_is_22_bytes[
++	(sizeof(struct optic_bosa_rx_config) == 22) ? 1 : -1];
++
+ /**
+ 	Set the BOSA receiver configuration
+ */
+@@ -52,16 +58,21 @@
+ 	struct optic_config_bosa *bosa = &(p_ctrl->config.bosa);
+ 	enum optic_errorcode ret = OPTIC_STATUS_OK;
+ 
+-	if (param->threshold_lol_set > 100)
++	/* Oracle bosa_rx_cfg_set range-checks ONLY the two lol bytes against 0x65 (@0xec2c /
++	   @0xec3c) and validates nothing else -- notably NOT los set >= clear. Reproduce that. */
++	if (param->lol_threshold_set > 100)
+ 		return OPTIC_STATUS_POOR;
+-	if (param->threshold_lol_clear > 100)
++	if (param->lol_threshold_clear > 100)
+ 		return OPTIC_STATUS_POOR;
+ 
+-	bosa->dead_zone_elimination = param->dead_zone_elimination;
+-	bosa->threshold_lol_set     = param->threshold_lol_set;
+-	bosa->threshold_lol_clear   = param->threshold_lol_clear;
+-	bosa->threshold_los         = param->threshold_los;
+-	bosa->threshold_rx_overload = param->threshold_rx_overload;
++	bosa->dead_zone_elimination = param->dead_zone_elimination ? true : false;
++	bosa->threshold_lol_set     = param->lol_threshold_set;
++	bosa->threshold_lol_clear   = param->lol_threshold_clear;
++	bosa->los_threshold_set     = param->los_threshold_set;
++	bosa->los_threshold_clear   = param->los_threshold_clear;
++	bosa->rx_overload_threshold = param->rx_overload_threshold;
++	bosa->power_threshold_high  = param->power_threshold_high;
++	bosa->power_threshold_low   = param->power_threshold_low;
+ 
+ 	/* ready to read tables & read configs */
+ 	p_ctrl->state.config_read[OPTIC_CONFIGTYPE_BOSA_RX] = true;
+@@ -84,11 +95,14 @@
+ 
+ 	memset ( param, 0, sizeof(struct optic_bosa_rx_config) );
+ 
+-	param->dead_zone_elimination = bosa->dead_zone_elimination;
+-	param->threshold_lol_set     = bosa->threshold_lol_set;
+-	param->threshold_lol_clear   = bosa->threshold_lol_clear;
+-	param->threshold_los         = bosa->threshold_los;
+-	param->threshold_rx_overload = bosa->threshold_rx_overload;
++	param->dead_zone_elimination = bosa->dead_zone_elimination ? 1 : 0;
++	param->lol_threshold_set     = bosa->threshold_lol_set;
++	param->lol_threshold_clear   = bosa->threshold_lol_clear;
++	param->los_threshold_set     = bosa->los_threshold_set;
++	param->los_threshold_clear   = bosa->los_threshold_clear;
++	param->rx_overload_threshold = bosa->rx_overload_threshold;
++	param->power_threshold_high  = bosa->power_threshold_high;
++	param->power_threshold_low   = bosa->power_threshold_low;
+ 
+ 	return OPTIC_STATUS_OK;
+ }
+@@ -596,7 +610,7 @@
+ 
+ 	ret = optic_calc_thresh_current (
+ 				p_ctrl->config.measurement.rssi_1490_scal_ref,
+-				p_ctrl->config.bosa.threshold_los,
++				p_ctrl->config.bosa.los_threshold_set,
+ 				&(p_ctrl->calibrate.thresh_current_los) );
+ 	if (ret != OPTIC_STATUS_OK) {
+ 	 	OPTIC_DEBUG_ERR("optic_bosa_init/calc_thresh_current: %d",
+@@ -607,7 +621,7 @@
+ 
+ 	ret = optic_calc_thresh_current (
+ 				p_ctrl->config.measurement.rssi_1490_scal_ref,
+-				p_ctrl->config.bosa.threshold_rx_overload,
++				p_ctrl->config.bosa.rx_overload_threshold,
+ 				&(p_ctrl->calibrate.thresh_current_ovl) );
+ 	if (ret != OPTIC_STATUS_OK) {
+ 	 	OPTIC_DEBUG_ERR("optic_bosa_init/calc_thresh_current_1490: %d",
+--- a/src/drv_optic_cli.c
++++ b/src/drv_optic_cli.c
+@@ -2652,11 +2652,14 @@
+ 		"Short Form: bosarcs" OPTIC_CRLF
+ 		OPTIC_CRLF
+ 		"Input Parameter" OPTIC_CRLF
+-		"- bool dead_zone_elimination \n   false = 0\n   true = 1" OPTIC_CRLF
+-		"- uint8_t threshold_lol_set" OPTIC_CRLF
+-		"- uint8_t threshold_lol_clear" OPTIC_CRLF
+-		"- uint16_t threshold_los" OPTIC_CRLF
+-		"- uint16_t threshold_rx_overload" OPTIC_CRLF
++		"- uint32_t dead_zone_elimination" OPTIC_CRLF
++		"- uint8_t lol_threshold_set" OPTIC_CRLF
++		"- uint8_t lol_threshold_clear" OPTIC_CRLF
++		"- uint16_t los_threshold_set" OPTIC_CRLF
++		"- uint16_t los_threshold_clear" OPTIC_CRLF
++		"- uint32_t rx_overload_threshold" OPTIC_CRLF
++		"- uint32_t power_threshold_high" OPTIC_CRLF
++		"- uint32_t power_threshold_low" OPTIC_CRLF
+ 		OPTIC_CRLF
+ 		"Output Parameter" OPTIC_CRLF
+ 		"- enum optic_errorcode errorcode" OPTIC_CRLF
+@@ -2669,8 +2672,8 @@
+ 	if ((ret = optic_cli_check_help(p_cmd, usage, bufsize_max, p_out)) >= 0) {
+ 		return ret;
+ 	}
+-	ret = optic_cli_sscanf(p_cmd, "%bu %bu %bu %hu %hu", &param.dead_zone_elimination, &param.threshold_lol_set, &param.threshold_lol_clear, &param.threshold_los, &param.threshold_rx_overload);
+-	if (ret != 5) {
++	ret = optic_cli_sscanf(p_cmd, "%u %bu %bu %hu %hu %u %u %u", &param.dead_zone_elimination, &param.lol_threshold_set, &param.lol_threshold_clear, &param.los_threshold_set, &param.los_threshold_clear, &param.rx_overload_threshold, &param.power_threshold_high, &param.power_threshold_low);
++	if (ret != 8) {
+ 		return optic_cli_check_help("-h", usage, bufsize_max, p_out);
+ 	}
+ 	fct_ret = bosa_rx_cfg_set(p_dev, &param);
+@@ -2700,11 +2703,14 @@
+ 		OPTIC_CRLF
+ 		"Output Parameter" OPTIC_CRLF
+ 		"- enum optic_errorcode errorcode" OPTIC_CRLF
+-		"- bool dead_zone_elimination \n   false = 0\n   true = 1" OPTIC_CRLF
+-		"- uint8_t threshold_lol_set" OPTIC_CRLF
+-		"- uint8_t threshold_lol_clear" OPTIC_CRLF
+-		"- uint16_t threshold_los" OPTIC_CRLF
+-		"- uint16_t threshold_rx_overload" OPTIC_CRLF
++		"- uint32_t dead_zone_elimination" OPTIC_CRLF
++		"- uint8_t lol_threshold_set" OPTIC_CRLF
++		"- uint8_t lol_threshold_clear" OPTIC_CRLF
++		"- uint16_t los_threshold_set" OPTIC_CRLF
++		"- uint16_t los_threshold_clear" OPTIC_CRLF
++		"- uint32_t rx_overload_threshold" OPTIC_CRLF
++		"- uint32_t power_threshold_high" OPTIC_CRLF
++		"- uint32_t power_threshold_low" OPTIC_CRLF
+ 		OPTIC_CRLF;
+ #else
+ #undef usage
+@@ -2715,7 +2721,7 @@
+ 		return ret;
+ 	}
+ 	fct_ret = bosa_rx_cfg_get(p_dev, &param);
+-	return sprintf(p_out, "errorcode=%d dead_zone_elimination=%u threshold_lol_set=%u threshold_lol_clear=%u threshold_los=%hu threshold_rx_overload=%hu " OPTIC_CRLF, (int)fct_ret, param.dead_zone_elimination, param.threshold_lol_set, param.threshold_lol_clear, param.threshold_los, param.threshold_rx_overload);
++	return sprintf(p_out, "errorcode=%d dead_zone_elimination=%u lol_threshold_set=%u lol_threshold_clear=%u los_threshold_set=%hu los_threshold_clear=%hu rx_overload_threshold=%u power_threshold_high=%u power_threshold_low=%u " OPTIC_CRLF, (int)fct_ret, param.dead_zone_elimination, param.lol_threshold_set, param.lol_threshold_clear, param.los_threshold_set, param.los_threshold_clear, param.rx_overload_threshold, param.power_threshold_high, param.power_threshold_low);
+ }
+ 
+ /** Handle command

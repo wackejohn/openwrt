@@ -1,0 +1,88 @@
+# #FAITHFUL-PORT — `err_cnt[2]`: THE PRODUCER HALF of the field 999zzzzf2 declared.
+# Landed as a separate patch on purpose: f2 is ABI-only and self-checking (13 struct totals against
+# 13 table words), while this one changes optic_control's layout and adds behaviour.  Gate 6o
+# (getter_field_check) is what forced it, correctly — it reported `bosa_stable_get: does not assign
+# err_cnt`, i.e. a getter silently returning zero for an oracle-reported field.  That is the SAME
+# class as CLAUDE.md's half-applied-pair warning, inverted: f2 added a consumer without its producer.
+# 
+# WHAT THE ORACLE DOES, decoded personally (not taken from a spec):
+#   optic_mpd_stable_get, per channel, has THREE arms — and the counter belongs to exactly one:
+#     ch0  0xc074  sw $zero,0x598   RESET arm      + err_cnt[0]++  (0xc070 lw / 0xc07c sw of 0x5a0)
+#          0xc0f8  sw $zero,0x598   not-stable arm   NO err_cnt touch
+#          0xc100  sw $2,0x598      stable arm      (sets 1)
+#     ch1  0xc178 / 0xc1f8 / 0xc200, increment at 0xc174 / 0xc180 of 0x5a4.
+#   `ctx_access.py` over the whole module finds exactly THREE accesses to each of ctrl+0x5a0 and
+#   +0x5a4 — the two above plus bosa_stable_get's read — so there is no second incrementer and the
+#   placement is not a guess.
+# 
+# TWO PROPERTIES THAT ARE EASY TO GET WRONG, both measured:
+#   * IT IS 4 BYTES, and this is a SECOND INDEPENDENT WITNESS for what W74 read off the help blob:
+#     the oracle stores with `sw` at ctrl+0x598 AND at ctrl+0x5a0.  So `stable[]` widens from
+#     `bool[2]` to `uint32_t[2]` here too — the wire struct and the control struct agree.
+#   * IT IS A LIFETIME COUNTER.  `optic_ctrl_reset` zeroes stable[] (0x1ea8 / 0x1eac) and does NOT
+#     touch 0x5a0 / 0x5a4.  Do not add it to the reset path to look tidy.
+# 
+# ⚠ THIS SHIFTS optic_control's LAYOUT by +14 bytes from `calibrate.stable` onward (2 -> 16).  That
+# is expected and harmless — our optic_control already runs a uniform +0x1f8 above the oracle's, so
+# every offset claim in this tree is RELATIVE by construction.  But it is exactly the condition that
+# expired gate 2dy once: any clause asserting an ABSOLUTE `optic_control+0xNNN` breaks on a correct
+# patch.  Both such clauses were converted to resolve via our own DWARF (`struct_offset.py`), so a
+# NEW absolute-offset failure here means a NEW un-resolved clause, not a bad patch.
+
+diff -urN a/src/drv_optic_bosa.c b/src/drv_optic_bosa.c
+--- a/src/drv_optic_bosa.c	2026-08-23 21:27:12.583089761 +0100
++++ b/src/drv_optic_bosa.c	2026-08-23 21:27:12.586797437 +0100
+@@ -1004,7 +1004,8 @@
+ 	memset ( param, 0, sizeof(struct optic_stable) );
+ 
+ 	for (i=OPTIC_BIAS; i<=OPTIC_MOD; i++) {
+-		param->stable[i] = p_ctrl->calibrate.stable[i];
++		param->stable[i]  = p_ctrl->calibrate.stable[i];
++		param->err_cnt[i] = p_ctrl->calibrate.err_cnt[i];
+ 	}
+ 
+ 	return OPTIC_STATUS_OK;
+diff -urN a/src/drv_optic_common.h b/src/drv_optic_common.h
+--- a/src/drv_optic_common.h	2026-08-23 21:27:12.582876867 +0100
++++ b/src/drv_optic_common.h	2026-08-23 21:27:12.583777454 +0100
+@@ -736,7 +736,12 @@
+ 	uint16_t amod_average;
+ 
+ 	/** bias/mod value changed? -> false */
+-	bool stable[2];
++	uint32_t stable[2];
++	/** Bias/Modulation instability event counter -- optic_control+0x5a0 / +0x5a4.
++	    A LIFETIME counter: optic_ctrl_reset zeroes stable[] (oracle 0x1ea8/0x1eac) and
++	    deliberately does NOT touch these, so do not clear them on a control reset.
++	    Incremented ONLY on each channel's RESET arm -- see optic_mpd_stable_get. */
++	uint32_t err_cnt[2];
+ 	/** register value for ibias configuration */
+ 	uint16_t dbias;
+ 	/** register value for imod configuration */
+diff -urN a/src/drv_optic_mpd.c b/src/drv_optic_mpd.c
+--- a/src/drv_optic_mpd.c	2026-08-23 21:27:12.582993490 +0100
++++ b/src/drv_optic_mpd.c	2026-08-23 21:27:12.586300461 +0100
+@@ -3102,6 +3102,11 @@
+ 		/* variation new average / init value <-> reset threshold */
+ 		if (temp > p_ctrl->config.bosa.resetthreshold[OPTIC_BIAS]) {
+ 			cal->stable[OPTIC_BIAS] = false;
++			/* #FAITHFUL: the RESET arm, and ONLY this arm, increments the
++			   lifetime error counter (oracle read-modify-write of
++			   optic_control+0x5a0/+0x5a4).  The not-stable arm below clears
++			   stable[] WITHOUT touching err_cnt -- do not hoist this. */
++			cal->err_cnt[OPTIC_BIAS]++;
+ 			*reset = true;
+ 			OPTIC_DEBUG_ERR("bias regulated out of range (%d percentage)"
+ 					" -> reset", temp);
+@@ -3149,6 +3154,11 @@
+ 		/* variation new average / init value <-> reset threshold */
+ 		if (temp > p_ctrl->config.bosa.resetthreshold[OPTIC_MOD]) {
+ 			cal->stable[OPTIC_MOD] = false;
++			/* #FAITHFUL: the RESET arm, and ONLY this arm, increments the
++			   lifetime error counter (oracle read-modify-write of
++			   optic_control+0x5a0/+0x5a4).  The not-stable arm below clears
++			   stable[] WITHOUT touching err_cnt -- do not hoist this. */
++			cal->err_cnt[OPTIC_MOD]++;
+ 			*reset = true;
+ 			OPTIC_DEBUG_ERR("mod regulated out of range (%d percentage)"
+ 					" -> reset", temp);

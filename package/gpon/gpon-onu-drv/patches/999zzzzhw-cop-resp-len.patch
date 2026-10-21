@@ -1,0 +1,110 @@
+COP response-length check (task #308 Part B)
+
+The oracle validates what came back; we copied `wordsize*4' with nothing compared.
+
+    4f15c  sb    $2,0x1($21)     \  cop_message_receive writes the ACTUAL received
+    4f16c  sb    $6,0x1($21)     /  length into cop_message.response_length (+1)
+    4f6b4  addiu $17,$17,0x3     \  the caller computes the EXPECTED length
+    4f6b8  andi  $17,$17,0xfffe  /  (round up to even), or the literal 2 for the
+                                    32-bit fast path
+    4f710  lbu   $7,0x11($sp)       read the ACTUAL back
+    4f714  beq   $7,$17            match -> carry on
+    4f728  jal   onu_debug_print   $LC40 '[LNK2] expected vs. received resp len %u/%u'
+    4f734  addiu $2,$zero,0x200    the return value, in the j's DELAY SLOT
+
+⚠ 0x200 IS POSITIVE, not a negative errorcode -- same shape as Part A's 0x10. Added as
+COP_STATUS_RESP_LEN. Our struct already matches the oracle's layout (request_length +0,
+response_length +1, read from our own DWARF).
+
+⚠ IMPLEMENTED ONCE, NOT AT EIGHT CALL SITES. Our `cop_message_receive' is the MERGED
+equivalent of the oracle's per-caller epilogues: its eight 0x200 arms live in `anon@0x4f360'
+(the shared WRITE engine) plus cop_read, cop_add, cop_delete, cop_search, cop_searchr,
+cop_searchw and cop_exec. One implementation covers all of them and cannot drift between
+them. This is why #308's "the hot path for every table read" framing under-scoped it by
+seven sites, and why implementing from the cop_read arm alone would have been wrong.
+
+⚠ PLACED AFTER THE TRACE-PACKET LOOP ON PURPOSE. A trace packet legitimately brings extra
+words, and the oracle's own trace arm branches BACK to the FIFO read (`j 0x4f0f4'), so a
+check before that join would fire on every trace packet -- a false positive on a debug
+feature that is compiled in (INCLUDE_COP_DEBUG is defined).
+
+⭐ AND IT IS NOT VACUOUS, which had to be established before writing it. Our poll loop spins
+until `LENR >= response_length/2' or times out, so `received < expected' CANNOT occur on this
+path -- it returns COP_STATUS_TIMEOUT instead, and a check for that direction alone would be
+an assertion that cannot fail. What this catches is `received > expected': MORE words than
+asked for, which we previously ignored entirely, memcpy'ing `wordsize*4' and LEAVING THE
+RESIDUE IN THE COP FIFO so the NEXT read returns stale words. That desynchronisation is the
+more damaging half of the exposure and nothing else in the tree detects it.
+
+⚠ STATE THE EXPOSURE ACCURATELY, as #308 insisted: it is NOT "we memcpy garbage when the COP
+is silent" -- the poll-with-timeout already covers a silent COP. What was uncovered is a
+response that ARRIVES WITH THE WRONG LENGTH.
+
+⚠ NOT LANDED, and tracked as the residual: the oracle's expected-length PROVENANCE
+(`labelmapping[id]+0x28', ids 0/11/17/18 = 0) is what lets its seven other sites compute the
+value independently; ours takes the caller's own `response_length' as the expected, which is
+the same number by construction in our decomposition. The sibling literals `[LNK2] wrong
+packet length %u' (cop_message_receive @0x4f260) and `[LNK2] FIFO read failed' remain absent.
+
+diff -urN a/src/drv_onu_ll_cop.c b/src/drv_onu_ll_cop.c
+--- a/src/drv_onu_ll_cop.c	2026-09-07 19:40:17.818764865 +0100
++++ b/src/drv_onu_ll_cop.c	2026-09-07 19:40:17.819386903 +0100
+@@ -914,6 +914,42 @@
+ 
+ 	} while (is_tracepacket);
+ 
++	/* #FAITHFUL-999zzzzhw THE RESPONSE-LENGTH CHECK (task #308 Part B). The oracle writes the
++	   ACTUAL received length back into the caller's struct -- `sb $2,0x1($21)' @0x4f15c and
++	   `sb $6,0x1($21)' @0x4f16c, i.e. cop_message.response_length at +1, and our struct agrees
++	   (request_length +0, response_length +1, read from our own DWARF) -- then each caller
++	   compares its stashed EXPECTED against it (`beq $7,$17' @0x4f714) and on mismatch prints
++	   $LC40 '[LNK2] expected vs. received resp len %u/%u' @0x4f728 and returns the POSITIVE
++	   literal 0x200 (`addiu $2,$zero,0x200' @0x4f734, in the j's DELAY SLOT).
++	   ⚠ WE DO IT ONCE HERE RATHER THAN AT EIGHT CALL SITES, because our cop_message_receive is
++	   the MERGED equivalent of the oracle's per-caller epilogues: the oracle's eight 0x200 arms
++	   live in `anon@0x4f360' (the shared WRITE engine) plus cop_read/add/delete/search/searchr/
++	   searchw/exec. One implementation covers all of them and cannot drift between them.
++	   ⚠ PLACED AFTER THE TRACE-PACKET LOOP ON PURPOSE. A trace packet legitimately brings extra
++	   words and the oracle's own trace arm branches BACK to the FIFO read (`j 0x4f0f4`), so a
++	   check before this join would fire on every trace packet -- a false positive on a debug
++	   feature. `len' here holds the LENR field from the final poll.
++	   ⭐ AND IT IS NOT VACUOUS, which had to be checked before writing it: our poll loop spins
++	   until `LENR >= response_length/2' or times out, so `received < expected' CANNOT occur on
++	   this path (it returns COP_STATUS_TIMEOUT instead). What it catches is `received >
++	   expected' -- MORE words than asked for -- which we previously ignored entirely, memcpy'ing
++	   `wordsize*4' and LEAVING THE RESIDUE IN THE COP FIFO so the NEXT read returns stale words.
++	   That desynchronisation is the more damaging half of the exposure, and nothing else in the
++	   tree detects it. */
++	{
++		const uint32_t received =
++			(((len & LINK_LEN_LENR_MASK) >> LINK_LEN_LENR_OFFSET) * 2U);
++
++		if (received != (uint32_t)message->response_length) {
++			ONU_DEBUG_ERR(LINK2 "expected vs. received resp len %u/%u",
++				      (unsigned int)message->response_length,
++				      (unsigned int)received);
++			message->response_length = (uint8_t)received;
++			return COP_STATUS_RESP_LEN;
++		}
++		message->response_length = (uint8_t)received;
++	}
++
+ 	if (message->response_length == 2) {
+ 		/* single word */
+ 		message->data[0]    = temp0;
+diff -urN a/src/drv_onu_ll_cop.h b/src/drv_onu_ll_cop.h
+--- a/src/drv_onu_ll_cop.h	2026-09-07 19:40:17.818676889 +0100
++++ b/src/drv_onu_ll_cop.h	2026-09-07 19:40:17.818924945 +0100
+@@ -272,6 +272,12 @@
+ 	COP_STATUS_SOFT_ERR_2 = 7,
+ 	/** A COP result was found */
+ 	COP_STATUS_SUCCESS = 8,
++	/** #FAITHFUL-999zzzzhw The COP response arrived with a length other than the one the
++	    caller asked for. ⚠ A POSITIVE literal, like COP_STATUS_TABLE_CFG_MISMATCH's 0x10 --
++	    the oracle returns it with `addiu $2,$zero,0x200' @0x4f734, in the j's DELAY SLOT
++	    after printing $LC40 '[LNK2] expected vs. received resp len %u/%u' @0x4f728. Do NOT
++	    "normalise" it to a negative errorcode. */
++	COP_STATUS_RESP_LEN = 0x200,
+ 	/** #FAITHFUL-999zzzzhu Descriptor verification failed: the microcode's COP table
+ 	    config disagrees with software. ⚠ A POSITIVE literal, not a negative errorcode --
+ 	    the oracle accumulates `err |= 0x10' per mismatching field and RETURNS THAT WORD:

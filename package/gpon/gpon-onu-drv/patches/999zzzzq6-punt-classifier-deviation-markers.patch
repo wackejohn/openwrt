@@ -1,0 +1,137 @@
+Subject: [999zzzzq6] record the THREE unrecorded ours-only bounds in the punt classifier, and correct two comments that credit the oracle with a guard it does not have (#373)
+
+DEPENDS ON 999zzzzq0 and 999zzzzq5 (same function; the anchors quote comments those two introduce or sit
+beside). Sorts after both. COMMENT-ONLY — not one executable statement changes, so the emitted `.text` of
+`onu_gpe_lan_exception_handle` must be BYTE-IDENTICAL before and after. That is this patch's own gate.
+
+WHY IT EXISTS. Reconciling the exception-index classifier against the oracle (W295) meant reading every test
+in `onu_gpe_egress_cpu_port_handle` 0x681a8..0x68670. Three of ours have no counterpart there, and none of
+the three carried a `#FAITHFUL-DEVIATION(...)` marker, so none of them is greppable from
+`port_scoping/DEVIATIONS.md`:
+  1. `net_buf->len < hdr_len` -> return -1.   ORACLE: no length test before the classification at all. The
+     only two in the function are `sltiu $4,$4,0x9` @0x68320 (SPECTAG arm only) and `sltu $6,$4,$5` @0x684f8
+     (the strip guard).
+  2. `(uint32_t)hlen + 9u < net_buf->len` in the SPECTAG loop-detection scan.   ORACLE @0x68338-0x68350:
+     `lbu $5,0x7($21)` ; `addiu $2,$21,0x8` ; `addu $2,$2,$5` ; `lbu $3,0x0($2)` ; `lbu $2,0x1($2)` — no
+     bound, so a 9-byte frame with pdu[7] == 0xFF makes stock read pkt[263]/pkt[264].
+  3. `pport < ARRAY_SIZE(lan_lct_vlan_cfg)` in the LCT-VLAN filter.   ORACLE @0x6846c-0x68488: `port * 0x124`
+     (`sll 0x3` + `sll 0x6` + `addu` + `addu` + `sll 0x2`) added to ctrl and dereferenced at `lbu -0xef($4)`,
+     with `port` a raw u8 out of `port_map[idx]` — 255 reaches 0x1219C past ctrl+0x10000 in stock.
+Plus a fourth that WAS described but not marked: the `len >= 24` memmove guard.
+
+🔴 AND THE POINT OF THE PATCH IS THE SECOND HALF, NOT THE MARKERS. Two of these comments actively
+MIS-ATTRIBUTE the guard to the oracle:
+  · the SPECTAG one reads `/* 0x68344-0x6835c: the two bytes at pkt[8+hlen] form the tag */` immediately
+    above OUR `if`, so the `if` reads as part of the cited oracle span. It is not in that span.
+  · the LCT-VLAN paragraph says "DELIBERATE NON-FAITHFULNESS, ONE GUARD" and then documents only the
+    `len >= 24` one, silently leaving the `pport` bound — which is the one that prevents a 74 KB
+    out-of-bounds read — undescribed and unnamed.
+CLAUDE.md's own note on this: "an over-broad claim in a deviation entry is the specific failure this audit
+phase exists to find: the entry's purpose is to stop people looking." A comment that credits the oracle with
+our guard is the same failure inverted — it stops people looking by making the deviation invisible.
+
+⚠ ALSO RECORDED, DELIBERATELY NOT FIXED: bound (2) is not wide enough. It covers the two ethertype bytes but
+not the `memcmp(pkt+14, …, 6)` @0x6837c/0x68388 nor the unaligned 4-byte read at `pkt+hlen+10`
+@0x685e8/0x68600 — with len == 9 the memcmp reads 11 bytes past the frame, in OURS and in the ORACLE. Both
+are reads whose only effects are a branch and a value stored into `lan_loop_det[].seq[1]`; nothing reaches
+the wire, and `__netdev_alloc_skb(NULL, len+2, …)` leaves tailroom. Widening the bound is a second
+behavioural decision with its own residual (it would reject frames stock accepts), so it belongs to its own
+task rather than being smuggled into a documentation patch. The comment now says so at the site.
+
+PROPOSED GATE 2fw, two clauses:
+ (a) NULL-CODEGEN. Build with and without this patch and assert the `.text` bytes of
+     `onu_gpe_lan_exception_handle` are IDENTICAL (compare the disassembly with symbol names and the
+     relocation set, per CLAUDE.md's "prove identity with BYTES AND RELOCATIONS"). ⚠ It CAN fail on correct
+     code if GCC's inlining decisions shift — that is the point; if it fails, this patch was not
+     comment-only and must be re-read.
+ (b) MARKER CENSUS. `onu_gpe_lan_exception_handle` contains exactly four `#FAITHFUL-DEVIATION(` markers:
+     `exception hdr runt`, `spectag hlen bound`, `lct cfg index bound`, `lct vlan memmove bound` — plus the
+     two `dbc splice bound` sites 999zzzzq0 introduces, six in total in the function. Assert on the NAMES,
+     not the count alone, so adding a bound without naming it fails.
+
+OWED TO `port_scoping/DEVIATIONS.md` (four §A rows, paste-ready, the marker is the grep key):
+ | A?? | bound | mod_onu | `onu_gpe_lan_exception_handle` — sub-8-byte punt dropped; oracle classifies on bytes past the frame (no length test before 0x68320) | `#FAITHFUL-DEVIATION(exception hdr runt)` |
+ | A?? | bound | mod_onu | SPECTAG scan: `pdu[7]+9 < len` before reading the 0xFFFA tag; oracle @0x68338-0x68350 is unbounded | `#FAITHFUL-DEVIATION(spectag hlen bound)` |
+ | A?? | bound | mod_onu | LCT-VLAN filter: `port_map[idx] < 4` before indexing the per-port config; oracle @0x6846c-0x68488 indexes `port*0x124` off a raw u8 | `#FAITHFUL-DEVIATION(lct cfg index bound)` |
+ | A?? | bound | mod_onu | LCT-VLAN filter: `len >= 24` before the 12-byte memmove @0x684c4; oracle unchecked | `#FAITHFUL-DEVIATION(lct vlan memmove bound)` |
+
+BLAST RADIUS: comments only. No struct, no ABI, no ioctl, no MMIO, no symbol. `reg_effect`, `arg_diff`,
+`ret_set`, `byte_account`, `ko_audit`, `static_audit`, `wire_layout_check`, `ioc_size_check` all UNCHANGED —
+if any of them moves, clause (a) has already failed. `doc_ptr_check` gains four new marker strings to pair
+with DEVIATIONS rows the orchestrator must add in the same bundle, or the markers are orphans.
+diff -urN a/src/drv_onu_gpe.c b/src/drv_onu_gpe.c
+--- a/src/drv_onu_gpe.c	2026-09-09 17:57:04.549724509 +0100
++++ b/src/drv_onu_gpe.c	2026-09-09 17:57:04.591628522 +0100
+@@ -16577,6 +16577,16 @@
+ 
+ 	(void)ctrl;
+ 
++	/* #FAITHFUL-DEVIATION(exception hdr runt) — #FAITHFUL-999zzzzq6 (#373).
++	   THE ORACLE HAS NO SUCH TEST. Its first length test on this path is the
++	   SPECTAG arm's `sltiu $4,$4,0x9` @0x68320, and the LAN classification then
++	   reads pdu[1], pdu[4] and pdu[5] with no length test at all — the only other
++	   one in the whole function is the `sltu $6,$4,$5` strip guard @0x684f8.
++	   So a sub-8-byte punt makes 7.5.1 classify on bytes past the frame. We drop
++	   it instead. ⛔ Do NOT remove this to "match stock": the length comes off the
++	   SSB descriptor, i.e. from the far end of the fibre.
++	   ⚠ Residual, stated not hidden: stock would deliver such a frame somewhere
++	   and we do not. No frame this short can be a punted Ethernet exception. */
+ 	if (net_buf->len < hdr_len)
+ 		return -1;
+ 
+@@ -16611,7 +16621,24 @@
+ 			uint8_t hlen = pkt[7];			/* 0x68338 */
+ 			uint16_t etype;
+ 
+-			/* 0x68344-0x6835c: the two bytes at pkt[8+hlen] form the tag */
++			/* 0x68344-0x6835c: the two bytes at pkt[8+hlen] form the tag.
++			   🔴 #FAITHFUL-DEVIATION(spectag hlen bound) — #FAITHFUL-999zzzzq6
++			   (#373). THIS `if` IS OURS, NOT THE ORACLE'S, AND THE COMMENT USED TO
++			   READ AS IF IT WERE THE ORACLE'S. 0x68338-0x68350 is
++			   `lbu $5,0x7($21)` / `addiu $2,$21,0x8` / `addu $2,$2,$5` /
++			   `lbu $3,0x0($2)` / `lbu $2,0x1($2)` — hlen comes straight off an
++			   OLT-sent frame and is added to the data pointer with NO bound, so
++			   stock reads up to pkt[264] on a 9-byte frame. Same class as
++			   #FAITHFUL-DEVIATION(dbc splice bound): the attacker is the fibre, not
++			   a local ioctl. ⛔ Do NOT remove it.
++			   ⚠ AND IT IS NOT WIDE ENOUGH — recorded rather than silently extended,
++			   because widening it is a second behavioural decision and belongs to
++			   its own task. It bounds the two ethertype bytes only. The memcmp at
++			   pkt+14..19 (0x6837c/0x68388) and the unaligned 4-byte read at
++			   pkt+hlen+10..13 (0x685e8/0x68600) are still unbounded HERE and in the
++			   ORACLE: with len == 9 the memcmp reads 11 bytes past the frame. Both
++			   are READS whose only effect is a taken/not-taken branch and a value
++			   stored in lan_loop_det[].seq[1]; nothing is echoed to the wire. */
+ 			if ((uint32_t)hlen + 9u < net_buf->len) {
+ 				etype = ((uint16_t)pkt[8 + hlen] << 8) | pkt[9 + hlen];
+ 				/* 0x68360: must be the 0xFFFA special tag, and
+@@ -16750,12 +16777,23 @@
+ 	   use the logical index: stock reads physical, and a mismatch here is a faithful step to
+ 	   find elsewhere, never a licence to diverge.
+ 
+-	   ⚠ DELIBERATE NON-FAITHFULNESS, one guard: the oracle issues the memmove with NO length
+-	   check, so a runt frame that reached this point would touch pdu[12..24) out of bounds. We
+-	   require len >= 24 first. Same shape as the DS-PLOAM drain loop's bounded recovery (#110):
+-	   the oracle's unchecked form is recorded, ours is bounded, and this is NOT to be "fixed"
+-	   back. A frame shorter than 24 B cannot be a tagged Ethernet frame, so the guard cannot
+-	   reject anything the filter was meant to accept. */
++	   🔴 DELIBERATE NON-FAITHFULNESS, TWO GUARDS — #FAITHFUL-999zzzzq6 (#373) CORRECTS THIS
++	   PARAGRAPH, WHICH SAID "one guard" AND NAMED ONLY THE SECOND. Both are ours; neither exists
++	   in 7.5.1.
++	   (a) #FAITHFUL-DEVIATION(lct cfg index bound) — `pport < ARRAY_SIZE(lan_lct_vlan_cfg)`.
++	       The oracle indexes the per-port LCT config by the u8 it just read from `port_map[idx]`
++	       with NO bound: `sll $6,$2,0x3` / `sll $5,$2,0x6` / `addu` / `addu $2,$5,$2` /
++	       `sll $2,$2,0x2` @0x6846c-0x6847c is `port * 0x124`, added to ctrl @0x68480/0x68484 and
++	       dereferenced at `lbu $2,-0xef($4)` @0x68488 and `lhu $3,-0xee($4)` @0x684a4. A
++	       port_map byte of 255 therefore reads 0x1219C past ctrl+0x10000 in STOCK. Our array is
++	       4 entries and we reject anything above it, taking the same "LCT disabled" exit
++	       (hdr_len stays 8) that the oracle takes when `enable` is 0 @0x6848c.
++	   (b) #FAITHFUL-DEVIATION(lct vlan memmove bound) — `net_buf->len >= 24`. The oracle issues
++	       the memmove @0x684c4 with NO length check, so a runt frame that reached this point
++	       would touch pdu[12..24) out of bounds. Same shape as the DS-PLOAM drain loop's bounded
++	       recovery (#110). A frame shorter than 24 B cannot be a tagged Ethernet frame, so the
++	       guard cannot reject anything the filter was meant to accept.
++	   ⛔ Neither is to be "fixed" back to the oracle's unchecked form. */
+ 	{
+ 		const uint8_t pport = onu_lport2pport.map[lan_port_idx];
+ 

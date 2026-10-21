@@ -1,0 +1,382 @@
+Faithful 7.5.1: the COP status mapper is GENERIC, plus the -4256 alignment guard and +3011
+
+⭐ THE HEADLINE: `cop_to_onu_errorcode`'s `default: return ONU_STATUS_OK` was reporting
+hardware coprocessor FAILURES to userland as SUCCESS.
+
+7.5.1 has no case list here. Eight inlined copies in mod_onu.ko (first at .text+0x2c7e8)
+all compute the same generic function, and both of its branches live in delay slots:
+
+    2c7e8  addiu $3,$zero,-0x9     ; ~COP_STATUS_SUCCESS(8), printed signed
+    2c7ec  and   $3,$4,$3
+    2c7f0  beqz  $3,<ret>
+    2c7f4  move  $2,$zero          ; DELAY SLOT: success
+    2c7f8  addiu $2,$zero,-0xfa0   ; -4000
+    2c7fc  j     <ret>
+    2c800  subu  $2,$2,$4          ; DELAY SLOT: -4000 - st
+
+Only st == 0 and st == 8 are success; every other status becomes -(4000 + st). Our ten
+`case` arms enumerate exactly that function over st in {1..7,16,32,64} — so the arms were
+never wrong, the DEFAULT was. Everything outside that subset returned OK, including:
+
+  · st = 128, whose code -4128 is the GPE_STATUS_COP_ENTRY_NOT_FOUND sentinel that
+    FOURTEEN sites in this driver branch on;
+  · bit combinations such as 16|32 (-4048) and 16|64 (-4080);
+  · st = 256, the alignment status this patch also adds.
+
+⭐ AND st = 128 IS THE ONE THAT MAKES THIS A FUNCTIONAL BUG, NOT JUST A WRONG CODE.
+-4128 is GPE_STATUS_COP_ENTRY_NOT_FOUND, the "hash-not-present" sentinel. Fourteen sites in
+this driver branch on it, and they were NOT dead code before this patch — two explicit
+`return GPE_STATUS_COP_ENTRY_NOT_FOUND` sites already feed them (drv_onu_gpe.c:3998 and
+drv_onu_gpe_tables.c:1435), and they are written to treat not-found as non-fatal
+(`if (ret && ret != GPE_STATUS_COP_ENTRY_NOT_FOUND)`). What was missing was the THIRD
+source: the coprocessor's own status 128. So when the hardware said "entry not found", we
+mapped it to ONU_STATUS_OK and a lookup MISS became indistinguishable from a successful
+lookup — while every caller downstream was already prepared to handle the miss correctly.
+This patch routes the hardware status into logic that was waiting for it.
+
+⚠ A LITERAL CENSUS ALONE WOULD HAVE GOT THIS BACKWARDS. GCC compiled our switch into a
+64-entry `int16_t` value table, so a sweep for `addiu $rX,$zero,-0xfa1` etc. finds ZERO
+occurrences on our side and would have called -4001/-4002/-4032/-4064 "missing" — they
+were present, just as table data. The defect was never a missing value; it was a missing
+DOMAIN.
+
+⚠ NOT PORTED, DELIBERATELY: the oracle copy at .text+0x2c7d8 wraps the `entry->result`
+store in a `beqz $16` NULL check. That belongs to the context of the copy inlined into
+gpe_gem_port_counters_dump. All SEVEN of our call sites pass either `&entry` (a local) or
+the dispatcher's `param`, so importing the guard into the shared helper would be dead code
+justified by a different function's situation.
+
+SECOND CHANGE — the -4256 COP block-alignment guard, four sites, we had none.
+
+The oracle requires a table index to START a 4-word COP block: entries-per-block is
+4 / (entry_width / 32), and the test is skipped entirely when entry_width >= 128
+(`sltiu ..., 0x4`). It returns -4256 with NO debug print, before the first table write.
+
+  · gpe_ext_vlan_set @0x336a8-0x336dc, on the VLAN RULE table (cop_tbl_cfg+0x3fc = entry
+    42 = ONU_GPE_VLAN_RULE_TABLE_ID = ((5 << 3) | 2), field +12, stride 24).
+    ⭐ The checked value is assembled at 0x33684-0x336c0 as
+    `((lbu(param+0xc) & 0x3f) << 8) | lbu(param+0xd)`, and that resolves against OUR OWN
+    layout with nothing left over: extended_vlan_tbl sits at +8 and its word 1 at +0xc
+    holds {valid:1, unused2:1, vlan_rule_table_pointer:14, ...} big-endian — so the 0x3f
+    mask is exactly "drop valid and unused2" and the byte pair IS the 14-bit pointer.
+  · gpe_vlan_segment_delete / gpe_vlan_entry_add / gpe_vlan_entry_remove, on the VLAN
+    table (cop_tbl_cfg+0x1bc = entry 18 = ((2 << 3) | 2)), factored here into one
+    file-local `gpe_vlan_index_aligned()` since the oracle inlines it three times.
+
+REACHABILITY, and it corrects the task as filed: FIO_GPE_VLAN_ENTRY_ADD/_REMOVE/
+_SEGMENT_DELETE are ABSENT from all four stock clients — omcid does not drive them
+directly. The reachable one is FIO_GPE_EXT_VLAN_SET (0x84120509), where the index is
+caller-supplied; the other three are reached only through
+FIO_GPE_VLAN_TAGGING_FILTER_CREATE/_DELETE with a driver-computed index that is already
+aligned. So one guard is a real userland gate and three are defence in depth. Both landed.
+
+⛔ NON-FAITHFULNESS, STATED: the `ew != 0` / `ew == 0` arms are ADDITIONS. The oracle's
+`divu 4, ew` would divide by zero if cop_table_init ever left entry_width at 0. This is
+the third deliberate deviation in the tree, alongside the DS-PLOAM ring-full arm bound and
+level_find's 512-round cap.
+
+THIRD CHANGE — gpe_vlan_fid_add returned the POSITIVE code 3011 where stock returns 0.
+
+Read off the delay slot of the oracle's own already-present path inside general_add
+(0x35208, reached via gpe_fid_add @0x3562c): `35498 j 0x35600` / `3549c move $2,$zero`.
+Corroborated inside the very same file — our own general_add already returns
+ONU_STATUS_OK on `entry.result == COP_STATUS_SUCCESS` and is #FAITHFUL-PORT annotated, so
+the two paths disagreed with each other as well as with stock. FIO_GPE_VLAN_FID_ADD
+(0xc0040529) is PRESENT in stock clients, so a positive 3011 was reaching omcid.
+
+⬜ STATED INCOMPLETENESS: gpe_vlan_fid_add's BODY is still 4.5.0 — it calls gpe_fid_get
+and then scans 64 FID-assignment rows for a free FID, where stock hands the allocation to
+gpe_fid_add/general_add and lets the COP free list choose. `out->fid` also differs in
+source (stock: entry.index; ours: data.fwd_id.fid). NEEDS-MORE, filed, not guessed at.
+
+FOURTH CHANGE — the missing ERR print on the `in->vlan_1 == 0` reject, all three fid verbs.
+
+gpe_vlan_fid_add / _get / _delete share the same reject, and the oracle prints an ERR line
+on each before returning -5, through three OUTLINED helpers (0x31078 / 0x31338 / 0x310b8 —
+three copies because only the `__LINE__` argument differs). Resolving the relocations
+rather than guessing at the text, all three carry the identical strings: the module-wide
+format `"%s [%d] : %s"` and the message `"in->vlan_1 == 0"`, i.e. the literal expression
+text, assertion-style. We printed nothing at any of the three.
+
+This is observable, not cosmetic: mod_onu sets onu_debug_lvl = ONU_DBG_ERR at init, so ERR
+is the ONE level that reaches the log — which is exactly why this project treats an absent
+ERR line as evidence.
+
+⬜ SEPARATE, GLOBAL, DELIBERATELY NOT IN THIS PATCH: the oracle's ERR macro passes
+__FILE__ and __LINE__ into that shared `"%s [%d] : %s"` format, while ours is
+`onu_debug_print(ONU_DBG_ERR, fmt, ##args)` with no file or line. So NONE of our ERR lines
+can ever be byte-identical to stock's, and that in turn bounds what any dmesg comparison
+can asserted about them. One macro, several hundred call sites — its own row.
+
+⚠ GATE ADVICE (PROCESS 12): do NOT gate on counting `addiu $2,$zero,-0x10a0` — GCC will
+share the four `return GPE_STATUS_COP_INDEX_ALIGNMENT` arms and may emit ONE literal, not
+four. Gate on the property: -0x10a0 present at least once, a `divu` reachable from each of
+the four functions, and cop_tbl_cfg referenced from drv_onu_gpe.o.
+
+Evidence: port_scoping/a4_specs/W30_GPE_COP_ORACLE_ONLY_CODES.md (701 lines). That spec
+also REFUTES the finding that opened the task: the 8 `-0xfa0` sites are not a missing
+enumerator, they are this mapper, so -4000 must NOT be added to the enum.
+
+diff -urN a/src/drv_onu_gpe.c b/src/drv_onu_gpe.c
+diff -urN a/src/drv_onu_gpe.c b/src/drv_onu_gpe.c
+--- a/src/drv_onu_gpe.c	2026-08-20 12:29:58.919959860 +0100
++++ b/src/drv_onu_gpe.c	2026-08-20 12:29:58.947994928 +0100
+@@ -103,6 +103,7 @@
+ #include "drv_onu_ll_tbm.h"
+ #include "drv_onu_ll_tod.h"
+ #include "drv_onu_tse.h"
++#include "drv_onu_tse_config.h"	/* 999zzzo: cop_tbl_cfg[] for the COP block-alignment test */
+ 
+ #define UNUSED_PARAM_DEV (void)p_dev
+ #define UNUSED_PARAM (void)param
+@@ -4106,6 +4107,26 @@
+ 	return gpe_table_entry_intcmd(p_dev->ctrl, &entry, ONU_GPE_COP_WRITE);
+ }
+ 
++/* #FAITHFUL 999zzzo: the oracle inlines this test at THREE sites
++   (0x33d28-0x33d54 segment_delete, 0x39a08-0x39a38 entry_add,
++   0x39b0c-0x39b3c entry_remove), each reading
++   cop_tbl_cfg[ONU_GPE_VLAN_TABLE_ID].entry_width — cop_tbl_cfg+0x1bc, i.e. entry
++   18 = ((2 << 3) | 2), field +12, with sizeof(struct sce_table_cfg) == 24.
++   entries-per-4-word-block = 4 / (entry_width / 32), and an index must START a
++   block. entry_width >= 128 means one entry per block or more, so the oracle's
++   `sltiu ..., 0x4` skips the test entirely.
++   ⚠ The `ew == 0` arm is ours, guarding a divide-by-zero the oracle's `divu`
++   would take if cop_table_init left entry_width at 0. Stated, not hidden. */
++static INLINE int gpe_vlan_index_aligned(uint32_t index)
++{
++	uint32_t ew = cop_tbl_cfg[ONU_GPE_VLAN_TABLE_ID].entry_width / 32;
++
++	if (ew == 0 || ew >= 4)
++		return 1;
++
++	return (index % (4 / ew)) == 0;
++}
++
+ enum onu_errorcode gpe_vlan_segment_create(struct onu_device *p_dev, const void *in, void *out)
+ {
+ 	uint32_t size = *(const uint32_t *)in;
+@@ -4160,6 +4181,9 @@
+ 		ONU_DEBUG_ERR("gpe_vlan_segment_delete: invalid segment %u", seg);
+ 		return ONU751_VALUE_RANGE_ERR;
+ 	}
++	/* #FAITHFUL 999zzzo, oracle @0x33d28-0x33d54: block-aligned index, no print */
++	if (!gpe_vlan_index_aligned(seg))
++		return GPE_STATUS_COP_INDEX_ALIGNMENT;
+ 	count = vlan_seg_array[seg >> 2];
+ 	if (count == 0)
+ 		return GPE_STATUS_NOT_AVAILABLE;	/* -0xbc3 */
+@@ -4184,6 +4208,9 @@
+ 		ONU_DEBUG_ERR("gpe_vlan_entry_add: invalid vlan_id %u", i[0]);
+ 		return ONU751_VALUE_RANGE_ERR;
+ 	}
++	/* #FAITHFUL 999zzzo, oracle @0x39a08-0x39a38: block-aligned index, no print */
++	if (!gpe_vlan_index_aligned(i[0]))
++		return GPE_STATUS_COP_INDEX_ALIGNMENT;
+ 	ret = vlan_lookup(p_dev, i[0], i[1], &entry);
+ 	if (ret == ONU_STATUS_OK) {			/* already exists */
+ 		o[0] = entry.index;
+@@ -4209,6 +4236,9 @@
+ 		ONU_DEBUG_ERR("gpe_vlan_entry_remove: invalid vlan_id %u", i[0]);
+ 		return ONU751_VALUE_RANGE_ERR;
+ 	}
++	/* #FAITHFUL 999zzzo, oracle @0x39b0c-0x39b3c: block-aligned index, no print */
++	if (!gpe_vlan_index_aligned(i[0]))
++		return GPE_STATUS_COP_INDEX_ALIGNMENT;
+ 	ret = vlan_lookup(p_dev, i[0], i[1], &entry);
+ 	if (ret != ONU_STATUS_OK)			/* not found (or error) propagates */
+ 		return ret;
+diff -urN a/src/drv_onu_gpe_tables.c b/src/drv_onu_gpe_tables.c
+--- a/src/drv_onu_gpe_tables.c	2026-08-20 12:29:58.919850306 +0100
++++ b/src/drv_onu_gpe_tables.c	2026-08-20 12:29:58.938352045 +0100
+@@ -99,30 +99,40 @@
+ {
+ 	entry->result = st;
+ 
+-	switch (st) {
+-		case COP_STATUS_INVALID_INDEX:
+-			return GPE_STATUS_COP_INVALID_INDEX;
+-		case COP_STATUS_END_OF_TABLE:
+-			return GPE_STATUS_COP_END_OF_TABLE;
+-		case COP_STATUS_OUT_OF_MEMORY:
+-			return GPE_STATUS_COP_OUT_OF_MEMORY;
+-		case COP_STATUS_ENTRY_EXISTS:
+-			return GPE_STATUS_COP_ENTRY_EXISTS;
+-		case COP_STATUS_ERROR_DISCARD_FRAME:
+-			return GPE_STATUS_COP_ERROR_DISCARD_FRAME;
+-		case COP_STATUS_SOFT_ERR_1:
+-			return GPE_STATUS_COP_SOFT_ERR_1;
+-		case COP_STATUS_SOFT_ERR_2:
+-			return GPE_STATUS_COP_SOFT_ERR_2;
+-		case COP_STATUS_ERR:
+-			return GPE_STATUS_COP_ERR;
+-		case COP_STATUS_TIMEOUT:
+-			return GPE_STATUS_COP_TIMEOUT;
+-		case COP_STATUS_ERR_FLUSH:
+-			return GPE_STATUS_COP_FLUSH;
+-		default:
+-			return ONU_STATUS_OK;
+-	}
++	/* 🔴 #FAITHFUL 999zzzo — THE 7.5.1 MAPPER IS GENERIC, NOT A CASE LIST, AND THE
++	   4.5.0 `default: return ONU_STATUS_OK` WAS REPORTING FAILURES AS SUCCESS.
++	   Eight inlined copies in the oracle (first at mod_onu.ko .text+0x2c7e8) all
++	   compute exactly this, delay slots included:
++	       2c7e8  addiu $3,$zero,-0x9     ; ~COP_STATUS_SUCCESS, printed signed
++	       2c7ec  and   $3,$4,$3
++	       2c7f0  beqz  $3,<ret>
++	       2c7f4  move  $2,$zero          ; DELAY SLOT: the success return
++	       2c7f8  addiu $2,$zero,-0xfa0   ; -4000
++	       2c7fc  j     <ret>
++	       2c800  subu  $2,$2,$4          ; DELAY SLOT: -4000 - st
++	   i.e. only st == 0 and st == COP_STATUS_SUCCESS(8) are success, and EVERY
++	   other status becomes its own code. Our ten `case` arms happen to enumerate
++	   -(4000 + st) for st in {1..7,16,32,64} — the same function over a subset —
++	   but everything outside that subset fell through to OK, including:
++	     · st = 128, whose oracle code -4128 is the GPE_STATUS_COP_ENTRY_NOT_FOUND
++	       sentinel that 14 sites in this driver BRANCH ON;
++	     · bit COMBINATIONS such as 16|32 (-4048) and 16|64 (-4080);
++	     · st = 256, the alignment status added beside this change.
++	   ⛔ Do NOT re-narrow this to a switch. The enumerators above stay — userland
++	   reads them by name — they are simply no longer the mechanism.
++	   ⚠ Cast to int before negating: `st` is an enum and an unsigned promotion
++	   would turn the subtraction into a huge positive. Same class as the
++	   `(uint64_t)(2*x + y)` truncation defect.
++	   ⚠ NOT PORTED DELIBERATELY: the oracle's copy at .text+0x2c7d8 guards the
++	   `entry->result` store with `beqz $16` (a NULL check). That belongs to the
++	   context of the copy inlined into gpe_gem_port_counters_dump; all SEVEN of
++	   our call sites pass either `&entry` (a local) or the dispatcher's `param`,
++	   so a NULL guard here would be dead code imported from another function's
++	   situation. */
++	if ((st & ~COP_STATUS_SUCCESS) == 0)
++		return ONU_STATUS_OK;
++
++	return (enum onu_errorcode)(-4000 - (int)st);
+ }
+ 
+ /** Convert SCE status to error code
+@@ -1885,6 +1895,32 @@
+ 	if (param->num_valid_rules > param->max_vlans)
+ 		return ONU751_VALUE_RANGE_ERR;
+ 
++	/* #FAITHFUL 999zzzo — the VLAN RULE table pointer must START a 4-word COP
++	   block. Oracle gpe_ext_vlan_set @0x336a8-0x336dc:
++	       336a8  sltiu $6,$5,0x4        ; $5 = entry_width>>5; skip if >= 4
++	       336c8  divu  $zero,4,$5       ; entries per block
++	       336d0  divu  $zero,$7,$5      ; pointer / entries-per-block
++	       336d4  mfhi  $3
++	       336d8  bnez  $3,<err>
++	       336dc  addiu $2,$zero,-0x10a0 ; DELAY SLOT: -4256, and NO debug print
++	   The checked value is assembled at 0x33684-0x336c0 as
++	   `lbu(param+0xc) & 0x3f) << 8 | lbu(param+0xd)` — verified against our own
++	   layout: extended_vlan_tbl is at +8, its word 1 at +0xc holds
++	   {valid:1, unused2:1, vlan_rule_table_pointer:14, ...} big-endian, so the
++	   0x3f mask is exactly "drop valid and unused2" and the pair is the 14-bit
++	   pointer. The table is cop_tbl_cfg+0x3fc = entry 42 = ONU_GPE_VLAN_RULE_TABLE_ID
++	   ((5 << 3) | 2), field +12 = entry_width, with sizeof(struct sce_table_cfg) 24.
++	   ⚠ `ew != 0` IS AN ADDITION TO THE ORACLE, deliberately: its `divu 4, ew`
++	   would divide by zero if cop_table_init ever left entry_width at 0. Stated
++	   as a non-faithfulness rather than hidden. */
++	{
++		uint32_t ew = cop_tbl_cfg[ONU_GPE_VLAN_RULE_TABLE_ID].entry_width / 32;
++
++		if (ew != 0 && ew < 4 &&
++		    (param->extended_vlan_tbl.vlan_rule_table_pointer % (4 / ew)) != 0)
++			return GPE_STATUS_COP_INDEX_ALIGNMENT;
++	}
++
+ 	/* 1.) table entry set with idx on extended vlan table */
+ 	entry.id = ONU_GPE_EXTENDED_VLAN_TABLE_ID;
+ 	entry.index = param->index;
+@@ -4190,9 +4226,14 @@
+ 	uint8_t fid_table[64] = {0};
+ 	int fid_free = -1;
+ 
+-	/* Outer VLAN should be always present*/
+-	if (in->vlan_1 == 0)
++	/* Outer VLAN should be always present.
++	   #FAITHFUL 999zzzo: the oracle PRINTS this ERR before returning -5 (see the
++	   patch header); mod_onu runs at ONU_DBG_ERR so ERR is the one level that
++	   actually reaches the log, which makes an absent ERR line observable. */
++	if (in->vlan_1 == 0) {
++		ONU_DEBUG_ERR("in->vlan_1 == 0");
+ 		return ONU751_VALUE_RANGE_ERR;
++	}
+ 
+ 	memset(&entry_add, 0, sizeof(entry_add));
+ 
+@@ -4217,7 +4258,25 @@
+ 	ret = gpe_fid_get(p_dev, &entry_add, &entry_out);
+ 	if (ret == ONU_STATUS_OK) {
+ 		out->fid = entry_out.data.fwd_id.fid;
+-		return GPE_STATUS_EXISTS; /* resource exists*/
++		/* #FAITHFUL 999zzzo: stock returns ONU_STATUS_OK when the FID already
++		   exists, not the POSITIVE 3011 we were handing omcid. Read off the
++		   delay slot of the oracle's own already-present path inside the
++		   general_add helper (0x35208, reached by gpe_fid_add @0x3562c):
++		       35480  bne   $2,$3(-0x1020),...   ; ret != -4128 -> return ret
++		       35488  lw    $3,0x60($sp)         ; entry.result
++		       35490  bne   $3,$2(=8),...        ; != COP_STATUS_SUCCESS -> allocate
++		       35498  j     0x35600
++		       3549c  move  $2,$zero             ; DELAY SLOT: FOUND -> return 0
++		   Corroborated inside this very file: our own general_add
++		   (`entry.result == COP_STATUS_SUCCESS` -> `return ONU_STATUS_OK`) is the
++		   same helper, already ported faithfully — so the two paths disagreed
++		   with each other as well as with stock.
++		   ⬜ THE LARGER DEFECT IS NOT FIXED HERE: this whole function is still the
++		   4.5.0 body (gpe_fid_get, then a 64-row scan for a free FID), where stock
++		   is a thin wrapper handing the allocation to gpe_fid_add/general_add and
++		   letting the COP free list choose. `out->fid` also differs in SOURCE:
++		   stock stores entry.index, we store data.fwd_id.fid. Filed, NEEDS-MORE. */
++		return ONU_STATUS_OK;
+ 	}
+ 
+ 	/* scan whole table for valid entries */
+@@ -4273,9 +4332,14 @@
+ 	enum onu_errorcode ret = ONU_STATUS_OK;
+ 	struct gpe_table_entry entry_in, entry_out;
+ 
+-	/* Outer VLAN should be always present*/
+-	if (in->vlan_1 == 0)
++	/* Outer VLAN should be always present.
++	   #FAITHFUL 999zzzo: the oracle PRINTS this ERR before returning -5 (see the
++	   patch header); mod_onu runs at ONU_DBG_ERR so ERR is the one level that
++	   actually reaches the log, which makes an absent ERR line observable. */
++	if (in->vlan_1 == 0) {
++		ONU_DEBUG_ERR("in->vlan_1 == 0");
+ 		return ONU751_VALUE_RANGE_ERR;
++	}
+ 
+ 	memset(&entry_in, 0, sizeof(entry_in));
+ 	memset(&entry_out, 0, sizeof(entry_out));
+@@ -4297,9 +4361,14 @@
+ {
+ 	struct gpe_table_entry entry;
+ 
+-	/* Outer VLAN should be always present*/
+-	if (in->vlan_1 == 0)
++	/* Outer VLAN should be always present.
++	   #FAITHFUL 999zzzo: the oracle PRINTS this ERR before returning -5 (see the
++	   patch header); mod_onu runs at ONU_DBG_ERR so ERR is the one level that
++	   actually reaches the log, which makes an absent ERR line observable. */
++	if (in->vlan_1 == 0) {
++		ONU_DEBUG_ERR("in->vlan_1 == 0");
+ 		return ONU751_VALUE_RANGE_ERR;
++	}
+ 
+ 	/* #FAITHFUL-510: 4-byte wire, 12-bit key -- see gpe_vlan_fid_add().
+ 	   The oracle's delete does NOT memset its entry (its data[0] bits 12+
+diff -urN a/src/include/drv_onu_error.h b/src/include/drv_onu_error.h
+--- a/src/include/drv_onu_error.h	2026-08-20 12:29:58.919765588 +0100
++++ b/src/include/drv_onu_error.h	2026-08-20 12:29:58.920198735 +0100
+@@ -161,6 +161,11 @@
+ 	GPE_STATUS_COP_FLUSH = -4064,
+ 	/** COP table entry not found */
+ 	GPE_STATUS_COP_ENTRY_NOT_FOUND = -4128,
++	/** COP index is not aligned to the table's 4-word block granularity.
++	    ⚠ OURS-CHOSEN NAME: 7.5.1 carries no string for -4256 anywhere in its
++	    1,022,908 bytes and none of its four emit sites prints. The VALUE is
++	    oracle-exact and is -(4000 + COP status 256), the next bit above -4128. */
++	GPE_STATUS_COP_INDEX_ALIGNMENT = -4256,
+ 
+ 	/* GPE SCE specific errors */
+ 	/** PE operation timeout error */

@@ -1,0 +1,108 @@
+Faithful 7.5.1: mpd_cfg_set self-blocks on config_read[MPD] and, on a repeat call, TAIL-CALLS
+optic_mpd_init and returns its rc — we did neither and re-ran init_mpdcf + demoted the FSM instead
+
+⭐ THIS IS THE FIFTH AND LAST OF THE EIGHT *_cfg_set HANDLERS TO GET ITS GUARD. 999zzzz8 added the
+`state == INIT` self-block to the four that carry it (goi, goi_range, bosa_rx, bosa_tx);
+`fcsi`/`mm`/`dcdc_apd` are UNGUARDED in the oracle and stay so. `mpd_cfg_set` was held back
+deliberately because its predicate is different — `config_read[MPD] == 0`, not a state test — and
+because our port of that function carries a documented delay-slot subtlety.
+
+⭐ THE ORACLE, decoded end to end (mpd_cfg_set @0xc824):
+    c924  lw    $4, 0x7e0($16)      ; config_read[MPD], loaded EARLY (GCC scheduling)
+    c978  bnez  $4, 0xc9a8          ; already configured -> skip path
+    c97c  sw    $3, 0x704($16)      ; DELAY SLOT: a config field store — runs on BOTH arms
+  -- first call --
+    c988  addiu $5, $zero, 0x3      ; a1 = 3 = OPTIC_POWERLEVEL_MAX
+    c98c  jal   optic_init_mpdcf
+    c990  sw    $2, 0x7e0($16)      ; DELAY SLOT: flag lands BEFORE the callee runs
+    c998  jal   optic_state_set
+    c99c  addiu $5, $zero, 0x2      ; DELAY SLOT: a1 = 2 = CONFIG
+    c9a4  move  $2, $zero           ; return 0
+  -- repeat call (0xc9a8) --
+    c9a8  lw    $ra, 0x14($sp)      ; epilogue FIRST...
+    c9ac  move  $4, $16             ; a0 = ctrl
+    c9b4  j     optic_mpd_init      [R_MIPS_26]   <<< TAIL CALL — its rc IS our return value
+    c9b8  addiu $sp, $sp, 0x18      ; DELAY SLOT: stack teardown
+
+🔴 THE TAIL CALL IS THE FINDING, not the guard. A `j` to a RELOCATED SYMBOL placed after the
+epilogue is a tail call, not an intra-function jump: the callee returns directly to OUR caller, so
+`optic_mpd_init`'s error code propagates to userland. Reading `0xc9a8` as "the guard just returns
+early" would have dropped an entire call AND converted a propagated rc into a silent success — two
+defects hiding behind one plausible-looking branch. ⚠ This is the delay-slot/epilogue pattern
+CLAUDE.md METHOD 10 warns about, in its most consequential form.
+
+⭐ WHAT WE DID INSTEAD, and why it fed the cycle 999zzzz8 fixed: we ran
+`optic_init_mpdcf(ctrl, MAX)` + `optic_state_set(CONFIG)` UNCONDITIONALLY on every call, and never
+called `optic_mpd_init` from here at all. `mpd_cfg_set` is one of the eight handlers that can demote
+the FSM out of RUN, and a demotion auto-advances to state 4 where `goi_init_ctrl` calls
+`optic_mm_init` — the module's SOLE clearer of the measurement walk. So an unguarded repeat call
+wipes the entire measurement accumulator.
+
+⚠ PLACEMENT, and both halves are load-bearing. The guard goes AFTER the config-field copying and
+BEFORE the flag store:
+  · the oracle's field stores all precede the `bnez` (one sits in its DELAY SLOT, so it executes on
+    both arms) ⇒ a repeat call still LANDS THE NEW CONFIG; it merely skips the re-init and the
+    state demotion. Putting the guard at the top of the function would silently discard the config.
+  · the flag must be READ before we SET it, or the guard blocks on the value it just wrote.
+
+⚠ VERIFIED, NOT ASSUMED: `config_read[MPD]` is index **4** — `enum optic_configtype` is GOI 0,
+RANGE 1, FCSI 2, MM 3, MPD 4, which matches the oracle's `ctrl+0x7e0` given the array base 0x7d0
+and 4-byte entries (0x7d0 + 4*4 = 0x7e0). And `OPTIC_POWERLEVEL_MAX == 3` (enum: 0, 1, 2, MAX),
+matching the oracle's literal `addiu $5,$zero,0x3`. `optic_mpd_init` already exists in our tree
+(drv_optic_mpd.c:219) and is already called from drv_optic_bosa.c:1120, so nothing new is declared.
+
+⬜ NOT PORTED, stated rather than skipped: the oracle has two further return constants in this
+function's tails — `-0x1` at 0xc9c0 and `-0xfae` (= -4014) at 0xc9c4 — on paths I have not decoded.
+They look like parameter/NULL checks. Left for a return-set pass (gate 6u is the instrument), not
+guessed at here.
+
+diff -urN a/src/drv_optic_mpd.c b/src/drv_optic_mpd.c
+--- a/src/drv_optic_mpd.c	2026-08-21 21:40:52.530261463 +0100
++++ b/src/drv_optic_mpd.c	2026-08-21 21:40:52.530618394 +0100
+@@ -129,6 +129,46 @@
+ 	     offset; both are fixed together, because a claim that survives in one copy is
+ 	     the one the next reader finds. */
+ 
++	/* 🔴🔴 #FAITHFUL (W50 MPD SELF-BLOCK): ON A REPEAT CALL THE ORACLE TAIL-CALLS
++	   optic_mpd_init AND RETURNS ITS RC. It does NOT re-run optic_init_mpdcf and does NOT demote
++	   the FSM. We did both, unconditionally, and never called optic_mpd_init here at all.
++	     ORACLE mpd_cfg_set @0xc824, decoded end to end:
++	       c924  lw    $4, 0x7e0($16)      ; config_read[MPD] -- loaded EARLY (GCC scheduling)
++	       c978  bnez  $4, 0xc9a8          ; already configured -> the skip path
++	       c97c  sw    $3, 0x704($16)      ; DELAY SLOT: a config field store, runs on BOTH arms
++	     -- first-call path --
++	       c980  addiu $2, $zero, 0x1
++	       c988  addiu $5, $zero, 0x3      ; a1 = 3 = OPTIC_POWERLEVEL_MAX
++	       c98c  jal   optic_init_mpdcf    [R_MIPS_26]
++	       c990  sw    $2, 0x7e0($16)      ; DELAY SLOT: the flag lands BEFORE the callee runs
++	       c998  jal   optic_state_set     [R_MIPS_26]
++	       c99c  addiu $5, $zero, 0x2      ; DELAY SLOT: a1 = 2 = OPTIC_STATE_CONFIG
++	       c9a4  move  $2, $zero           ; return 0
++	     -- repeat-call path (0xc9a8) --
++	       c9a8  lw    $ra, 0x14($sp)      ; epilogue FIRST ...
++	       c9ac  move  $4, $16             ; a0 = ctrl
++	       c9b4  j     optic_mpd_init      [R_MIPS_26]   <<< TAIL CALL, so its rc IS the return
++	       c9b8  addiu $sp, $sp, 0x18      ; DELAY SLOT: stack teardown
++	   ⭐ THE TAIL CALL IS THE FINDING, and it is why this is not just "add a guard". A `j` to a
++	   relocated symbol after the epilogue is a TAIL CALL, not a jump within the function: the
++	   callee returns straight to OUR caller, so `optic_mpd_init`'s error code reaches userland.
++	   Reading `c9a8` as "the guard returns early" would have dropped a whole call AND turned a
++	   propagated rc into a silent success.
++	   ⚠ PLACEMENT: this guard sits AFTER the config-field copying and BEFORE the flag store, and
++	   both halves matter. The oracle's field stores all precede the `bnez` (one is in its DELAY
++	   SLOT, so it runs on both arms), so a repeat call still LANDS THE NEW CONFIG -- it just does
++	   not re-init or re-enter CONFIG. And the flag must be read before we set it, or the guard
++	   would block on the value it just wrote.
++	   ⚠ config_read[MPD] is index **4**: enum optic_configtype = GOI 0, RANGE 1, FCSI 2, MM 3,
++	   MPD 4 -- matching the oracle's ctrl+0x7e0 given the array base 0x7d0 and 4-byte entries
++	   (0x7d0 + 4*4 = 0x7e0). Verified, not assumed.
++	   ⭐ WHY IT MATTERS: `mpd_cfg_set` is one of the eight handlers that can demote the FSM out of
++	   RUN, and a demotion auto-advances to state 4 where goi_init_ctrl calls optic_mm_init -- the
++	   module's SOLE clearer of the measurement walk. So an unguarded repeat call wipes the whole
++	   measurement accumulator, which is exactly the cycle 999zzzz8 fixed for the other four. */
++	if (p_ctrl->state.config_read[OPTIC_CONFIGTYPE_MPD] != false)
++		return optic_mpd_init ( p_ctrl );
++
+ 	/* ready to read tables & read configs */
+ 	p_ctrl->state.config_read[OPTIC_CONFIGTYPE_MPD] = true;
+ 	/* 7.5.1 mpd_cfg_set @0xc7ec: `jal optic_init_mpdcf` @0xc98c, mode 3 from

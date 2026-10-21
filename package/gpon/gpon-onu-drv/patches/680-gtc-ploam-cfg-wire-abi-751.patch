@@ -1,0 +1,567 @@
+GTC/PLOAM config wire ABI: struct gtc_cfg 54->58, struct gtc_dgasp_msg 16->20 (D61 + D65c)
+
+WHAT THIS IS: the IMPLEMENTATION of two divergences that were fully reverse-engineered months
+ago in port_scoping/ABI_DRIFT_COMPLETION.md (D61, D65c — bidirectional SET+GET traces with a
+per-field context-store address for every field) and then never applied. Both were re-confirmed
+here independently from the oracle's own CLI usage[] text before writing any code, and the two
+sources agree field-for-field. Nothing below is new RE.
+
+⭐ WHY IT MATTERS MORE THAN A SIZE MISMATCH — this fires on EVERY BOOT, not just on fiber.
+Our own files/etc/init.d/onu.sh:102 runs
+  onu gtccs 3600000 5 9 10 <4 rogue fields> <enable> <T01> <T02> <estop> <password>
+i.e. the STOCK 13-argument 7.5.1 form, because it IS the stock script. Two consequences:
+
+ 1. GTC_RTIME_3 WAS BEING PROGRAMMED TO ZERO ON EVERY BOOT. 4.5.0's struct has a field
+    `onu_response_time` at +0x0c that does not exist on the 7.5.1 wire. The CLI wrapper had
+    already been updated to the 7.5.1 field list (task #35) and so hardcoded
+    `param.onu_response_time = 0` — but gtc_cfg_set still did
+    `gtc_w32(param->onu_response_time, upstr_gtc_rtime_3)` unconditionally. Meanwhile
+    gtc_ll_init() had ALREADY written the correct 0xAA ("Minimum response time - set to the
+    default value of 35E-06 s", drv_onu_ll_gtc.c:174). So init set it right and gtccs then
+    clobbered it with 0. The ONU minimum response time governs upstream burst alignment.
+    ⇒ MEASURED, not assumed: the LIVE STOCK unit reports `onu gtcsg` ->
+      onu_response_time = 34991 ns (read-only, 2026-07-30). 34991 / 205.7613 ns-per-32-byte
+      unit = 170.06 => MRT = 0xAA, exactly what our own init writes. Deleting the gtc_cfg_set
+      store is therefore not merely correct but SUFFICIENT — no new write is invented anywhere.
+
+ 2. TWO ROGUE-MESSAGE FIELDS WERE PARSED AND THROWN AWAY. 7.5.1 split one rogue id/repeat pair
+    into an upstream-reset pair AND a device-reset pair. The CLI wrapper parsed all four and did
+    `(void)rogue_id_dev; (void)rogue_rpt_dev;`. GTC_RST_ROGUE's device-reset bitfields
+    (MSG_RST bits 16-23, RPT_RST bits 24-26) were already defined in drv_onu_reg_gtc.h and
+    referenced by nothing — the register map had been annotated for the 5-argument
+    gtc_rogue_set all along; only the caller was short. Extended, not re-RE'd.
+
+⚠ A FAITHFUL HELP STRING IS NOT EVIDENCE OF A FAITHFUL HANDLER. `onu gtccs -h` has printed the
+correct 13-field 7.5.1 list since task #35 while two of those fields went nowhere and a real
+hardware register was zeroed. Same shape as patch 570's hollow wrappers.
+
+THE IOCTL-PATH DAMAGE (latent today, fatal on fiber). The live table already carries the correct
+id 0x803a0301 (_IOC_SIZE 0x3a = 58) while the macro computed 0x8036_0301 from the 54-byte struct.
+Dispatch is by NR, so a 58-byte stock payload REACHED the handler and was read through a 54-byte
+struct: everything from +0x0c on was misread and the PLOAM password became
+{emergency_stop_state, wire password[0..5]} with the copy running 4 bytes past the struct.
+⛔ The PLOAM password is what authenticates the ONU to the OLT; a wrong one reads as an OLT
+rejection, which is indistinguishable from a driver bug (FIBER_READINESS_PLAN.md). Because the
+ioctl macros derive _IOC_SIZE from these structs, fixing the structs also corrects the command
+numbers — the same coupling patch 650 had to handle.
+
+D65c — struct gtc_dgasp_msg is a REORDER, not an append. Oracle: {enable u32, hyst u32,
+msg[12]} = 20. Ours: {msg[12], auto u32} = 16. The message array sat at offset 0, so SET stored
+{enable, hyst, msg[0..3]} AS the 12-byte dying-gasp message and GET wrote its flag over
+msg[4..7] — the PLOAMu frame emitted on power loss was garbage in both directions. A naive
+"grow it by 4 at the end" fix would have kept that bug.
+⚠ PARTIAL BY NECESSITY: the oracle programs enable/hyst through ltq_sysctl_dgasp_cfg_set/_get,
+platform calls that exist NOWHERE in our kernel tree (patch 900 exports 7 of 20 ltq_sysctl_*),
+and no hysteresis bit was found in GTC_USCON or anywhere in drv_onu_reg_gtc.h. So `hyst` is
+carried on the wire and reported as 0 rather than invented, and `enable` keeps our existing
+GTC_USCON.EN_DG_EN read. The WIRE becomes correct — which is what unbreaks the message and what
+stock userland requires — and the hysteresis hardware effect is a flagged follow-up (#112 item 4).
+
+ALSO IN THIS PATCH:
+ · The oracle's two range checks, which we had none of: both rogue REPEAT counts must be in
+   {1,2,3} (gtc_cfg_set+0x10..0x38, `(val-1)<3`), returning literal -5.
+ · gtc_status.onu_response_time is now populated from GTC_RTIME_3 in gtc_ll_status_get, mirroring
+   the oracle (gtc_ll_status_get@0x56cbc -> gtc_onu_resp_time_ns_get@0x56d14 -> out+0x24). It was
+   dead storage before. ⚠ REPORTED IN RAW MRT UNITS: the oracle's name says nanoseconds and the
+   exact conversion in 0x56d14 has NOT been disassembled, so no scale factor is invented. The
+   field is DIAGNOSTIC ONLY — do not compare it numerically against stock until 0x56d14 is traced.
+ · Compile-time asserts 9 and 10 (gtc_cfg == 58, gtc_dgasp_msg == 20). Because the ioctl macros
+   derive from these structs, the asserts also pin the command numbers.
+
+NOT A DEFECT, checked and dismissed: gtc_counter_get's 176-vs-168 drift row. struct gtc_counters
+is already gtc_cnt_interval(8) + gtc_cnt_value(21 x u64 = 168) = 176 and the handler already
+writes the 8-byte echo (drv_onu_gtc.c:335) — the oracle's exact pattern. That row is the
+abi_wire_check blind spot (#112 item 2), which compares the live table against the dead450 entry
+and cannot see a handler's parameter type. Same false positive as lan_tca_get after patch 650.
+
+diff -urN a/src/drv_onu_cli.c b/src/drv_onu_cli.c
+--- a/src/drv_onu_cli.c	2026-07-30 14:34:36.339246259 +0100
++++ b/src/drv_onu_cli.c	2026-07-30 14:35:56.604419314 +0100
+@@ -126,25 +126,22 @@
+ #define usage ""
+ #endif
+ 
+-	/* task #35: 7.5.1 gtc_cfg_set / gtccs = 22 tokens. Dropped
+-	 * onu_response_time; the single 4.5.0 rogue id/rpt pair became two
+-	 * pairs (upstream-reset + device-reset). The 4.5.0 struct keeps one
+-	 * pair + onu_response_time, so parse the 7.5.1 form and map: the
+-	 * upstream-reset pair -> rogue_msg_id/rogue_msg_rpt, discard the
+-	 * device-reset pair, leave onu_response_time defaulted. */
+-	{
+-		uint32_t rogue_id_dev = 0, rogue_rpt_dev = 0;
+-
+-		if ((ret = onu_cli_check_help(p_cmd, usage, bufsize_max, p_out)) >= 0) {
+-			return ret;
+-		}
+-		param.onu_response_time = 0; /* dropped in 7.5.1; keep 4.5.0 default */
+-		ret = onu_cli_sscanf(p_cmd, "%u %u %u %u %u %u %u %u %u %u %u %u %bu[10]", &param.bip_error_interval, &param.sf_threshold, &param.sd_threshold, &param.serial_number_request_threshold, &param.rogue_msg_id, &param.rogue_msg_rpt, &rogue_id_dev, &rogue_rpt_dev, &param.rogue_msg_enable, &param.ploam_timeout_1, &param.ploam_timeout_2, &param.emergency_stop_state, &param.password[0]);
+-		if (ret != 22) {
+-			return onu_cli_check_help("-h", usage, bufsize_max, p_out);
+-		}
+-		(void)rogue_id_dev;
+-		(void)rogue_rpt_dev;
++	/* 7.5.1 gtc_cfg_set / gtccs = 22 sscanf tokens (12 u32 + 10 password bytes).
++	 * ⚠ HISTORY WORTH KEEPING (patch 680, divergence D61): the usage[] text above has
++	 * been the correct 7.5.1 13-field list since task #35, but the DESTINATIONS were
++	 * 4.5.0's — the two device-reset fields were parsed into locals and thrown away
++	 * (`(void)rogue_id_dev;`) and `onu_response_time`, a field 7.5.1 does not have,
++	 * was hardcoded to 0 and then written to the GTC_RTIME_3 hardware register by
++	 * gtc_cfg_set. So `onu gtccs -h` printed a perfectly faithful field list while two
++	 * of the fields went nowhere and a real register was programmed to zero on every
++	 * boot (our own files/etc/init.d/onu.sh calls gtccs with all 13 arguments).
++	 * A faithful help string is not evidence of a faithful handler. */
++	if ((ret = onu_cli_check_help(p_cmd, usage, bufsize_max, p_out)) >= 0) {
++		return ret;
++	}
++	ret = onu_cli_sscanf(p_cmd, "%u %u %u %u %u %u %u %u %u %u %u %u %bu[10]", &param.bip_error_interval, &param.sf_threshold, &param.sd_threshold, &param.serial_number_request_threshold, &param.rogue_msg_id_upstream_reset, &param.rogue_msg_repeat_upstream_reset, &param.rogue_msg_id_device_reset, &param.rogue_msg_repeat_device_reset, &param.rogue_msg_enable, &param.ploam_timeout_1, &param.ploam_timeout_2, &param.emergency_stop_state, &param.password[0]);
++	if (ret != 22) {
++		return onu_cli_check_help("-h", usage, bufsize_max, p_out);
+ 	}
+ 	fct_ret = gtc_cfg_set(p_dev, &param);
+ 	return sprintf(p_out, "errorcode=%d " ONU_CRLF, (int)fct_ret);
+@@ -176,10 +173,11 @@
+ 		"- uint32_t bip_error_interval" ONU_CRLF
+ 		"- uint32_t sf_threshold" ONU_CRLF
+ 		"- uint32_t sd_threshold" ONU_CRLF
+-		"- uint32_t onu_response_time" ONU_CRLF
+ 		"- uint32_t serial_number_request_threshold" ONU_CRLF
+-		"- uint32_t rogue_msg_id" ONU_CRLF
+-		"- uint32_t rogue_msg_rpt" ONU_CRLF
++		"- uint32_t rogue_msg_id_upstream_reset" ONU_CRLF
++		"- uint32_t rogue_msg_repeat_upstream_reset" ONU_CRLF
++		"- uint32_t rogue_msg_id_device_reset" ONU_CRLF
++		"- uint32_t rogue_msg_repeat_device_reset" ONU_CRLF
+ 		"- uint32_t rogue_msg_enable" ONU_CRLF
+ 		"- uint32_t ploam_timeout_1" ONU_CRLF
+ 		"- uint32_t ploam_timeout_2" ONU_CRLF
+@@ -195,7 +193,7 @@
+ 		return ret;
+ 	}
+ 	fct_ret = gtc_cfg_get(p_dev, &param);
+-	return sprintf(p_out, "errorcode=%d bip_error_interval=%u sf_threshold=%u sd_threshold=%u onu_response_time=%u serial_number_request_threshold=%u rogue_msg_id=%u rogue_msg_rpt=%u rogue_msg_enable=%u ploam_timeout_1=%u ploam_timeout_2=%u emergency_stop_state=%u password=\"%u %u %u %u %u %u %u %u %u %u\" " ONU_CRLF, (int)fct_ret, param.bip_error_interval, param.sf_threshold, param.sd_threshold, param.onu_response_time, param.serial_number_request_threshold, param.rogue_msg_id, param.rogue_msg_rpt, param.rogue_msg_enable, param.ploam_timeout_1, param.ploam_timeout_2, param.emergency_stop_state, param.password[0], param.password[1], param.password[2], param.password[3], param.password[4], param.password[5], param.password[6], param.password[7], param.password[8], param.password[9]);
++	return sprintf(p_out, "errorcode=%d bip_error_interval=%u sf_threshold=%u sd_threshold=%u serial_number_request_threshold=%u rogue_msg_id_upstream_reset=%u rogue_msg_repeat_upstream_reset=%u rogue_msg_id_device_reset=%u rogue_msg_repeat_device_reset=%u rogue_msg_enable=%u ploam_timeout_1=%u ploam_timeout_2=%u emergency_stop_state=%u password=\"%u %u %u %u %u %u %u %u %u %u\" " ONU_CRLF, (int)fct_ret, param.bip_error_interval, param.sf_threshold, param.sd_threshold, param.serial_number_request_threshold, param.rogue_msg_id_upstream_reset, param.rogue_msg_repeat_upstream_reset, param.rogue_msg_id_device_reset, param.rogue_msg_repeat_device_reset, param.rogue_msg_enable, param.ploam_timeout_1, param.ploam_timeout_2, param.emergency_stop_state, param.password[0], param.password[1], param.password[2], param.password[3], param.password[4], param.password[5], param.password[6], param.password[7], param.password[8], param.password[9]);
+ }
+ 
+ /** Handle command
+@@ -686,8 +684,9 @@
+ 		"Short Form: gtcdgcs" ONU_CRLF
+ 		ONU_CRLF
+ 		"Input Parameter" ONU_CRLF
++		"- uint32_t dying_gasp_enable" ONU_CRLF
++		"- uint32_t dying_gasp_hyst" ONU_CRLF
+ 		"- uint8_t dying_gasp_msg[12]" ONU_CRLF
+-		"- uint32_t dying_gasp_auto" ONU_CRLF
+ 		ONU_CRLF
+ 		"Output Parameter" ONU_CRLF
+ 		"- enum onu_errorcode errorcode" ONU_CRLF
+@@ -700,8 +699,11 @@
+ 	if ((ret = onu_cli_check_help(p_cmd, usage, bufsize_max, p_out)) >= 0) {
+ 		return ret;
+ 	}
+-	ret = onu_cli_sscanf(p_cmd, "%bu[12] %u", &param.dying_gasp_msg[0], &param.dying_gasp_auto);
+-	if (ret != 13) {
++	/* D65c wire order: enable, hyst, THEN the 12 message bytes = 14 tokens.
++	   Pre-680 this read "%bu[12] %u" (msg first) into a struct whose message array
++	   sat at offset 0, so the bytes handed to the driver were shifted by 8. */
++	ret = onu_cli_sscanf(p_cmd, "%u %u %bu[12]", &param.dying_gasp_enable, &param.dying_gasp_hyst, &param.dying_gasp_msg[0]);
++	if (ret != 14) {
+ 		return onu_cli_check_help("-h", usage, bufsize_max, p_out);
+ 	}
+ 	fct_ret = gtc_dying_gasp_cfg_set(p_dev, &param);
+@@ -731,8 +733,9 @@
+ 		ONU_CRLF
+ 		"Output Parameter" ONU_CRLF
+ 		"- enum onu_errorcode errorcode" ONU_CRLF
++		"- uint32_t dying_gasp_enable" ONU_CRLF
++		"- uint32_t dying_gasp_hyst" ONU_CRLF
+ 		"- uint8_t dying_gasp_msg[12]" ONU_CRLF
+-		"- uint32_t dying_gasp_auto" ONU_CRLF
+ 		ONU_CRLF;
+ #else
+ #undef usage
+@@ -743,7 +746,7 @@
+ 		return ret;
+ 	}
+ 	fct_ret = gtc_dying_gasp_cfg_get(p_dev, &param);
+-	return sprintf(p_out, "errorcode=%d dying_gasp_msg=\"%u %u %u %u %u %u %u %u %u %u %u %u\" dying_gasp_auto=%u " ONU_CRLF, (int)fct_ret, param.dying_gasp_msg[0], param.dying_gasp_msg[1], param.dying_gasp_msg[2], param.dying_gasp_msg[3], param.dying_gasp_msg[4], param.dying_gasp_msg[5], param.dying_gasp_msg[6], param.dying_gasp_msg[7], param.dying_gasp_msg[8], param.dying_gasp_msg[9], param.dying_gasp_msg[10], param.dying_gasp_msg[11], param.dying_gasp_auto);
++	return sprintf(p_out, "errorcode=%d dying_gasp_enable=%u dying_gasp_hyst=%u dying_gasp_msg=\"%u %u %u %u %u %u %u %u %u %u %u %u\" " ONU_CRLF, (int)fct_ret, param.dying_gasp_enable, param.dying_gasp_hyst, param.dying_gasp_msg[0], param.dying_gasp_msg[1], param.dying_gasp_msg[2], param.dying_gasp_msg[3], param.dying_gasp_msg[4], param.dying_gasp_msg[5], param.dying_gasp_msg[6], param.dying_gasp_msg[7], param.dying_gasp_msg[8], param.dying_gasp_msg[9], param.dying_gasp_msg[10], param.dying_gasp_msg[11]);
+ }
+ 
+ /** Handle command
+diff -urN a/src/drv_onu_cli_dump.c b/src/drv_onu_cli_dump.c
+--- a/src/drv_onu_cli_dump.c	2026-07-30 14:34:36.354937946 +0100
++++ b/src/drv_onu_cli_dump.c	2026-07-30 14:35:56.604528786 +0100
+@@ -36,7 +36,7 @@
+ 	struct gtc_cfg *param;
+ 
+ 	param = (struct gtc_cfg *)p_data_in;
+-	return sprintf(p_out, "gtc_cfg_set %u %u %u %u %u %u %u %u %u %u %u \"%u %u %u %u %u %u %u %u %u %u\"" ONU_CRLF, param->bip_error_interval, param->sf_threshold, param->sd_threshold, param->onu_response_time, param->serial_number_request_threshold, param->rogue_msg_id, param->rogue_msg_rpt, param->rogue_msg_enable, param->ploam_timeout_1, param->ploam_timeout_2, param->emergency_stop_state, param->password[0], param->password[1], param->password[2], param->password[3], param->password[4], param->password[5], param->password[6], param->password[7], param->password[8], param->password[9]);
++	return sprintf(p_out, "gtc_cfg_set %u %u %u %u %u %u %u %u %u %u %u %u \"%u %u %u %u %u %u %u %u %u %u\"" ONU_CRLF, param->bip_error_interval, param->sf_threshold, param->sd_threshold, param->serial_number_request_threshold, param->rogue_msg_id_upstream_reset, param->rogue_msg_repeat_upstream_reset, param->rogue_msg_id_device_reset, param->rogue_msg_repeat_device_reset, param->rogue_msg_enable, param->ploam_timeout_1, param->ploam_timeout_2, param->emergency_stop_state, param->password[0], param->password[1], param->password[2], param->password[3], param->password[4], param->password[5], param->password[6], param->password[7], param->password[8], param->password[9]);
+ }
+ 
+ int dump_gtc_cfg_get(char *p_out, const void *p_data_in)
+diff -urN a/src/drv_onu_gpe.c b/src/drv_onu_gpe.c
+--- a/src/drv_onu_gpe.c	2026-07-30 14:34:36.356094384 +0100
++++ b/src/drv_onu_gpe.c	2026-07-30 14:35:56.605180844 +0100
+@@ -62,6 +62,17 @@
+ /* Third member of the same family: FIO_LAN_TOTAL_COUNTER_GET, id 0xc1740724. */
+ typedef char onu_lan_total_cnt_is_372[
+ 	(sizeof(struct lan_total_cnt) == 372) ? 1 : -1];
++/* GTC/PLOAM config wire sizes (patch 680, divergences D61 + D65c). The LIVE table
++   (drv_onu_abi751_tables.c) declares FIO_GTC_CFG_SET/GET = 58 via id 0x803a0301/0x403a0302
++   and FIO_GTC_DYING_GASP_CFG_SET/GET = 20 via 0x80140307/0x40140308. Both ioctl MACROS
++   derive _IOC_SIZE from these structs, so these two asserts also pin the command numbers:
++   at 54 bytes the gtc_cfg macro computed 0x8036_0301 and disagreed with the live table.
++   ⚠ struct gtc_cfg carries the PLOAM PASSWORD at +0x30 — if this assert ever fires, the
++   password is landing at the wrong wire offset again and the ONU will not authenticate. */
++typedef char onu_gtc_cfg_is_58[
++	(sizeof(struct gtc_cfg) == 58) ? 1 : -1];
++typedef char onu_gtc_dgasp_msg_is_20[
++	(sizeof(struct gtc_dgasp_msg) == 20) ? 1 : -1];
+ #include "drv_onu_ll_ssb.h"
+ #include "drv_onu_gpe_interface.h"
+ #include "drv_onu_gtc_interface.h"
+diff -urN a/src/drv_onu_gtc.c b/src/drv_onu_gtc.c
+--- a/src/drv_onu_gtc.c	2026-07-30 14:34:36.334209745 +0100
++++ b/src/drv_onu_gtc.c	2026-07-30 14:38:17.260557597 +0100
+@@ -94,16 +94,37 @@
+ {
+ 	enum onu_errorcode ret = ONU_STATUS_OK;
+ 
++	/* #FAITHFUL D61: the oracle range-checks BOTH rogue repeat counts before doing
++	   anything else, at gtc_cfg_set+0x10..0x38: `(val - 1) < 3` => {1,2,3}, and
++	   returns the literal -5 (ONU751_VALUE_RANGE_ERR) on violation. Ours performed
++	   no check at all. Ordered first, as in the oracle. */
++	if ((param->rogue_msg_repeat_upstream_reset - 1) >= 3)
++		return ONU751_VALUE_RANGE_ERR;
++	if ((param->rogue_msg_repeat_device_reset - 1) >= 3)
++		return ONU751_VALUE_RANGE_ERR;
++
+ 	if (gtc_bip_interval_set(param->bip_error_interval) != 0)
+ 		ret = GTC_STATUS_VALUE_RANGE_WARN;
+ 
+-	/* nResponseTime
+-	   This value defines the hardware response time of the ONU, given in
+-	   units of one microsecond. This shall be configurable in a
+-	   range of 34 to 36. The related hardware register is GTC_RTIME_3.MRT.
+-	   The register accepts values in units of 32 byte,
+-	   which is 205.7613 ns at 1.244 Gbit/s upstream data rate. */
+-	gtc_w32(param->onu_response_time, upstr_gtc_rtime_3);
++	/* ⛔ REMOVED (patch 680, divergence D61): 4.5.0 wrote GTC_RTIME_3 here from a
++	   `param->onu_response_time` field that DOES NOT EXIST on the 7.5.1 wire. The
++	   oracle's gtc_cfg_set@0x3d6e8 does not touch this register at all — every one of
++	   its 12 input-field reads is individually accounted for (ABI_DRIFT_COMPLETION.md
++	   §D61), leaving no slot the value could arrive in.
++	   THE DELETION IS SUFFICIENT, NOT JUST CORRECT — three independent facts:
++	     1. gtc_ll_init() already programs the right value: drv_onu_ll_gtc.c:174,
++	        `gtc_w32(0x000000AA, upstr_gtc_rtime_3)`, "Minimum response time - set to
++	        the default value of 35E-06 s".
++	     2. The LIVE STOCK unit measures `onu gtcsg` -> onu_response_time = 34991 ns
++	        (2026-07-30, read-only). 34991 / 205.7613 ns-per-32-byte-unit = 170.06,
++	        i.e. MRT = 0xAA — exactly what our own init writes.
++	     3. So on the clone the ONLY effect of this line was DESTRUCTIVE: init set 0xAA,
++	        then our files/etc/init.d/onu.sh ran `onu gtccs ...` whose CLI wrapper
++	        hardcoded onu_response_time = 0, and this store overwrote 0xAA with ZERO on
++	        every single boot. The ONU minimum response time governs upstream burst
++	        alignment, so a 0 here is load-bearing the moment fiber is attached.
++	   ⇒ Do not re-add a write here, and do not "helpfully" add one to gtc_init either:
++	      the init write already exists and matches stock. */
+ 
+ 	memcpy(&p_dev->ploam_ctx->password[0],
+ 	       &param->password[0], PLOAM_FIELD_PASSWORD_LEN);
+@@ -113,7 +134,10 @@
+ 
+ 	gtc_threshold_set(param->sf_threshold, param->sd_threshold);
+ 
+-	gtc_rogue_set(param->rogue_msg_id, param->rogue_msg_rpt,
++	gtc_rogue_set(param->rogue_msg_id_upstream_reset,
++		      param->rogue_msg_repeat_upstream_reset,
++		      param->rogue_msg_id_device_reset,
++		      param->rogue_msg_repeat_device_reset,
+ 		      param->rogue_msg_enable);
+ 
+ 	p_dev->ploam_ctx->ploam_timeout_1 = param->ploam_timeout_1;
+@@ -134,14 +158,25 @@
+ {
+ 	memset(param, 0, sizeof(struct gtc_cfg));
+ 
+-	gtc_ll_cfg_get(&param->bip_error_interval, &param->onu_response_time);
++	{
++		/* 7.5.1 gtc_cfg_get returns NO response time (D61) — the value now lives in
++		   gtc_status.onu_response_time. Read it into a throwaway so the low-level
++		   accessor keeps its shape for the gtc_status path. */
++		uint32_t rtime_unused;
++
++		gtc_ll_cfg_get(&param->bip_error_interval, &rtime_unused);
++		(void)rtime_unused;
++	}
+ 
+ 	param->sf_threshold = p_dev->ploam_ctx->sf_threshold;
+ 	param->sd_threshold = p_dev->ploam_ctx->sd_threshold;
+ 
+ 	memcpy(&param->password[0], &p_dev->ploam_ctx->password[0], 10);
+ 
+-	gtc_rogue_get(&param->rogue_msg_id, &param->rogue_msg_rpt,
++	gtc_rogue_get(&param->rogue_msg_id_upstream_reset,
++		      &param->rogue_msg_repeat_upstream_reset,
++		      &param->rogue_msg_id_device_reset,
++		      &param->rogue_msg_repeat_device_reset,
+ 		      &param->rogue_msg_enable);
+ 
+ 	param->ploam_timeout_1 = p_dev->ploam_ctx->ploam_timeout_1;
+@@ -495,8 +530,15 @@
+ {
+ 	struct onu_control *ctrl = p_dev->ctrl;
+ 
+-	param->dying_gasp_auto =
++	/* D65c: `dying_gasp_auto` became `dying_gasp_enable` and moved to wire offset 0.
++	   The oracle sources it from ltq_sysctl_dgasp_cfg_get + a bit-10 extraction of a
++	   gtc+0x114 read; we keep our existing GTC_USCON.EN_DG_EN read, which is the same
++	   underlying enable concept, because the platform accessor is not exported to us.
++	   `dying_gasp_hyst` has NO known GTC register bit and no available sysctl call, so
++	   it is reported as 0 rather than invented. Flagged follow-up, task #112 item 4. */
++	param->dying_gasp_enable =
+ 	    gtc_r32(upstr_gtc_uscon) & GTC_USCON_EN_DG_EN ? true : false;
++	param->dying_gasp_hyst = 0;
+ 
+ 	memcpy(&param->dying_gasp_msg[0], &ctrl->dying_gasp_msg[0], 12);
+ 
+diff -urN a/src/drv_onu_ll_gtc.c b/src/drv_onu_ll_gtc.c
+--- a/src/drv_onu_ll_gtc.c	2026-07-30 14:34:36.336172985 +0100
++++ b/src/drv_onu_ll_gtc.c	2026-07-30 14:39:58.403722608 +0100
+@@ -232,7 +232,7 @@
+ 
+ 	/* enable automatic dying gasp notification */
+ 	memset(&dgasp, 0x00, sizeof(dgasp));
+-	dgasp.dying_gasp_auto = 1;
++	dgasp.dying_gasp_enable = 1;	/* D65c rename: was dying_gasp_auto */
+ 	/* gtc_dying_gasp_message_set(&dgasp); */
+ 
+ 	return 0;
+@@ -444,7 +444,10 @@
+ 		     upstr_gtc_mtx_ctrl);
+ 	gtc_w32_mask(GTC_MTX_CTRL_DG_WR, 0, upstr_gtc_mtx_ctrl);
+ 
+-	if (msg->dying_gasp_auto == true)
++	/* D65c rename: was dying_gasp_auto. GTC_USCON.EN_DG_EN stays our mechanism for the
++	   enable bit; the oracle additionally routes enable+hyst through
++	   ltq_sysctl_dgasp_cfg_set, which is not exported to us (#112 item 4). */
++	if (msg->dying_gasp_enable == true)
+ 		gtc_w32_mask(0, GTC_USCON_EN_DG_EN, upstr_gtc_uscon);
+ 	else
+ 		gtc_w32_mask(GTC_USCON_EN_DG_EN, 0, upstr_gtc_uscon);
+@@ -1132,6 +1135,24 @@
+ void gtc_ll_status_get(struct gtc_status *param)
+ {
+ 	uint32_t stat = gtc_r32(downstr_gtc_dsstat_1);
++
++	/* #FAITHFUL D61/D65a (patch 680): 7.5.1 moved `onu_response_time` OUT of the
++	   settable struct gtc_cfg and into READ-ONLY struct gtc_status at offset 36, where
++	   the oracle populates it from this very register — gtc_ll_status_get@0x56cbc does
++	   `jal gtc_onu_resp_time_ns_get` (@0x56d14) then `swl/swr $2,0x24($16)`. Nothing in
++	   our tree populated it at all, so before this patch the field was dead storage
++	   AND the register was write-only garbage (see gtc_cfg_set).
++	   ⚠⚠ UNITS DIVERGE AND ARE NOT YET RESOLVED. The oracle's accessor name says
++	   NANOSECONDS; the register field GTC_RTIME_3.MRT (mask 0x7FF) counts 32-byte units
++	   = ~205.7613 ns each at 1.244 Gbit/s upstream. The exact conversion
++	   gtc_onu_resp_time_ns_get applies has NOT been disassembled, so we report the RAW
++	   MRT FIELD here rather than invent a scale factor.
++	   ⇒ This value is DIAGNOSTIC ONLY. Do NOT compare it numerically against a stock
++	   unit's `onu gtcsg` output, and do not describe it as wire-faithful, until
++	   0x56d14 is traced. Recorded in task #115. */
++	param->onu_response_time =
++	    gtc_r32(upstr_gtc_rtime_3) & GTC_RTIME_3_MRT_MASK;
++
+ 	param->us_fec_enable =
+ 	    gtc_r32(upstr_gtc_usstat) & GTC_USSTAT_USFEC ? true : false;
+ 	param->ds_fec_enable = stat & GTC_DSSTAT_1_DSFEC ? true : false;
+@@ -1334,29 +1355,48 @@
+ 	gtc_w32(val, upstr_gtc_bwmstat);
+ }
+ 
++/* NB the `rtime` out-param survives on purpose: upstr_gtc_rtime_3 is still the source
++   for struct gtc_status.onu_response_time (7.5.1 moved the value from gtc_cfg to
++   gtc_status — divergence D61/D65a). gtc_cfg_get no longer consumes it. */
+ void gtc_ll_cfg_get(uint32_t *berrintv, uint32_t *rtime)
+ {
+ 	*berrintv = gtc_r32(downstr_gtc_berrintv);
+ 	*rtime = gtc_r32(upstr_gtc_rtime_3);
+ }
+ 
+-void gtc_rogue_set(const uint32_t msg_id, const uint32_t msg_rpt,
++/* GTC_RST_ROGUE packs TWO independent rogue-message triggers (divergence D61):
++     bits  0-7  MSG_USRST  upstream-reset message id
++     bits  8-10 RPT_USRST  upstream-reset repeat count
++     bits 16-23 MSG_RST    device-reset message id      <- 7.5.1, unused before patch 680
++     bits 24-26 RPT_RST    device-reset repeat count    <- 7.5.1, unused before patch 680
++     bit  12    EN         reception enable
++   The device-reset MASK/OFFSET constants were ALREADY defined in drv_onu_reg_gtc.h
++   (:1456-1462) and referenced by nothing, which is the strongest kind of corroboration
++   that the oracle's 5-argument gtc_rogue_set is the right shape: the register map was
++   annotated for it all along and only the 4.5.0 caller was short. */
++void gtc_rogue_set(const uint32_t msg_id_usrst, const uint32_t msg_rpt_usrst,
++                  const uint32_t msg_id_rst, const uint32_t msg_rpt_rst,
+                   const uint32_t msg_enable)
+ {
+-	uint32_t val = msg_id;
+-	val |= ((msg_rpt << GTC_RST_ROGUE_RPT_USRST_OFFSET) & GTC_RST_ROGUE_RPT_USRST_MASK);
++	uint32_t val = msg_id_usrst & GTC_RST_ROGUE_MSG_USRST_MASK;
++	val |= ((msg_rpt_usrst << GTC_RST_ROGUE_RPT_USRST_OFFSET) & GTC_RST_ROGUE_RPT_USRST_MASK);
++	val |= ((msg_id_rst << GTC_RST_ROGUE_MSG_RST_OFFSET) & GTC_RST_ROGUE_MSG_RST_MASK);
++	val |= ((msg_rpt_rst << GTC_RST_ROGUE_RPT_RST_OFFSET) & GTC_RST_ROGUE_RPT_RST_MASK);
+ 	if(msg_enable)
+ 		val |= GTC_RST_ROGUE_EN;
+ 	gtc_w32(val, downstr_gtc_rst_rogue);
+ }
+ 
+-void gtc_rogue_get(uint32_t *msg_id, uint32_t *msg_rpt,
++void gtc_rogue_get(uint32_t *msg_id_usrst, uint32_t *msg_rpt_usrst,
++                  uint32_t *msg_id_rst, uint32_t *msg_rpt_rst,
+                   uint32_t *msg_enable)
+ {
+ 	uint32_t val;
+ 	val = gtc_r32(downstr_gtc_rst_rogue);
+-	*msg_id = val & 0xff;
+-	*msg_rpt = (val & GTC_RST_ROGUE_RPT_USRST_MASK) >> GTC_RST_ROGUE_RPT_USRST_OFFSET;
++	*msg_id_usrst = val & GTC_RST_ROGUE_MSG_USRST_MASK;
++	*msg_rpt_usrst = (val & GTC_RST_ROGUE_RPT_USRST_MASK) >> GTC_RST_ROGUE_RPT_USRST_OFFSET;
++	*msg_id_rst = (val & GTC_RST_ROGUE_MSG_RST_MASK) >> GTC_RST_ROGUE_MSG_RST_OFFSET;
++	*msg_rpt_rst = (val & GTC_RST_ROGUE_RPT_RST_MASK) >> GTC_RST_ROGUE_RPT_RST_OFFSET;
+ 	if(val & GTC_RST_ROGUE_EN)
+ 		*msg_enable = true;
+ 	else
+diff -urN a/src/drv_onu_ll_gtc.h b/src/drv_onu_ll_gtc.h
+--- a/src/drv_onu_ll_gtc.h	2026-07-30 14:34:36.337979316 +0100
++++ b/src/drv_onu_ll_gtc.h	2026-07-30 14:34:36.381852917 +0100
+@@ -500,7 +500,8 @@
+ 
+    \return 0
+ */
+-void gtc_rogue_set(const uint32_t msg_id, const uint32_t msg_rpt,
++void gtc_rogue_set(const uint32_t msg_id_usrst, const uint32_t msg_rpt_usrst,
++                   const uint32_t msg_id_rst, const uint32_t msg_rpt_rst,
+                    const uint32_t msg_enable);
+ 
+ /** Retrieve the rogue settings.
+@@ -511,8 +512,9 @@
+ 
+    \return 0
+ */
+-void gtc_rogue_get(uint32_t *msg_id, uint32_t *msg_rpt,
+-                  uint32_t *msg_enable);
++void gtc_rogue_get(uint32_t *msg_id_usrst, uint32_t *msg_rpt_usrst,
++                   uint32_t *msg_id_rst, uint32_t *msg_rpt_rst,
++                   uint32_t *msg_enable);
+ 
+ #if defined(INCLUDE_DUMP)
+ 
+diff -urN a/src/include/drv_onu_gtc_interface.h b/src/include/drv_onu_gtc_interface.h
+--- a/src/include/drv_onu_gtc_interface.h	2026-07-30 14:34:36.332475829 +0100
++++ b/src/include/drv_onu_gtc_interface.h	2026-07-30 14:34:36.379302852 +0100
+@@ -190,28 +190,55 @@
+ 	/** Signal Degrade threshold.
+ 	For a given value of x, the threshold is 10Ex.*/
+ 	uint32_t sd_threshold;
+-	/** ONU response time.
++	/** ⚠ 7.5.1 REMOVED `onu_response_time` FROM THIS STRUCT (divergence D61).
++	    It is NOT read at any offset by the oracle's gtc_cfg_set@0x3d6e8 or
++	    gtc_cfg_get@0x3d8c8 — all 12 oracle field reads are individually accounted
++	    for, leaving no slot it could hide in. It reappears READ-ONLY under the same
++	    name in struct gtc_status (offset 36), sourced from upstr_gtc_rtime_3 via
++	    gtc_onu_resp_time_ns_get@0x56d14. It became a STATUS value, not a config one.
++	    Do not re-add it here: doing so shifts every following field by 4 bytes,
++	    which is exactly the bug this patch fixes.
++	    ⚠ ONU response time.
+ 	Given in multiples of 32 bytes (~205.8 ns at 1.244 Gbit/s upstream
+ 	data rate), up to 35 microseconds typically. Default value 0xAA is
+ 	equivalent to ~35 microseconds at 1.244 Gbit/s.*/
+-	uint32_t onu_response_time;
+ 	/** Threshold for ONU-activated power levelling,
+ 	    a value of 0xFF deactivates the power levelling.*/
+-	uint32_t serial_number_request_threshold;
+-	/** PLOAMd rogue ONU message identifier */
+-	uint32_t rogue_msg_id;
+-	/** PLOAMd rogue ONU message required repeat count */
+-	uint32_t rogue_msg_rpt;
++	uint32_t serial_number_request_threshold;	/* wire +0x0c */
++	/** PLOAMd rogue ONU message identifier, UPSTREAM-RESET variant.
++	    Packs into GTC_RST_ROGUE.MSG_USRST (bits 0-7). */
++	uint32_t rogue_msg_id_upstream_reset;		/* wire +0x10 */
++	/** Required repeat count for the upstream-reset rogue message.
++	    Packs into GTC_RST_ROGUE.RPT_USRST (bits 8-10).
++	    ⚠ The oracle RANGE-CHECKS this at gtc_cfg_set+0x10..0x20: (val-1)<3, i.e.
++	    it must be in {1,2,3}; anything else returns literal -5. */
++	uint32_t rogue_msg_repeat_upstream_reset;	/* wire +0x14 */
++	/** 7.5.1 NEW: rogue ONU message identifier, DEVICE-RESET variant.
++	    Packs into GTC_RST_ROGUE.MSG_RST (bits 16-23) — a bitfield the register
++	    header already defined and no code used before this patch. */
++	uint32_t rogue_msg_id_device_reset;		/* wire +0x18 */
++	/** 7.5.1 NEW: required repeat count for the device-reset rogue message.
++	    Packs into GTC_RST_ROGUE.RPT_RST (bits 24-26).
++	    ⚠ Also range-checked {1,2,3} by the oracle (gtc_cfg_set+0x28..0x38). */
++	uint32_t rogue_msg_repeat_device_reset;		/* wire +0x1c */
+ 	/** PLOAMd rogue ONU message reception enable */
+-	uint32_t rogue_msg_enable;
++	uint32_t rogue_msg_enable;			/* wire +0x20 */
+ 	/** TO1 value, given in multiples of 1 ms */
+ 	uint32_t ploam_timeout_1;
+ 	/** TO2 value, given in multiples of 1 ms */
+ 	uint32_t ploam_timeout_2;
+ 	/** set to 1 to force emergency stop state (O7) */
+-	uint32_t emergency_stop_state;
+-	/** PLOAM password.*/
+-	uint8_t password[10];
++	uint32_t emergency_stop_state;			/* wire +0x2c (was +0x28) */
++	/** PLOAM password.
++	    ⚠ WIRE OFFSET IS 0x30, NOT 0x2c. This is the field that made D61 severe: it
++	    is what authenticates the ONU to the OLT. With the pre-680 54-byte struct the
++	    copy started 4 bytes early, so the password became
++	    {emergency_stop_state(4 B), wire password[0..5]} AND the read ran 4 bytes past
++	    the end of the struct. On fiber that reads as an OLT rejection, which is
++	    indistinguishable from a driver bug (see FIBER_READINESS_PLAN.md).
++	    Oracle copies struct+0x30..0x39 -> gtc_ctx+0x6bd..0x6c6 (gtc_cfg_set+0x6c..0xa0,
++	    the canonical 2x lwl/lwr + 2x lbu 10-byte idiom). */
++	uint8_t password[10];				/* wire +0x30 */
+ } __PACKED__;
+ 
+ /** GPON TC layer hardware alarm information.
+@@ -354,11 +381,35 @@
+     hardware detects a supply voltage drop.
+ */
+ struct gtc_dgasp_msg {
++	/** Dying Gasp enable (was `dying_gasp_auto` at offset 12 in 4.5.0 — SAME
++	    semantic slot, MOVED to offset 0). Oracle gtc_dying_gasp_cfg_set+0x5c..0x70
++	    booleanises it (`sltu $5,zero,$5`) into gtc_dying_gasp_message_set()'s 2nd
++	    arg, then passes it as ltq_sysctl_dgasp_cfg_set()'s 1st arg. */
++	uint32_t dying_gasp_enable;	/* wire +0x00 */
++	/** 7.5.1 NEW: Dying Gasp hysteresis. Oracle passes it as
++	    ltq_sysctl_dgasp_cfg_set()'s 2nd arg (gtc_dying_gasp_cfg_set+0x7c..0x8c) and
++	    gtc_dying_gasp_cfg_get reads it back straight into output+4 from
++	    ltq_sysctl_dgasp_cfg_get()'s 2nd out-param — i.e. it lives in the PLATFORM
++	    sysctl block, not in a GTC register.
++	    ⚠ CARRIED ON THE WIRE BUT NOT YET PROGRAMMED: ltq_sysctl_dgasp_cfg_set/_get
++	    do not exist in our kernel tree (patch 900 exports only 7 of 20 ltq_sysctl_*),
++	    and no hysteresis bit was found in GTC_USCON or anywhere in drv_onu_reg_gtc.h.
++	    Getting the wire layout right is still REQUIRED and strictly better than
++	    before (see the message field below); the hardware effect is a flagged
++	    follow-up needing a kernel-side export. Task #112 item 4. */
++	uint32_t dying_gasp_hyst;	/* wire +0x04 */
+ 	/** "Dying Gasp" PLOAMu message.
+-	    The first two bytes are ignored for the "set" function.*/
+-	uint8_t dying_gasp_msg[12];
+-	/** Automatic hardware mode for Dying Gasp is enabled, if true.*/
+-	uint32_t dying_gasp_auto;
++	    ⚠ WIRE OFFSET IS 0x08, NOT 0x00 — this reorder is the whole point of the
++	    D65c half of this patch. Before 680 the message array sat at offset 0, so a
++	    SET stored {enable, hyst, msg[0..3]} AS the 12-byte message and a GET wrote
++	    its enable flag over msg[4..7]: the PLOAMu frame the ONU emits on power loss
++	    was garbage in both directions. A naive "grow the struct by 4 at the end" fix
++	    would NOT have caught this.
++	    Oracle: struct+8 -> ctrl+0xfd6c (12 B) on SET (+0x90..0xc4), and the exact
++	    mirror back to output+8 on GET (+0x5c..0x8c).
++	    NB the 4.5.0 claim that "the first two bytes are ignored for the set
++	    function" is NOT restated here: it was not verified against the oracle. */
++	uint8_t dying_gasp_msg[12];	/* wire +0x08 */
+ } __PACKED__;
+ 
+ /** "No Message" PLOAMu message configuration.

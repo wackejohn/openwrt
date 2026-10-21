@@ -1,0 +1,51 @@
+Fix a kernel-pointer leak that patch 690 opened in `onu gtcsg`
+
+⛔ THIS FIXES A DEFECT I INTRODUCED. Patch 690 added `start_offset_enable` to
+cli_gtc_status_get's output because the oracle's help text lists it. But nothing in our tree
+populates that field (its source is a ctrl+0xf08a byte, still unported), and gtc_status_get was
+the ONLY getter in drv_onu_gtc.c without an entry memset — gtc_cfg_get (:174),
+gtc_us_header_cfg_get (:218) and gtc_alarm_get (:448) all have one, and the oracle's own
+gtc_cfg_get memsets its 58 bytes explicitly (`addiu $6,$zero,0x3a` @0x3d8e0).
+
+Result, MEASURED on r54: `onu gtcsg` -> start_offset_enable=3227246600 = **0xC05BE008**, a
+kernel-space (kseg2/vmalloc) address disclosed to userspace on every call.
+
+Root cause is the D65a widening of struct gtc_status to the oracle's 44-byte size_out, which
+added onu_response_time (+36) and start_offset_enable (+40). Patch 690 populated the first and
+printed both; the second stayed an uninitialised stack word. Zeroing the payload closes the leak
+and makes the field report 0 — honestly "unpopulated" — until ctrl+0xf08a is ported.
+
+⚠ Do NOT remove the memset to "match the oracle": the oracle POPULATES the field, we do not, and
+printing uninitialised kernel stack is not a faithfulness win. The faithful end-state is to port
+the ctrl+0xf08a source, at which point the memset becomes harmless anyway.
+
+LESSON (same shape as the lantcg wrapper in patch 670): adding a field to a CLI printer is not
+cosmetic — it turns whatever is behind that struct offset into userspace-visible data. Check the
+field is actually written before you print it.
+
+diff -urN a/src/drv_onu_gtc.c b/src/drv_onu_gtc.c
+--- a/src/drv_onu_gtc.c	2026-07-30 15:25:23.912778331 +0100
++++ b/src/drv_onu_gtc.c	2026-07-30 15:25:23.923988099 +0100
+@@ -425,6 +425,22 @@
+ 	struct ploam_context *ploam_ctx =
+ 	    (struct ploam_context *)&ctrl->ploam_ctx;
+ 
++	/* 🔴 KERNEL-POINTER LEAK FIX (patch 700). gtc_status_get was the ONLY getter in this
++	   file without an entry memset — gtc_cfg_get (:174), gtc_us_header_cfg_get (:218) and
++	   gtc_alarm_get (:448) all have one, and the oracle's gtc_cfg_get memsets its 58 bytes
++	   explicitly (`addiu $6,$zero,0x3a` @0x3d8e0). struct gtc_status was widened to the
++	   oracle's 44-byte size_out by D65a, which added onu_response_time (+36) and
++	   start_offset_enable (+40); gtc_ll_status_get does not write the latter (its source is a
++	   ctrl+0xf08a byte, still unported).
++	   ⚠ PATCH 690 IS WHAT MADE THIS EXPLOITABLE: it added start_offset_enable to
++	   cli_gtc_status_get's output, so an unwritten stack word started reaching userspace.
++	   MEASURED on r54: `onu gtcsg` printed start_offset_enable=3227246600 = 0xC05BE008, a
++	   kernel-space (kseg2/vmalloc) address. Zeroing the payload closes it and makes the field
++	   report 0 — honestly "unpopulated" — until ctrl+0xf08a is ported.
++	   ⇒ Do not remove this memset to "match the oracle": the oracle populates the field, we
++	   do not, and printing uninitialised kernel stack is not a faithfulness win. */
++	memset(param, 0, sizeof(struct gtc_status));
++
+ 	gtc_ll_status_get(param);
+ 
+ 	/* Physical Equipment Error (PEE) received from OLT through PLOAMd */

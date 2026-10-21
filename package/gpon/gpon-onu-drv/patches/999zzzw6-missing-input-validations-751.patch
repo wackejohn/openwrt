@@ -1,0 +1,180 @@
+Add seven input validations stock performs and our port did not. Decoded in a4_specs/W123.
+
+These are not error-code cosmetics. Each is a bound the oracle applies to an ioctl payload BEFORE
+touching hardware, and without them our driver accepts input stock refuses.
+
+  gpe_flat_egress_path_create  5 bounds, all -5   base_epn>=72, base_qid>=256, base_sbid>=128,
+                                                  qid_per_sb>8, num_ports>8
+  gpe_long_fwd_add             1 bound,  -5       bridge_index >= ONU_GPE_MAX_BRIDGES (8)
+  gpe_long_fwd_delete          1 bound,  -5       same
+
+🔴🔴 THE ONE THAT IS A CORRECTNESS FIX AND NOT AN ERROR-CODE FIX: gpe_long_fwd_delete's table key
+truncates bridge_index to THREE BITS (`ins $5,$3,0x18,0x3`). Without the bound, a request with
+bridge_index 8 does not fail — it wraps to 0 and DELETES BRIDGE 0's FORWARDING ENTRY. Silent
+cross-bridge data destruction from an unprivileged ioctl.
+
+EVERY BOUND IS abi_string-GRADE, not inferred. In each case the immediate sits in the very `sltiu`
+whose failure arm prints the C assertion text naming the field and the macro — so the limit and its
+identity come from the same instruction pair:
+  "param->base_epn >= ONU_TMU_EGRESS_PORT_ID_MAX"          sltiu 0x48  @0x2b114
+  "param->base_qid >= ONU_TMU_EGRESS_QUEUE_ID_MAX"         sltiu 0x100 @0x2b154
+  "param->base_sbid >= ONU_TMU_SCHEDULER_BLOCK_ID_MAX"     sltiu 0x80  @0x2b194
+  "param->qid_per_sb > 8 || param->num_ports > 8"          sltiu 0x9   @0x2b1d4 / @0x2b1e8
+  "in->bridge_index >= ONU_GPE_MAX_BRIDGES"                sltiu 0x8   @0x37f0c and @0x38b98
+The bridge_index mapping is CROSS-SITE VERIFIED — two independent functions print the same
+assertion, which took "wire+0x4 is bridge_index, max 8" from inferred to verified.
+
+⛔ THE FIVE flat_egress CHECKS RUN IN THE ORACLE'S ORDER, WHICH IS NOT STRUCT ORDER: +0x04, +0x0c,
++0x08, +0x10, +0x00. Reordering changes which message userland sees when two fields are bad at once.
+⭐ A free check on the decode of checks 4/5: the oracle's string says `> 8` while its code tests
+`< 9`. They agree exactly.
+
+The three TMU limits exist nowhere else in our tree, so they are defined here WITH COMPILE-TIME PINS,
+following the precedent of the four ACL-lane ids: without a pin a future edit could change one
+silently and the ioctl would still compile, still return 0 and still program the TMU — just with a
+bound stock does not have.
+
+⚠ WE BOUND THE FIELD OUR STRUCT CALLS `instance`, DELIBERATELY. Both LONG_FWD ioctls declare
+size_in = 48, and the oracle's own dump printer emits 8 x u32 then 8 x u16 = exactly 48 bytes, so the
+payload is a 48-byte structure whose SECOND u32 is bridge_index. Our declared parameter type is
+`struct gpe_table_entry` (84 B, {id, instance, index, nil, data, hashdata}), which mis-names that
+word. The bytes are what the ABI fixes and `instance` is the word at +0x04, so it is the right
+field. Do NOT "fix" the type here — that would touch the dispatcher, the CLI wrapper and the dump
+printer at once.
+
+⚠ TWO ROWS FROM W123 ARE DELIBERATELY NOT IN THIS PATCH:
+  * gpe_long_fwd_delete's SECOND rejection, -3012 (CONFIG_MISMATCH, @0x38d9c), is a READ-BACK
+    consistency check needing the entry fetched before the delete, which our general_delete path
+    does not do. When it lands, note the comparison is `bit == field`, NOT `bit == !!field` — the
+    oracle compares the single bit against the RAW wire u32.
+  * gpe_acl_init needed NO change: ours already has `if (port >= 4) return ONU751_VALUE_RANGE_ERR`.
+    ⚠ And W123 found BOTH TOOLS WRONG there in different directions — ret_set reported `const:-1`
+    and MISSED the -5 that is the actual input rejection; the -1 is an OR-accumulation of callee
+    return codes whose OR of every literal is 0xFFFFFFFB = -5, never -1, so it leans unreachable.
+    Do not invent a -1.
+
+Two more W123 rows were RETIRED with computed proof, not assumption: onu_init's -5 fires only if
+onu_ioctl_check() fails, and re-implementing that validator's five rules over the oracle's own
+.rodata gives 349 live entries across 7 tables with ZERO failures (mutation-tested; a
+liveness-inversion run shows 8 would fail without the liveness predicate, so that predicate is
+load-bearing). psm_fsm_disable's -1 is a timeout, not an input rejection, and its ioctl declares
+size_in = size_out = 0.
+
+diff -urN a/src/drv_onu_gpe.c b/src/drv_onu_gpe.c
+--- a/src/drv_onu_gpe.c	2026-08-28 10:16:58.040391858 +0100
++++ b/src/drv_onu_gpe.c	2026-08-28 10:16:58.043543178 +0100
+@@ -13119,12 +13119,51 @@
+ 	return GPE_STATUS_NO_SUPPORT;
+ }
+ 
++/* ===== #FAITHFUL-PORT: the five input bounds gpe_flat_egress_path_create was missing =====
++   Oracle @0x2b0f8, decoded in a4_specs/W123 §3. Every bound is `abi_string`-grade: the immediate
++   sits in the very `sltiu` whose failure arm prints the macro's own name, so the limit and its
++   identity come from the same instruction pair. All five reject with literal -5.
++
++   ⛔ THE EVALUATION ORDER IS THE ORACLE'S AND IT IS *NOT* STRUCT ORDER — +0x04, +0x0c, +0x08,
++   +0x10, +0x00. Reordering changes WHICH message userland sees when two fields are bad at once
++   (the return code is -5 either way), so it is observable through the log.
++   ⭐ A free correctness check on the decode of checks 4 and 5: the oracle's assertion string says
++   `> 8` while its code tests `< 9`. The two agree exactly.
++   ⚠ Our struct's field ORDER is num_ports, base_epn, base_sbid, base_qid, qid_per_sb at
++   +0x00..+0x10, which matches the oracle's wire offsets exactly — so these really are the same
++   five fields and not a coincidence of arity. `size_in` is 20 = 5 x u32, confirming the payload. */
++
++/** ⭐ COMPILE-TIME PINS, following the precedent of the four ACL-lane ids in drv_onu_gpe_tables.c.
++    These three limits exist nowhere else in our tree, so without a pin a future edit could change
++    one silently: the affected ioctl would still compile, still return 0, and still program the TMU
++    — just with a bound stock does not have. Assert the PROPERTY (each equals the literal the
++    ORACLE's own sltiu loads), not the spelling. */
++#define ONU_TMU_EGRESS_PORT_ID_MAX        72	/* oracle sltiu 0x48 @0x2b114 */
++#define ONU_TMU_EGRESS_QUEUE_ID_MAX      256	/* oracle sltiu 0x100 @0x2b154 */
++#define ONU_TMU_SCHEDULER_BLOCK_ID_MAX   128	/* oracle sltiu 0x80  @0x2b194 */
++typedef char tmu_epn_max_is_72[(ONU_TMU_EGRESS_PORT_ID_MAX == 72) ? 1 : -1];
++typedef char tmu_qid_max_is_256[(ONU_TMU_EGRESS_QUEUE_ID_MAX == 256) ? 1 : -1];
++typedef char tmu_sbid_max_is_128[(ONU_TMU_SCHEDULER_BLOCK_ID_MAX == 128) ? 1 : -1];
++
+ enum onu_errorcode
+ gpe_flat_egress_path_create(struct onu_device *p_dev,
+ 			    const struct gpe_flat_egress_path *param)
+ {
+ 	UNUSED_PARAM_DEV;
+ 
++	/* #FAITHFUL-PORT (W123): the oracle validates all five fields BEFORE touching the TMU.
++	   Ours programmed the hardware unconditionally. Order is the oracle's, not struct order. */
++	if (param->base_epn >= ONU_TMU_EGRESS_PORT_ID_MAX)		/* @0x2b114 */
++		return ONU751_VALUE_RANGE_ERR;
++	if (param->base_qid >= ONU_TMU_EGRESS_QUEUE_ID_MAX)		/* @0x2b154 */
++		return ONU751_VALUE_RANGE_ERR;
++	if (param->base_sbid >= ONU_TMU_SCHEDULER_BLOCK_ID_MAX)		/* @0x2b194 */
++		return ONU751_VALUE_RANGE_ERR;
++	if (param->qid_per_sb > 8)					/* @0x2b1d4 sltiu 0x9 */
++		return ONU751_VALUE_RANGE_ERR;
++	if (param->num_ports > 8)					/* @0x2b1e8 sltiu 0x9 */
++		return ONU751_VALUE_RANGE_ERR;
++
+ 	tmu_create_flat_egress_path(param->num_ports,
+ 				    param->base_epn,
+ 				    param->base_sbid,
+diff -urN a/src/drv_onu_gpe_tables.c b/src/drv_onu_gpe_tables.c
+--- a/src/drv_onu_gpe_tables.c	2026-08-28 10:16:58.040753434 +0100
++++ b/src/drv_onu_gpe_tables.c	2026-08-28 10:16:58.055197970 +0100
+@@ -3300,11 +3300,46 @@
+ 	The long forwarding tables are not microcode supported.
+ 	See hardware coprocessor microcode documentation.
+ */
++/** ⭐⭐ #FAITHFUL-PORT (W123): THE `bridge_index` BOUND, AND IN `_delete` IT PREVENTS SILENT DATA
++    CORRUPTION rather than merely returning the right code.
++
++    Oracle `gpe_long_fwd_add` @0x37ef4 and `gpe_long_fwd_delete` @0x38b80 both reject
++    `wire+0x04 >= 8` with literal -5 (`sltiu $2,$2,0x8` @0x37f0c / `lwl $2,0x4($5)` @0x38b98).
++    ⭐ `abi_string`-grade and CROSS-SITE VERIFIED: both print the C assertion text
++    `"in->bridge_index >= ONU_GPE_MAX_BRIDGES"`, so wire offset 4 IS `bridge_index` and
++    `ONU_GPE_MAX_BRIDGES == 8` — two independent sites, which took that mapping from inferred to
++    verified.
++
++    🔴🔴 WHY `_delete` IS THE URGENT ONE: the table key truncates `bridge_index` to THREE BITS
++    (`ins $5,$3,0x18,0x3`). So without the bound a request for bridge_index 8 does not fail — it
++    wraps to 0 and DELETES BRIDGE 0's FORWARDING ENTRY. That is silent cross-bridge data
++    destruction from an unprivileged ioctl, and it is the reason this bound is a correctness fix
++    and not a cosmetic error-code fix.
++
++    ⚠ WE READ THE FIELD OUR STRUCT CALLS `instance`, AND THAT IS DELIBERATE. `FIO_GPE_LONG_FWD_ADD`
++    and `_DELETE` both declare `size_in = 48`, and the oracle's own `dump_gpe_long_fwd_add` prints
++    8 x u32 then 8 x u16 = exactly 48 bytes — so the payload is a 48-byte structure whose SECOND
++    u32 is `bridge_index`. Our declared parameter type is `struct gpe_table_entry` (84 bytes,
++    `{id, instance, index, nil, data, hashdata}`), which mis-names that word `instance`. The BYTES
++    are what the ABI fixes, and `instance` is the word at +0x04, so this is the right field.
++    ⛔ Do NOT "fix" the type here — that is a separate ABI question and changing the signature
++    would touch the dispatcher, the CLI wrapper and the dump printer at once.
++
++    ⚠ NOT INCLUDED, and stated so it is not mistaken for done: `_delete` has a SECOND oracle
++    rejection, `-3012` (CONFIG_MISMATCH, `addiu $2,$zero,-0xbc4` @0x38d9c), which is a READ-BACK
++    consistency check — reject when `bit21(entry.data[2]) != *(uint32_t *)(param_in + 0x1c)`. It
++    needs the entry fetched before the delete, which our `general_delete` path does not currently
++    do. ⚠ And when it lands, the comparison is `bit == field`, NOT `bit == !!field`: the oracle
++    compares the single bit against the RAW wire u32, so normalising the field changes behaviour. */
+ enum onu_errorcode gpe_long_fwd_add(struct onu_device *p_dev,
+ 				    const struct gpe_table_entry *in)
+ {
+ 	struct gpe_table_entry entry;
+ 
++	/* wire+0x04 = bridge_index; see the block comment above. Oracle @0x37f0c. */
++	if (in->instance >= ONU_GPE_MAX_BRIDGES)
++		return ONU751_VALUE_RANGE_ERR;
++
+ 	memcpy( &(entry.data.message.data[0]), &(in->data.message.data[0]),
+ 		sizeof(entry.data.message));
+ 
+@@ -3329,6 +3364,12 @@
+ {
+ 	struct gpe_table_entry entry;
+ 
++	/* wire+0x04 = bridge_index; oracle @0x38b98. ⭐ THIS ONE PREVENTS DATA CORRUPTION: the
++	   table key truncates the index to 3 bits (`ins $5,$3,0x18,0x3`), so an unbounded 8 wraps
++	   to 0 and deletes BRIDGE 0's entry. See the block comment on gpe_long_fwd_add. */
++	if (in->instance >= ONU_GPE_MAX_BRIDGES)
++		return ONU751_VALUE_RANGE_ERR;
++
+ 	memcpy(&(entry.data.message.data[0]), &(in->data.message.data[0]),
+ 	       sizeof(entry.data.message));
+ 

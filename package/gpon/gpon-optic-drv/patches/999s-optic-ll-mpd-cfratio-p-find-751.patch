@@ -1,0 +1,369 @@
+Port optic_ll_mpd_cfratio_p_find (7.5.1 @0x18934, 1964 B) — the cfratio pair is now COMPLETE
+
+Seven arguments; `p_cfratio` is IN **and** OUT — it is the ratio used for every level_find in the
+body and it is overwritten with the measured result at the end.
+
+⭐⭐ THIS IS THE FIRST CALLER optic_ll_mpd_cf_to_level HAS EVER HAD IN OUR TREE.  That leaf was
+ported long ago, tagged ORACLE_FAITHFUL with an argument-for-argument matching signature, and sat
+with ZERO callers — three separate reconcile docs recorded the dangling leaf without identifying
+what was supposed to call it.  It converts the seed (coarse, fine) pair into a starting level.
+(#204's remaining half is its OTHER caller, optic_mpd_codeword_set.)
+
+⛔⛔ THE LONGEST BUSY-WAIT IN THE DRIVER.  Up to 10 secant rounds, each running the multi-second
+optic_ll_mpd_level_find engine from 999n, plus 3 optic_ll_mpd_level_search_fine sweeps — spec §7.3
+puts the aggregate at ~4.5 MINUTES of pure spinning.  Ours is spin_lock_irqsave where the oracle's
+is local_bh_disable, so STOCK LEGALLY SLEEPS EXACTLY WHERE WE CANNOT.  The oracle takes no lock in
+this family; serialisation belongs to the caller's IFXOS mutex.
+⚠ NO ITERATION CAP IS ADDED, and that is a deliberate contrast with 999n.  This loop is GENUINELY
+bounded: `retries` starts at 10 and decrements UNCONDITIONALLY at the top of every iteration (the
+oracle does it in a delay slot), so it terminates in at most 10 rounds whatever the hardware says.
+999n's bisection needed a cap because its flag was never cleared and its bound was clamped — two
+different situations, and adding a cap here would be redundant rather than safer.
+
+FOUR THINGS A TRANSCRIPTION GETS WRONG:
+ · THE RETRY EXHAUSTION IS **NOT** AN ERROR.  When `retries` hits 0 the oracle prints twice at ERR
+   and BREAKS — it then runs the common tail normally and returns 0.  Returning an error there
+   would change the contract with optic_mpd_cfr_calibration.
+ · THE RANGE TEST IS AN UNSIGNED WINDOW: `(uint16)(dac_coarse - 18) < 7`, i.e. 18..24 inclusive.
+   Split into two signed comparisons it behaves differently for a negative dac_coarse.
+ · `*p_cfratio` IS STORED BEFORE THE CLAMP IS TESTED and unconditionally (the `sh` @0x19068 is in a
+   DELAY SLOT) — same shape as the mpd_find sibling.
+ · THE CLAMP CONSTANT IS WRITTEN `-0x200` AND STORED AS 0xfe00 = 65024 = 127.0 in Q9.  It is a
+   MAXIMUM, not a negative number, and the gate is an UNSIGNED `sltu` against `ori 0xfe01`.
+
+⚠ TWO CHANNEL NUMBERINGS AGAIN, one per callee: dac_set takes `enum optic_dac_type` and the oracle
+passes 0 = OPTIC_DAC_TIA_OFFSET; level_find takes the oracle's raw id and `dac` must be 2 or 3, so
+the argument is validated against OPTIC_LL_LEVEL_FIND_CH_P0/_P1.  The invalid-`dac` path PRINTS
+before returning -4001; the invalid-`sel` path is SILENT on both sides.
+
+⚠ REUSES 999n's optic_ll_mpd_layout_build for the descriptor rather than open-coding the 4-way
+dispatch a second time — the oracle emits it twice, but ours is one function and re-emitting it
+would create a second place for the m11 invert polarity to drift.
+
+⚠ #206 DOES NOT BITE HERE, checked rather than assumed: the seed reads three ctrl tables and the
+one the oracle indexes by powerlevel at 0x514 is coarse_fine_ratio_mpd[], which we DO have as a
+real array (as are dac_offset_tia_c/f[]).  The de-arrayed field is ratio_p0/p1 at 0x51a/0x520, and
+this function never touches them.
+
+Spec: port_scoping/OPTIC_LL_MPD_CFRATIO_ORACLE_SPEC_2026-08-11.md §2 (and §7.3 for the timing)
+Task #192.
+diff -urN a/src/drv_optic_ll_mpd.c b/src/drv_optic_ll_mpd.c
+--- a/src/drv_optic_ll_mpd.c	2026-08-13 13:39:26.601231185 +0100
++++ b/src/drv_optic_ll_mpd.c	2026-08-13 13:39:26.601996601 +0100
+@@ -1954,6 +1954,291 @@
+ }
+ 
+ /**
++   Measure the coarse/fine ratio on the "P" (power) path.
++   #FAITHFUL-PORT 7.5.1 optic_ll_mpd_cfratio_p_find @0x18934 (1964 B, frame 0xc8).
++   Spec: port_scoping/OPTIC_LL_MPD_CFRATIO_ORACLE_SPEC_2026-08-11.md §2
++
++   SEVEN arguments.  `p_cfratio` is IN **and** OUT: it is the ratio used for every level_find in
++   the body and it is overwritten with the measured result at the end.
++
++   ⛔⛔ THE LONGEST BUSY-WAIT IN THE DRIVER — NEVER FROM ATOMIC CONTEXT, AND NEVER UNDER OUR LOCK.
++     Up to 10 secant iterations, each running optic_ll_mpd_level_find (the multi-second engine from
++     999n), plus 3 optic_ll_mpd_level_search_fine sweeps.  Spec §7.3 puts the aggregate at
++     ~4.5 MINUTES of pure spinning.  Every bound is finite so it cannot hang — but ours is
++     spin_lock_irqsave where the oracle's is local_bh_disable, so STOCK LEGALLY SLEEPS EXACTLY WHERE
++     WE CANNOT.  The oracle takes no lock in this family (re_callees lists no *lock* callee and the
++     closure is complete); serialisation is the caller's IFXOS mutex.
++   ⚠ NO ITERATION CAP IS ADDED HERE, and that is deliberate — unlike 999n's bisection this loop IS
++     genuinely bounded: `retries` starts at 10 and decrements UNCONDITIONALLY at the top of every
++     iteration (the oracle decrements in a delay slot), so it terminates in at most 10 rounds
++     regardless of what the hardware reports.  Adding a cap would be redundant, not safer.
++
++   ⭐ THIS IS THE FIRST CALLER OUR TREE HAS EVER HAD FOR optic_ll_mpd_cf_to_level.  That leaf was
++     ported long ago, tagged ORACLE_FAITHFUL, and sat with ZERO callers — three reconcile docs
++     recorded the dangling leaf without finding its caller.  It is used once here, to convert the
++     seed (coarse, fine) pair into a starting level.  (The oracle's optic_mpd_codeword_set is its
++     other caller; that one is #204's remaining half.)
++
++   THE SHAPE:
++     · descriptor from (dac, sel) — reuses optic_ll_mpd_layout_build; dac MUST be 2 or 3
++     · K = optic_float_init(478, 199, 9) = round((478<<9)/199) = 1230
++     · `skip_coarse` short-circuits straight to the three sweeps
++     · LONG path: seed from ctrl (debug shadows, or the per-powerlevel tables), then TWO
++       level_find probes to establish a secant, then up to 10 secant iterations until the derived
++       coarse lands in [18, 24]
++     · COMMON: coarse -= 11, start = round(11 * cfratio / 1024), THREE sweeps, median-of-3,
++       then cfratio = round(((med - fine) << 9) / 11)
++
++   ⚠ THE RETRY EXHAUSTION IS **NOT** AN ERROR.  When `retries` hits 0 the oracle prints twice at ERR
++     and BREAKS — it then runs COMMON normally and returns 0.  Returning an error there would change
++     the contract with optic_mpd_cfr_calibration.
++   ⚠ THE RANGE TEST IS AN UNSIGNED WINDOW: `(uint16)(dac_coarse - 18) < 7`, i.e. 18..24 inclusive.
++     Written as two signed comparisons it behaves differently for a negative dac_coarse.
++   ⚠ `*p_cfratio` IS STORED BEFORE THE CLAMP IS TESTED (the oracle's `sh` @0x19068 is in a DELAY
++     SLOT), exactly as in the mpd_find sibling.  Same 0xfe00 maximum, same UNSIGNED `>= 0xfe01`
++     gate, same "written -0x200, stored 0xfe00" signed-immediate trap.
++   ⚠ IT HAS NO ERROR LITERAL OF ITS OWN except -4001 for a bad `dac` (with an ERR print) or a bad
++     `sel` (with NO print).  Everything else is a callee code propagated verbatim.
++   ⚠ THE SEED SOURCE IS THE SAME THREE-WAY ctrl SELECTION the rest of this family uses:
++     config.debug_mode picks the dbg shadows (0x53e / 0x532 / 0x534), otherwise the
++     powerlevel-indexed tables (0x514 / 0x4f0 / 0x4f6).  ⬜ #206: our ratio table is de-arrayed,
++     but the table this function indexes at 0x514 is coarse_fine_ratio_mpd[], which we DO have as
++     a real array — as are dac_offset_tia_c/f[].  #206's de-arrayed fields are ratio_p0/p1 at
++     0x51a/0x520, which this function never touches, so it needs no #206 workaround.
++   ⚠ coarse_fine_ratio_mpd[] AND dbg_coarse_fine_ratio_mpd ARE DIRECT `optic_control` MEMBERS, NOT
++     under `.calibrate` — I wrote `p_ctrl->calibrate.` first and the compiler caught it.  Grepping
++     for a field NAME finds it; it does not tell you which struct owns it.
++*/
++enum optic_errorcode optic_ll_mpd_cfratio_p_find ( struct optic_control *p_ctrl,
++                                                   const uint32_t sel,
++                                                   const uint32_t dac,
++                                                   uint16_t *p_cfratio,
++                                                   int16_t *p_coarse,
++                                                   int16_t *p_fine,
++                                                   const uint8_t skip_coarse )
++{
++	struct optic_ll_mpd_dac_layout layout;
++	uint8_t powerlevel = p_ctrl->calibrate.powerlevel;
++	uint16_t seed_cfr;
++	int16_t seed_c, seed_f;
++	int16_t level_a = 0, level_b = 0, level_t = 0;
++	int16_t dac_coarse = 0, dac_fine = 0;
++	int16_t target, start;
++	int16_t result[3];
++	int32_t k, v, num, step;
++	uint32_t prod;
++	int32_t retries;
++	enum optic_errorcode ret;
++
++	if ((dac != OPTIC_LL_LEVEL_FIND_CH_P0) && (dac != OPTIC_LL_LEVEL_FIND_CH_P1)) {
++		/* oracle @0x18a5c: prints, THEN returns -4001 */
++		OPTIC_DEBUG_ERR("%s: wrong DAC (%d)", __func__, (int) dac);
++		return OPTIC_STATUS_POOR;
++	}
++	/* layout_build re-validates dac and sel and returns the same -4001; the `sel`
++	   path is silent on both sides. */
++	ret = optic_ll_mpd_layout_build ( dac, sel, &layout );
++	if (ret != OPTIC_STATUS_OK)
++		return ret;
++
++	/* K = 1230 = round((478<<9)/199).  The oracle does NOT check this return — it
++	   cannot fail for constant inputs — so neither do we. */
++	k = (int32_t) optic_float_init ( 478, 199, 9 );
++
++	if (skip_coarse != 0)
++		goto sweeps;
++
++	/* ---- seed ---- */
++	if (p_ctrl->config.debug_mode == true) {
++		seed_cfr = p_ctrl->dbg_coarse_fine_ratio_mpd;
++		seed_c   = p_ctrl->calibrate.dbg_dac_offset_tia_c;
++		seed_f   = p_ctrl->calibrate.dbg_dac_offset_tia_f;
++	} else {
++		seed_cfr = p_ctrl->coarse_fine_ratio_mpd[powerlevel];
++		seed_c   = p_ctrl->calibrate.dac_offset_tia_c[powerlevel];
++		seed_f   = p_ctrl->calibrate.dac_offset_tia_f[powerlevel];
++	}
++
++	/* ⭐ the first call optic_ll_mpd_cf_to_level has ever had in our tree */
++	ret = optic_ll_mpd_cf_to_level ( seed_c, seed_f, seed_cfr, &level_a );
++	if (ret != OPTIC_STATUS_OK)
++		return ret;
++	ret = optic_ll_mpd_dac_set ( OPTIC_DAC_TIA_OFFSET, seed_c, seed_f );
++	if (ret != OPTIC_STATUS_OK)
++		return ret;
++	ret = optic_ll_mpd_level_find ( sel, dac, *p_cfratio, 21,
++	                                p_ctrl->calibrate.mpd_settle,
++	                                p_ctrl->config.debug_mode, &level_t );
++	if (ret != OPTIC_STATUS_OK)
++		return ret;
++
++	v = optic_shift_i32 ( level_t, 9, &ret );
++	if (ret != OPTIC_STATUS_OK)
++		return ret;
++	v = optic_div_round_i32 ( v, k, &ret );
++	if (ret != OPTIC_STATUS_OK)
++		return ret;
++	level_a = (int16_t) ((uint16_t) level_a - (uint16_t) v);
++
++	ret = optic_ll_mpd_level_to_cf ( level_a, seed_cfr, p_coarse, p_fine );
++	if (ret != OPTIC_STATUS_OK)
++		return ret;
++	ret = optic_ll_mpd_dac_set ( OPTIC_DAC_TIA_OFFSET, *p_coarse, *p_fine );
++	if (ret != OPTIC_STATUS_OK)
++		return ret;
++	ret = optic_ll_mpd_level_find ( sel, dac, *p_cfratio, 21,
++	                                p_ctrl->calibrate.mpd_settle,
++	                                p_ctrl->config.debug_mode, &level_b );
++	if (ret != OPTIC_STATUS_OK)
++		return ret;
++
++	/* step = round(21 * cfratio / 512) kept for the secant; target starts at
++	   level_a + round(21 * cfratio / K) */
++	num = optic_mult_i32 ( 21, *p_cfratio, &ret );
++	if (ret != OPTIC_STATUS_OK)
++		return ret;
++	step = optic_div_round_i32 ( num, 0x200, &ret );
++	if (ret != OPTIC_STATUS_OK)
++		return ret;
++	v = optic_div_round_i32 ( num, k, &ret );
++	if (ret != OPTIC_STATUS_OK)
++		return ret;
++	target = (int16_t) (v + (uint16_t) level_a);
++
++	ret = optic_ll_mpd_level_to_cf ( target, seed_cfr, p_coarse, p_fine );
++	if (ret != OPTIC_STATUS_OK)
++		return ret;
++	ret = optic_ll_mpd_dac_set ( OPTIC_DAC_TIA_OFFSET, *p_coarse, *p_fine );
++	if (ret != OPTIC_STATUS_OK)
++		return ret;
++	ret = optic_ll_mpd_level_find ( sel, dac, *p_cfratio, 21,
++	                                p_ctrl->calibrate.mpd_settle,
++	                                p_ctrl->config.debug_mode, &level_t );
++	if (ret != OPTIC_STATUS_OK)
++		return ret;
++	ret = optic_ll_mpd_level_to_cf ( level_t, *p_cfratio, &dac_coarse, &dac_fine );
++	if (ret != OPTIC_STATUS_OK)
++		return ret;
++
++	/* ---- the secant search: at most 10 rounds, decrement is UNCONDITIONAL ---- */
++	retries = 10;
++	for (;;) {
++		retries = (retries - 1) & 0xff;
++
++		/* UNSIGNED window: dac_coarse in [18, 24] inclusive */
++		if ((uint16_t) ((uint16_t) dac_coarse - 18) < 7)
++			break;
++
++		if (retries == 0) {
++			/* ⚠ NOT an error — the oracle prints and falls through to COMMON. */
++			OPTIC_DEBUG_ERR("%s: coarse range not found", __func__);
++			OPTIC_DEBUG_ERR("dac_coarse=%d", (int) dac_coarse);
++			break;
++		}
++
++		num = optic_mult_i32 ( step - level_t, target - level_a, &ret );
++		if (ret != OPTIC_STATUS_OK)
++			return ret;
++		v = optic_div_round_i32 ( num, level_t - level_b, &ret );
++		if (ret != OPTIC_STATUS_OK)
++			return ret;
++		target = (int16_t) (v + target);
++
++		ret = optic_ll_mpd_level_to_cf ( target, seed_cfr, p_coarse, p_fine );
++		if (ret != OPTIC_STATUS_OK)
++			return ret;
++		ret = optic_ll_mpd_dac_set ( OPTIC_DAC_TIA_OFFSET, *p_coarse, *p_fine );
++		if (ret != OPTIC_STATUS_OK)
++			return ret;
++		ret = optic_ll_mpd_level_find ( sel, dac, *p_cfratio, 21,
++		                                p_ctrl->calibrate.mpd_settle,
++		                                p_ctrl->config.debug_mode, &level_t );
++		if (ret != OPTIC_STATUS_OK)
++			return ret;
++		ret = optic_ll_mpd_level_to_cf ( level_t, *p_cfratio, &dac_coarse,
++		                                 &dac_fine );
++		if (ret != OPTIC_STATUS_OK)
++			return ret;
++	}
++	goto common;
++
++sweeps:
++	/* SHORT path — the caller supplied the coarse/fine pair already. */
++	ret = optic_ll_mpd_dac_set ( OPTIC_DAC_TIA_OFFSET, *p_coarse, *p_fine );
++	if (ret != OPTIC_STATUS_OK)
++		return ret;
++	ret = optic_ll_mpd_level_find ( sel, dac, *p_cfratio, 21,
++	                                p_ctrl->calibrate.mpd_settle,
++	                                p_ctrl->config.debug_mode, &level_t );
++	if (ret != OPTIC_STATUS_OK)
++		return ret;
++	ret = optic_ll_mpd_level_to_cf ( level_t, *p_cfratio, &dac_coarse, &dac_fine );
++	if (ret != OPTIC_STATUS_OK)
++		return ret;
++
++common:
++	dac_coarse = (int16_t) ((uint16_t) dac_coarse - 0xb);
++
++	prod = optic_mult_u32 ( 0xb, *p_cfratio, &ret );
++	if (ret != OPTIC_STATUS_OK)
++		return ret;
++	start = (int16_t) optic_div_round_i32 ( (int32_t) prod, 0x400, &ret );
++	if (ret != OPTIC_STATUS_OK)
++		return ret;
++
++	{
++		uint8_t i;
++
++		for (i = 0; i < 3; i++) {
++			ret = optic_ll_mpd_level_search_fine ( &layout, 0, dac_coarse,
++			                                       21, 0xff, start,
++			                                       p_ctrl->calibrate.mpd_settle,
++			                                       &(result[i]) );
++			if (ret != OPTIC_STATUS_OK)
++				return ret;
++		}
++	}
++
++	/* median of three, all SIGNED.  ⚠ The oracle emits its own copy of this here and a
++	   SECOND one inside optic_ll_mpd_level_find — two independent emissions, so keeping
++	   two copies is faithful rather than duplication to be factored out. */
++	{
++		int16_t a = result[0], b = result[1], c = result[2];
++
++		if (b >= a) {
++			if (a >= c)
++				level_t = a;
++			else if (a < b)
++				level_t = (b < c) ? b : c;
++			else
++				level_t = a;
++		} else {
++			if (c >= a)
++				level_t = a;
++			else
++				level_t = (b < c) ? c : b;
++		}
++	}
++
++	v = (int32_t) optic_shift_u32 ( (uint32_t) (level_t - dac_fine), 9, &ret );
++	if (ret != OPTIC_STATUS_OK)
++		return ret;
++	v = (int32_t) optic_div_round_u32 ( (uint32_t) v, 0xb, &ret );
++	if (ret != OPTIC_STATUS_OK)
++		return ret;
++
++	/* ⚠ stored BEFORE the clamp test, unconditionally — delay slot @0x19068. */
++	*p_cfratio = (uint16_t) v;
++
++	if ((uint16_t) v >= 0xfe01) {
++		OPTIC_DEBUG_ERR("%s: coarse/fine ratio limited to maximum", __func__);
++		*p_cfratio = 0xfe00;
++	}
++
++	return OPTIC_STATUS_OK;
++}
++
++/**
+    Measure the coarse/fine ratio on the MPD path.
+    #FAITHFUL-PORT 7.5.1 optic_ll_mpd_cfratio_mpd_find @0x18454 (656 B, frame 0x48).
+    Spec: port_scoping/OPTIC_LL_MPD_CFRATIO_ORACLE_SPEC_2026-08-11.md §3
+diff -urN a/src/drv_optic_ll_mpd.h b/src/drv_optic_ll_mpd.h
+--- a/src/drv_optic_ll_mpd.h	2026-08-13 13:39:26.601404761 +0100
++++ b/src/drv_optic_ll_mpd.h	2026-08-13 13:39:26.602201195 +0100
+@@ -170,6 +170,21 @@
+                                                 const int16_t fine,
+                                                 const uint16_t cfratio,
+                                                 int16_t *level );
++/** 999s — measure the coarse/fine ratio on the "P" path (oracle @0x18934, 1964 B).
++    SEVEN arguments; `p_cfratio` is IN **and** OUT.  `skip_coarse` != 0 short-circuits to the
++    three sweeps using the caller's (coarse, fine).
++    ⛔ THE LONGEST BUSY-WAIT IN THE DRIVER (~4.5 min worst case): up to 10 level_find rounds plus
++    3 sweeps.  NEVER from atomic context and never under our spinlock — stock holds an IFXOS
++    mutex here, which is sleepable.  Bounded, so no cap is added: `retries` decrements
++    unconditionally from 10. */
++enum optic_errorcode optic_ll_mpd_cfratio_p_find ( struct optic_control *p_ctrl,
++                                                   const uint32_t sel,
++                                                   const uint32_t dac,
++                                                   uint16_t *p_cfratio,
++                                                   int16_t *p_coarse,
++                                                   int16_t *p_fine,
++                                                   const uint8_t skip_coarse );
++
+ /** 999r — measure the coarse/fine ratio on the MPD path (oracle @0x18454, 656 B).
+     THREE arguments; `p_cfratio` is OUT only and is written even on the clamp path.
+     ⛔ NEVER from atomic context — it runs optic_ll_mpd_level_find four times. */

@@ -1,0 +1,279 @@
+optic_mpd_loopmode: the missing 300 bytes — DAC re-latch, intcoeff restore, and the temperature-table bias/mod reprogram
+
+ko_audit has reported `SIZE-UNDERSIZE optic_mpd_loopmode` (532 B oracle vs 232 B ours) for as long
+as the row has existed, and nobody had decoded it. All 133 instructions of the oracle's
+`optic_mpd_loopmode` @0xcd14 are now decoded, and the gap is real work on the laser path — not
+padding and not instruction selection:
+
+  · a bias AND mod **DAC RE-LATCH** on the NOLOOP/OPENLOOP arm (read the register, write the same
+    value back — the write is the point, since the hardware only consumes the register on a write),
+    and a BIAS-ONLY re-latch on COMBILOOP;
+  · a **re-apply of the integration coefficients** on OPENLOOP, from the LIVE `calibrate.intcoeff[]`,
+    under the oracle's own caller-side `< 11` bounds;
+  · **COMBILOOP takes BIAS from `calibrate.intcoeff[]` with a 1..10 bound and MOD from
+    `config.bosa.intcoeff_init[]` with `< 11`** — ours did only the intcoeff_init BIAS half, i.e.
+    wrong source and a missing channel;
+  · and **a COMMON TAIL that every arm reaches**, which we had NONE of: pick a temperature (the live
+    `calibrate.temperature_ext` when the FSM is in RUN, else `config.temp_ref` scaled through the
+    checked shift), range-check it into a table index, then **re-program bias and mod from the
+    temperature-correction table for the current power level**. After a loop-mode change our driver
+    left both currents wherever they happened to be.
+
+⭐⭐ THE OPENLOOP INTCOEFF RE-APPLY IS THE OTHER HALF OF 999zzzze2'S GPONSW-998 DELETION, and finding
+it here closes that argument rather than merely supporting it. e2 removed an inline block from the
+measure thread's openloop arm which hand-inlined `optic_mpd_cint_set` with the **A1x shift base 7**
+on an A2x part, on the argument that the PRODUCER survives because 7.5.1 sets the coefficients at
+mode-change time. It does — HERE — and with the SAME PREDICATE the deleted block used:
+`(ctrl->[0x550] & 0xffff0000) != 0` is exactly `intcoeff[0] != 0 || intcoeff[1] != 0`, those two
+bytes being the high half of the word on big-endian. So the deleted predicate was right; only its
+location and its shift base were wrong, and this patch restores the oracle's own copy.
+
+FIELD MAP — every offset corroborated rather than assumed:
+  ctrl+0x730 config.bosa.loop_mode      ctrl+0x558 calibrate.powerlevel
+  ctrl+0x550/1 calibrate.intcoeff[]     ctrl+0x75c/d config.bosa.intcoeff_init[]
+  ctrl+0x690 &config.monitor            ctrl+0x610 &config.range
+  ctrl+0x5e2 config.temp_ref            ctrl+0x578 calibrate.temperature_ext
+  ctrl+0x784 table_temperature_corr     ctrl+0x78c state.current_state
+`0x784`/`0x78c` are ADJACENT in the oracle and our `table_temperature_corr`/`state.current_state`
+are adjacent at `0x9d0`/`0x9d8` — the same 8-byte gap, two members, one bias. And `ctrl+0x5e2` is
+identified as `config.temp_ref` by ROLE as well as width: `goi_init_ctrl` seeds
+`calibrate.temperature_ext = config.temp_ref << 4`, which is the very expression the tail uses for
+its non-RUN temperature.
+
+⛔ TWO THINGS THAT LOOK LIKE BUGS AND ARE THE ORACLE'S BEHAVIOUR. Do not "fix" either.
+  1. **The rangecheck's return is discarded.** @0xcecc the oracle stores it to a local and then
+     branches on the TABLE VALUE, never on the status. That is only safe because
+     `optic_rangecheck_etemp_corr` writes `*temp_index` on BOTH error paths — which ours does too,
+     made faithful by 999zzzb for exactly this reason (clamp to 0 on underrun, to
+     `tabletemp_extcorr_max` on overflow). `temp_index` is initialised regardless.
+  2. **The `< 11` bounds live at the CALLER and are not redundant** with `optic_mpd_cint_set`'s own
+     `> 10 -> POOR`: the oracle SKIPS the call and continues, where ours would return POOR and
+     abandon the rest of the function. Reproducing the caller-side test is what makes them agree.
+     ⚠ COMBILOOP's bias bound is `1 <= v <= 10`, not `< 11` (`addiu $2,$6,-1` then `sltiu $2,0xa`
+     @0xce3c-0xce40). Zero is excluded there and only there.
+
+⚠ THE ROW STRIDE DIFFERS, AND I CHECKED WHETHER IT IS WIRE-VISIBLE BEFORE ACCEPTING IT — because a
+row struct 8 bytes wider than stock's would be the 820/830 defect at table scale. The oracle indexes
+with `sll $3,$3,0x5` (32-byte rows) and reads ibias at row+0xc, imod at row+0x12; ours is 40 B with
+`ibiasimod` at 0x14, i.e. exactly 8 B higher — our extra `laserref` member at 0xc. Both are
+`(ibias[3], imod[3])` u16 pairs, so `.ibiasimod.ibias[powerlevel]` is the same datum. **It is NOT
+wire-visible:** `goi_function_table` slots 5/6 (FIO_GOI_TABLE_SET/_GET) declare 10/0 and 11/2 on
+BOTH sides, so the table crosses the ABI element by element, never as a row.
+
+⬜ RESIDUAL: our `optic_ll_mpd_loop_set` keeps its ours-only 2nd parameter (`calibrate.loopmode`).
+W69 measured the oracle's `$4` as a DEAD parameter and its real arity as 2; that is a separate
+ledgered row and is deliberately not touched here.
+
+diff -urN a/src/drv_optic_mpd.c b/src/drv_optic_mpd.c
+--- a/src/drv_optic_mpd.c	2026-08-23 17:50:41.130797465 +0100
++++ b/src/drv_optic_mpd.c	2026-08-23 17:50:41.131630132 +0100
+@@ -4052,20 +4052,111 @@
+ 	return OPTIC_STATUS_OK;
+ }
+ 
++/**
++	Program the MPD loop mode, re-latch the DACs, restore the integration coefficients, and
++	re-program bias/mod from the temperature table.
++
++	#FAITHFUL-PORT 7.5.1 `optic_mpd_loopmode` @0xcd14 (532 B), decoded instruction by
++	instruction over the whole span.  Ours was 232 B: it set the loop mode and (on two arms)
++	the integration coefficients, and did nothing else.  THE OTHER ~300 BYTES ARE REAL WORK.
++
++	FIELD MAP.  Every offset below is corroborated, not assumed — `ctrl+0x784`/`0x78c` are
++	ADJACENT in the oracle and our `table_temperature_corr`/`state.current_state` are adjacent
++	at 0x9d0/0x9d8, the same 8-byte gap; and `ctrl+0x5e2` is identified as `config.temp_ref`
++	by ROLE as well as width, because `goi_init_ctrl` seeds
++	`calibrate.temperature_ext = config.temp_ref << 4` — the very expression the tail uses as
++	its non-RUN temperature.
++	  ctrl+0x730 config.bosa.loop_mode   ctrl+0x558 calibrate.powerlevel
++	  ctrl+0x550/1 calibrate.intcoeff[]  ctrl+0x75c/d config.bosa.intcoeff_init[]
++	  ctrl+0x690 &config.monitor         ctrl+0x610 &config.range
++	  ctrl+0x5e2 config.temp_ref         ctrl+0x578 calibrate.temperature_ext
++	  ctrl+0x784 table_temperature_corr  ctrl+0x78c state.current_state
++
++	⭐⭐ THE INTCOEFF RE-APPLY ON THE OPENLOOP ARM IS THE OTHER HALF OF 999zzzze2's GPONSW-998
++	DELETION.  That patch removed an inline block from the measure thread's openloop arm which
++	hand-inlined `optic_mpd_cint_set` with the A1x shift base 7, arguing that the PRODUCER
++	survives because 7.5.1 sets the coefficients at mode-change time.  This decode confirms it
++	and supplies the missing piece: the oracle re-applies the CURRENT `calibrate.intcoeff[]`
++	here, under the SAME predicate the deleted block used — `(ctrl->[0x550] & 0xffff0000) != 0`
++	is exactly `intcoeff[0] != 0 || intcoeff[1] != 0`, the two bytes being the high half of
++	that word on big-endian.  So the deleted predicate was right and only its location and its
++	shift base were wrong.
++
++	⚠ THE `< 11` BOUNDS ARE THE ORACLE'S, AT THE CALLER (@0xcdac, @0xcdc4, @0xce40, @0xce58),
++	and they are NOT redundant with `optic_mpd_cint_set`'s own `> 10 -> POOR`: the oracle SKIPS
++	the call and keeps going, where ours would return POOR and abandon the rest of the
++	function.  Reproducing the caller-side test is what makes the two agree.
++	⚠ COMBILOOP's bias bound is `1 <= v <= 10`, not `< 11` — `addiu $2,$6,-1` then
++	`sltiu $2,0xa` @0xce3c-0xce40.  Zero is excluded there and only there.
++	⚠ AND ITS TWO SOURCES DIFFER: COMBILOOP takes BIAS from `calibrate.intcoeff[]` (the live
++	value) and MOD from `config.bosa.intcoeff_init[]` (the configured one).  Ours previously
++	did only the intcoeff_init BIAS half — wrong source AND missing channel.
++
++	⛔ THE RANGECHECK'S RETURN IS DELIBERATELY DISCARDED, and this is not an oversight to
++	"fix": @0xcecc the oracle stores it to a local and then branches on the TABLE VALUE, never
++	on the status, continuing with whatever index came back.  That is only safe because
++	`optic_rangecheck_etemp_corr` writes `*temp_index` on BOTH error paths — which ours does
++	too, made faithful by 999zzzb for this exact reason (a clamp to 0 on underrun and to
++	tabletemp_extcorr_max on overflow).  `temp_index` is initialised anyway.
++
++	⚠ THE ROW STRIDE DIFFERS AND THE FIELD ACCESS IS WHAT MATTERS.  The oracle indexes with
++	`sll $3,$3,0x5` (32-byte rows) and reads ibias at row+0xc, imod at row+0x12; our
++	`struct optic_table_temperature_corr` is 40 B with `ibiasimod` at 0x14, i.e. EXACTLY 8 B
++	higher — our extra `laserref` member at 0xc.  Both are `(ibias[3], imod[3])` u16 pairs, so
++	`.ibiasimod.ibias[powerlevel]` is the same datum.
++	⛔ I CHECKED WHETHER THAT 8-BYTE DIFFERENCE IS WIRE-VISIBLE BEFORE ACCEPTING IT, because a
++	row struct 8 B wider than stock's would be the 820/830 defect at table scale: it is not.
++	`goi_function_table` slots 5/6 (FIO_GOI_TABLE_SET/_GET) declare 10/0 and 11/2 on BOTH
++	sides — the table is transferred ELEMENT BY ELEMENT, never as a row.
++
++	⬜ RESIDUAL, STATED: our `optic_ll_mpd_loop_set` keeps its ours-only 2nd parameter
++	(`calibrate.loopmode`); W69 measured the oracle's `$4` as a DEAD parameter and its real
++	arity as 2.  That is a separate ledgered row and is not touched here.
++*/
+ enum optic_errorcode optic_mpd_loopmode ( struct optic_control *p_ctrl )
+ {
+ 	enum optic_errorcode ret = OPTIC_STATUS_OK;
+ 	struct optic_config_bosa *bosa = &(p_ctrl->config.bosa);
++	struct optic_calibrate *cal = &(p_ctrl->calibrate);
++	uint16_t relatch = 0;
++	uint16_t temp, temp_index = 0;
++	uint16_t ibias, imod;
+ 
+ 	switch (bosa->loop_mode) {
+ 	case OPTIC_BOSA_NOLOOP:
+ 	case OPTIC_BOSA_OPENLOOP:
++		/* DAC RE-LATCH, both channels: read the register and write the SAME value back
++		   (oracle @0xcd58-0xcd74, four calls, each return discarded).  The value does
++		   not change; the write is the point, because the hardware only consumes the
++		   register on a write. */
++		if (optic_ll_mpd_bias_read ( &relatch ) == OPTIC_STATUS_OK)
++			(void) optic_ll_mpd_bias_write ( relatch );
++		if (optic_ll_mpd_mod_read ( &relatch ) == OPTIC_STATUS_OK)
++			(void) optic_ll_mpd_mod_write ( relatch );
++
+ 		ret = optic_ll_mpd_loop_set ( &(p_ctrl->config.monitor),
+ 					      p_ctrl->calibrate.loopmode,
+ 					      OPTIC_LOOPMODE_INTERBURST,
+ 					      OPTIC_LOOPMODE_INTERBURST );
+ 		if (ret != OPTIC_STATUS_OK)
+ 			return ret;
++
++		/* re-apply the CURRENT integration coefficients — oracle @0xcd94-0xcdd0 */
++		if ((cal->intcoeff[OPTIC_BIAS] != 0) ||
++		    (cal->intcoeff[OPTIC_MOD] != 0)) {
++			if (cal->intcoeff[OPTIC_BIAS] < 11) {
++				ret = optic_mpd_cint_set ( p_ctrl, OPTIC_BIAS,
++							   cal->intcoeff[OPTIC_BIAS] );
++				if (ret != OPTIC_STATUS_OK)
++					return ret;
++			}
++			if (cal->intcoeff[OPTIC_MOD] < 11) {
++				ret = optic_mpd_cint_set ( p_ctrl, OPTIC_MOD,
++							   cal->intcoeff[OPTIC_MOD] );
++				if (ret != OPTIC_STATUS_OK)
++					return ret;
++			}
++		}
+ 		break;
+ 	case OPTIC_BOSA_DUALLOOP:
+ 		ret = optic_ll_mpd_loop_set ( &(p_ctrl->config.monitor),
+@@ -4075,17 +4166,25 @@
+ 		if (ret != OPTIC_STATUS_OK)
+ 			return ret;
+ 
+-		ret = optic_mpd_cint_set ( p_ctrl, OPTIC_BIAS,
+-					   bosa->intcoeff_init[OPTIC_BIAS] );
+-		if ( ret != OPTIC_STATUS_OK)
+-			return ret;
+-
+-		ret = optic_mpd_cint_set ( p_ctrl, OPTIC_MOD,
+-					   bosa->intcoeff_init[OPTIC_MOD] );
+-		if (ret != OPTIC_STATUS_OK)
+-			return ret;
++		/* oracle @0xcdf4-0xce68: each channel under its own `< 11' caller-side bound */
++		if (bosa->intcoeff_init[OPTIC_BIAS] < 11) {
++			ret = optic_mpd_cint_set ( p_ctrl, OPTIC_BIAS,
++						   bosa->intcoeff_init[OPTIC_BIAS] );
++			if ( ret != OPTIC_STATUS_OK)
++				return ret;
++		}
++		if (bosa->intcoeff_init[OPTIC_MOD] < 11) {
++			ret = optic_mpd_cint_set ( p_ctrl, OPTIC_MOD,
++						   bosa->intcoeff_init[OPTIC_MOD] );
++			if (ret != OPTIC_STATUS_OK)
++				return ret;
++		}
+ 		break;
+ 	case OPTIC_BOSA_COMBILOOP:
++		/* BIAS-ONLY re-latch here — the oracle @0xce0c-0xce18 does not touch mod */
++		if (optic_ll_mpd_bias_read ( &relatch ) == OPTIC_STATUS_OK)
++			(void) optic_ll_mpd_bias_write ( relatch );
++
+ 		ret = optic_ll_mpd_loop_set ( &(p_ctrl->config.monitor),
+ 					      p_ctrl->calibrate.loopmode,
+ 					      OPTIC_LOOPMODE_INTERBURST,
+@@ -4093,12 +4192,59 @@
+ 		if ( ret != OPTIC_STATUS_OK)
+ 			return ret;
+ 
+-		ret = optic_mpd_cint_set ( p_ctrl, OPTIC_BIAS,
+-					   bosa->intcoeff_init[OPTIC_BIAS] );
++		/* oracle @0xce38-0xce50: BIAS from the LIVE coefficient, bound 1..10 */
++		if ((cal->intcoeff[OPTIC_BIAS] >= 1) &&
++		    (cal->intcoeff[OPTIC_BIAS] <= 10)) {
++			ret = optic_mpd_cint_set ( p_ctrl, OPTIC_BIAS,
++						   cal->intcoeff[OPTIC_BIAS] );
++			if (ret != OPTIC_STATUS_OK)
++				return ret;
++		}
++		/* oracle @0xce54-0xce68: MOD from the CONFIGURED coefficient, bound < 11 */
++		if (bosa->intcoeff_init[OPTIC_MOD] < 11) {
++			ret = optic_mpd_cint_set ( p_ctrl, OPTIC_MOD,
++						   bosa->intcoeff_init[OPTIC_MOD] );
++			if (ret != OPTIC_STATUS_OK)
++				return ret;
++		}
++		break;
++	}
++
++	/* ============ THE COMMON TAIL, oracle @0xce6c-0xcf1c — EVERY arm reaches it ============
++	   Re-program bias and mod from the temperature-correction table for the current power
++	   level.  This is the largest single piece our version was missing: after a loop-mode
++	   change we left both currents wherever they happened to be. */
++	if (p_ctrl->state.current_state == OPTIC_STATE_RUN) {
++		/* oracle @0xce80, the DELAY SLOT of the `j' taken when ctrl+0x78c == 9 */
++		temp = cal->temperature_ext;
++	} else {
++		/* oracle @0xce84-0xcea0: the configured reference, scaled by the temperature
++		   shift, through the CHECKED shift so a wrap is reported rather than silent. */
++		temp = (uint16_t) optic_shift_u32 ( p_ctrl->config.temp_ref,
++						    OPTIC_FLOAT2INTSHIFT_TEMPERATURE,
++						    &ret );
++		if (ret != OPTIC_STATUS_OK)
++			return ret;
++	}
++
++	/* return DISCARDED on purpose — see the header block */
++	(void) optic_rangecheck_etemp_corr ( &(p_ctrl->config.range), temp, &temp_index );
++
++	if (p_ctrl->table_temperature_corr == NULL)
++		return ret;
++
++	ibias = p_ctrl->table_temperature_corr[temp_index].ibiasimod.ibias
++			[cal->powerlevel];
++	imod  = p_ctrl->table_temperature_corr[temp_index].ibiasimod.imod
++			[cal->powerlevel];
++
++	if (ibias != 0) {
++		ret = optic_mpd_bias_set ( p_ctrl, ibias );
+ 		if (ret != OPTIC_STATUS_OK)
+ 			return ret;
+-		break;
+ 	}
++	if (imod != 0)
++		ret = optic_mpd_mod_set ( p_ctrl, imod );
+ 
+ 	return ret;
+ }

@@ -1,0 +1,209 @@
+#118 / #152 S2 -- ploam_o5_handlers 21 -> 25 entries, the dispatch bound
+# 0x14 -> 0x18, the 0x15/0x16 aliases the oracle has, and the REAL 0x18
+# Sleep_Allow handler. 0x17 Ranging_Adjustment is deliberately NOT ported:
+# it needs tod_reload_update (864 B) -> onu_i64div + gtc_pma_dsdly_get +
+# gtc_onu_resp_time_ds_bit_get -> optic_ll_tx_laserdelay_get, i.e. a new
+# mod_optic export (#108). It gets a named, loudly-logging placeholder so a
+# legitimate message is not mislabelled "incorrect" by the widened bound.
+#
+# Numbered 992 (not 1020): OpenWrt applies patches in LEXICAL filename order,
+# so 10xx- sorts BEFORE 98x-/99x-. See patch 991's header.
+#
+--- a/src/drv_onu_ploam.c
++++ b/src/drv_onu_ploam.c
+@@ -1443,6 +1443,114 @@
+ 	return -1;
+ }
+ 
++/* #FAITHFUL-PORT (#118 / #152 S2, patch 992): the oracle's PSM event codes for
++   the O5 Sleep_Allow message, read off the `movz` at @0x69670:
++       lbu   $5, 0x2($16)          ; $5 = msg[2]
++       addiu $2, $zero, 0x20
++       addiu $3, $zero, 0x40
++       movz  $2, $3, $5            ; if msg[2] == 0 then $2 = 0x40
++   ⚠ `movz rd,rs,rt` moves WHEN rt IS ZERO, so the mapping is the opposite of
++   the naive reading of the instruction order: **OFF (msg[2]==0) is 0x40 and ON
++   is 0x20.** Getting this backwards would ask the PSM for sleep exactly when
++   the OLT forbids it — and nothing fiber-less would notice.
++   Our psm_event_set() takes the mask alone (patch 750), so the constants go in
++   as the mask the oracle passes in a1. */
++#define PSM_EVENT_SLEEP_ALLOW_ON            0x20
++#define PSM_EVENT_SLEEP_ALLOW_OFF           0x40
++
++/**
++   O5 Sleep_Allow message handler — oracle ANONYMOUS@0x69614, 184 B.
++
++   #FAITHFUL-PORT (#118 / #152 S2, patch 992). Index 0x18 of ploam_o5_handlers,
++   one of the two genuinely-missing rows behind the 21-vs-25 table gap.
++
++   Faithful in full: it sends **no ACK** and never touches the PLOAM state
++   (verified — the callee closure of 0x69614..0x696cc is exactly
++   {onu_debug_print ×2, psm_event_set} with no `jalr`), and it returns literal 0
++   on BOTH paths (`move $2,$zero` @0x696c0 is reached from the success branch
++   @0x69680 and from the error-print tail alike).
++
++   ⚠ ONE DELIBERATE, DOCUMENTED DIVERGENCE — the PSM context argument. The
++   oracle calls `psm_event_set($17, event)` where `$17 = *(ploam_ctx+0x718) +
++   0x13534`, i.e. it reaches PSM through a stored base pointer. OURS takes the
++   mask alone, because our psm_event_set ORs into a single file-static PSM
++   context (`MAX_ONU_INSTANCES` is 1) — the same shape already accepted for
++   patch 750's `psm_event_set(0x10)` call out of gtc_us_handle. Do NOT invent a
++   context pointer here to "match" the oracle: there is only one context to
++   point at, and a second name for it is #124's mistake.
++*/
++STATIC INLINE int fsm_o5_sleep_allow_handle(struct ploam_context *ploam_ctx,
++					    union ploam_dn_msg *msg)
++{
++	const char *state_str;
++	uint32_t event;
++
++	(void)ploam_ctx;
++
++	/* oracle @0x69688-0x696a0 picks $LC42 "ON" / $LC43 "OFF" from msg[2] */
++	state_str = msg->message.content[0] ? "ON" : "OFF";
++
++	ONU_DEBUG_MSG("FSM O5 received Sleep Allow (%s) message", state_str);
++
++	event = msg->message.content[0] ? PSM_EVENT_SLEEP_ALLOW_ON
++				       : PSM_EVENT_SLEEP_ALLOW_OFF;
++
++	if (psm_event_set(event) != ONU_STATUS_OK) {
++		/* oracle @0x696ac, level 2 (= ERR), $LC45 */
++		ONU_DEBUG_ERR("PLOAM failed to set PSM SA%s event", state_str);
++	}
++
++	/* oracle returns 0 on BOTH paths */
++	return 0;
++}
++
++/**
++   O5 Ranging_Adjustment handler — index 0x17.
++
++   ⛔ **NOT PORTED, AND DELIBERATELY NOT STUBBED SILENTLY.** The oracle has real
++   code here (ANONYMOUS@0x69500, 276 B) which adjusts the equalisation delay:
++   conditional ACK (skipped when msg[0] == 0xFF — the only O5 handler that gates
++   its ACK on a broadcast ONU-ID), a signed-magnitude EqD delta from
++   msg[3..6] with the sign in msg[2] bit 1, a clamp to 0 on underflow, then
++   gtc_ranged_delay_set / gtc_delay_adjust / **tod_reload_update**.
++
++   ⚠ THE BLOCKER IS A DEPENDENCY CHAIN, MEASURED — not a decision:
++     tod_reload_update            oracle 864 B @0x66e3c   ABSENT from our tree
++       needs onu_i64div           164 B @0x21f64          ABSENT (→ __div64_32)
++       needs gtc_pma_dsdly_get     48 B @0x56b18          ABSENT
++       needs gtc_onu_resp_time_ds_bit_get 236 B @0x56b48   ABSENT
++             ...which needs optic_ll_tx_laserdelay_get     ABSENT (mod_optic
++             export we do not have — this is #108's cross-module hole)
++   ⇒ ~1312 B over 4 functions PLUS a new mod_optic export. Its own task.
++
++   ⭐ The same missing `tod_reload_update` is ALSO a pre-existing gap in our
++   already-ported `fsm_o5_rng_time_handle` (oracle calls it @0x688d0), so
++   porting the chain fixes two rows at once.
++
++   WHY THIS LOGS INSTEAD OF BEING ABSENT: before patch 992 the dispatch bound
++   was `< 21`, so a Ranging_Adjustment was logged by the generic
++   "FSM O5 received message %d" line and then silently dropped. 992 widens the
++   bound to the oracle's 0x18 (correct), which would otherwise route 0x17 into
++   the incorrect-message stub and mislabel a legitimate message as malformed.
++   A named function that says exactly what is missing is honest; returning
++   ONU_STATUS_OK here is NOT claiming the adjustment happened, and the ERR line
++   makes that visible the moment fiber is attached.
++   ⛔ Do not "complete" this by calling gtc_ranged_delay_set without
++   tod_reload_update — a partial EqD update is worse than none, because the
++   framer and the TOD reload would then disagree.
++*/
++STATIC INLINE int fsm_o5_rng_adj_unported(struct ploam_context *ploam_ctx,
++					  union ploam_dn_msg *msg)
++{
++	(void)ploam_ctx;
++	(void)msg;
++
++	ONU_DEBUG_ERR("FSM O5 Ranging_Adjustment (msg 0x17) NOT IMPLEMENTED - "
++		      "needs tod_reload_update (see #118); EqD left unchanged");
++
++	return 0;
++}
++
+ /**
+    PON-ID message received.
+ 
+@@ -1468,7 +1576,7 @@
+ /**
+    O5 state PLOAMd Handler array
+ */
+-ploam_handler_t ploam_o5_handlers[0x14 + 1] = {
++ploam_handler_t ploam_o5_handlers[0x18 + 1] = {
+ 	/* 0x00 .. 0x03 not allowed in the O5 state */
+ 	fsm_o5_incorrect_msg_handle,
+ 	fsm_o5_incorrect_msg_handle,
+@@ -1507,7 +1615,35 @@
+ 	/* 0x13 */
+ 	fsm_o5_key_switch_time_handle,
+ 	/* 0x14 not allowed in the O5 state */
+-	fsm_o5_incorrect_msg_handle
++	fsm_o5_incorrect_msg_handle,
++
++	/* ─────────────────────────────────────────────────────────────────────
++	   #FAITHFUL-PORT (#118 / #152 S2, patch 992): 21 → 25 ENTRIES.
++
++	   The oracle's `ploam_o5_handlers` is `3883: 0001e578 100 OBJECT LOCAL
++	   .rodata` = 100 B / 4 = **25 entries**, confirmed three ways (symbol
++	   size; exactly 25 `R_MIPS_32 .text` relocations spanning 0x1e578..
++	   0x1e5d8 with nothing at 0x1e5dc; and the addends all landing in one
++	   contiguous 0x68850-0x696cc block). Ours was 84 B = 21.
++
++	   ⭐ Only TWO of the four missing rows are real code. The oracle aliases
++	   **ten** indices to one shared 8-byte incorrect-message stub @0x696cc
++	   (0x00-0x03, 0x07, 0x0B, 0x0C, 0x14, **0x15**, **0x16**); ours aliased
++	   eight — the same set minus 0x15/0x16. So 0x15/0x16 are DELIBERATE
++	   aliases in stock, not gaps.
++	   ⚠ **0x15 is PON-ID and its stub entry is correct, not an omission:**
++	   `ploam_fsm` special-cases msg 0x15 BEFORE the state dispatch (@0x69b64,
++	   patch 991), so the table row is unreachable for it by construction. */
++
++	/* 0x15 PON-ID — handled in ploam_fsm before dispatch (oracle aliases) */
++	fsm_o5_incorrect_msg_handle,
++	/* 0x16 not allowed in the O5 state (oracle aliases) */
++	fsm_o5_incorrect_msg_handle,
++	/* 0x17 Ranging_Adjustment — oracle @0x69500, 276 B; NOT PORTED, blocked
++	   on the tod_reload_update chain. See the handler's own comment. */
++	fsm_o5_rng_adj_unported,
++	/* 0x18 Sleep_Allow — oracle @0x69614, 184 B; PORTED FAITHFULLY */
++	fsm_o5_sleep_allow_handle
+ };
+ 
+ STATIC int fsm_o0(struct ploam_context *ploam_ctx,
+@@ -1844,12 +1980,30 @@
+          - Key switching Time message
+          - Disable message (PLOAMd = Disable_Serial_Number) with Disable */
+ 
+-		/* note! The bounds are checked in the gtc_ploam_rd;
+-		   this check is used to shut up the klocwork */
++		/* #FAITHFUL-PORT (#118 / #152 S2, patch 992): THE DISPATCH BOUND.
++
++		   Oracle `fsm_o5` @0x6a654-0x6a660:
++		       lbu   $2, 0x1($17)        ; msg_id
++		       addiu $3, $2, -0x1
++		       sltiu $3, $3, 0x18        ; <-- 0x18, not 0x15
++		       beqz  $3, <skip>
++		   ⇒ it dispatches iff **1 <= msg_id <= 0x18**. Ours tested
++		   `< 21` (= 0x15), so messages **0x17 Ranging_Adjustment and
++		   0x18 Sleep_Allow were silently dropped** — logged by the line
++		   below and then discarded. Entry [0] is dead on both sides.
++
++		   ⚠ THE COMMENT THAT USED TO BE HERE WAS WRONG AND IS DELETED.
++		   It claimed "the bounds are checked in the gtc_ploam_rd", which
++		   would have made this test cosmetic. Measured: the oracle's
++		   gtc_ploam_rd (0x54f88, 516 B) contains ONU-ID checks and a
++		   consecutive-message de-dup but **no msg_id range test at all**.
++		   This bound is the only one there is — which is precisely why
++		   getting it wrong lost two messages rather than merely tripping
++		   a static analyser. */
+ 		ONU_DEBUG_MSG("FSM O5 received message %d",
+ 			      msg->message.msg_id);
+-		if (msg->message.msg_id > 0
+-		    && msg->message.msg_id < 21) {
++		if (msg->message.msg_id >= 1
++		    && msg->message.msg_id <= 0x18) {
+ 			ploam_o5_handlers[msg->message.msg_id](ploam_ctx,
+ 				msg);
+ 		}

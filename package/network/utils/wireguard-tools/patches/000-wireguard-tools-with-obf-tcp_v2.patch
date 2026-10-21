@@ -1,0 +1,254 @@
+diff -uNr wireguard-tools_orig/src/config.c wireguard-tools/src/config.c
+--- wireguard-tools_orig/src/config.c	2025-05-21 07:05:38.000000000 +0800
++++ wireguard-tools/src/config.c	2026-06-01 17:39:21.118539169 +0800
+@@ -157,6 +157,18 @@
+ 	return ret;
+ }
+ 
++static inline bool parse_transport(uint8_t *transport, const char *value)
++{
++	if (!strcasecmp(value, "tcp")) {
++		*transport = 1;
++		return true;
++	} else if (!strcasecmp(value, "udp")) {
++		*transport = 0;
++		return true;
++	}
++	return false;
++}
++
+ static inline bool parse_ip(struct wgallowedip *allowedip, const char *value)
+ {
+ 	allowedip->family = AF_UNSPEC;
+@@ -490,6 +502,16 @@
+ 			ret = parse_key(ctx->last_peer->preshared_key, value);
+ 			if (ret)
+ 				ctx->last_peer->flags |= WGPEER_HAS_PRESHARED_KEY;
++		} else if (key_match("Obfuscate")) {
++			ctx->last_peer->flags |= WGPEER_HAS_OBFUSCATION;
++			if (!strcasecmp(value, "true") || !strcasecmp(value, "on") || !strcmp(value, "1"))
++				ctx->last_peer->is_obfuscated = true;
++			else
++				ctx->last_peer->is_obfuscated = false;
++		} else if (key_match("Transport")) {
++			ret = parse_transport(&ctx->last_peer->transport, value);
++			if (ret)
++				ctx->last_peer->flags |= WGPEER_HAS_TRANSPORT;
+ 		} else
+ 			goto error;
+ 	} else
+@@ -655,12 +677,26 @@
+ 				goto error;
+ 			argv += 2;
+ 			argc -= 2;
++		} else if (!strcmp(argv[0], "obfuscate") && argc >= 2 && peer) {
++			peer->flags |= WGPEER_HAS_OBFUSCATION;
++			if (!strcasecmp(argv[1], "true") || !strcasecmp(argv[1], "on") || !strcmp(argv[1], "1"))
++				peer->is_obfuscated = true;
++			else
++				peer->is_obfuscated = false;
++			argv += 2;
++			argc -= 2;
+ 		} else if (!strcmp(argv[0], "preshared-key") && argc >= 2 && peer) {
+ 			if (!parse_keyfile(peer->preshared_key, argv[1]))
+ 				goto error;
+ 			peer->flags |= WGPEER_HAS_PRESHARED_KEY;
+ 			argv += 2;
+ 			argc -= 2;
++		} else if (!strcmp(argv[0], "transport") && argc >= 2 && peer) {
++			if (!parse_transport(&peer->transport, argv[1]))
++				goto error;
++			peer->flags |= WGPEER_HAS_TRANSPORT;
++			argv += 2;
++			argc -= 2;
+ 		} else {
+ 			fprintf(stderr, "Invalid argument: %s\n", argv[0]);
+ 			goto error;
+diff -uNr wireguard-tools_orig/src/containers.h wireguard-tools/src/containers.h
+--- wireguard-tools_orig/src/containers.h	2025-05-21 07:05:38.000000000 +0800
++++ wireguard-tools/src/containers.h	2026-06-01 16:20:03.002897796 +0800
+@@ -14,6 +14,7 @@
+ #include <netinet/in.h>
+ #if defined(__linux__)
+ #include <linux/wireguard.h>
++#include <stdbool.h>
+ #elif defined(__OpenBSD__)
+ #include <net/if_wg.h>
+ #endif
+@@ -48,7 +49,9 @@
+ 	WGPEER_REPLACE_ALLOWEDIPS = 1U << 1,
+ 	WGPEER_HAS_PUBLIC_KEY = 1U << 2,
+ 	WGPEER_HAS_PRESHARED_KEY = 1U << 3,
+-	WGPEER_HAS_PERSISTENT_KEEPALIVE_INTERVAL = 1U << 4
++	WGPEER_HAS_PERSISTENT_KEEPALIVE_INTERVAL = 1U << 4,
++	WGPEER_HAS_OBFUSCATION = 1U << 5,
++	WGPEER_HAS_TRANSPORT = 1U << 6
+ };
+ 
+ struct wgpeer {
+@@ -65,7 +68,9 @@
+ 
+ 	struct timespec64 last_handshake_time;
+ 	uint64_t rx_bytes, tx_bytes;
++	bool is_obfuscated;
+ 	uint16_t persistent_keepalive_interval;
++	uint8_t transport;
+ 
+ 	struct wgallowedip *first_allowedip, *last_allowedip;
+ 	struct wgpeer *next_peer;
+diff -uNr wireguard-tools_orig/src/ipc-linux.h wireguard-tools/src/ipc-linux.h
+--- wireguard-tools_orig/src/ipc-linux.h	2025-05-21 07:05:38.000000000 +0800
++++ wireguard-tools/src/ipc-linux.h	2026-06-01 15:26:24.423636047 +0800
+@@ -202,6 +202,14 @@
+ 				if (!mnl_attr_put_u16_check(nlh, SOCKET_BUFFER_SIZE, WGPEER_A_PERSISTENT_KEEPALIVE_INTERVAL, peer->persistent_keepalive_interval))
+ 					goto toobig_peers;
+ 			}
++			if (peer->flags & WGPEER_HAS_OBFUSCATION) {
++				if (!mnl_attr_put_u8_check(nlh, SOCKET_BUFFER_SIZE, WGPEER_A_OBFUSCATED, peer->is_obfuscated))
++					goto toobig_peers;
++			}
++			if (peer->flags & WGPEER_HAS_TRANSPORT) {
++				if (!mnl_attr_put_u8_check(nlh, SOCKET_BUFFER_SIZE, WGPEER_A_TRANSPORT, peer->transport))
++					goto toobig_peers;
++			}
+ 		}
+ 		if (flags) {
+ 			if (!mnl_attr_put_u32_check(nlh, SOCKET_BUFFER_SIZE, WGPEER_A_FLAGS, flags))
+@@ -375,6 +383,16 @@
+ 		break;
+ 	case WGPEER_A_ALLOWEDIPS:
+ 		return mnl_attr_parse_nested(attr, parse_allowedips, peer);
++	case WGPEER_A_OBFUSCATED:
++		if (!mnl_attr_validate(attr, MNL_TYPE_U8))
++			peer->is_obfuscated = mnl_attr_get_u8(attr);
++		break;
++	case WGPEER_A_TRANSPORT:
++		if (!mnl_attr_validate(attr, MNL_TYPE_U8)) {
++			peer->transport = mnl_attr_get_u8(attr);
++			peer->flags |= WGPEER_HAS_TRANSPORT;
++		}
++		break;
+ 	}
+ 
+ 	return MNL_CB_OK;
+diff -uNr wireguard-tools_orig/src/ipc-uapi.h wireguard-tools/src/ipc-uapi.h
+--- wireguard-tools_orig/src/ipc-uapi.h	2025-05-21 07:05:38.000000000 +0800
++++ wireguard-tools/src/ipc-uapi.h	2026-06-01 15:38:28.764619935 +0800
+@@ -80,6 +80,8 @@
+ 			fprintf(f, "persistent_keepalive_interval=%u\n", peer->persistent_keepalive_interval);
+ 		if (peer->flags & WGPEER_REPLACE_ALLOWEDIPS)
+ 			fprintf(f, "replace_allowed_ips=true\n");
++		if (peer->flags & WGPEER_HAS_TRANSPORT)
++			fprintf(f, "transport=%s\n", peer->transport == 1 ? "tcp" : "udp");
+ 		for_each_wgallowedip(peer, allowedip) {
+ 			if (allowedip->family == AF_INET) {
+ 				if (!inet_ntop(AF_INET, &allowedip->ip4, ip, INET6_ADDRSTRLEN))
+@@ -279,6 +281,10 @@
+ 			peer->rx_bytes = NUM(0xffffffffffffffffULL);
+ 		else if (peer && !strcmp(key, "tx_bytes"))
+ 			peer->tx_bytes = NUM(0xffffffffffffffffULL);
++		else if (peer && !strcmp(key, "transport")) {
++			peer->transport = !strcmp(value, "tcp") ? 1 : 0;
++			peer->flags |= WGPEER_HAS_TRANSPORT;
++		}
+ 		else if (!strcmp(key, "errno"))
+ 			ret = -NUM(0x7fffffffU);
+ 	}
+diff -uNr wireguard-tools_orig/src/set.c wireguard-tools/src/set.c
+--- wireguard-tools_orig/src/set.c	2025-05-21 07:05:38.000000000 +0800
++++ wireguard-tools/src/set.c	2026-06-01 17:43:19.181453145 +0800
+@@ -18,7 +18,7 @@
+ 	int ret = 1;
+ 
+ 	if (argc < 3) {
+-		fprintf(stderr, "Usage: %s %s <interface> [listen-port <port>] [fwmark <mark>] [private-key <file path>] [peer <base64 public key> [remove] [preshared-key <file path>] [endpoint <ip>:<port>] [persistent-keepalive <interval seconds>] [allowed-ips [+|-]<ip1>/<cidr1>[,[+|-]<ip2>/<cidr2>]...] ]...\n", PROG_NAME, argv[0]);
++		fprintf(stderr, "Usage: %s %s <interface> [listen-port <port>] [fwmark <mark>] [private-key <file path>] [peer <base64 public key> [remove] [preshared-key <file path>] [transport tcp/udp] [obfuscate on|off] [endpoint <ip>:<port>] [persistent-keepalive <interval seconds>] [allowed-ips [+|-]<ip1>/<cidr1>[,[+|-]<ip2>/<cidr2>]...] ]...\n", PROG_NAME, argv[0]);
+ 		return 1;
+ 	}
+ 
+diff -uNr wireguard-tools_orig/src/show.c wireguard-tools/src/show.c
+--- wireguard-tools_orig/src/show.c	2025-05-21 07:05:38.000000000 +0800
++++ wireguard-tools/src/show.c	2026-06-02 12:37:32.253418282 +0800
+@@ -126,6 +126,15 @@
+ 	return buf;
+ }
+ 
++static char *transport(const uint8_t transport_val)
++{
++	if (transport_val == 0)
++		return "udp";
++	else if (transport_val == 1)
++		return "tcp";
++	return "unknown";
++}
++
+ static size_t pretty_time(char *buf, const size_t len, unsigned long long left)
+ {
+ 	size_t offset = 0;
+@@ -228,6 +237,15 @@
+ 		terminal_printf(TERMINAL_FG_YELLOW TERMINAL_BOLD "peer" TERMINAL_RESET ": " TERMINAL_FG_YELLOW "%s" TERMINAL_RESET "\n", key(peer->public_key));
+ 		if (peer->flags & WGPEER_HAS_PRESHARED_KEY)
+ 			terminal_printf("  " TERMINAL_BOLD "preshared key" TERMINAL_RESET ": %s\n", masked_key(peer->preshared_key));
++
++		if (peer->is_obfuscated)
++			terminal_printf("  " TERMINAL_BOLD "obfuscation" TERMINAL_RESET ": " TERMINAL_FG_GREEN "enabled" TERMINAL_RESET "\n");
++		else
++			terminal_printf("  " TERMINAL_BOLD "obfuscation" TERMINAL_RESET ": disabled\n");
++
++		if (peer->flags & WGPEER_HAS_TRANSPORT)
++			terminal_printf("  " TERMINAL_BOLD "transport" TERMINAL_RESET ": \033[1;36m%s\033[0m\n", transport(peer->transport));
++
+ 		if (peer->endpoint.addr.sa_family == AF_INET || peer->endpoint.addr.sa_family == AF_INET6)
+ 			terminal_printf("  " TERMINAL_BOLD "endpoint" TERMINAL_RESET ": %s\n", endpoint(&peer->endpoint.addr));
+ 		terminal_printf("  " TERMINAL_BOLD "allowed ips" TERMINAL_RESET ": ");
+@@ -281,9 +299,10 @@
+ 		printf("%llu\t", (unsigned long long)peer->last_handshake_time.tv_sec);
+ 		printf("%" PRIu64 "\t%" PRIu64 "\t", (uint64_t)peer->rx_bytes, (uint64_t)peer->tx_bytes);
+ 		if (peer->persistent_keepalive_interval)
+-			printf("%u\n", peer->persistent_keepalive_interval);
++			printf("%u\t", peer->persistent_keepalive_interval);
+ 		else
+-			printf("off\n");
++			printf("off\t");
++		printf("%s\t%s\n", peer->is_obfuscated ? "1" : "0", peer->transport == 1 ? "tcp" : "udp");
+ 	}
+ }
+ 
+diff -uNr wireguard-tools_orig/src/showconf.c wireguard-tools/src/showconf.c
+--- wireguard-tools_orig/src/showconf.c	2025-05-21 07:05:38.000000000 +0800
++++ wireguard-tools/src/showconf.c	2026-06-01 15:34:27.410577115 +0800
+@@ -92,6 +92,12 @@
+ 		if (peer->persistent_keepalive_interval)
+ 			printf("PersistentKeepalive = %u\n", peer->persistent_keepalive_interval);
+ 
++		/* 核心补充：在配置文件中导出混淆状态 */
++		printf("Obfuscation = %s\n", peer->is_obfuscated ? "1" : "0");
++
++		if (peer->flags & WGPEER_HAS_TRANSPORT)
++			printf("Transport = %s\n", peer->transport == 1 ? "tcp" : "udp");
++
+ 		if (peer->next_peer)
+ 			printf("\n");
+ 	}
+diff -uNr wireguard-tools_orig/src/uapi/linux/linux/wireguard.h wireguard-tools/src/uapi/linux/linux/wireguard.h
+--- wireguard-tools_orig/src/uapi/linux/linux/wireguard.h	2025-05-21 07:05:38.000000000 +0800
++++ wireguard-tools/src/uapi/linux/linux/wireguard.h	2026-06-01 15:41:18.630027552 +0800
+@@ -140,6 +140,9 @@
+ 
+ #define WG_KEY_LEN 32
+ 
++#define WG_TRANSPORT_UDP 0
++#define WG_TRANSPORT_TCP 1
++
+ enum wg_cmd {
+ 	WG_CMD_GET_DEVICE,
+ 	WG_CMD_SET_DEVICE,
+@@ -183,6 +186,8 @@
+ 	WGPEER_A_RX_BYTES,
+ 	WGPEER_A_TX_BYTES,
+ 	WGPEER_A_ALLOWEDIPS,
++	WGPEER_A_OBFUSCATED,
++	WGPEER_A_TRANSPORT,
+ 	WGPEER_A_PROTOCOL_VERSION,
+ 	__WGPEER_A_LAST
+ };

@@ -1,0 +1,352 @@
+Faithful 7.5.1: port `optic_target_level_search` (@0xba18, 892 B) — the DAC level search that drives
+one channel until the measured current reaches a target. Independent of the MPD chain.
+
+SOURCES. Oracle: `port_scoping/a4_specs/W61_TARGET_LEVEL_SEARCH.md` §3.1 (port-ready C, every offset
+and immediate DATA), a verify pass over `port_scoping/OPTIC_TARGET_LEVEL_ORACLE_SPEC_2026-08-17.md`
+which it confirmed structurally with three numeric refinements. Ours-side signature, type resolution
+and the two enum questions: `port_scoping/a4_specs/W63_TARGET_LEVEL_SEARCH_FIELD_MAP_OURS.md` §1/§3.
+
+⛔⛔ THE ORACLE ALREADY BOUNDS BOTH LOOPS — ADD NO CAP, AND THIS WAS THE OPEN QUESTION.
+W61 proved it mechanically rather than by eye: 51 transfers, 31 intra-function edges, and **exactly 3
+loop back-edges each carrying exactly one counter decrement**. STAGE 1 is capped at **51** (`0x33`),
+STAGE 2 at **2001** (`0x7d1`), both literals in the oracle. It further proved the state cannot go
+stationary — both probe updates are UNCONDITIONAL, byte-verified from the branch offsets (`imm=4`, so
+the update is simultaneously the branch target and the fall-through) — and that the two latches are
+write-once 0→1 with no clearable request flag.
+⇒ **This project's ours-only 512-round cap belongs to a DIFFERENT function.** W61 first attributed it
+here; W63 REFUTED that in our tree and located it precisely: `OPTIC_LL_LEVEL_FIND_MAX_ROUNDS`
+(`drv_optic_ll_mpd.h:222`, applied at `drv_optic_ll_mpd.c:1765` inside `optic_ll_mpd_level_find`), a
+5-line reference set all in that one function. `optic_ll_mpd_level_search_fine` has no cap at all.
+⭐ And W63 explained why W61 missed it, which generalises: W61 hunted "the bisection" by the
+signed-midpoint idiom (`srl 0x1f`/`sra 0x1`), but `level_find`'s search is a **golden section**
+(`probe = lo + round(K*span/2048)`, K ∈ {782,1266}) which emits no `sra 0x1` at all — the instrument
+measured a proxy that was absent from its own target. CLAUDE.md's original name for the cap
+(`level_find`) was right all along.
+
+⚠ THE ×8 / ×4 ASYMMETRY. The one-shot pre-step scales the error by **8** (`sll 0x3` @0xba98 — which
+OVERWRITES the `a0` computed one instruction earlier) and STAGE 1's in-loop step scales by **4**
+(`sll 0x2` @0xbbe0). The two expressions look identical in C and are not; collapsing them would
+change the first correction by a factor of two.
+
+⚠ TWO MORE EMISSION DETAILS THAT CHANGE BEHAVIOUR:
+· the tolerance test is an **UNSIGNED** compare against |delta| (`sltu` @0xbbd4), and
+· STAGE 1's budget decrement sits in the branch's **DELAY SLOT** (@0xbbe8), so it runs on BOTH arms —
+  including the iteration that breaks out of the loop. Moving it inside the `if` changes the count.
+
+⚠ THE INTEGRATOR BRACKET — a decision, not a transcription. The oracle calls the BODY `anon@0xa7ac`
+directly, bypassing its own guarded wrapper `optic_mpd_cint_set @0xccf4`. **Ours is ONE function
+containing both halves** (`drv_optic_mpd.c:2991-3016`), so we call it. For the only two literals used
+here — 2 (fast) and 7 (slow/precise) — that is behaviourally identical on an A2x part. ⛔ Its return
+is DISCARDED at both oracle sites; checking it would add an error path 7.5.1 does not have. ⚠ W63
+records two live divergences inside that shared function (our guard returns -4001 where the oracle's
+returns 0, and an `is_falcon_chip_a1x()` branch the oracle has no counterpart for, which on an A1x
+part would give `saturation = 1` where the oracle gives 8). Neither is reachable from these two
+literals; both are flagged there, and neither is touched here. Adding a second bare-body helper was
+rejected: it would give the driver two places that latch `calibrate.intcoeff[]`.
+
+⚠ THE CALLBACK TYPEDEF IS WIDENED, NOT WRAPPED. Our `optic_mpd_bias_get`/`_mod_get` take an extra
+4.5.0 `const bool init` (#182) that the oracle's do not. Two options existed: widen the typedef, or add
+two thin 2-arg adapters. Widened deliberately — it keeps our function count equal to the oracle's and
+makes the scaffolding argument visible at the call site, where a future `true` cannot slip in behind a
+wrapper. `false` is the runtime path.
+
+⚠ `dac_sel` IS AN ENUM WITH A DIFFERENT NUMBERING, exactly as in 999zzzzd3. The oracle's raw channel
+literals are 2/3; our `enum optic_dac_type` is `TIA_OFFSET=0, P0_LEVEL=1, P1_LEVEL=2, MAX=3`. The
+parameter is declared `enum optic_dac_type` so a caller cannot pass 2/3 and silently drive the wrong
+DAC — the callers translate (W63 §1.3 tabulates all four oracle sites: 2 → `OPTIC_DAC_P0_LEVEL`,
+3 → `OPTIC_DAC_P1_LEVEL`).
+
+⚠ "NOT FOUND" RETURNS 0 — AND THAT IS ABI. All three give-up paths return `OPTIC_STATUS_OK` and signal
+only by writing **-32768** into `*p_level`; the wrapper `cal_target_level_find` mints **-4317** by
+re-testing the OUTPUT. A port that "improves" this into an error return breaks cal ioctl 61. Note also
+that the two `== -32768` guards return WITHOUT a debug print, unlike the two budget-exhaustion paths —
+transcribed as such.
+
+⬜ NO CALL SITE YET. Its only caller is `optic_target_level_find` (2944 B), the next patch, whose
+ours-side field map is in flight. Declared in `drv_optic_mpd.h` rather than made `static` so GCC
+cannot drop it meanwhile; it can become file-static once `_find` lands, and W63 notes that is where it
+belongs.
+⚠ Not atomic-safe: up to 51×20 µs + 2001×200 µs ≈ 0.4 s of `optic_udelay` per call (W61 measures the
+worst case at 401.02 ms, ×4 calls ≈ 1.6 s), recorded on the prototype.
+
+diff -urN a/src/drv_optic_mpd.c b/src/drv_optic_mpd.c
+⚠ ONE BUILD FAILURE ON THE WAY, AND IT IS AN INCLUDE-ORDER FACT WORTH RECORDING. The first attempt
+compiled with `error: conflicting types for 'optic_target_level_search'`. Cause: the prototype uses
+`enum optic_dac_type`, which is declared in `drv_optic_ll_mpd.h` — and `drv_optic_mpd.c` includes
+`drv_optic_mpd.h` (line 26) BEFORE `drv_optic_ll_mpd.h` (line 29). In C, naming an undeclared enum in
+a prototype declares a NEW incomplete type scoped to that declaration, so the header's
+`optic_target_level_search` and the .c's definition had genuinely different types. ⇒ Fixed by making
+`drv_optic_mpd.h` self-sufficient (`#include "drv_optic_ll_mpd.h"`, which is guarded and does not
+include mpd.h, so no cycle) rather than by reordering the .c's includes, which would only have fixed
+this one translation unit.
+⭐ Note the pre-existing convention this exposes: `drv_optic_mpd.h` ALREADY uses
+`enum optic_current_type` (at `optic_mpd_cint_set`) without including its header, and gets away with
+it only because every includer happens to pull `drv_optic_interface.h` first. That is a latent version
+of the same bug; this patch fixes the instance it hit, not the convention.
+
+diff -urN a/src/drv_optic_mpd.c b/src/drv_optic_mpd.c
+--- a/src/drv_optic_mpd.c	2026-08-23 08:39:07.082401755 +0100
++++ b/src/drv_optic_mpd.c	2026-08-23 08:39:07.083118242 +0100
+@@ -2320,6 +2320,217 @@
+ 	return (enum optic_errorcode) s_cfr;
+ }
+ 
++/**
++	Search for the DAC level at which the measured current reaches `target'.
++
++	#FAITHFUL-PORT 7.5.1 `optic_target_level_search` @0xba18 (892 B).  Decode:
++	`port_scoping/a4_specs/W61_TARGET_LEVEL_SEARCH.md` §3.1 (port-ready C, every offset DATA),
++	ours-side signature and type resolution: `W63_TARGET_LEVEL_SEARCH_FIELD_MAP_OURS.md` §1.
++	W61 is a verify pass over `OPTIC_TARGET_LEVEL_ORACLE_SPEC_2026-08-17.md`, which it confirmed
++	structurally with three numeric refinements.
++
++	⛔⛔ IT IS NOT A BISECTION, AND THE ORACLE ALREADY BOUNDS IT — ADD NO CAP.  W61 proved both
++	bounds mechanically (51 transfers, 31 intra-function edges, exactly 3 loop back-edges each
++	carrying exactly one counter decrement): STAGE 1 is capped at **51**, STAGE 2 at **2001**,
++	both as literals in the oracle.  It also proved the state cannot go stationary — both probe
++	updates are UNCONDITIONAL (each branch's offset is `imm=4`, so the update is both the branch
++	target and the fall-through) — and that the two latches are write-once 0->1 with no clearable
++	request flag.  ⇒ The ours-only 512-round cap this project carries belongs to a DIFFERENT
++	function, `optic_ll_mpd_level_find` (`OPTIC_LL_LEVEL_FIND_MAX_ROUNDS`, drv_optic_ll_mpd.h:222);
++	W63 settled that attribution in our tree after W61 mis-assigned it.  Adding a cap here would
++	truncate a search the oracle completes.
++
++	⚠ THE ×8 / ×4 ASYMMETRY IS REAL.  The one-shot pre-step scales by **8** (`sll 0x3` @0xba98,
++	which OVERWRITES the just-computed `a0`) and STAGE 1's step scales by **4** (`sll 0x2`
++	@0xbbe0).  They look like the same expression and are not.
++
++	⚠ THE TOLERANCE COMPARE IS UNSIGNED (`sltu` @0xbbd4) against |delta|, and STAGE 1's budget
++	decrement sits in the branch's DELAY SLOT (@0xbbe8), i.e. it runs on BOTH arms — including the
++	iteration that breaks out.
++
++	⚠ THE INTEGRATOR BRACKET.  The oracle calls the BODY `anon@0xa7ac` directly, bypassing the
++	guarded wrapper `optic_mpd_cint_set @0xccf4`.  Ours is ONE function containing both halves, so
++	we call it — for the only two literals used here (2 = fast, 7 = slow/precise) that is
++	behaviourally identical on an A2x part.  ⛔ Its return is DISCARDED at both oracle sites;
++	checking it would add an error path 7.5.1 does not have.  ⚠ W63 flags two live divergences in
++	that shared function (our guard returns -4001 where the oracle's returns 0, and an
++	`is_falcon_chip_a1x()` branch the oracle has no counterpart for) — neither is reachable from
++	these two literals, both are recorded there, and neither is touched here.
++
++	⚠ "NOT FOUND" RETURNS 0.  All three give-up paths return OPTIC_STATUS_OK and signal ONLY by
++	writing -32768 into `*p_level`; the wrapper `cal_target_level_find` mints -4317 by re-testing
++	the OUTPUT.  A port that "improves" this into an error return breaks cal ioctl 61.
++	⚠ And the two `level == -32768` / `probe == -32768` guards return WITHOUT a debug print, unlike
++	the two budget-exhaustion paths.
++
++	\param p_ctrl     Pointer to the optic control structure
++	\param target     the current to reach
++	\param which      OPTIC_BIAS or OPTIC_MOD — selects the integrator channel
++	\param measure    the current getter for `which'
++	\param scale      proportional-step divisor
++	\param corrfactor coarse/fine ratio, Q9
++	\param dac_sel    which DAC to drive
++	\param p_level    IN: the starting level.  OUT: the found level, or -32768
++	\return OPTIC_STATUS_OK (including the not-found cases), or a propagated error
++*/
++enum optic_errorcode optic_target_level_search ( struct optic_control *p_ctrl,
++                                                 const uint16_t target,
++                                                 const enum optic_current_type which,
++                                                 optic_current_measure_fn measure,
++                                                 const int32_t scale,
++                                                 const uint16_t corrfactor,
++                                                 const enum optic_dac_type dac_sel,
++                                                 int16_t *p_level )
++{
++	enum optic_errorcode err = OPTIC_STATUS_OK;
++	int16_t cf_hi = 0, cf_lo = 0;
++	uint16_t meas = 0;
++	int32_t bound_a = 0, bound_b = 0;
++	int16_t level = *p_level;
++	int32_t tol, delta;
++	int32_t budget1, budget2;
++	int16_t probe;
++	int32_t dir, flag_a, flag_b;
++
++	/* P0 — integrator to its FAST setting.  Return DISCARDED (oracle @0xba64). */
++	(void) optic_mpd_cint_set ( p_ctrl, which, 2 );
++
++	err = measure ( p_ctrl, false, &meas );
++	if (err != OPTIC_STATUS_OK)
++		return err;
++
++	/* the ONE double-weighted pre-step: x8, not x4 (oracle `sll 0x3' @0xba98) */
++	level = (int16_t) (level + optic_div_round_i32 (
++				((int32_t) target - (int32_t) meas) << 3, scale, &err ));
++	if (err != OPTIC_STATUS_OK)
++		return err;
++
++	err = optic_ll_mpd_level_to_cf ( level, corrfactor, &cf_hi, &cf_lo );
++	if (err != OPTIC_STATUS_OK)
++		return err;
++	err = optic_ll_mpd_dac_set ( dac_sel, cf_hi, cf_lo );
++	if (err != OPTIC_STATUS_OK)
++		return err;
++	optic_udelay ( 20 );
++	err = measure ( p_ctrl, false, &meas );
++	if (err != OPTIC_STATUS_OK)
++		return err;
++
++	/* ---- STAGE 1 — coarse proportional loop, oracle cap 51 ---------------- */
++	budget1 = 51;
++	tol     = 3 * scale;
++	delta   = (int32_t) target - (int32_t) meas;
++
++	for (;;) {
++		int32_t mag = (delta < 0) ? -delta : delta;
++		/* UNSIGNED compare, oracle `sltu' @0xbbd4 */
++		int32_t out_of_tol = ((uint32_t) tol < (uint32_t) mag);
++
++		budget1--;              /* DELAY SLOT @0xbbe8 — runs on BOTH arms */
++
++		if (!out_of_tol)
++			break;
++
++		if (budget1 == 0) {
++			OPTIC_DEBUG_ERR("%s: coarse target level not found!",
++					"optic_target_level_search");
++			*p_level = -32768;
++			return OPTIC_STATUS_OK;
++		}
++
++		/* x4 here, NOT x8 (oracle `sll 0x2' @0xbbe0) */
++		level = (int16_t) (level + optic_div_round_i32 ( delta << 2,
++								scale, &err ));
++		if (err != OPTIC_STATUS_OK)
++			return err;
++		err = optic_ll_mpd_level_to_cf ( level, corrfactor, &cf_hi, &cf_lo );
++		if (err != OPTIC_STATUS_OK)
++			return err;
++		err = optic_ll_mpd_dac_set ( dac_sel, cf_hi, cf_lo );
++		if (err != OPTIC_STATUS_OK)
++			return err;
++		optic_udelay ( 20 );
++		err = measure ( p_ctrl, false, &meas );
++		if (err != OPTIC_STATUS_OK)
++			return err;
++		delta = (int32_t) target - (int32_t) meas;
++	}
++
++	if (level == -32768) {          /* no debug print on this arm */
++		*p_level = -32768;
++		return OPTIC_STATUS_OK;
++	}
++
++	/* P2 — integrator to its SLOW/precise setting.  Return DISCARDED. */
++	(void) optic_mpd_cint_set ( p_ctrl, which, 7 );
++
++	/* ---- STAGE 2 — +-1 crossing walk, oracle cap 2001 -------------------- */
++	if (delta > 0) {
++		probe = (int16_t) (level + 1);
++		dir   = 1;
++	} else {
++		probe = (int16_t) (level - 1);
++		dir   = -1;
++	}
++	budget2 = 2001;
++	flag_a  = 0;
++	flag_b  = 0;
++	bound_a = 0;
++	bound_b = 0;
++
++	for (;;) {
++		budget2--;              /* exactly once per iteration, both paths */
++		if (budget2 == 0) {
++			OPTIC_DEBUG_ERR("%s: target level not found!",
++					"optic_target_level_search");
++			*p_level = -32768;
++			return OPTIC_STATUS_OK;
++		}
++		err = optic_ll_mpd_level_to_cf ( probe, corrfactor, &cf_hi, &cf_lo );
++		if (err != OPTIC_STATUS_OK)
++			return err;
++		err = optic_ll_mpd_dac_set ( dac_sel, cf_hi, cf_lo );
++		if (err != OPTIC_STATUS_OK)
++			return err;
++		optic_udelay ( 200 );
++		err = measure ( p_ctrl, false, &meas );
++		if (err != OPTIC_STATUS_OK)
++			return err;
++
++		delta = (int32_t) target - (int32_t) meas;
++		if (delta > 0) {
++			if (dir == -1) {
++				bound_a = probe;
++				flag_a  = 1;
++				dir     = 1;
++			}
++			probe = (int16_t) (probe + 1);   /* UNCONDITIONAL */
++		} else {
++			if (dir == 1) {
++				bound_b = probe;
++				flag_b  = 1;
++				dir     = -1;
++			}
++			probe = (int16_t) (probe - 1);   /* UNCONDITIONAL */
++		}
++		if (!flag_b)
++			continue;
++		if (!flag_a)
++			continue;
++		break;
++	}
++
++	if (probe == -32768) {
++		*p_level = -32768;
++		return OPTIC_STATUS_OK;
++	}
++
++	/* signed /2, TRUNCATING TOWARD ZERO (oracle srl 0x1f + addu + sra 0x1) */
++	*p_level = (int16_t) ((bound_a + bound_b) / 2);
++
++	return OPTIC_STATUS_OK;
++}
++
+ enum optic_errorcode optic_mpd_codeword_set ( struct optic_control *p_ctrl,
+                                               bool p0 )
+ {
+diff -urN a/src/drv_optic_mpd.h b/src/drv_optic_mpd.h
+--- a/src/drv_optic_mpd.h	2026-08-23 08:39:07.082534144 +0100
++++ b/src/drv_optic_mpd.h	2026-08-23 08:39:07.082715054 +0100
+@@ -15,6 +15,11 @@
+ 
+ #include "drv_optic_std_defs.h"
+ #include "drv_optic_error.h"
++/* #FAITHFUL-999zzzzd5: needed for `enum optic_dac_type' in optic_target_level_search's
++   prototype below.  drv_optic_mpd.c includes THIS header before drv_optic_ll_mpd.h, so
++   without the include the enum is incomplete here and gets a different identity from the
++   one at the definition.  ll_mpd.h is guarded and does not include this file. */
++#include "drv_optic_ll_mpd.h"
+ 
+ EXTERN_C_BEGIN
+ 
+@@ -103,6 +108,29 @@
+     path is also reachable from a 1000 ms timer softirq.  The lock must be sleepable. */
+ enum optic_errorcode optic_mpd_ota_calibration ( struct optic_control *p_ctrl );
+ 
++/** The current-measurement callback handed to optic_target_level_search.
++    ⚠ THREE parameters, not the oracle's two: ours carry the 4.5.0 `init' flag (#182), which
++    selects a debug-shadow read. The typedef is WIDENED rather than wrapped in two 2-arg
++    adapters, deliberately: it keeps our function count equal to the oracle's and makes the
++    scaffolding argument visible at the call site instead of hiding a future `true'. */
++typedef enum optic_errorcode (*optic_current_measure_fn) ( struct optic_control *p_ctrl,
++                                                           const bool init,
++                                                           uint16_t *p_current );
++
++/** #FAITHFUL-PORT 7.5.1 optic_target_level_search @0xba18 (892 B).  Drives one DAC channel until
++    the measured current reaches `target', then reports the midpoint of the two crossing bounds.
++    ⛔ NEVER from atomic context: up to 51 x 20 us + 2001 x 200 us of optic_udelay ~= 0.4 s per
++    call, and the oracle bounds BOTH loops itself — add no cap.
++    ⚠ ITS "NOT FOUND" PATHS RETURN 0 and signal ONLY through `*p_level = -32768'. */
++enum optic_errorcode optic_target_level_search ( struct optic_control *p_ctrl,
++                                                 const uint16_t target,
++                                                 const enum optic_current_type which,
++                                                 optic_current_measure_fn measure,
++                                                 const int32_t scale,
++                                                 const uint16_t corrfactor,
++                                                 const enum optic_dac_type dac_sel,
++                                                 int16_t *p_level );
++
+ /** 999p — measure the actual P0/P1 MPD levels, restoring the DACs afterwards.
+     ⛔ NEVER from atomic context: holds an IFXOS mutex across two multi-second level searches.
+     ⚠ A FAILED SEARCH RETURNS 0 and signals only through a SENTINEL written to all three of that

@@ -1,0 +1,65 @@
+#386 (second half) — stop the SerDes init from forcing the MAC bus mode to 2.5G.
+
+`sgmii_serdes_init`'s GMAC3 tail ORed a hard-wired 0x183 into MAC_CTRL_0. That constant is
+PADEN|FCS|GMII_2G, so it also pinned the bus-mode field, overwriting whatever eim_gmii_mode_set had
+resolved — invisibly at 2500 (same value), wrongly at 1000. The LAN poll re-runs the SerDes init on
+every sync-miss re-kick, so it re-applied every few seconds.
+
+ORACLE: `0x183` occurs ZERO times as an immediate in mod_onu.ko 7.5.1; eim_sgmii_init @0x5260c
+(1208 B, 13 stores) writes nothing at GMAC+0x34. That field has exactly one owner,
+eim_gmii_mode_set @0x51b64 (`GMAC+0x34 = (rd & ~3) | mode`), called only from *_config_set.
+
+MEASURED (bench, 1G switch forcing the copper domain, identical vectors):
+  ours   poke MAC_CTRL_0=0x180 at 1G -> back to 0x183 within ~4 s
+  stock  poke MAC_CTRL_0=0x180 at 1G -> holds 0x180; poke 0x183 -> holds 0x183
+  GMUXC identical (0x4210) on both, so the mux is not involved.
+
+FIX: OR only PADEN|FCS, never the GMII field. 2.5G is unchanged (config_set writes GMII_2G there,
+so MAC_CTRL_0 still settles at 0x183); 1G now settles at 0x180, which is what stock reads.
+
+diff -urN a/src/drv_onu_lan.c b/src/drv_onu_lan.c
+--- a/src/drv_onu_lan.c	2026-09-13 00:44:48.655283371 +0100
++++ b/src/drv_onu_lan.c	2026-09-13 00:44:48.655972486 +0100
+@@ -1694,17 +1694,34 @@
+ 	tbi_w32(tbi_r32(0x10) | 0x08, 0x10);
+ 	onu_udelay(1);
+ 	tbi_w32(tbi_r32(0x10) & ~0x08, 0x10);
+-	/* GMAC3 (=eim GMAC[3], stride 0x28: +0x34 op-mode, +0x3c jumbo). #FAITHFUL-AUDIT A-GMAC3:
+-	   the oracle drives these per-field RMW (eim_gmii_mode_set@0x51b64: GMAC+0x34=(rd&~3)|mode;
+-	   eim_mac_jumbo_enable@0x523a4: GMAC+0x3c=(rd&~8)|(en?8)). Our snapshot values (op-mode/
+-	   duplex/speed => 0x183 ; jumbo/lenchk => 0xd) are the live-verified WORKING set; apply
+-	   them READ-MODIFY-WRITE so we stop CLOBBERING the regs' reset bits (all target bits are
+-	   set-bits, so OR is exact vs clear+set for these values). Full per-field helper
+-	   decomposition is a deferred nicety (values are correct — TX works). */
++	/* GMAC3 (=eim GMAC[3], stride 0x28: +0x34 op-mode, +0x3c jumbo). #FAITHFUL-AUDIT A-GMAC3,
++	   🔴 #FAITHFUL-999zzzzs4 — THE MASK CORRECTED 2026-09-13 (#386, the second half).
++	   This block used to OR a hard-wired 0x183 into GMAC+0x34. 0x183 is
++	   PADEN(0x100) | FCS(0x80) | GMII_MASK(0x3)=GMII_2G — so it did not merely set the pad and
++	   FCS bits this block is about, it also FORCED THE MAC BUS MODE TO 2.5G on every single
++	   SerDes init, silently overwriting whatever eim_gmii_mode_set had just resolved.
++	   ⇒ At speed 2500 that was invisible (the value agreed). At speed 1000, sgmii_config_set
++	     correctly wrote GMII=AUTO(0) and this line put it straight back to GMII_2G — and because
++	     the LAN poll re-runs the SerDes init on every sync-miss re-kick, it did so again every
++	     few seconds. MEASURED on the bench 2026-09-13: poking MAC_CTRL_0 to 0x180 while the lane
++	     was configured for 1G snapped back to 0x183 within ~4 s on OUR build, while the identical
++	     poke on STOCK held at 0x180 indefinitely (poke3/poke4, GMUXC identical 0x4210 on both).
++	   ⭐ THE ORACLE NEVER DOES THIS: `0x183` occurs ZERO times as an immediate in the whole of
++	     mod_onu.ko 7.5.1, and eim_sgmii_init @0x5260c (1208 B, 13 stores) writes NOTHING at
++	     GMAC+0x34. The oracle owns that field in exactly one place, eim_gmii_mode_set @0x51b64
++	     (`GMAC+0x34 = (rd & ~3) | mode`), called only from the *_config_set functions.
++	   ⇒ So OR only the bits this block is actually about, and never the GMII field. The bus mode
++	     is then whatever eim_gmii_mode_set resolved: GMII_2G at 2500, AUTO at 1000 — which is
++	     what stock reads in both cases.
++	   ⚠ 2.5G behaviour is UNCHANGED: sgmii_config_set writes GMII_2G there, so MAC_CTRL_0 still
++	     settles at 0x183.
++	   ⚠ The jumbo/lenchk 0xd on +0x3c is untouched — it is the oracle's eim_mac_jumbo_enable
++	     @0x523a4 territory and carries no bus-mode bits. Decomposing both into the named
++	     per-field helpers remains the deferred nicety the old text described. */
+ 	{
+ 		unsigned long *g34 = (unsigned long *)((unsigned long)(KSEG1 | 0x1D8000AC));
+ 		unsigned long *g3c = (unsigned long *)((unsigned long)(KSEG1 | 0x1D8000B4));
+-		reg_w32(reg_r32(g34) | 0x183, g34);
++		reg_w32(reg_r32(g34) | EIM_MAC_CTRL_0_PADEN | EIM_MAC_CTRL_0_FCS, g34);
+ 		reg_w32(reg_r32(g3c) | 0xd, g3c);
+ 	}
+ }

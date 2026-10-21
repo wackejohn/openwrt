@@ -1,0 +1,499 @@
+# 999f-goi-ranges-fcsi-tia-gain-751
+#
+# TWO functions, and they close a LIVE ABI DEFECT on the way — `goi_ranges_get` (224 oracle B, goi
+# slot 17) and `fcsi_tia_gain_set` (116 B, fcsi slot 2).
+#
+# ══════════════════════════════════════════════════════════════════════════════════════════════
+# ⭐⭐ goi_ranges_get IS THE FIRST FUNCTION IN THIS CLUSTER WITH A FULLY PRE-VERIFIED ANSWER.
+# STOCK, on this very unit, minutes before this patch was written:
+#     errorcode=0  ibias_max=15360  imod_max=20480  ibias_min=663  imod_min=739
+#     concurrent inputs: gain_dac_drive=19  gain_dac_bias=13  laser temperature=339
+#   (port_scoping/stock_bench_baseline/stock_goirg_2026-08-12.txt)
+# And the arithmetic reproduces it from the formula with ZERO hardware:
+#     ibias_min = div_round( div_round(code*78, 8) * 80, fuse + 64 ) + 653
+#     code=1, fuse=13 -> inner 10 -> div_round(800, 77) = 10 -> 10 + 653 = 663   ✓ matches stock
+#     imod_min  uses the SAME shape with additive 729 instead of 653:
+#     code=1, fuse=19 -> inner 10 -> div_round(800, 83) = 10 -> 10 + 729 = 739   ✓ matches stock
+#   ⚠ `78/8` ROUNDS TO 10, NOT 9. Use optic_div_round_i32; a shift or a truncating divide gives 9 and
+#     every value below is then wrong by one LSB.
+#   ⭐ ibias_max = 15360 = 60 << 8 and imod_max = 20480 = 80 << 8 (OPTIC_FLOAT2INTSHIFT_CURRENT = 8),
+#     i.e. 60 mA / 80 mA — CONSTANTS, which is why they can be asserted at all.
+#   ⚠ AND THIS IS WHY THE MAX VALUES COME FROM OPTIC_CALC_BIASMAX / OPTIC_CALC_MODMAX AND *NOT* FROM
+#     `monitor->bias_max`/`mod_max`: optic_mpd_biasmod_max_set fills mod_max with **130** on any
+#     chip_version != 0xA21, which would make imod_min chip-dependent where the oracle's is not, and
+#     would produce neither 20480 nor a reproducible answer.
+# 🔴 THE RECORDED BLOCKER ON THIS FUNCTION WAS REFUTED, and the coverage ledger's reason line was
+#   wrong until today. It read "BLOCKED on the ibias/imod FUSE BYTES (ctrl+0x609/0x608)". There is no
+#   `ibias`/`imod` MEMBER — but the STORAGE is named for the FBS0 register field: `gain_dac_drive`
+#   (0x608 -> reg2mod -> imod_min) and `gain_dac_bias` (0x609 -> reg2bias -> ibias_min), written at
+#   drv_optic_ll_status.c:87/90 and :117-122, surfaced by cal_fusing_get at drv_optic_cal.c:1960-1961,
+#   with the mapping already documented at drv_optic_mpd.c:260-265. **An absence measured over the
+#   CONSUMER'S vocabulary is not an absence.** 6 of 6 fields were present all along.
+#
+# ══════════════════════════════════════════════════════════════════════════════════════════════
+# ⚠⚠ THE TABLE WORK IS THE RISKY HALF, AND IT IS A CORRECTION — NOT A RENUMBER. VERIFIED BEFORE
+# ACCEPTING IT, because `optic_ioctl` asserts `_IOC_NR(id) == index` and a wrong index makes EVERY
+# ioctl from that slot up return −EINVAL.
+#   · `FIO_GOI_MM_INTERVAL_SET` is `_IOW(OPTIC_GOI_MAGIC, **16**, …)` — measured in
+#     include/drv_optic_goi_interface.h:762. Its `_IOC_NR` is therefore 16 and it MUST occupy index
+#     16. It previously sat behind `#ifdef INCLUDE_DEBUG_SUPPORT` carrying a stale `/* 19 */` label,
+#     so with that macro OFF the array was one element SHORT and every later index shifted.
+#     ⇒ Making it unconditional at index 16 is what the assert already required.
+#   · Our goi table ended at index [15] (`FIO_GOI_EXT_STATUS_GET`), measured with
+#     `./optic_table_dump.py --table goi`. So filling 16 is exactly what makes appending
+#     `FIO_GOI_RANGES_GET` at **17** CONTIGUOUS. Slots must be filled contiguously or not at all —
+#     appending 17 over an empty 16 would have been the interior hole this avoids.
+#   · fcsi: `./optic_table_dump.py --table fcsi` was ALREADY FLAGGING slot [2] as
+#     `<ABSENT SLOT>` against the oracle's `FIO_FCSI_TIA_GAIN_SET` — a live restructure row. This
+#     patch fills it with `_IOW(OPTIC_FCSI_MAGIC, 2, struct optic_fcsi_tia_gain)` at index 2, so NR
+#     and index agree and gate 6r's row retires.
+#   ⇒ OPTIC_GOI_MAX 17 -> 18 and OPTIC_FCSI_MAX 2 -> 3 follow mechanically.
+#
+# ══════════════════════════════════════════════════════════════════════════════════════════════
+# fcsi_tia_gain_set — wire is one `uint16_t gvs`.
+#   ⚠ `optic_init_mpdcf(ctrl, 3)` is called **UNCONDITIONALLY**, including after an LL write failure,
+#     and **its return is DISCARDED**; the status returned is the LL one (0 or −0xfa2). That is the
+#     oracle's shape, not an oversight — do not add error propagation to it.
+#   · `optic_init_mpdcf` and `optic_tiagain_to_cfratio` already landed in patch 997; this calls them.
+#
+# ⭐ THE CLI VERB IS PART OF THIS PATCH ON PURPOSE. `goirg`/`goi_ranges_get` appeared NOWHERE in our
+# tree (0 hits), so the handler and the table row alone would have left the ioctl UNREACHABLE from
+# the command line and `optic goirg` would still say "not found" — which would have cost this bundle
+# its only in-band probe. So the patch also adds `cli_goi_ranges_get`, its `usage[]` block, and
+# `optic_cli_command_add("goirg", "goi_ranges_get", cli_goi_ranges_get)`, modelled on the working
+# `goiesg` triple (drv_optic_cli.c:684 / :6250).
+#   ⚠ Gate 6k (`cli_usage_check`) compares each usage[] block against what the RELOCATIONS say is
+#     registered, not against the string, so the two must stay identical.
+#   ⛔ And the handler is a real body — it is NOT routed through `onu_abi751_stub_p1`/`_p2`. Patch 580
+#     smashed the kernel stack exactly that way: those stubs memset a full ioctl buffer, which is
+#     right for the ioctl path and a stack wipe when a CLI wrapper passes `&param`.
+diff -urN a/src/drv_optic_api.h b/src/drv_optic_api.h
+--- a/src/drv_optic_api.h	2026-08-12 21:05:57.380377248 +0100
++++ b/src/drv_optic_api.h	2026-08-12 21:05:57.382794187 +0100
+@@ -119,12 +119,16 @@
+ 				            struct optic_video_status *param );
+ enum optic_errorcode goi_mm_interval_cfg_set ( struct optic_device *p_dev,
+ 	const struct optic_mm_interval_config *param );
++enum optic_errorcode goi_ranges_get ( struct optic_device *p_dev,
++				      struct optic_ranges *param );
+ 
+ /* FCSI block -> drv_optic_fcsi_interface.h, drv_optic_fcsi.c */
+ enum optic_errorcode fcsi_cfg_set ( struct optic_device *p_dev,
+ 				    const struct optic_fcsi_config *param );
+ enum optic_errorcode fcsi_cfg_get ( struct optic_device *p_dev,
+ 				    struct optic_fcsi_config *param );
++enum optic_errorcode fcsi_tia_gain_set ( struct optic_device *p_dev,
++					 const struct optic_fcsi_tia_gain *param );
+ 
+ /* DCDC APD block -> drv_optic_dcdc_apd_interface.h, drv_optic_dcdc_apd.c */
+ enum optic_errorcode dcdc_apd_cfg_set ( struct optic_device *p_dev,
+diff -urN a/src/drv_optic_cli.c b/src/drv_optic_cli.c
+--- a/src/drv_optic_cli.c	2026-08-12 21:05:57.380510841 +0100
++++ b/src/drv_optic_cli.c	2026-08-12 21:05:57.384397612 +0100
+@@ -958,6 +958,59 @@
+ }
+ 
+ #endif /* defined(INCLUDE_DEBUG_SUPPORT) */
++
++/** Handle command
++
++   \param[in] p_dev     OPTIC device pointer
++   \param[in] p_cmd     Input commands
++   \param[in] p_out     Output FD
++
++   #FAITHFUL-751 goi slot 17, patch 999f.  The oracle registers this verb as `goirg`; the
++   Long/Short Form pair below MUST stay identical to the optic_cli_command_add() call at the
++   bottom of this file, because build_verify check 6k (cli_usage_check) compares the usage[]
++   text against what the RELOCATIONS say was registered, not against the string.  999t
++   renamed three short forms, the registration gate passed, and `-h` still printed the
++   removed name -- usage[] is a separate literal that nothing else ties to the registration.
++
++   \remarks A GETTER: no optic_cli_sscanf, exactly like cli_goi_ext_status_get.  The output
++   is one `name=value` per payload field in wire order, space separated, so a single
++   grep -oE over the line reads every field.  On this bench stock answers
++   errorcode=0 ibias_max=15360 imod_max=20480 ibias_min=663 imod_min=739.
++*/
++static int cli_goi_ranges_get(
++	struct optic_device *p_dev,
++	const char *p_cmd,
++	const uint32_t bufsize_max,
++	char *p_out)
++{
++	int ret = 0;
++	enum optic_errorcode fct_ret = (enum optic_errorcode) 0;
++	struct optic_ranges param;
++
++#ifndef OPTIC_DEBUG_DISABLE
++	static const char usage[] =
++		"Long Form: goi_ranges_get" OPTIC_CRLF
++		"Short Form: goirg" OPTIC_CRLF
++		OPTIC_CRLF
++		"Output Parameter" OPTIC_CRLF
++		"- enum optic_errorcode errorcode" OPTIC_CRLF
++		"- uint16_t ibias_max" OPTIC_CRLF
++		"- uint16_t imod_max" OPTIC_CRLF
++		"- uint16_t ibias_min" OPTIC_CRLF
++		"- uint16_t imod_min" OPTIC_CRLF
++		OPTIC_CRLF;
++#else
++#undef usage
++#define usage ""
++#endif
++
++	if ((ret = optic_cli_check_help(p_cmd, usage, bufsize_max, p_out)) >= 0) {
++		return ret;
++	}
++	fct_ret = goi_ranges_get(p_dev, &param);
++	return sprintf(p_out, "errorcode=%d ibias_max=%hu imod_max=%hu ibias_min=%hu imod_min=%hu " OPTIC_CRLF, (int)fct_ret, param.ibias_max, param.imod_max, param.ibias_min, param.imod_min);
++}
++
+ /** Handle command
+ 
+    \param[in] p_dev     OPTIC device pointer
+@@ -6256,6 +6309,7 @@
+ #if defined(INCLUDE_DEBUG_SUPPORT)
+ optic_cli_command_add("goimics", "goi_mm_interval_cfg_set", cli_goi_mm_interval_cfg_set);
+ #endif /* defined(INCLUDE_DEBUG_SUPPORT) */
++optic_cli_command_add("goirg", "goi_ranges_get", cli_goi_ranges_get);
+ optic_cli_command_add("fcsics", "fcsi_cfg_set", cli_fcsi_cfg_set);
+ optic_cli_command_add("fcsicg", "fcsi_cfg_get", cli_fcsi_cfg_get);
+ optic_cli_command_add("dcdcacs", "dcdc_apd_cfg_set", cli_dcdc_apd_cfg_set);
+diff -urN a/src/drv_optic_fcsi.c b/src/drv_optic_fcsi.c
+--- a/src/drv_optic_fcsi.c	2026-08-12 21:05:57.380469733 +0100
++++ b/src/drv_optic_fcsi.c	2026-08-12 21:05:57.383538400 +0100
+@@ -140,6 +140,59 @@
+ 	return OPTIC_STATUS_OK;
+ }
+ 
++/* #FAITHFUL-PORT 7.5.1 `fcsi_tia_gain_set` @.text 0x8460, size 0x74 (116 B) -- fcsi slot 2,
++   #192, patch 999f.  Spec:
++   port_scoping/OPTIC_UNSPECCED_LEAVES_ORACLE_SPEC_2026-08-12.md sections 0-6.
++
++   🔴 THE ONE BRANCH THAT GETS MIS-TRANSCRIBED: `optic_init_mpdcf` RUNS EVEN WHEN THE
++     HARDWARE WRITE FAILED.  The oracle's `bnez $2,0x84ac` @0x8490 jumps to the `move $4,$18`
++     immediately BEFORE the `jal`, so both paths converge on the call and only the SHADOW
++     STORE is conditional.  The natural C shape
++         if (ret == OPTIC_STATUS_OK) { shadow = gvs; optic_init_mpdcf(...); }
++     is NOT what the oracle does.  On the failure path the coarse/fine ratios are therefore
++     recomputed from the STALE shadow -- deliberate or not, that is the behaviour, and it is
++     `verified` from the single branch target and the single jal site.
++
++   ⚠ THE RETURN IS THE LL STATUS, AND optic_init_mpdcf's rc IS DISCARDED -- the same
++     convention as our three existing call sites.  The oracle saves the LL status in `$17`
++     (delay slot @0x8494) and restores it with `move $2,$17` @0x84bc AFTER the mpdcf call,
++     so mpdcf's own -4802 config_read early-out never reaches userland.  Propagating it
++     would diverge.  Exits are exactly OPTIC_STATUS_OK and OPTIC_STATUS_INIT_FAIL, the enum
++     name for the oracle's `addiu $3,$zero,-0xfa2` = -4002 inside
++     optic_ll_fcsi_tia_gain_set @0x13fb8.
++
++   ⚠ NO NULL CHECK, and that is faithful: the oracle dereferences a1 in its fourth
++     instruction (`lbu $3,0x0($5)` @0x8474) with no test anywhere in the 116-byte span.
++     fcsi_cfg_set above is the same shape; fcsi_cfg_get, which does check, is the outlier.
++
++   ⚠ MODE 3 == OPTIC_POWERLEVEL_MAX is "re-derive ALL THREE channels", and that is right
++     here because this verb rewrote the WHOLE 16-bit gvs word -- four packed 4-bit gain
++     codes, consumed by optic_init_mpdcf as `(gvs >> (4*idx)) & 0xf`.  A mode < 3 call would
++     convert only that one channel.  Oracle: `addiu $5,$zero,0x3` in the delay slot @0x84b4.
++
++   ⚠ TAKE NO LOCK HERE.  The register lock lives INSIDE optic_ll_fcsi_write; the oracle's
++     callee closure for this function is exactly {optic_ll_fcsi_tia_gain_set,
++     optic_init_mpdcf} with 0 `jalr` and 0 local .text callees, so it holds nothing -- and it
++     must not be called from inside another lock region. */
++enum optic_errorcode fcsi_tia_gain_set ( struct optic_device *p_dev,
++					 const struct optic_fcsi_tia_gain *param )
++{
++	struct optic_control *p_ctrl = p_dev->p_ctrl;
++	uint16_t gvs = param->gvs;
++	enum optic_errorcode ret;
++
++	ret = optic_ll_fcsi_tia_gain_set ( gvs );
++
++	/* The shadow at oracle ctrl+0x63a, `sh $2,0x63a($18)` @0x84a8 -- ONLY on success.
++	   Same field fcsi_cfg_set writes (`sh $6,0x63a($16)` @0x8528). */
++	if (ret == OPTIC_STATUS_OK)
++		p_ctrl->config.fcsi.gvs = gvs;
++
++	(void) optic_init_mpdcf ( p_ctrl, OPTIC_POWERLEVEL_MAX );
++
++	return ret;
++}
++
+ /* ----------------------------- NON IOCTL ---------------------------------- */
+ 
+ /**
+@@ -240,6 +293,8 @@
+ 					fcsi_cfg_set),
+ /*  1 */  TE1out (FIO_FCSI_CFG_GET,     sizeof(struct optic_fcsi_config),
+ 					fcsi_cfg_get),
++/*  2 */  TE1in  (FIO_FCSI_TIA_GAIN_SET, sizeof(struct optic_fcsi_tia_gain),
++					fcsi_tia_gain_set),
+ 
+ };
+ 
+diff -urN a/src/drv_optic_goi.c b/src/drv_optic_goi.c
+--- a/src/drv_optic_goi.c	2026-08-12 21:05:57.380421402 +0100
++++ b/src/drv_optic_goi.c	2026-08-12 21:05:57.383396711 +0100
+@@ -807,7 +807,34 @@
+ 	return ret;
+ }
+ 
+-#ifdef INCLUDE_DEBUG_SUPPORT
++/* #FAITHFUL-751 THE `#ifdef INCLUDE_DEBUG_SUPPORT` THAT USED TO WRAP THIS FUNCTION AND ITS
++   TABLE ROW IS GONE, AND THAT IS A PRECONDITION OF THE goi SLOT 17 APPEND BELOW, not a
++   tidy-up.  #192, patch 999f.
++
++   🔴 THE HAZARD IT REMOVES: `optic_ioctl` asserts `_IOC_NR(id) == index`, so the table
++     initialiser must be CONTIGUOUS from row 0.  `OPTIC_GOI_MAX` is an unconditional
++     constant, so with INCLUDE_DEBUG_SUPPORT off the list was one element SHORT -- harmless
++     while the missing row was the LAST one (nothing dispatches a trailing hole), but slot 17
++     turns it into an INTERIOR hole: FIO_GOI_RANGES_GET (NR 17) would land at index 16 and
++     EVERY goi ioctl from 16 up would return -EINVAL.  Placing the new row outside the
++     `#ifdef` does not help -- the hole is below it.
++   ⭐ NOTHING IS BEING WEAKENED, because every declaration this body needs is ALREADY
++     unconditional: the prototype (drv_optic_api.h), `struct optic_mm_interval_config`,
++     FIO_GOI_MM_INTERVAL_SET, `OPTIC_GOI_MAX` itself and `optic_control.mm_interval`.  Only
++     the body and the table row were guarded, and they are the two things that must not be.
++   ⚠ THE CLI SIDE IS DELIBERATELY LEFT GUARDED.  `cli_goi_mm_interval_cfg_set` and its
++     `optic_cli_command_add("goimics", ...)` stay under `#if defined(INCLUDE_DEBUG_SUPPORT)`
++     because the CLI is a NAME lookup with no index/contiguity constraint -- a missing verb
++     is just a missing verb.  The hazard is specific to the ioctl table.
++   ⚠ AND ONE CLAIM THAT WAS DRAFTED HERE AND IS FALSE, recorded so it is not re-derived: a
++     macro-off build did NOT previously fail to link.  The CLI wrapper is guarded too (both
++     it and its registration sit inside `#if defined(INCLUDE_DEBUG_SUPPORT)`), so the
++     conditional set was internally consistent.  The first probe said otherwise because an
++     `awk` range scan was cut off exactly ON the closing `#endif` line -- an off-by-one that
++     reported the enclosing guard as absent.  The interior-hole argument above stands on its
++     own and does not need that claim.
++   ⚠ It also matches the oracle, whose built goi_function_table carries all 18 rows with
++     slot 16 = FIO_GOI_MM_INTERVAL_SET present (`./optic_table_dump.py --table goi`). */
+ enum optic_errorcode goi_mm_interval_cfg_set ( struct optic_device *p_dev,
+ 	const struct optic_mm_interval_config *param )
+ {
+@@ -818,7 +845,103 @@
+ 
+ 	return OPTIC_STATUS_OK;
+ }
+-#endif
++
++/* #FAITHFUL-PORT 7.5.1 `goi_ranges_get` @.text 0x80b8, size 0xe0 (224 B) -- goi slot 17,
++   #192, patch 999f.  Spec: port_scoping/OPTIC_FUSES_ORACLE_SPEC_2026-08-12.md.
++
++   🔴 THREE THINGS HERE ARE COUNTER-INTUITIVE AND ALL THREE ARE MEASURED.
++
++   (1) THE HELPERS' ERROR CODES ARE DISCARDED ON PURPOSE.  `$2` is clobbered at 0x8138
++       (`lw $2,0x10($sp)`) and again at 0x8164 (`move $2,$zero`), and there is no
++       `beqz $2`/`bnez $2` anywhere in the 0xe0-byte span after either `jal`.  Both
++       converters can fail (-1 on a NULL out, or -4704..-4707 arithmetically) and every one
++       of those codes is dropped.  Because both store their PARTIAL result before returning
++       an error, a failed conversion still yields a plausible-looking payload.  A port that
++       propagates the helper's code is a DEVIATION, not a fix -- stock userland is calibrated
++       against a verb that always succeeds.
++       => so this function has exactly TWO exits: 0, and -4001 for a NULL payload.
++
++   (2) `ibias_max`/`imod_max` ARE NOT FUSE-DERIVED, and the field that sounds like them is a
++       different one with a different value.  They come from `config.range` (oracle
++       ctrl+0x620/0x622), written by `goi_range_cfg_set` from ITS OWN payload, and on the
++       bench they read 15360 / 20480 (= 60 mA / 80 mA in Q8).  `monitor.bias_max` is a
++       uint8_t holding 78 -- the converter's engineering maximum, an unrelated quantity that
++       `goi_ext_status_get` reports shifted as 19968.  Confusing the two is the single
++       easiest mistake available in this function.
++
++   (3) WE PASS THE `OPTIC_CALC_*MAX` MACROS, NOT `monitor->bias_max`/`monitor->mod_max`.
++       The oracle HARDCODES 78 (`addiu $5,$zero,0x4e` @0x5eec) and 95 (`addiu $5,$zero,0x5f`
++       @0x6104) inside the converters; ours still take them as a parameter (patch 991
++       retired that argument from bias2reg/mod2reg and not from the reverse pair).  And
++       `optic_mpd_biasmod_max_set` fills `monitor->mod_max` with 95 only when
++       `chip_version == 0xA21` -- otherwise DEFAULT_A12_MODMAX = 130.  Passing the monitor
++       field would therefore make `imod_min` chip-version-dependent where the oracle's is
++       not.  The macros are documented in drv_optic_calc.h as the one source of truth for
++       exactly this reason.
++
++   ⭐ AND ONE THING THAT LOOKS LIKE A BUG AND IS NOT: the oracle reads each converter's
++     result back as `lw $2,0x10($sp)` then takes bits [31:16] (`srl $3,$2,0x18` +
++     `ext $2,$2,0x10,0x8`).  That is not a 32-bit value being narrowed -- the converter
++     stored a `uint16_t` with `sh` at sp+0x10, and on BIG-ENDIAN the high half of the word
++     at sp+0x10 IS that uint16.  So `uint16_t v; f(..., &v); param->x = v;` is byte-exact,
++     and transcribing the shifts literally from a uint32_t local would be WRONG.
++
++   The arithmetic, for the record:
++     ibias_min = div_round( div_round(code * 78, 8) * 80, gain_dac_bias + 64 ) + 653
++   with code = 1: 78/8 rounds to 10, NOT 9 (round-half-away-from-zero, not truncation),
++   10*80 = 800, and 800/(fuse+64) = 10 for every plausible fuse -> ibias_min = 663, which is
++   what stock reports on the spare.  Truncating that first divide gives 9 and the whole
++   chain lands on 653.  This is why the port calls the rounding helpers instead of shifting:
++   a rounded divide by 8 is NOT `p >> 3`.
++   ⚠ reg2bias does *78 then DIVIDE by 8; reg2mod does *95 then SHIFT LEFT by 8.  Same
++     immediate, opposite operation, different helper -- a factor of 64 apart.  Our two
++     converter bodies already encode that difference correctly; do not "unify" them.
++
++   ⚠ NO BOUNDS CHECK, and that is faithful: the oracle indexes the divisor array with
++     ctrl->u32[0x558] and the whole 0xe0-byte span contains no `sltiu`/`sltu` on it.  Ours
++     indexes `scalefactor_mod[3]` with `calibrate.powerlevel`, whose enum has exactly the
++     three valid values plus OPTIC_POWERLEVEL_MAX.  The existing optic_mpd_mod_get call site
++     (drv_optic_mpd.c) carries the identical exposure, so this adds no new risk -- but it is
++     the shape that produced #171, so it is named rather than left implicit. */
++enum optic_errorcode goi_ranges_get ( struct optic_device *p_dev,
++				      struct optic_ranges *param )
++{
++	struct optic_control *p_ctrl = p_dev->p_ctrl;
++	struct optic_fuses *fuses = &(p_ctrl->config.fuses);
++	struct optic_config_monitor *monitor = &(p_ctrl->config.monitor);
++	struct optic_config_range *range = &(p_ctrl->config.range);
++	enum optic_powerlevel level = p_ctrl->calibrate.powerlevel;
++	uint16_t v;
++
++	/* Oracle: `addiu $2,$zero,-0xfa1` @0x817c.  Per-function literal -- other optic slots
++	   return -1 for the same condition.  Do not unify them. */
++	if (param == NULL)
++		return OPTIC_STATUS_POOR;
++
++	/* Oracle zeroes all EIGHT payload bytes at entry (`sb $zero,0x0..0x7($5)`
++	   @0x80dc-0x80f8) and then rewrites all eight. */
++	memset(param, 0x00, sizeof(struct optic_ranges));
++
++	param->ibias_max = range->ibias_max;
++	param->imod_max  = range->imod_max;
++
++	/* Return codes discarded -- see (1) in the block comment above.  `v` is pre-set so a
++	   converter that declines to store (ours returns early on a zero divisor, where the
++	   oracle's div_round reports -4701 and stores the partial value) still leaves a
++	   defined payload rather than stack contents. */
++	v = 0;
++	(void) optic_calc_reg2bias ( fuses->gain_dac_bias, OPTIC_CALC_BIASMAX,
++				     1, &v );
++	param->ibias_min = v;
++
++	v = 0;
++	(void) optic_calc_reg2mod ( fuses->gain_dac_drive,
++				    monitor->scalefactor_mod[level],
++				    OPTIC_CALC_MODMAX, 1, &v );
++	param->imod_min = v;
++
++	return OPTIC_STATUS_OK;
++}
+ 
+ /* ----------------------------- NON IOCTL ---------------------------------- */
+ 
+@@ -1064,10 +1187,10 @@
+                                                 goi_video_status_get),
+ /* 15 */  TE1out (FIO_GOI_EXT_STATUS_GET,       sizeof(struct optic_ext_status),
+ 						goi_ext_status_get),
+-#ifdef INCLUDE_DEBUG_SUPPORT
+-/* 19 */  TE1in  (FIO_GOI_MM_INTERVAL_SET,      sizeof(struct optic_mm_interval_config),
++/* 16 */  TE1in  (FIO_GOI_MM_INTERVAL_SET,      sizeof(struct optic_mm_interval_config),
+                                                 goi_mm_interval_cfg_set),
+-#endif
++/* 17 */  TE1out (FIO_GOI_RANGES_GET,           sizeof(struct optic_ranges),
++                                                goi_ranges_get),
+ };
+ 
+ /*! @} */
+diff -urN a/src/include/drv_optic_fcsi_interface.h b/src/include/drv_optic_fcsi_interface.h
+--- a/src/include/drv_optic_fcsi_interface.h	2026-08-12 21:05:57.380333976 +0100
++++ b/src/include/drv_optic_fcsi_interface.h	2026-08-12 21:05:57.383452077 +0100
+@@ -88,7 +88,43 @@
+ */
+ #define FIO_FCSI_CFG_GET _IOR(OPTIC_FCSI_MAGIC, 1, struct optic_fcsi_config )
+ 
+-#define OPTIC_FCSI_MAX                              2
++/**
++	BFD TIA gain setting.
++	Used by \ref FIO_FCSI_TIA_GAIN_SET.
++
++	#FAITHFUL-751 fcsi slot 2, payload 2 bytes = one uint16_t.  Three independent oracle
++	sources agree: the table row carries size_in = 2, the ioctl id 0x8002ca02 encodes 2 in
++	the 13 size bits at 16, and the CLI wrapper converts its argument with "%hu" into a
++	2-byte stack slot.
++	⭐ The oracle reads the wire as (p[0] << 8) | p[1] (@0x8474-0x8484) rather than with a
++	halfword load.  We are BIG-ENDIAN, so reading this member directly emits the identical
++	two bytes in the identical order -- keep __PACKED__ and the two are the same code.
++*/
++struct optic_fcsi_tia_gain {
++	/** FCSI register GVS (gain scaling): four packed 4-bit TIA gain codes, one per MPD
++	    channel.  Written through to FCSI register 0x10 (FCSI_BFD_GVS). */
++	uint16_t gvs;
++} __PACKED__;
++
++/** Compile-time proof that the fcsi slot 2 payload is 2 bytes -- the row's size_in and the
++    size field of its ioctl id must both agree with it. */
++typedef char optic751_fcsi_tia_gain_is_2[(sizeof(struct optic_fcsi_tia_gain) == 2) ? 1 : -1];
++
++/**
++   Set the BFD TIA gain, i.e. FCSI register GVS.
++
++   \param optic_fcsi_tia_gain Pointer to \ref optic_fcsi_tia_gain.
++
++   \remarks The function returns an error code in case of error.
++            The error code is described in \ref optic_errorcode.
++
++   \return Return value as follows:
++   - OPTIC_STATUS_OK, if successful
++   - An error code in case of error.
++*/
++#define FIO_FCSI_TIA_GAIN_SET _IOW(OPTIC_FCSI_MAGIC, 2, struct optic_fcsi_tia_gain )
++
++#define OPTIC_FCSI_MAX                              3
+ 
+ 
+ /*! @} */
+diff -urN a/src/include/drv_optic_goi_interface.h b/src/include/drv_optic_goi_interface.h
+--- a/src/include/drv_optic_goi_interface.h	2026-08-12 21:05:57.380240698 +0100
++++ b/src/include/drv_optic_goi_interface.h	2026-08-12 21:05:57.380745136 +0100
+@@ -761,7 +761,56 @@
+ 
+ #define FIO_GOI_MM_INTERVAL_SET _IOW(OPTIC_GOI_MAGIC, 16, struct optic_mm_interval_config)
+ 
+-#define OPTIC_GOI_MAX  17
++/** Bias and modulation current range limits.
++	 Used by \ref FIO_GOI_RANGES_GET.
++
++	 #FAITHFUL-751 goi slot 17, payload 8 bytes = 4 x uint16_t in exactly this order.
++	 The oracle's own CLI usage[] (short form `goirg`) lists `enum optic_errorcode
++	 errorcode` FIRST and then these four -- and `errorcode` is NOT part of the payload:
++	 the table row says size_out = 8 = 4 x uint16.  The same convention is independently
++	 confirmed by cal_fusing_get, whose CLI lists errorcode + 17 fields while its
++	 size_out AND its memset length are both 0x11 = 17.
++	 ⭐ The oracle stores each field as two `sb`s (high byte then low byte).  We are
++	 BIG-ENDIAN, so a plain uint16_t store emits those same two bytes in that same
++	 order -- do NOT hand-roll byte stores here, they would only add a way to get the
++	 order wrong. */
++struct optic_ranges {
++	/** Maximum bias current [mA], <<OPTIC_FLOAT2INTSHIFT_CURRENT.
++	    Source: config.range.ibias_max (oracle ctrl+0x620), written by goi_range_cfg_set
++	    from ITS payload -- NOT fuse-derived and NOT monitor.bias_max. */
++	uint16_t ibias_max;
++	/** Maximum modulation current [mA], <<OPTIC_FLOAT2INTSHIFT_CURRENT.
++	    Source: config.range.imod_max (oracle ctrl+0x622). */
++	uint16_t imod_max;
++	/** Minimum bias current [mA], <<OPTIC_FLOAT2INTSHIFT_CURRENT.
++	    COMPUTED from the GAINBIASDAC fuse at register code 1. */
++	uint16_t ibias_min;
++	/** Minimum modulation current [mA], <<OPTIC_FLOAT2INTSHIFT_CURRENT.
++	    COMPUTED from the GAINDRIVEDAC fuse at register code 1. */
++	uint16_t imod_min;
++} __PACKED__;
++
++/** Compile-time proof that the goi slot 17 payload is 8 bytes.  The oracle's table row
++    carries size_out = 8 and its ioctl id 0x4008C911 encodes 8 in the 13 size bits at 16
++    (MIPS: NONE=1 READ=2 WRITE=4, 3 dir bits at 29) -- three quantities that must agree
++    or stock userland reads the wrong number of bytes. */
++typedef char optic751_ranges_is_8[(sizeof(struct optic_ranges) == 8) ? 1 : -1];
++
++/**
++   Read back the bias and modulation current ranges.
++
++   \param optic_ranges Pointer to \ref optic_ranges.
++
++   \remarks The function returns an error code in case of error.
++            The error code is described in \ref optic_errorcode.
++
++   \return Return value as follows:
++   - OPTIC_STATUS_OK, if successful
++   - An error code in case of error.
++*/
++#define FIO_GOI_RANGES_GET _IOR(OPTIC_GOI_MAGIC, 17, struct optic_ranges)
++
++#define OPTIC_GOI_MAX  18
+ 
+ /*! @} */
+ 

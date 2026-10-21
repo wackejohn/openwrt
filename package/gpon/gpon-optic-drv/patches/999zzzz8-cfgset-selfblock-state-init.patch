@@ -1,0 +1,187 @@
+Faithful 7.5.1: four of the eight *_cfg_set handlers SELF-BLOCK the CONFIG transition on
+state == INIT — we had it in none, so every config-set ioctl wiped the measurement accumulator
+
+⭐ THE MECHANISM, and it is why this matters far beyond a state number. W50 established the
+oracle's own auto-advance chain from the binary:
+    optic_state_set(ctrl, N) -> optic_fifo_write(..., id=1, &N, 4)            @0x1960
+    optic_thread_worker, event{id=1}, switch(payload):
+        2 -> optic_state_set(ctrl, 3)                                        @0x1be4
+        3 -> optic_table_completion  -> state_set(4)                         @0x1bf8
+        4 -> goi_init_ctrl           -> optic_mm_init -> state_set(8)        @0x1c0c
+and `optic_mm_init` @0x94c4 is the module's SOLE clearer of the measurement walk
+(`measure_index[0..19]`, a 20 x 40-byte memset of the history at ctrl+0x178, and ctrl+0x8fc = 0),
+proven to have EXACTLY ONE caller by 1 R_MIPS_26 / 0 R_MIPS_32 / 0 jalr plus a computed-base grep.
+⇒ Demoting the FSM to CONFIG destroys the whole measurement accumulator, four hops later. That is
+oracle-normal behaviour; what stops the oracle doing it repeatedly is the per-handler guard.
+
+⭐ THE EIGHT SETTERS, and our tree maps 1:1 onto them (W50 §2.5, re-verified against our sources):
+    goi_cfg_set        state == 1  <- GUARDED, added here
+    goi_range_cfg_set  state == 1  <- GUARDED, added here
+    bosa_rx_cfg_set    state == 1  <- GUARDED, added here
+    bosa_tx_cfg_set    state == 1  <- GUARDED, added here
+    mpd_cfg_set        config_read[4] == 0   <- a DIFFERENT predicate, NOT in this patch
+    fcsi_cfg_set       unguarded    <- correctly left alone
+    mm_cfg_set         unguarded    <- correctly left alone
+    dcdc_apd_cfg_set   unguarded    <- correctly left alone
+Measured on our side before writing: `grep -c "current_state == OPTIC_STATE_INIT"` = **0** across
+the whole tree, with a positive control confirming the probe was live (OPTIC_STATE_INIT does occur,
+in goi.c:1080 and common.c:3024).
+
+⭐ THE EVIDENCE THAT THIS IS OUR CYCLE'S CAUSE, and it comes from W50's ring-content discriminator
+rather than from guesswork. The state history alone identifies which of three mechanisms is running:
+    "6 8 6 8"            = optic_state_set(9)'s 3-round mpd bias/mod retry
+    "2 3 4 ... 8 9"      = a RE-ISSUED cfg_set
+    "3 4 8 9" with no 2  = event injection via the worker FIFO
+    OURS: "9 8 4 3 2 8 4 3 2 9"  -> contains the 2  =>  a re-issued cfg_set.
+    STOCK: "9 8 4 3 2 1 6 0 0 0" -> one clean bring-up, then RUN forever.
+
+⚠ THE FLAG IS SET UNCONDITIONALLY — copy that asymmetry, do not "tidy" it inside the `if`. In all
+four guarded oracle handlers the `config_read[]` store lands BEFORE or IN the branch:
+`goi_cfg_set` stores at 0x71c4 immediately before the `bne` at 0x71c8; `goi_range_cfg_set` stores at
+0x77e0 in the **DELAY SLOT** of the `bne` at 0x77dc, so it executes on both arms. The table and
+config readers gate on these flags, so a config that arrived without triggering a transition must
+still be marked read.
+
+⚠ WHAT THIS PATCH DOES *NOT* CLAIM. The three unguarded handlers (`fcsi`, `mm`, `dcdc_apd`) can
+still demote from RUN, faithfully. If the cycle persists after this lands, the re-issuer is one of
+those three — and the fix then is NOT to guard them (that would diverge) but to find why userland
+is re-issuing. So: this is the faithful change regardless of whether it stops the cycle, and the
+boot is a test of WHICH handler is being re-issued, not of whether the guard is correct.
+⚠ `mpd_cfg_set` is deliberately excluded. Its guard is a different predicate
+(`config_read[4] == 0`, i.e. blocked after the first call, not a state test), and our port of that
+function carries a documented delay-slot subtlety around `optic_init_mpdcf` whose rc is
+intentionally discarded. Mixing the two would make neither attributable. Filed as follow-up.
+
+🔴 W50 ALSO CORRECTS A PRIOR SPEC HERE, which is why the count is four and not five:
+`port_scoping/OPTIC_STATE_MACHINE_ORACLE_SPEC.md` §1 claims the guard is in "5 of 8 … Present: goi,
+goi_range, bosa_rx, bosa_tx, dcdc_apd." It is FOUR — `dcdc_apd_cfg_set` never loads 0x78c anywhere
+in 0x12570..0x12630, and both of its `bnez $17` tests are on `optic_div_round_u32`'s error
+out-parameter at sp+0x10, not on the state. Guarding dcdc_apd on that spec's word would have added
+a predicate the oracle does not have.
+
+diff -urN a/src/drv_optic_bosa.c b/src/drv_optic_bosa.c
+--- a/src/drv_optic_bosa.c	2026-08-21 18:55:29.781415160 +0100
++++ b/src/drv_optic_bosa.c	2026-08-21 18:55:29.784273950 +0100
+@@ -76,7 +76,28 @@
+ 
+ 	/* ready to read tables & read configs */
+ 	p_ctrl->state.config_read[OPTIC_CONFIGTYPE_BOSA_RX] = true;
+-	optic_state_set ( p_ctrl, OPTIC_STATE_CONFIG );
++	/* 🔴 #FAITHFUL (W50 SELF-BLOCK): the CONFIG transition is GATED ON state == INIT in the
++	   oracle, and the config_read flag is set REGARDLESS. Four of the oracle's eight `*_cfg_set'
++	   handlers carry this guard; we had it in NONE of them, so every config-set ioctl demoted the
++	   FSM out of RUN, and each demotion auto-advances CONFIG->TABLE_INIT->TABLE_CALC->CALIBRATE,
++	   where `goi_init_ctrl' calls `optic_mm_init' -- the module's SOLE clearer of the measurement
++	   walk (`measure_index[0..19]' plus a 20x40-byte memset of the history). So a re-issued
++	   cfg_set wipes the entire measurement accumulator. Measured on our side:
++	     state_history OURS  "9 8 4 3 2 8 4 3 2 9"   (cycling)
++	     state_history STOCK "9 8 4 3 2 1 6 0 0 0"   (enters RUN once and stays)
++	   ⭐ W50's ring-content discriminator identifies the cause from that history alone: a ring
++	   containing the **2** means a RE-ISSUED cfg_set (as opposed to `6 8 6 8' = the state_set(9)
++	   mpd retry, or `3 4 8 9' with no 2 = event injection). Ours contains the 2.
++	   ORACLE bosa_rx_cfg_set @0xec1c: reads 0x78c @0xec4c; `0xecb8 bne $2,$6,0xecd4' with $6 = 1 @0xec44.
++	   ⚠ THE FLAG IS SET UNCONDITIONALLY AND THAT ASYMMETRY IS DELIBERATE. In all four
++	   guarded oracle handlers the `config_read[]' store lands BEFORE or IN the branch --
++	   `goi_cfg_set' stores at 0x71c4 immediately before the `bne' at 0x71c8, and
++	   `goi_range_cfg_set' stores at 0x77e0 in the **DELAY SLOT** of the `bne' at 0x77dc, so
++	   it executes on both arms. Moving the flag inside the `if' would be a real behaviour
++	   change: the table/config readers gate on these flags, and a config that arrived but
++	   did not trigger a transition must still be marked as read. */
++	if (p_ctrl->state.current_state == OPTIC_STATE_INIT)
++		optic_state_set ( p_ctrl, OPTIC_STATE_CONFIG );
+ 
+ 	return ret;
+ }
+@@ -190,7 +211,28 @@
+ 
+ 	/* ready to read tables & read configs */
+ 	p_ctrl->state.config_read[OPTIC_CONFIGTYPE_BOSA_TX] = true;
+-	optic_state_set ( p_ctrl, OPTIC_STATE_CONFIG );
++	/* 🔴 #FAITHFUL (W50 SELF-BLOCK): the CONFIG transition is GATED ON state == INIT in the
++	   oracle, and the config_read flag is set REGARDLESS. Four of the oracle's eight `*_cfg_set'
++	   handlers carry this guard; we had it in NONE of them, so every config-set ioctl demoted the
++	   FSM out of RUN, and each demotion auto-advances CONFIG->TABLE_INIT->TABLE_CALC->CALIBRATE,
++	   where `goi_init_ctrl' calls `optic_mm_init' -- the module's SOLE clearer of the measurement
++	   walk (`measure_index[0..19]' plus a 20x40-byte memset of the history). So a re-issued
++	   cfg_set wipes the entire measurement accumulator. Measured on our side:
++	     state_history OURS  "9 8 4 3 2 8 4 3 2 9"   (cycling)
++	     state_history STOCK "9 8 4 3 2 1 6 0 0 0"   (enters RUN once and stays)
++	   ⭐ W50's ring-content discriminator identifies the cause from that history alone: a ring
++	   containing the **2** means a RE-ISSUED cfg_set (as opposed to `6 8 6 8' = the state_set(9)
++	   mpd retry, or `3 4 8 9' with no 2 = event injection). Ours contains the 2.
++	   ORACLE bosa_tx_cfg_set @0xed94: reads 0x78c @0xee9c; `0xeec8 bne $2,$3,0xeee8' with $3 = 1 @0xeeb4.
++	   ⚠ THE FLAG IS SET UNCONDITIONALLY AND THAT ASYMMETRY IS DELIBERATE. In all four
++	   guarded oracle handlers the `config_read[]' store lands BEFORE or IN the branch --
++	   `goi_cfg_set' stores at 0x71c4 immediately before the `bne' at 0x71c8, and
++	   `goi_range_cfg_set' stores at 0x77e0 in the **DELAY SLOT** of the `bne' at 0x77dc, so
++	   it executes on both arms. Moving the flag inside the `if' would be a real behaviour
++	   change: the table/config readers gate on these flags, and a config that arrived but
++	   did not trigger a transition must still be marked as read. */
++	if (p_ctrl->state.current_state == OPTIC_STATE_INIT)
++		optic_state_set ( p_ctrl, OPTIC_STATE_CONFIG );
+ 
+ 	return ret;
+ }
+diff -urN a/src/drv_optic_goi.c b/src/drv_optic_goi.c
+--- a/src/drv_optic_goi.c	2026-08-21 18:55:29.781306881 +0100
++++ b/src/drv_optic_goi.c	2026-08-21 18:55:29.783619762 +0100
+@@ -102,7 +102,28 @@
+ 
+ 	/* ready to read tables & read configs */
+ 	p_ctrl->state.config_read[OPTIC_CONFIGTYPE_GOI] = true;
+-	optic_state_set ( p_ctrl, OPTIC_STATE_CONFIG );
++	/* 🔴 #FAITHFUL (W50 SELF-BLOCK): the CONFIG transition is GATED ON state == INIT in the
++	   oracle, and the config_read flag is set REGARDLESS. Four of the oracle's eight `*_cfg_set'
++	   handlers carry this guard; we had it in NONE of them, so every config-set ioctl demoted the
++	   FSM out of RUN, and each demotion auto-advances CONFIG->TABLE_INIT->TABLE_CALC->CALIBRATE,
++	   where `goi_init_ctrl' calls `optic_mm_init' -- the module's SOLE clearer of the measurement
++	   walk (`measure_index[0..19]' plus a 20x40-byte memset of the history). So a re-issued
++	   cfg_set wipes the entire measurement accumulator. Measured on our side:
++	     state_history OURS  "9 8 4 3 2 8 4 3 2 9"   (cycling)
++	     state_history STOCK "9 8 4 3 2 1 6 0 0 0"   (enters RUN once and stays)
++	   ⭐ W50's ring-content discriminator identifies the cause from that history alone: a ring
++	   containing the **2** means a RE-ISSUED cfg_set (as opposed to `6 8 6 8' = the state_set(9)
++	   mpd retry, or `3 4 8 9' with no 2 = event injection). Ours contains the 2.
++	   ORACLE goi_cfg_set @0x70cc: reads 0x78c @0x7158; `0x71c8 bne $2,$6,0x71e4' with $6 = 1 set @0x70e4.
++	   ⚠ THE FLAG IS SET UNCONDITIONALLY AND THAT ASYMMETRY IS DELIBERATE. In all four
++	   guarded oracle handlers the `config_read[]' store lands BEFORE or IN the branch --
++	   `goi_cfg_set' stores at 0x71c4 immediately before the `bne' at 0x71c8, and
++	   `goi_range_cfg_set' stores at 0x77e0 in the **DELAY SLOT** of the `bne' at 0x77dc, so
++	   it executes on both arms. Moving the flag inside the `if' would be a real behaviour
++	   change: the table/config readers gate on these flags, and a config that arrived but
++	   did not trigger a transition must still be marked as read. */
++	if (p_ctrl->state.current_state == OPTIC_STATE_INIT)
++		optic_state_set ( p_ctrl, OPTIC_STATE_CONFIG );
+ 
+ 	/* ⬜ NO "range check" HERE, AND THE ONE THAT USED TO BE IS GONE FOR TWO REASONS (#250 / 999zzv).
+ 	   It read:
+@@ -319,7 +340,28 @@
+ 
+ 	/* ready to read tables & read configs */
+ 	p_ctrl->state.config_read[OPTIC_CONFIGTYPE_RANGE] = true;
+-	optic_state_set ( p_ctrl, OPTIC_STATE_CONFIG );
++	/* 🔴 #FAITHFUL (W50 SELF-BLOCK): the CONFIG transition is GATED ON state == INIT in the
++	   oracle, and the config_read flag is set REGARDLESS. Four of the oracle's eight `*_cfg_set'
++	   handlers carry this guard; we had it in NONE of them, so every config-set ioctl demoted the
++	   FSM out of RUN, and each demotion auto-advances CONFIG->TABLE_INIT->TABLE_CALC->CALIBRATE,
++	   where `goi_init_ctrl' calls `optic_mm_init' -- the module's SOLE clearer of the measurement
++	   walk (`measure_index[0..19]' plus a 20x40-byte memset of the history). So a re-issued
++	   cfg_set wipes the entire measurement accumulator. Measured on our side:
++	     state_history OURS  "9 8 4 3 2 8 4 3 2 9"   (cycling)
++	     state_history STOCK "9 8 4 3 2 1 6 0 0 0"   (enters RUN once and stays)
++	   ⭐ W50's ring-content discriminator identifies the cause from that history alone: a ring
++	   containing the **2** means a RE-ISSUED cfg_set (as opposed to `6 8 6 8' = the state_set(9)
++	   mpd retry, or `3 4 8 9' with no 2 = event injection). Ours contains the 2.
++	   ORACLE goi_range_cfg_set @0x7498: reads 0x78c @0x77d4; `0x77dc bne $3,$2,0x7844' with $2 = 1 @0x77d8.
++	   ⚠ THE FLAG IS SET UNCONDITIONALLY AND THAT ASYMMETRY IS DELIBERATE. In all four
++	   guarded oracle handlers the `config_read[]' store lands BEFORE or IN the branch --
++	   `goi_cfg_set' stores at 0x71c4 immediately before the `bne' at 0x71c8, and
++	   `goi_range_cfg_set' stores at 0x77e0 in the **DELAY SLOT** of the `bne' at 0x77dc, so
++	   it executes on both arms. Moving the flag inside the `if' would be a real behaviour
++	   change: the table/config readers gate on these flags, and a config that arrived but
++	   did not trigger a transition must still be marked as read. */
++	if (p_ctrl->state.current_state == OPTIC_STATE_INIT)
++		optic_state_set ( p_ctrl, OPTIC_STATE_CONFIG );
+ 
+ 	return ret;
+ }

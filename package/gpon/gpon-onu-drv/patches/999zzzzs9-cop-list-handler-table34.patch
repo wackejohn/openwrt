@@ -1,0 +1,268 @@
+W324 — port the oracle's COP LIST-table handler: table 34 (DS_MC_IP_SOURCE_FILTER) and the seven
+other ids 7.5.1 accepts, the [8][16] NIL bitmap, the index bound, the ADD alignment check, and the
+dispatcher's type-only routing. Fixes `COP LIST error (table id 34, instance 0, cmd 0x00000002)`.
+
+SYMPTOM (outside tester, FTTR OLT, wake_logs/bootlog_nand_09.15.txt, our blessed r518 flash boot):
+at 146.4 s, sixty milliseconds before the COP link died (999zzzzs8), omcid's first multicast
+configuration produced twelve of
+
+  [onu] COP LIST error (table id 34, instance 0, cmd 0x00000002
+
+= gpe_table_entry_delete on COP table 34, which the dispatcher routes to cop_list_handle because
+cop_tbl_cfg[34].type is LIST — and our handler knew four table ids, none of them 34.
+
+THE ORACLE (port_scoping/a4_specs/W324_COP_LIST_HANDLER.md, every claim tagged DATA with its .ko
+offset; the handler is the anonymous body @0x32d58, 716 B, called from cop_dispatch@0x33024 at
+0x332b4 (ADD) and 0x3332c (DELETE)):
+  · index >= 512 -> return 1, silently, BEFORE the id test (@0x32d94-0x32da0).
+  · a 43-word jump table (.rodata+0x1a3c0) accepts EIGHT ids, each with a bitmap row:
+        34 -> 0, 19 -> 1, 3 -> 2, 18 -> 3, 45 -> 4, 20 -> 5, 28 -> 6, 4 -> 7.
+    Everything else: $LC264 "COP LIST error (table id %d, instance %d, cmd 0x%08x" at level 2,
+    return literal 1 (the dispatcher maps it to -4001).
+  · the NIL bitmap is u32 [8][16] at ctx+0x10478; cop_init memsets exactly 0x200 bytes to 0xFF.
+  · the VALID/END control word is the LAST word of the entry, data[entry_width/32 - 1], bits
+    [31:30] (@0x32ecc/@0x32ed4) — one rule for every table.
+  · ADD: walk from entry->index while index < cop_tbl_cfg[id].size (READ per row, the
+    latch/return-3 decision table our loop already had), then, with the NIL bit SET and
+    nwords < 4, `request->index % (4/nwords) == 0` or return 0x100 (@0x32f58-0x32f7c); then
+    cop_add(request, key_len_bits). DELETE: cop_delete(request, key_len_bits), nothing else.
+  · bitmap rewritten only when the COP returned exactly 8; new bit = the response's NIL bit.
+  · routing is `cop_tbl_cfg[id].type == LIST` alone (@0x33288 / @0x332d0) — no chip test.
+  · cop_tbl_cfg row 34 straight from .rodata: type 2, base 0x200, size 512, entry 128, key 64,
+    "ONU_GPE_DS_MC_IP_SOURCE_FILTER_TABLE" — 7.5.1 merged the 4.5.0 IPv4/IPv6 source-filter
+    tables (which our header parks at the unused ids 7 and 13) into this one table.
+
+WHAT CHANGES
+  include/drv_onu_resource_gpe_tables.h  ONU_GPE_DS_MC_IP_SOURCE_FILTER_TABLE_ID = (MSF << 3) | 2 = 34.
+  drv_onu_gpe_tables.c  cop_list_handle: the index bound; the eight-id switch with the oracle's
+                        slots; control word and nwords from cop_tbl_cfg; the alignment check
+                        before cop_table_entry_add. The dispatcher's ADD/DELETE arms lose
+                        `is_falcon_chip_a1x() ||` (dead on a2x, absent in 7.5.1).
+  drv_onu_api.h         cop_list_info[4][16] -> [8][16] (slots 4..7 would have read past it).
+  drv_onu_ll_cop.c      cop_init memsets 8 * 16 words.
+  drv_onu_ll_cop.h      COP_STATUS_LIST_INDEX_ALIGN = 0x100 (positive literal, like 0x200/0x10).
+
+WHAT DOES NOT CHANGE: the ADD walk's decision table (already the oracle's), cop_table_entry_add/
+_delete, the NIL-bit read-back through entry->result (our primitives store the response NIL bit
+there; the oracle stores it in request+0x0c and the handler reads it back — same value), the
+cop_tbl_cfg rows.
+
+NOT IN THIS PATCH (TASKS #403): our gpe_long_fwd_add/_delete/_forward address tables 33/34 through
+the LONG_FWD_TABLE_IPV6(_MC)/LONG_FWD_HASH aliases, which collide with US_GEM_PORT (33) and this
+table (34); the oracle's long-fwd functions use ids 9/10/11/26/27 (W324 §7). Needs its own decode.
+
+Generator: port_scoping/patch_scripts/gen_999zzzzs9_cop_list_table34.py (patch_gen.py, anchors
+from build_dir with 999zzzzs8 applied; dry-run --fuzz=0 clean).
+
+diff -urN a/src/drv_onu_api.h b/src/drv_onu_api.h
+--- a/src/drv_onu_api.h	2026-09-15 17:22:59.645896670 +0100
++++ b/src/drv_onu_api.h	2026-09-15 17:22:59.646613247 +0100
+@@ -844,8 +844,11 @@
+ 	uint8_t cop_microcode_bin[ONU_MAX_COP_SIZE];
+ 	/** length microcode */
+ 	uint32_t cop_microcode_len;
+-	/** COP LIST type table information for NIL bits */
+-	uint32_t cop_list_info[4][16];
++	/** COP LIST type table information for NIL bits. #FAITHFUL-999zzzzs9: EIGHT rows, one per table the
++	    oracle's LIST handler accepts (W324 section 2.5: `u32 [8][16]' at ctx+0x10478, slot*16 +
++	    (index>>5) words; cop_init memsets exactly 0x200 bytes of it to 0xFF). 4.5.0 had four rows
++	    for its four tables; with the oracle's slots 4..7 (the ACL lanes) that read past the array. */
++	uint32_t cop_list_info[8][16];
+ 	/** counter of upstream OMCI messages */
+ 	uint32_t omci_upstream;
+ 	/** counter of downstream OMCI messages */
+diff -urN a/src/drv_onu_gpe_tables.c b/src/drv_onu_gpe_tables.c
+--- a/src/drv_onu_gpe_tables.c	2026-09-15 17:22:59.645673331 +0100
++++ b/src/drv_onu_gpe_tables.c	2026-09-15 17:22:59.650335751 +0100
+@@ -229,7 +229,7 @@
+ 		struct onu_control *ctrl,
+ 		uint32_t cmd)
+ {
+-	uint32_t bitpos, wordpos, pos, nil;
++	uint32_t bitpos, wordpos, slot, nil, nwords;
+ 	uint32_t *ptmp, *pTableTmp;
+ 	enum cop_errorcode cop_ret;
+ 	struct gpe_table_entry table;
+@@ -237,48 +237,59 @@
+ 	bool end_of_loop = false;
+ 	bool end_of_list = false;
+ 
++	/* #FAITHFUL-999zzzzs9 (W324 section 2.1): ORACLE anon@0x32d58 tests the INDEX before the table id --
++	   `srl $4,$3,0x5; sltiu $5,$4,0x10; beqz $5' @0x32d94-0x32d9c with `addiu $2,$zero,1' in the
++	   delay slot: an entry index >= 512 (past the 16-word bitmap row) returns literal 1, silently. */
++	if ((param->index >> ONU_GPE_LIST_NIL_SHIFTFACTOR) >= 16)
++		return COP_STATUS_INVALID_INDEX;
++
+ 	/* get NIL bit position in the corresponding word */
+ 	bitpos = param->index % ONU_GPE_LIST_NIL_WORDSIZE;
+ 	/* get corresponding word for actual index */
+ 	wordpos = param->index >> ONU_GPE_LIST_NIL_SHIFTFACTOR;
+ 
+-	switch(param->id) {
+-		case ONU_GPE_DS_MC_IPV4_SOURCE_FILTER_TABLE_ID:
+-			pos = 0;
+-			pTableTmp = &(table.data.message.data[
+-			              (ONU_GPE_DS_MC_IPV4_SOURCE_FILTER_TABLE_ENTRY_SIZE >> 5) - 1] );
+-			break;
+-		case ONU_GPE_DS_MC_IPV6_SOURCE_FILTER_TABLE_ID:
+-			pos = 1;
+-			pTableTmp = &(table.data.message.data[
+-			              (ONU_GPE_DS_MC_IPV6_SOURCE_FILTER_TABLE_ENTRY_SIZE >> 5) - 1] );
+-			break;
+-		case ONU_GPE_MAC_FILTER_TABLE_ID:
+-			pos = 2;
+-			pTableTmp = &(table.data.message.data[
+-			              (ONU_GPE_MAC_FILTER_TABLE_ENTRY_SIZE >> 5) - 1] );
+-			break;
+-		case ONU_GPE_ETHERTYPE_FILTER_TABLE_ID:
+-			pos = 3;
+-			pTableTmp = &(table.data.message.data[
+-			              (ONU_GPE_ETHERTYPE_FILTER_TABLE_ENTRY_SIZE >> 5) - 1] );
+-			break;
+-		default:
+-			ONU_DEBUG_ERR("COP LIST error "
+-				      "(table id %d, "
+-				      "instance %d, "
+-				      "cmd 0x%08x\n",
+-				      param->id,
+-				      param->instance,
+-				      cmd);
++	/* #FAITHFUL-999zzzzs9 (W324 sections 2.3, 2.6) -- THE ORACLE'S ACCEPT LIST, AND WHY OURS PRINTED
++	   "COP LIST error (table id 34 ...)" TWELVE TIMES ON FIBRE (wake_logs/bootlog_nand_09.15.txt).
++	   7.5.1 dispatches `id - 3' through a 43-word jump table at .rodata+0x1a3c0 (`sltiu $8,$5,0x2b'
++	   @0x32dfc) and accepts EIGHT ids, each with its own row of the NIL bitmap (`$23' = slot):
++	       34 -> 0   19 -> 1   3 -> 2   18 -> 3   45 -> 4   20 -> 5   28 -> 6   4 -> 7
++	   Table 34 is cop_tbl_cfg's "ONU_GPE_DS_MC_IP_SOURCE_FILTER_TABLE" (type LIST, 512 rows of 128
++	   bits, key 64): 7.5.1 MERGED the 4.5.0 IPv4/IPv6 source-filter tables into it, and omcid deletes
++	   its rows through gpe_table_entry_delete (no constant-id caller inside mod_onu, W324 section 7).
++	   Our switch still carried the two 4.5.0 ids (parked at 7 and 13, both UNDEF in cop_tbl_cfg --
++	   dead arms) and knew neither 34 nor the four ACL lanes nor the VLAN table. Every id the oracle
++	   rejects we reject with the same print and the same literal 1 (@0x32e2c-0x32e50).
++	   The VALID/END control word is the LAST word of the entry, data[entry_width/32 - 1], bits
++	   [31:30] (`lw $2,0($20)' @0x32ecc, `srl $2,$2,0x1e' @0x32ed4, $20 = &scratch + (nwords+3)*4) --
++	   one rule for every table, so it is computed from cop_tbl_cfg instead of per-id constants.
++	   ⚠ id 19 (MAC_FILTER) is type LLIST in cop_tbl_cfg, so the dispatcher never routes it here --
++	   slot 1 is dead in 7.5.1 as well; kept so the bitmap rows line up with the oracle's. */
++	switch (param->id) {
++	case ONU_GPE_DS_MC_IP_SOURCE_FILTER_TABLE_ID:	slot = 0; break;	/* 34 */
++	case ONU_GPE_MAC_FILTER_TABLE_ID:		slot = 1; break;	/* 19 */
++	case ONU_GPE_ETHERTYPE_FILTER_TABLE_ID:		slot = 2; break;	/* 3 */
++	case ONU_GPE_VLAN_TABLE_ID:			slot = 3; break;	/* 18 */
++	case ONU_GPE_ACL_FILTER_LANE0_TABLE_ID:		slot = 4; break;	/* 45 */
++	case ONU_GPE_ACL_FILTER_LANE1_TABLE_ID:		slot = 5; break;	/* 20 */
++	case ONU_GPE_ACL_FILTER_LANE2_TABLE_ID:		slot = 6; break;	/* 28 */
++	case ONU_GPE_ACL_FILTER_LANE3_TABLE_ID:		slot = 7; break;	/* 4 */
++	default:
++		ONU_DEBUG_ERR("COP LIST error "
++			      "(table id %d, "
++			      "instance %d, "
++			      "cmd 0x%08x\n",
++			      param->id,
++			      param->instance,
++			      cmd);
+ 
+-			return COP_STATUS_INVALID_INDEX;
+-			break;
++		return COP_STATUS_INVALID_INDEX;		/* literal 1 @0x32e50 */
+ 	}
+-	ptmp = &(ctrl->cop_list_info[pos][wordpos]);
++	nwords = cop_tbl_cfg[param->id].entry_width >> 5;
++	pTableTmp = &(table.data.message.data[nwords - 1]);
++	ptmp = &(ctrl->cop_list_info[slot][wordpos]);
+ 
+ 	/* get the corresponding NIL bit position */
+-	nil = (ctrl->cop_list_info[pos][wordpos] >> bitpos) & 0x1;
++	nil = (ctrl->cop_list_info[slot][wordpos] >> bitpos) & 0x1;
+ 
+ 	if(cmd == ONU_GPE_COP_ADD) {
+ 		/* sequence for protection of subsequent list */
+@@ -326,6 +337,13 @@
+ 			}
+ 		}
+ 
++		/* #FAITHFUL-999zzzzs9 (W324 section 3.2): with the NIL bit SET and a table narrower than four
++		   words, the oracle requires the REQUEST index to be a multiple of 4/nwords --
++		   `divu 4,nwords' @0x32f68, `divu index,quot' @0x32f70, `bnez $6' @0x32f78 -- and
++		   returns literal 0x100 otherwise. Table 34 has four words, so it skips the check. */
++		if (nil && nwords < 4 && (entry->index % (4 / nwords)) != 0)
++			return COP_STATUS_LIST_INDEX_ALIGN;
++
+ 		cop_ret = cop_table_entry_add(entry,
+ 				cop_tbl_cfg[param->id].key_len, nil);
+ 	}
+@@ -1558,8 +1576,10 @@
+ 			}
+ 			break;
+ 		case ONU_GPE_COP_ADD:
+-			if(is_falcon_chip_a1x() ||
+-			   cop_tbl_cfg[param->id].type != ONU_GPE_COP_LIST) {
++			/* #FAITHFUL-999zzzzs9 (W324 section 5): 7.5.1 routes on cop_tbl_cfg[id].type == LIST alone --
++			   `beq $23,$2' @0x33288 -- with no chip-version test anywhere on the path
++			   (gpe_chip_version is referenced only by gpe_device_capability_get and onu_mod_open). */
++			if (cop_tbl_cfg[param->id].type != ONU_GPE_COP_LIST) {
+ 				cop_ret = cop_table_entry_add(&entry,
+ 						cop_tbl_cfg[param->id].key_len, 0);
+ 			}
+@@ -1569,8 +1589,8 @@
+ 			}
+ 			break;
+ 		case ONU_GPE_COP_DELETE:
+-			if(is_falcon_chip_a1x() ||
+-			   cop_tbl_cfg[param->id].type != ONU_GPE_COP_LIST) {
++			/* #FAITHFUL-999zzzzs9: type-only routing, `beq $23,$2' @0x332d0 (W324 section 5). */
++			if (cop_tbl_cfg[param->id].type != ONU_GPE_COP_LIST) {
+ 
+ 				/* workaround for GPONSYS-188 / GPONSW-895 */
+ 				if (cop_tbl_cfg[param->id].type == ONU_GPE_COP_HASH) {
+diff -urN a/src/drv_onu_ll_cop.c b/src/drv_onu_ll_cop.c
+--- a/src/drv_onu_ll_cop.c	2026-09-15 17:22:59.645968876 +0100
++++ b/src/drv_onu_ll_cop.c	2026-09-15 17:22:59.646916326 +0100
+@@ -422,8 +422,11 @@
+ 		 * \todo:
+ 		 * The table is initialized with the maximum size (IPV4_SOURCE_FILTER),
+ 		 * thus an memory overhead can be optimized, maybe also by using malloc...
++		 * #FAITHFUL-999zzzzs9: ALL EIGHT rows, 0x200 bytes -- oracle cop_init @0x4fee4-0x4fef8:
++		 * `addiu $4,$4,0x478; addu $4,$20,$4; addiu $5,$zero,0xff; jal memset;
++		 * addiu $6,$zero,0x200' (W324 section 2.5). Every NIL bit starts SET.
+ 		 */
+-		memset(&ctrl->cop_list_info, 0xFF, 4 * 16 * sizeof(uint32_t));
++		memset(&ctrl->cop_list_info, 0xFF, 8 * 16 * sizeof(uint32_t));
+ 	}
+ 
+ 	return errorcode;
+diff -urN a/src/drv_onu_ll_cop.h b/src/drv_onu_ll_cop.h
+--- a/src/drv_onu_ll_cop.h	2026-09-15 17:22:59.646040310 +0100
++++ b/src/drv_onu_ll_cop.h	2026-09-15 17:22:59.646337809 +0100
+@@ -280,6 +280,12 @@
+ 	    cop_message, AFTER the whole frame has been consumed (the oracle's receive never
+ 	    knows the expected length; its eight callers compare afterwards). */
+ 	COP_STATUS_RESP_LEN = 0x200,
++	/** #FAITHFUL-999zzzzs9 A LIST-table ADD whose NIL bit is set arrived with an entry index that is not a
++	    multiple of 4/nwords (tables narrower than four words only). ⚠ A POSITIVE literal like the
++	    two above: the oracle's LIST handler returns `addiu $2,$zero,0x100' @0x32f7c after
++	    `divu $zero,$4,$5 / mfhi / bnez' @0x32f70-0x32f78 (W324 section 3.2). The dispatcher maps
++	    it to -4000 - 0x100 = -4256 for userland. Do NOT "normalise" it. */
++	COP_STATUS_LIST_INDEX_ALIGN = 0x100,
+ 	/** #FAITHFUL-999zzzzhu Descriptor verification failed: the microcode's COP table
+ 	    config disagrees with software. ⚠ A POSITIVE literal, not a negative errorcode --
+ 	    the oracle accumulates `err |= 0x10' per mismatching field and RETURNS THAT WORD:
+diff -urN a/src/include/drv_onu_resource_gpe_tables.h b/src/include/drv_onu_resource_gpe_tables.h
+--- a/src/include/drv_onu_resource_gpe_tables.h	2026-09-15 17:22:59.646096426 +0100
++++ b/src/include/drv_onu_resource_gpe_tables.h	2026-09-15 17:22:59.646208566 +0100
+@@ -212,6 +212,16 @@
+ /** Table entry size */
+ #define ONU_GPE_LONG_FWD_TABLE_IPV6_MC_ENTRY_SIZE 256
+ 
++/** #FAITHFUL-999zzzzs9 (W324 section 6): the ONE downstream multicast source-filter table of 7.5.1.
++    cop_tbl_cfg row 34 = MSF table 2, type LIST, 512 rows of 128 bits, key 64 bits, named
++    "ONU_GPE_DS_MC_IP_SOURCE_FILTER_TABLE" in the oracle's .rodata (@+0x1eaac). 7.5.1 merged the
++    4.5.0 IPv4 and IPv6 source-filter tables (parked below at the unused ids 7 and 13) into it;
++    omcid adds and deletes its rows through gpe_table_entry_add/_delete, and the LIST handler
++    keeps this table's NIL bits in row 0 of its bitmap (W324 section 2.3). Same id as the
++    LONG_FWD_TABLE_IPV6(_MC) aliases above, which the oracle's long-fwd functions do NOT use
++    (they address ids 9/10/11/26/27, W324 section 7) -- see TASKS #403. */
++#define ONU_GPE_DS_MC_IP_SOURCE_FILTER_TABLE_ID ((ONU_GPE_COP_MSF << GPE_TABLE_COP_OFFSET) | 2)
++
+ /** Table identifier */
+ #define ONU_GPE_DS_MC_IPV4_SOURCE_FILTER_TABLE_ID ((ONU_GPE_COP_FID << GPE_TABLE_COP_OFFSET) | 7) /* 7.5.1: removed/merged; parked at unused id 7 */
+ /** HW coprocessor identifier */

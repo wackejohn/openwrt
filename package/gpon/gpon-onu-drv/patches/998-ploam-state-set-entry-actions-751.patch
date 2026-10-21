@@ -1,0 +1,151 @@
+# #152 BUNDLE A -- ploam_fsm_state_set's ENTRY ACTIONS. Four changes, all .ko-verified by me.
+#
+# 1. 🔴 THE O1 ENTRY ACTION WAS MISSING, and only ONE of the four O1 routes compensated.
+#    ORACLE jump-table index 1 @0x6a068: onu_timer_stop(0) / onu_timer_start(0, 0x3E8=1000) /
+#    sb $zero,0x738 @0x6a07c -- and then it FALLS THROUGH into the O0/O2 deactivation block.
+#    We had transcribed the two timer calls into fsm_o0 instead, so only the O0->O1 route armed
+#    the 1 s re-sync tick; fsm_o3 @0x6aaf0, fsm_o4 @0x6a6e0 and fsm_o6 @0x6a228 -- every LOS/LOF
+#    and TO1/TO2 fallback into O1 -- left timer 0 UNARMED.
+#    ⭐ Proof the arming does not belong in fsm_o0: the oracle's fsm_o0 @0x6b2dc has NO timer
+#    callee at all. Its complete R_MIPS_26 set is gtc_delay_adjust x1, onu_debug_print x2,
+#    ploam_fsm_state_set x2, plus one local static. So this patch MOVES the calls, it does not
+#    duplicate them.
+#    ⚠⚠ THE FALL-THROUGH IS THE SUBTLE PART: 0x6a07c is a plain `sb`, not a branch, so O1 also
+#    runs the full deactivation. Our existing `case O1: ... case O2:` already reproduced that;
+#    the timer work is simply inserted above it.
+#    ⬜ `ctx+0x738 = 0` NOT ported: that byte is a one-shot latch read by onu_gtc_ds_handle
+#    @0x21624 to gate optic_rx_pma_rx_data_reset(), and our tree has ZERO references to that
+#    function. Clearing a latch for a mechanism that does not exist would be a store nothing can
+#    read (#96's shape). It belongs with the PMA reset.
+#
+# 2. 🔴 THE OURS-ONLY LASER ENABLE IS REMOVED. We called optic_tx_enable(true) on ANY transition
+#    out of O7. The oracle's ploam_fsm_state_set has NO optic_tx_enable / gtc_tx_control_optic(1)
+#    relocation at all -- its only optic call is the O7 ENTRY turning the laser OFF (@0x6a03c).
+#    The re-enable lives in the O7 HANDLER (@0x6a148), gated on a valid
+#    Disable_Serial_Number(enable) MESSAGE. ⚠ LASER SAFETY: ours could fire from anything calling
+#    ploam_fsm_state_set(ctx, X != O7) with previous_state == O7, including the userspace
+#    `ploam_state_set` ioctl. Removing it narrows the enable condition to at most stock's.
+#    ⬜ Its faithful replacement is deferred TOGETHER WITH patch 996's, so the laser wave lands
+#    both halves at once. Net effect meanwhile is unchanged from 996: the transmitter stays off
+#    after an OLT re-enable.
+#
+# 3. O7 ENTRY ORDER. Oracle: laser OFF FIRST (@0x6a03c), then the GTC transmitter (@0x6a048),
+#    then the SN flag (@0x6a050), then a tail jump to gtc_ploam_flush (@0x6a060). Ours killed the
+#    laser LAST, leaving it powered across gtc_ploam_flush(). O7 is Emergency Stop.
+#    ⚠ gtc_tx_enable(false) is a faithful stand-in for gtc_tx_control(0,1): the second argument is
+#    DEAD on the disable arm (`beqz $4,0x56e9c` @0x56e48 skips the gtc_ploam_request_only_enable
+#    forward). Checked, because this is the one spot where "ours omits request_only" would look
+#    like a defect and is not.
+#
+# 4. `sstart_min = 0xFFFF` REMOVED -- ours-only. Bounded check: across the oracle's whole PLOAM
+#    region (0x696d4 ploam_state_get .. 0x6b390 tse_link32) there are ZERO `ori/addiu ...,0xffff`
+#    immediates. And on our side the field is WRITE-ONLY: patch 720 removed its only consumer
+#    (gtc_offset_set's sstart_min correction) and 730 removed offset_o5. Dead on both sides.
+#
+--- a/src/drv_onu_ploam.c
++++ b/src/drv_onu_ploam.c
+@@ -1948,9 +1948,14 @@
+ 		ploam_fsm_state_set(ploam_ctx, PLOAM_STATE_O7);
+ 	} else {
+ 		ONU_DEBUG_MSG("FSM O0->O1 prev state was not O7");
++		/* #FAITHFUL-PORT (#152 BUNDLE A, patch 998): the timer arming that
++		   used to be HERE has moved into ploam_fsm_state_set's O1 ENTRY
++		   ACTION, where the oracle keeps it. Measured: the oracle's fsm_o0
++		   @0x6b2dc has NO timer callee at all — its complete R_MIPS_26 set
++		   is gtc_delay_adjust x1, onu_debug_print x2, ploam_fsm_state_set
++		   x2 and one local static. Doing it here armed timer 0 on the
++		   O0->O1 route ONLY; see the entry action for why that mattered. */
+ 		ploam_fsm_state_set(ploam_ctx, PLOAM_STATE_O1);
+-		onu_timer_stop(ONU_TIMER_TO0);
+-		onu_timer_start(ONU_TIMER_TO0, ONU_TIMER_SYNC_VALUE);
+ 	}
+ 
+ 	return 0;
+@@ -2735,25 +2740,81 @@
+ 	    (ploam_ctx->curr_state != PLOAM_STATE_O5 &&
+ 		ploam_ctx->previous_state == PLOAM_STATE_O5))
+ 		ploam_ctx->o5_change_elapsed_sec = onu_elapsed_time_sec_get(0);
+-	/* activate laser in optic driver at leaving O7 */
+-	if (new_state != PLOAM_STATE_O7 &&
+-		ploam_ctx->previous_state == PLOAM_STATE_O7)
+-		optic_tx_enable (true);
++	/* #FAITHFUL-PORT (#152 BUNDLE A, patch 998) 🔴 THE OURS-ONLY LASER ENABLE
++	   IS GONE. We used to call optic_tx_enable(true) on ANY transition out of
++	   O7. The oracle's ploam_fsm_state_set contains NO optic_tx_enable and no
++	   gtc_tx_control_optic(1) relocation whatsoever — its only optic call is
++	   the O7 ENTRY turning the laser OFF (@0x6a03c). The re-enable lives in
++	   the O7 HANDLER (gtc_tx_control_optic(1) @0x6a148) and is gated on a
++	   valid Disable_Serial_Number(enable) MESSAGE, not on a transition.
++	   ⚠ LASER SAFETY: ours could be triggered by anything that called
++	   ploam_fsm_state_set(ctx, X != O7) while previous_state == O7 —
++	   including the userspace `ploam_state_set` ioctl. Stock requires the
++	   OLT's message. Removing it narrows the enable condition to at most
++	   stock's, which is the safe direction.
++	   ⬜ Its faithful replacement is deferred WITH patch 996's deferral so the
++	   laser wave lands both halves together: see fsm_o7_dis_ser_num_handle
++	   and port_scoping/PLOAM_FSM_DECODE_2026-08-05.md §3a. Until then the
++	   transmitter simply stays off after an OLT re-enable — already recorded
++	   there, unchanged by this patch. */
+ 
+ 	switch (ploam_ctx->curr_state) {
+ 	case PLOAM_STATE_O5:
+ 		link_data_request(1);
+ 		break;
+ 	case PLOAM_STATE_O7:
++		/* #FAITHFUL-PORT (patch 998): ORDER — the oracle kills the LASER
++		   FIRST (@0x6a03c gtc_tx_control_optic(0)), then the GTC transmitter
++		   (@0x6a048 gtc_tx_control(0,1)), then clears the SN flag (@0x6a050),
++		   then tail-jumps to gtc_ploam_flush (@0x6a060). O7 is Emergency
++		   Stop: the requirement is to stop transmitting immediately, and we
++		   were leaving the laser powered across gtc_ploam_flush().
++		   ⚠ gtc_tx_enable(false) is a faithful stand-in for the oracle's
++		   gtc_tx_control(0, 1): its second argument is DEAD on the disable
++		   arm (`beqz $4,0x56e9c` @0x56e48 skips the
++		   gtc_ploam_request_only_enable forward), so the two are equivalent
++		   here. Checked, because this is the one place where "ours omits
++		   request_only" would look like a defect and is not. */
++		optic_tx_enable(false);
+ 		gtc_tx_enable(false);
+ 		ploam_ctx->sn_mode = false;
+ 		gtc_ploam_flush();
+-		optic_tx_enable (false);
+ 		break;
+ 	case PLOAM_STATE_O1:
++		/* #FAITHFUL-PORT (#152 BUNDLE A, patch 998): THE O1 ENTRY ACTION.
++		   ORACLE jump-table index 1 @0x6a068: onu_timer_stop(0) (a0 in the
++		   delay slot @0x6a06c) · onu_timer_start(0, 0x3E8 = 1000) (a1 in the
++		   delay slot @0x6a078) · sb $zero,0x738($16) @0x6a07c · and then it
++		   FALLS THROUGH into the O0/O2 block at 0x6a080.
++		   ⚠⚠ THE FALL-THROUGH IS INVISIBLE UNLESS YOU NOTICE 0x6a07c IS A
++		   PLAIN `sb`, NOT A BRANCH — reading O1 as "timers only" would drop
++		   the entire deactivation for O1. Our existing case-fallthrough to
++		   PLOAM_STATE_O2 below already reproduces it; this just adds the
++		   timer work above it, in the oracle's order.
++		   🔴 WHY THIS IS A REAL DEFECT: the arming used to live in fsm_o0
++		   (removed there by this patch), so ONLY the O0->O1 route armed the
++		   1 s re-sync tick. The other three O1 entries — fsm_o3 @0x6aaf0,
++		   fsm_o4 @0x6a6e0, fsm_o6 @0x6a228, i.e. every LOS/LOF and TO1/TO2
++		   fallback — left timer 0 UNARMED, so the ONU could sit in O1
++		   without the periodic wake that drives re-synchronisation. PON
++		   activation path; unobservable fiber-less.
++		   ⬜ NOT PORTED: `ctx+0x738 = 0`. That byte is a ONE-SHOT LATCH read
++		   by onu_gtc_ds_handle @0x21624 to gate optic_rx_pma_rx_data_reset()
++		   — and our tree has ZERO references to that function, so the whole
++		   mechanism is unported. Adding the clear alone would be a store
++		   nothing can read (#96's shape). It belongs with the PMA reset. */
++		onu_timer_stop(ONU_TIMER_TO0);
++		onu_timer_start(ONU_TIMER_TO0, ONU_TIMER_SYNC_VALUE);
++		/* FALLTHROUGH — oracle 0x6a07c is a plain sb, not a branch */
+ 	case PLOAM_STATE_O0:
+-		ploam_ctx->sstart_min = 0xFFFF;
+ 	case PLOAM_STATE_O2:
++		/* #FAITHFUL-PORT (patch 998): `sstart_min = 0xFFFF` REMOVED — it was
++		   OURS-ONLY. Bounded check: across the oracle's entire PLOAM region
++		   (0x696d4 `ploam_state_get` .. 0x6b390 `tse_link32`) there are ZERO
++		   `ori/addiu ...,0xffff` immediates, so no oracle function there
++		   writes that value. And on our side the field is now WRITE-ONLY —
++		   patch 720 removed its only consumer (gtc_offset_set's sstart_min
++		   correction) and 730 removed offset_o5. Dead storage either way. */
+ 		ploam_fsm_cleanup(ploam_ctx);
+ 		break;
+ 	default:

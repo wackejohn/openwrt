@@ -1,0 +1,97 @@
+diff -urN a/src/drv_optic_common.c b/src/drv_optic_common.c
+--- a/src/drv_optic_common.c	2026-09-02 10:37:42.149373404 +0100
++++ b/src/drv_optic_common.c	2026-09-02 10:37:42.152135623 +0100
+@@ -1479,6 +1479,36 @@
+ 				     -4001}, and -4001 only when the shadow is corrupt, so the practical
+ 				     exposure is small. */
+ 				ret = optic_dcdc_apd_set (p_ctrl, OPTIC_DISABLE);
++				/* 🔴 #FAITHFUL-PORT(999zzzzzzzzz9 / W164 §Q5): W164 TICK-ABORT: the oracle returns here
++				   on a non-zero rc and abandons the rest of the measurement cycle.
++				   Verified in the binary personally, not taken from the spec:
++				     a2cc  jal  optic_dcdc_apd_set
++				     a2d0  move $5,$zero          DELAY SLOT: a1 = 0 = DISABLE
++				     a2d4  bnez $2,0xa4d0         <- non-zero: jump to the EPILOGUE
++				     a2d8  lw   $ra,0x2c($sp)     DELAY SLOT of that branch
++				   and 0xa4d0 lands INSIDE the register-restore run, which means it
++				   skips `move $2,$18` @0xa4c8 — the normal path's return-value setup.
++				   ⇒ the abort returns the APD error VERBATIM, and everything after this
++				   point in the cycle (the ctrl+0x688 branch, temp_ext, temperature_store,
++				   the alarm check, the power/RSSI chain and every bias/codeword call) is
++				   skipped for that tick.
++				   ⛔⛔ `continue` IS THE RIGHT TRANSLATION HERE, AND #182 IS THE REASON TO
++				     SAY SO EXPLICITLY RATHER THAN QUIETLY. Patch 740 had to REMOVE a
++				     `continue` from the temperature arms a few lines above, because there
++				     the oracle's `beqz` skips only the LOGGING and both paths fall through
++				     to `optic_temperature_store`. Our `continue` abandoned the cycle and
++				     the FSM could never reach RUN. The distinction is not the idiom, it is
++				     what the ORACLE does: there it falls through, here it genuinely
++				     returns. Three sibling sites in this same block already use `continue`
++				     for exactly this (temperature_store, the alarm check, the mode gate).
++				   ⚠ EXPOSURE IS SMALL AND STATED, so this is not sold as a big fix:
++				     `optic_dcdc_apd_set`'s reachable set is {0, -1, -4001} — -4001 only
++				     when `dcdc_apd_shadow` is neither 0 nor 1 (corrupt), -1 only when the
++				     LL write-back check fails, and a no-change request returns 0. So this
++				     arm almost never fires. It is ported because the oracle does it, not
++				     because it was observed. */
++				if (ret != OPTIC_STATUS_OK)
++					continue;
+ 			} else {
+ 				/* 🔴🔴 THE ARM THAT WAS MISSING (oracle
+ 				   @0xa2f4-0xa334). Without it the FIRST excursion
+@@ -1521,6 +1551,19 @@
+ 					   or the shadow it maintains is only half-updated, which is
+ 					   worse than not updating it at all. */
+ 					ret = optic_dcdc_apd_set (p_ctrl, OPTIC_ENABLE);
++					/* Same abort as the DISABLE arm, reached the other way round —
++					   the oracle's test here is INVERTED and the fall-through is
++					   the error path, which is easy to read backwards:
++					     a32c  jal  optic_dcdc_apd_set
++					     a330  addiu $5,$zero,0x1   DELAY SLOT: a1 = 1 = ENABLE
++					     a334  beqz $2,0xa2dc       <- ZERO: rejoin the normal path
++					     a338  lw   $ra,0x2c($sp)   DELAY SLOT
++					     a33c  j    0xa4d4          non-zero: EPILOGUE
++					   i.e. `beqz` branches AWAY to success, so the straight-line
++					   continuation is the ABORT. Reading @0xa334 as "branch on
++					   error" inverts the whole arm. */
++					if (ret != OPTIC_STATUS_OK)
++						continue;
+ 				}
+ 				/* else: inside the window but ON an edge -> leave the
+ 				   supply in whatever state it is in. The oracle's
+diff -urN a/src/drv_optic_linux.c b/src/drv_optic_linux.c
+--- a/src/drv_optic_linux.c	2026-09-02 10:37:42.149532981 +0100
++++ b/src/drv_optic_linux.c	2026-09-02 10:37:42.152153923 +0100
+@@ -2238,10 +2238,30 @@
+ 	   floated, LOS asserted — and the host lane works; the stock baseline capture was taken
+ 	   over that link. The fear that driving RX_LOS would drop lct0 was refuted by measurement,
+ 	   not argued away. Without the request, optic_check_rx_alarm would drive an unclaimed pin. */
+-	if (gpio_request ( OPTIC_GPIO_PIN_RX_LOS, "RX_LOS" ) < 0) {
++	/* 🔴 #FAITHFUL-PORT(999zzzzzzzzz9 / W168): CALL THE HELPER, DO NOT OPEN-CODE A WEAKER
++	   COPY OF IT. This was an inline `gpio_request()` + `gpio_direction_output()` pair, and
++	   the oracle calls `optic_gpio_init(3, 1, NULL, "RX_LOS")` — relocation
++	   `.rel.init.text` offset 0x15c, `R_MIPS_26 optic_gpio_init`, well inside
++	   `.init.text`'s 0x428 bytes.
++	   ⇒ WHAT THE OPEN-CODED VERSION LACKED IS THE RECOVERY PATH, and it is the whole
++	     reason the helper exists: on a failed request `optic_gpio_init` frees the pin if it
++	     reads asserted, logs the oracle's own "gpio port %d made free", and RETRIES ONCE.
++	     Ours printed and gave up, so a pin left claimed by a previous load stayed claimed
++	     and `optic_check_rx_alarm` then drove an unclaimed GPIO. That is the same class as
++	     the mod_sfp_i2c finding where GPIO 34 is never freed and a second insmod fails.
++	   ⚠ AND THE ARGUMENT THAT LOOKS LIKE A LEVEL IS NOT ONE (W168 §Q3): `as_output = 1`
++	     selects "configure as a driven output", and the helper then drives the pin HIGH
++	     unconditionally. `optic_gpio_init` has ZERO `gpio_direction_input` in its span, so
++	     it carries NONE of the open-drain inversion that `optic_gpio_set` does — there,
++	     value 1 RELEASES to high-Z and value != 1 drives LOW. Do not unify the two.
++	   ⚠ The bench safety argument for claiming this pin at all is unchanged and was
++	     measured, not argued: STOCK on this unit shows `gpio-3 (RX_LOS) in hi` fiber-less
++	     and its host lane works, so requesting it does not drop lct0.
++	   ⚠ The rc is DISCARDED deliberately — the oracle's failure path only prints
++	     ("[los]gpio3 request failed", $LC39) and does not abort `optic_init`. */
++	if (optic_gpio_init ( OPTIC_GPIO_PIN_RX_LOS, 1, NULL, "RX_LOS" )
++	    != OPTIC_STATUS_OK) {
+ 		OPTIC_DEBUG_ERR("[los]gpio%d request failed", OPTIC_GPIO_PIN_RX_LOS);
+-	} else {
+-		(void) gpio_direction_output ( OPTIC_GPIO_PIN_RX_LOS, 1 );
+ 	}
+ 	if (!pma)
+ 		result = -ENODEV;

@@ -1,0 +1,239 @@
+#182 ROOT CAUSE — goi_range_cfg_set: the 7.5.1 payload is 40 bytes, ours was 44, and the drift
+starts BEFORE the over-current thresholds
+
+THE CHAIN, end to end, every link measured:
+  our range payload is mis-laid-out
+    -> config.monitor.oc_ibias_thr / oc_imod_thr are read from the WRONG OFFSETS
+    -> optic_mpd_init's guard `oc_ibias_thr == 0 || oc_imod_thr == 0 || > max` fires
+    -> it returns OPTIC_STATUS_INVAL_OCTHR = **-4016** (the exact code seen in
+       "optic_bosa_init/optic_ll_mpd_init: -4016")
+    -> goi_init_ctrl FAILS
+    -> userland re-drives the whole config sequence -> the FSM cycles 2->3->4->8
+    -> every cycle calls goi_init_ctrl -> optic_mm_init, which RESETS measure_type[] to NONE and
+       zeroes every measure_index[]
+    -> the measurement type walk restarts from type 0 before it can reach the temperature types
+    -> calibrate.temperature_ext stays 0 -> the 0xFFFF ith/se sentinel -> the -4008 dmesg storm
+    -> state 9 is never requested.
+
+THE LAYOUT, from the oracle's own usage[] block for goi_range_cfg_set (21 fields):
+    0x00 tabletemp_extcorr_min/max, extnom_min/max, intcorr_min/max, intnom_min/max   8 x u16
+    0x10 ibias_max            0x12 imod_max
+    0x14 **iavg_max**                     <-- WE DID NOT HAVE THIS FIELD AT ALL
+    0x16 ibiasimod_max        0x18 cint_max[2]
+    0x1a vapd_min             0x1c vapd_max
+    0x1e sat_min (u8)         0x1f sat_max (u8)
+    0x20 oc_imod_thr          0x22 oc_ibias_thr        0x24 oc_ibias_imod_thr
+    0x26 **power_report_min**             <-- ALSO ABSENT FROM OURS
+    => 0x28 = 40 bytes.
+OURS had NO iavg_max, and FOUR ours-only fields (vcore_min/max, vddr_min/max) sitting between
+sat_max and oc_imod_thr => 44 bytes, with oc_imod_thr at 0x26 instead of 0x20.
+
+CONFIRMED INDEPENDENTLY ON THE BENCH. Stock, this same spare, `optic goircg`:
+    ... ibias_max=15360 imod_max=20480 iavg_max=20480 ibiasimod_max=30720 cint_max="7 7"
+    vapd_min=10240 vapd_max=30720 sat_min=111 sat_max=199
+    oc_imod_thr=80 oc_ibias_thr=60 oc_ibias_imod_thr=100 power_report_min=39
+Stock emits iavg_max and power_report_min and emits NO vcore/vddr — field for field the oracle's
+usage[] order. Two independent sources, same answer.
+
+FIXED: wire struct -> the 40-byte layout (+iavg_max, +power_report_min, -vcore/vddr x4), both
+handler directions, and the CLI (usage[] x2, sscanf 24 -> 22 fields, and the get-side sprintf so
+`optic goircg` prints byte-for-byte what stock prints).
+⚠ vcore_min/max and vddr_min/max STAY in the INTERNAL struct optic_config_range — drv_optic_calc.c
+:196-197 still reads vcore_min/max. They simply lose their wire source, which is what stock does.
+Removing them from the internal struct would be a separate, larger change.
+⭐ A compile-time assertion pins the payload at 40 bytes, so a future field addition fails the
+build instead of silently shifting the thresholds again — which is exactly how this bug behaved.
+
+⭐⭐ WHY THIS WAS FOUND ONLY NOW, and it is a method note worth keeping: three earlier hypotheses
+(enum shift, PMA base, averaging depth) were all refuted by measurement, and the one that finally
+located it was a devmem READ-BACK of the config register on the live clone — ch0..ch9 all held the
+type-0 word while the RESULT registers held real, varying ADC conversions. That proved the
+hardware and the addresses were fine and sent the search upstream to who keeps restarting the walk.
+
+Spec: port_scoping/OPTIC_MEASUREMENT_ENGINE_ORACLE_SPEC_2026-08-09.md
+Evidence: port_scoping/stock_bench_baseline/clone_r136_pma_readback.txt
+GATE: build_verify.sh 2cq.
+--- a/src/include/drv_optic_goi_interface.h
++++ b/src/include/drv_optic_goi_interface.h
+@@ -220,6 +220,11 @@
+ 	uint16_t ibias_max;
+ 	/** Maximum Imod, <<OPTIC_FLOAT2INTSHIFT_CURRENT, in mA */
+ 	uint16_t imod_max;
++	/** Maximum average current, <<OPTIC_FLOAT2INTSHIFT_CURRENT, in mA.
++	    #FAITHFUL-800: NEW in the 7.5.1 wire layout, at payload offset 0x14 -- BETWEEN
++	    imod_max and ibiasimod_max. Its absence is what shifted every later field,
++	    including both over-current thresholds. */
++	uint16_t iavg_max;
+ 	/** Maximum Ibias+Imod, <<OPTIC_FLOAT2INTSHIFT_CURRENT, in mA */
+ 	uint16_t ibiasimod_max;
+ 	/** Bias/Modulation integration coefficient maximum value */
+@@ -233,22 +238,28 @@
+ 	uint8_t sat_min;
+ 	/** Maximum duty cycle saturation */
+ 	uint8_t sat_max;
+-	/** Minimum Vcore voltage, <<OPTIC_FLOAT2INTSHIFT_VOLTAGE, in V */
+-	uint16_t vcore_min;
+-	/** Maximum Vcore voltage, <<OPTIC_FLOAT2INTSHIFT_VOLTAGE, in V */
+-	uint16_t vcore_max;
+-	/** Minimum Vcore voltage, <<OPTIC_FLOAT2INTSHIFT_VOLTAGE, in V */
+-	uint16_t vddr_min;
+-	/** Maximum Vcore voltage, <<OPTIC_FLOAT2INTSHIFT_VOLTAGE, in V */
+-	uint16_t vddr_max;
++	/* #FAITHFUL-800: vcore_min/max and vddr_min/max are NOT on the 7.5.1 wire and have
++	   been REMOVED from this payload. They remain in the INTERNAL struct optic_config_range
++	   because drv_optic_calc.c:196-197 still reads vcore_min/max -- they simply have no
++	   wire source any more, exactly as in stock. Do not re-add them here: they sat between
++	   sat_max and oc_imod_thr and are precisely what pushed the over-current thresholds
++	   6 bytes past where stock writes them. */
+ 	/** Modulation overcurrent threshold */
+ 	uint16_t oc_imod_thr;
+ 	/** Bias overcurrent threshold */
+ 	uint16_t oc_ibias_thr;
+ 	/** Bias and Imod sum overcurrent threshold */
+ 	uint16_t oc_ibias_imod_thr;
++	/** Minimum reportable optical power. #FAITHFUL-800: NEW in 7.5.1, payload 0x26. */
++	uint16_t power_report_min;
+ } __PACKED__;
+ 
++/* #FAITHFUL-800: pin the 7.5.1 payload geometry. The oracle's usage[] block for
++   goi_range_cfg_set lists 21 fields ending in power_report_min; summing their widths gives
++   0x28 = 40 bytes. Ours was 44 (no iavg_max, four extra vcore/vddr). */
++typedef char optic800_range_config_is_40[
++	(sizeof(struct optic_range_config) == 40) ? 1 : -1];
++
+ 
+ /** Table transfer parameters.
+     Used to copy tables between driver and application. */
+--- a/src/drv_optic_common.h
++++ b/src/drv_optic_common.h
+@@ -589,10 +589,16 @@
+ 	uint16_t ibias_max;
+ 	/** Maximum Imod, <<OPTIC_FLOAT2INTSHIFT_CURRENT */
+ 	uint16_t imod_max;
++	/** Maximum average current, <<OPTIC_FLOAT2INTSHIFT_CURRENT.
++	    #FAITHFUL-800: 7.5.1 wire field at payload 0x14, between imod_max and
++	    ibiasimod_max. Mirrored here in wire order so the two stay easy to compare. */
++	uint16_t iavg_max;
+ 	/** Maximum Ibias+Imod, <<OPTIC_FLOAT2INTSHIFT_CURRENT */
+ 	uint16_t ibiasimod_max;
+ 	/** Bias/Modulation integration coefficient maximum value */
+ 	uint8_t intcoeff_max[2];
++	/** Minimum reportable optical power. #FAITHFUL-800: 7.5.1 wire field, payload 0x26. */
++	uint16_t power_report_min;
+ 
+ 	/** Minimum VAPD voltage, <<OPTIC_FLOAT2INTSHIFT_VOLTAGE */
+ 	uint16_t vapd_min;
+--- a/src/drv_optic_goi.c
++++ b/src/drv_optic_goi.c
+@@ -199,6 +199,7 @@
+ 
+ 	range->ibias_max             = param->ibias_max;
+ 	range->imod_max              = param->imod_max;
++	range->iavg_max              = param->iavg_max;
+ 	range->ibiasimod_max         = param->ibiasimod_max;
+ 	for (i=OPTIC_BIAS; i<=OPTIC_MOD; i++)
+ 		range->intcoeff_max[i] = param->intcoeff_max[i];
+@@ -207,10 +208,10 @@
+ 	range->vapd_max              = param->vapd_max;
+ 	range->sat_min               = param->sat_min;
+ 	range->sat_max               = param->sat_max;
+-	range->vcore_min             = param->vcore_min;
+-	range->vcore_max             = param->vcore_max;
+-	range->vddr_min              = param->vddr_min;
+-	range->vddr_max              = param->vddr_max;
++	/* #FAITHFUL-800: vcore and vddr min/max are not on the 7.5.1 wire; they keep whatever the
++	   internal struct holds (0) and are still read by optic_calc_* -- see the note in
++	   drv_optic_goi_interface.h. */
++	range->power_report_min      = param->power_report_min;
+ 
+ 	/* this block is configured and needed in monitor since
+ 		confiugred in MPD */
+@@ -308,6 +309,7 @@
+ 
+ 	param->ibias_max             = range->ibias_max;
+ 	param->imod_max              = range->imod_max;
++	param->iavg_max              = range->iavg_max;
+ 	param->ibiasimod_max         = range->ibiasimod_max;
+ 	for (i=OPTIC_BIAS; i<=OPTIC_MOD; i++)
+ 		param->intcoeff_max[i] = range->intcoeff_max[i];
+@@ -316,10 +318,8 @@
+ 	param->vapd_max              = range->vapd_max;
+ 	param->sat_min               = range->sat_min;
+ 	param->sat_max               = range->sat_max;
+-	param->vcore_min             = range->vcore_min;
+-	param->vcore_max             = range->vcore_max;
+-	param->vddr_min              = range->vddr_min;
+-	param->vddr_max              = range->vddr_max;
++	/* #FAITHFUL-800: vcore/vddr left the wire; power_report_min and iavg_max joined it. */
++	param->power_report_min      = range->power_report_min;
+ 
+ 	return OPTIC_STATUS_OK;
+ }
+--- a/src/drv_optic_cli.c
++++ b/src/drv_optic_cli.c
+@@ -528,19 +528,17 @@
+ 		"- uint16_t tabletemp_intnom_max" OPTIC_CRLF
+ 		"- uint16_t ibias_max" OPTIC_CRLF
+ 		"- uint16_t imod_max" OPTIC_CRLF
++		"- uint16_t iavg_max" OPTIC_CRLF
+ 		"- uint16_t ibiasimod_max" OPTIC_CRLF
+-		"- uint8_t intcoeff_max[2]" OPTIC_CRLF
++		"- uint8_t cint_max[2]" OPTIC_CRLF
+ 		"- uint16_t vapd_min" OPTIC_CRLF
+ 		"- uint16_t vapd_max" OPTIC_CRLF
+ 		"- uint8_t sat_min" OPTIC_CRLF
+ 		"- uint8_t sat_max" OPTIC_CRLF
+-		"- uint16_t vcore_min" OPTIC_CRLF
+-		"- uint16_t vcore_max" OPTIC_CRLF
+-		"- uint16_t vddr_min" OPTIC_CRLF
+-		"- uint16_t vddr_max" OPTIC_CRLF
+ 		"- uint16_t oc_imod_thr" OPTIC_CRLF
+ 		"- uint16_t oc_ibias_thr" OPTIC_CRLF
+ 		"- uint16_t oc_ibias_imod_thr" OPTIC_CRLF
++		"- uint16_t power_report_min" OPTIC_CRLF
+ 		OPTIC_CRLF
+ 		"Output Parameter" OPTIC_CRLF
+ 		"- enum optic_errorcode errorcode" OPTIC_CRLF
+@@ -553,8 +551,8 @@
+ 	if ((ret = optic_cli_check_help(p_cmd, usage, bufsize_max, p_out)) >= 0) {
+ 		return ret;
+ 	}
+-	ret = optic_cli_sscanf(p_cmd, "%hu %hu %hu %hu %hu %hu %hu %hu %hu %hu %hu %bu[2] %hu %hu %bu %bu %hu %hu %hu %hu %hu %hu %hu", &param.tabletemp_extcorr_min, &param.tabletemp_extcorr_max, &param.tabletemp_extnom_min, &param.tabletemp_extnom_max, &param.tabletemp_intcorr_min, &param.tabletemp_intcorr_max, &param.tabletemp_intnom_min, &param.tabletemp_intnom_max, &param.ibias_max, &param.imod_max, &param.ibiasimod_max, &param.intcoeff_max[0], &param.vapd_min, &param.vapd_max, &param.sat_min, &param.sat_max, &param.vcore_min, &param.vcore_max, &param.vddr_min, &param.vddr_max, &param.oc_imod_thr, &param.oc_ibias_thr, &param.oc_ibias_imod_thr);
+-	if (ret != 24) {
++	ret = optic_cli_sscanf(p_cmd, "%hu %hu %hu %hu %hu %hu %hu %hu %hu %hu %hu %hu %bu[2] %hu %hu %bu %bu %hu %hu %hu %hu", &param.tabletemp_extcorr_min, &param.tabletemp_extcorr_max, &param.tabletemp_extnom_min, &param.tabletemp_extnom_max, &param.tabletemp_intcorr_min, &param.tabletemp_intcorr_max, &param.tabletemp_intnom_min, &param.tabletemp_intnom_max, &param.ibias_max, &param.imod_max, &param.iavg_max, &param.ibiasimod_max, &param.intcoeff_max[0], &param.vapd_min, &param.vapd_max, &param.sat_min, &param.sat_max, &param.oc_imod_thr, &param.oc_ibias_thr, &param.oc_ibias_imod_thr, &param.power_report_min);
++	if (ret != 22) {
+ 		return optic_cli_check_help("-h", usage, bufsize_max, p_out);
+ 	}
+ 	fct_ret = goi_range_cfg_set(p_dev, &param);
+@@ -594,19 +592,17 @@
+ 		"- uint16_t tabletemp_intnom_max" OPTIC_CRLF
+ 		"- uint16_t ibias_max" OPTIC_CRLF
+ 		"- uint16_t imod_max" OPTIC_CRLF
++		"- uint16_t iavg_max" OPTIC_CRLF
+ 		"- uint16_t ibiasimod_max" OPTIC_CRLF
+-		"- uint8_t intcoeff_max[2]" OPTIC_CRLF
++		"- uint8_t cint_max[2]" OPTIC_CRLF
+ 		"- uint16_t vapd_min" OPTIC_CRLF
+ 		"- uint16_t vapd_max" OPTIC_CRLF
+ 		"- uint8_t sat_min" OPTIC_CRLF
+ 		"- uint8_t sat_max" OPTIC_CRLF
+-		"- uint16_t vcore_min" OPTIC_CRLF
+-		"- uint16_t vcore_max" OPTIC_CRLF
+-		"- uint16_t vddr_min" OPTIC_CRLF
+-		"- uint16_t vddr_max" OPTIC_CRLF
+ 		"- uint16_t oc_imod_thr" OPTIC_CRLF
+ 		"- uint16_t oc_ibias_thr" OPTIC_CRLF
+ 		"- uint16_t oc_ibias_imod_thr" OPTIC_CRLF
++		"- uint16_t power_report_min" OPTIC_CRLF
+ 		OPTIC_CRLF;
+ #else
+ #undef usage
+@@ -617,7 +613,7 @@
+ 		return ret;
+ 	}
+ 	fct_ret = goi_range_cfg_get(p_dev, &param);
+-	return sprintf(p_out, "errorcode=%d tabletemp_extcorr_min=%hu tabletemp_extcorr_max=%hu tabletemp_extnom_min=%hu tabletemp_extnom_max=%hu tabletemp_intcorr_min=%hu tabletemp_intcorr_max=%hu tabletemp_intnom_min=%hu tabletemp_intnom_max=%hu ibias_max=%hu imod_max=%hu ibiasimod_max=%hu intcoeff_max=\"%u %u\" vapd_min=%hu vapd_max=%hu sat_min=%u sat_max=%u vcore_min=%hu vcore_max=%hu vddr_min=%hu vddr_max=%hu oc_imod_thr=%hu oc_ibias_thr=%hu oc_ibias_imod_thr=%hu " OPTIC_CRLF, (int)fct_ret, param.tabletemp_extcorr_min, param.tabletemp_extcorr_max, param.tabletemp_extnom_min, param.tabletemp_extnom_max, param.tabletemp_intcorr_min, param.tabletemp_intcorr_max, param.tabletemp_intnom_min, param.tabletemp_intnom_max, param.ibias_max, param.imod_max, param.ibiasimod_max, param.intcoeff_max[0], param.intcoeff_max[1], param.vapd_min, param.vapd_max, param.sat_min, param.sat_max, param.vcore_min, param.vcore_max, param.vddr_min, param.vddr_max, param.oc_imod_thr, param.oc_ibias_thr, param.oc_ibias_imod_thr);
++	return sprintf(p_out, "errorcode=%d tabletemp_extcorr_min=%hu tabletemp_extcorr_max=%hu tabletemp_extnom_min=%hu tabletemp_extnom_max=%hu tabletemp_intcorr_min=%hu tabletemp_intcorr_max=%hu tabletemp_intnom_min=%hu tabletemp_intnom_max=%hu ibias_max=%hu imod_max=%hu iavg_max=%hu ibiasimod_max=%hu cint_max=\"%u %u\" vapd_min=%hu vapd_max=%hu sat_min=%u sat_max=%u oc_imod_thr=%hu oc_ibias_thr=%hu oc_ibias_imod_thr=%hu power_report_min=%hu " OPTIC_CRLF, (int)fct_ret, param.tabletemp_extcorr_min, param.tabletemp_extcorr_max, param.tabletemp_extnom_min, param.tabletemp_extnom_max, param.tabletemp_intcorr_min, param.tabletemp_intcorr_max, param.tabletemp_intnom_min, param.tabletemp_intnom_max, param.ibias_max, param.imod_max, param.iavg_max, param.ibiasimod_max, param.intcoeff_max[0], param.intcoeff_max[1], param.vapd_min, param.vapd_max, param.sat_min, param.sat_max, param.oc_imod_thr, param.oc_ibias_thr, param.oc_ibias_imod_thr, param.power_report_min);
+ }
+ 
+ /** Handle command

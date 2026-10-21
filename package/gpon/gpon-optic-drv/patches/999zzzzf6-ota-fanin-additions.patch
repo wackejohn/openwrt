@@ -1,0 +1,166 @@
+# #FAITHFUL-PORT — the `optic_mpd_ota_calibration` FAN-IN, part 1 of 3: the three PURE-ADDITION sites.
+# Spec: port_scoping/a4_specs/W78_OTA_CALIBRATION_CALL_SITES.md §16 rows 3, 4 and 11.
+# 
+# THE GAP. Measured with `re_callees --callers` on both sides: the oracle has **TWELVE** callers of
+# `optic_mpd_ota_calibration` and we had **TWO** (`bosa_singleloop_ctrl`, `optic_debug_switch`). The
+# CALLEE is done and faithful — ours is 264 B against the oracle's 224 and satisfies all eight items of
+# W59 §11.4, including the `ctrl+0x576 <- ctrl+0x574` snapshot on the success path only. **What was
+# missing is the fan-in**, and W78 decoded all twelve guards so it can be written per site rather than
+# swapped blind. Every one of the twelve has a DIFFERENT predicate.
+# 
+# WHY ONLY THREE SITES HERE. The ten missing ones split three ways, and only these three are pure
+# ADDITIONS that remove no existing behaviour:
+#   * **CLASS B, absent (this patch, 2 of 3):** `bert_enable`, `bert_disable`.
+#   * **CLASS C, staged (this patch, 1):** `cal_mpd_level_find` — the call site was written out IN A
+#     COMMENT by an earlier patch, explicitly "when it lands, this becomes …". It has landed.
+#   * **CLASS A, the decomposition substitution (5 sites, NOT here):** `cal_mpd_ref_codeword_set`, its
+#     `dbg` twin, `optic_bosa_init`, `optic_bosa_powerlevel_set`, `bosa_dualloop_ctrl` all call our
+#     `optic_mpd_calibrate_level` + `optic_mpd_codeword_calc` pair. Replacing that with the full
+#     four-stage cfr/mpd/P0/P1 calibration is a behavioural EXPANSION on the laser path and lands as
+#     its own patch, together with `optic_bosa_powerlevel_set`'s `timer_start(2,1000)` and
+#     `optic_bosa_init`'s tolerance set `{0,+4313,-4314,-4315}`.
+#   * **ALSO NOT HERE — `cal_mpd_offset_find` is a SUBSTITUTION, not an addition, and W78 is what
+#     revealed it.** Row 1 says the oracle's copy is FRAMELESS WITH ONE CALLEE TOTAL, i.e. literally
+#     `if (mode != BOSA) return -1; return ota_calibration(ctrl);`. Ours brackets
+#     `optic_mpd_offset_cancel` with a rogue-interrupt save/restore. `re_callees` confirms the oracle
+#     side: 1 callee, a tail call. (`optic_mpd_offset_cancel` keeps its other caller at
+#     `drv_optic_mpd.c:1044`, so removing this one will not orphan it.) Goes with Class A.
+#   * **THE TIMER (index 2) IS DELIBERATELY LAST AND SEPARATE.** Our tree defines only
+#     `OPTIC_TIMER_ID_MEASURE 0` and `OPTIC_TIMER_ID_APD_ADAPT 1`; the oracle has a THIRD, armed at
+#     1000 ms by `optic_bosa_powerlevel_set` and tail-calling the calibration (W78 §14/§15, five
+#     independent derivations, exactly ONE arm site and ZERO stop sites). ⭐ Because our tree has no
+#     index 2 AT ALL, landing the non-timer sites CANNOT create the timer-vs-ioctl race CLAUDE.md
+#     warns about — that warning bites only once both paths exist. The timer arm additionally carries a
+#     real design question: W59 §10.1 proves the callee holds `ctrl+0x108` across a multi-minute
+#     `optic_udelay` spin, so a faithful arm sleeps in whatever context our timer runs in.
+# 
+# ⭐ THE TWO BERT SITES WERE MISLABELLED IN OUR OWN TREE, WHICH IS WHY THEY WERE INVISIBLE. Our
+# `bert_enable` was `return bert_start(p_dev->p_ctrl);` — which is *exactly* what the oracle's SIBLING
+# `bert_enable_wo_calib` does (8 B, a single `j bert_start`). We carry both twins and both were the
+# `wo_calib` body, so the calibrating variant simply did not exist. Same for the disable pair. The
+# anchors in this patch therefore carry their signatures: `return bert_start ( p_dev->p_ctrl );` occurs
+# TWICE in the file and the second occurrence must NOT change.
+# 
+# ⚠ `ctrl+0x5fc == 2` IS EXACTLY `OPTIC_BOSA`, NOT `!= OPTIC_OMU`. `enum optic_manage_mode` is
+# `{ OPTIC_NOMODE=0, OPTIC_OMU=1, OPTIC_BOSA=2, OPTIC_BOSA_2=3 }`, so the widespread `!= OPTIC_OMU`
+# idiom in this tree is LOOSER — it also admits `NOMODE` and `BOSA_2`. `ctx_access` confirms
+# `ctrl+0x5fc` is read by exactly the functions W78 names. ⚠ And W78 §16.1: the five `mode == 2` sites
+# use **THREE different failure conventions** (`-1`, `0`, `+4017`). Here the mode gate returns the ZERO
+# already in `$2` — the worker's own success — not an error code.
+# 
+# 🔴 `cal_mpd_level_find`'s RETURN IS PRINTED AND DISCARDED ON PURPOSE. The oracle does `beqz $2`, then
+# `optic_debug_print(2, "MPD OTA calibration failed! (%d)", ret)`, and FALLS THROUGH; `$2` is dead at
+# `0x11f00` and execution continues into `optic_mpd_actual_levels`. W78 §16.2 counts only two of the
+# twelve callers that destroy the callee's code this way, and **making this one propagate would ADD an
+# error path 7.5.1 does not have.** So `ret` is deliberately overwritten by the following call.
+# 
+# PRE-REGISTERED EFFECT: `re_callees --callers optic_mpd_ota_calibration` on OUR module goes from **2 to
+# 5** (adding `bert_enable`, `bert_disable`, `cal_mpd_level_find`). `ko_audit`'s
+# `MISSING-CALLEE|optic_mpd_ota_calibration` cluster should shrink from 5 rows toward 2. No size, table,
+# or register-write gate is touched.
+
+diff -urN a/src/drv_optic_bert.c b/src/drv_optic_bert.c
+--- a/src/drv_optic_bert.c	2026-08-25 08:19:52.210770783 +0100
++++ b/src/drv_optic_bert.c	2026-08-25 08:19:52.231941218 +0100
+@@ -439,7 +439,33 @@
+ */
+ enum optic_errorcode bert_enable ( struct optic_device *p_dev )
+ {
+-	return bert_start ( p_dev->p_ctrl );
++	struct optic_control *p_ctrl = p_dev->p_ctrl;
++	enum optic_errorcode ret;
++
++	/* #FAITHFUL-999zzzzf6 -- 7.5.1's bert_enable is NOT a bare tail call into
++	   bert_start: that is what its SIBLING bert_enable_wo_calib does (oracle 8 B,
++	   a single `j bert_start'), and OUR bert_enable had been a copy of the sibling.
++	   The real one runs the OTA calibration afterwards.
++	   Guard, from port_scoping/a4_specs/W78_OTA_CALIBRATION_CALL_SITES.md SS16 row
++	   3: `bert_start(ctrl) == 0' AND `ctrl+0x5fc == 2',
++	   both as fall-through branches, then a TAIL CALL whose value is propagated
++	   verbatim.  W78 notes the two functions are byte-identical in the oracle and
++	   differ only in which relocation the worker call carries.
++	   `ctrl+0x5fc' is config.mode and `== 2' is EXACTLY OPTIC_BOSA:
++	   enum optic_manage_mode is { OPTIC_NOMODE=0, OPTIC_OMU=1, OPTIC_BOSA=2,
++	   OPTIC_BOSA_2=3 }, so the common `!= OPTIC_OMU' idiom would be LOOSER -- it
++	   also admits NOMODE and BOSA_2.  Do not substitute it.
++	   ⚠ The mode-gate failure returns the ZERO already in $2 (i.e. bert_start's own
++	   success), not an error: W78 SS16.1 records that the five `mode == 2' sites use
++	   THREE different failure conventions (-1, 0, +4017) and must not be unified. */
++	ret = bert_start ( p_ctrl );
++	if (ret != OPTIC_STATUS_OK)
++		return ret;
++
++	if (p_ctrl->config.mode != OPTIC_BOSA)
++		return ret;
++
++	return optic_mpd_ota_calibration ( p_ctrl );
+ }
+ 
+ /**
+@@ -493,7 +519,33 @@
+ */
+ enum optic_errorcode bert_disable ( struct optic_device *p_dev )
+ {
+-	return bert_stop ( p_dev->p_ctrl );
++	struct optic_control *p_ctrl = p_dev->p_ctrl;
++	enum optic_errorcode ret;
++
++	/* #FAITHFUL-999zzzzf6 -- 7.5.1's bert_disable is NOT a bare tail call into
++	   bert_stop: that is what its SIBLING bert_disable_wo_calib does (oracle 8 B,
++	   a single `j bert_stop'), and OUR bert_disable had been a copy of the sibling.
++	   The real one runs the OTA calibration afterwards.
++	   Guard, from port_scoping/a4_specs/W78_OTA_CALIBRATION_CALL_SITES.md SS16 row
++	   4: `bert_stop(ctrl) == 0' AND `ctrl+0x5fc == 2',
++	   both as fall-through branches, then a TAIL CALL whose value is propagated
++	   verbatim.  W78 notes the two functions are byte-identical in the oracle and
++	   differ only in which relocation the worker call carries.
++	   `ctrl+0x5fc' is config.mode and `== 2' is EXACTLY OPTIC_BOSA:
++	   enum optic_manage_mode is { OPTIC_NOMODE=0, OPTIC_OMU=1, OPTIC_BOSA=2,
++	   OPTIC_BOSA_2=3 }, so the common `!= OPTIC_OMU' idiom would be LOOSER -- it
++	   also admits NOMODE and BOSA_2.  Do not substitute it.
++	   ⚠ The mode-gate failure returns the ZERO already in $2 (i.e. bert_stop's own
++	   success), not an error: W78 SS16.1 records that the five `mode == 2' sites use
++	   THREE different failure conventions (-1, 0, +4017) and must not be unified. */
++	ret = bert_stop ( p_ctrl );
++	if (ret != OPTIC_STATUS_OK)
++		return ret;
++
++	if (p_ctrl->config.mode != OPTIC_BOSA)
++		return ret;
++
++	return optic_mpd_ota_calibration ( p_ctrl );
+ }
+ 
+ /**
+diff -urN a/src/drv_optic_cal.c b/src/drv_optic_cal.c
+--- a/src/drv_optic_cal.c	2026-08-25 08:19:52.210885559 +0100
++++ b/src/drv_optic_cal.c	2026-08-25 08:19:52.231986440 +0100
+@@ -1898,7 +1898,27 @@
+ 	        }
+ 	   ⛔ NEVER from atomic context: it holds a mutex across cfr_calibration's
+ 	     minutes-long sweeps. */
+-	(void) offset_cancellation;
++	/* #FAITHFUL-999zzzzf6 -- ACTIVATED.  The comment above staged this exact block for
++	   'when it lands'; optic_mpd_ota_calibration has landed (264 B, all eight items of
++	   W59 SS11.4 including the ctrl+0x576 <- ctrl+0x574 snapshot on the success path).
++	   W78 SS16 row 11 confirms BOTH guards and the return handling:
++	     guard  = `ctrl+0x5fc == 2' AND `in[0x00] != 0'
++	   -- the mode half is already enforced above (`!= OPTIC_BOSA' -> -1, added earlier),
++	   and `in[0x00]' IS offset_cancellation, so this block supplies the second half.
++	   🔴 THE RETURN IS PRINTED AND DISCARDED, AND THAT IS DELIBERATE.  The oracle does
++	   `beqz $2' then optic_debug_print(2, "MPD OTA calibration failed! (%d)", ret) and
++	   FALLS THROUGH -- $2 is dead at 0x11f00 and execution continues into
++	   optic_mpd_actual_levels.  W78 SS16.2: only two of the twelve callers destroy the
++	   callee's code this way, and making this one propagate would ADD an error path
++	   7.5.1 does not have.  So `ret' is deliberately overwritten by the next call.
++	   ⛔ NEVER FROM ATOMIC CONTEXT: the callee holds IFXOS mutex ctrl+0x108 across
++	   cfr_calibration's minutes-long sweeps (W59 SS10.1).  This is an ioctl path, which
++	   is sleepable; the TIMER path is a separate, still-open decision. */
++	if (offset_cancellation != 0) {
++		ret = optic_mpd_ota_calibration ( p_ctrl );
++		if (ret != OPTIC_STATUS_OK)
++			OPTIC_DEBUG_ERR("MPD OTA calibration failed! (%d)", ret);
++	}
+ 
+ 	ret = optic_mpd_actual_levels ( p_ctrl, tia_input, burst,
+ 					&p0_coarse, &p0_fine,

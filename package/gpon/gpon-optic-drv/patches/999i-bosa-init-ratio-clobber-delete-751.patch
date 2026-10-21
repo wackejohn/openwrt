@@ -1,0 +1,87 @@
+#198: delete the two optic_bosa_init lines that write 0 into a divisor
+
+r161 booted with 999h's reset seed in place and STILL reported "P0/P1 gain c/f-ratio: 0.00".
+The seed executes — it shares a basic block with the coarse_fine_ratio_mpd loop that patch
+997 added — and is then overwritten a moment later by optic_bosa_init:
+
+    drv_optic_bosa.c:856  p_ctrl->calibrate.ratio_p0 = p_ctrl->config.monitor.ratio_coarse_fine;
+    drv_optic_bosa.c:857  p_ctrl->calibrate.ratio_p1 = p_ctrl->config.monitor.ratio_coarse_fine;
+
+config.monitor.ratio_coarse_fine HAS NO WRITER ANYWHERE IN THIS TREE.  Its only references
+are the declaration (drv_optic_common.h:875), those two reads, and comments — and one of
+those comments, drv_optic_mpd.c:119, already said why: "ratio_coarse_fine is no longer
+configured: 7.5.1 MEASURES the coarse/fine ...".  7.5.1 dropped the field from the wire
+config, so these two lines are 4.5.0 scaffolding that now assigns a permanent ZERO.
+
+THE ZERO IS NOT COSMETIC — IT IS A DIVISOR:
+  drv_optic_mpd.c:725  dac_c[OPTIC_DAC_P1_LEVEL] = (int16_t)(found_codeword / ratio_p1);
+With ratio_p1 == 0 every multiply feeding found_codeword is also 0, so that line evaluates
+0/0 — a MIPS kernel divide error, not a wrong number.  It is compiled in:
+OPTIC_MPD_P1_DELTA_OFFSET is ACTIVE (drv_optic_common.h:160) and our built 988-byte
+optic_mpd_offset_cancel contains exactly ONE divide instruction.
+
+⭐ THE ORACLE DOES NOT MAKE THIS ASSIGNMENT, proven two independent ways:
+  · ctx_access lists 13 accessors of optic_control+0x51a and +0x520 — optic_ctrl_reset,
+    optic_proc_monitor_get, optic_calc_gain_correct, optic_calc_mpd_current_variation,
+    optic_mpd_cfr_calibration, optic_mpd_p_calibration, optic_mpd_actual_levels,
+    optic_mpd_codeword_set, optic_target_level_find, optic_debug_switch, cal_cfratio_set,
+    cal_cfratio_get, cal_mpd_level_find — and optic_bosa_init is NOT among them.
+  · STOCK, on our own spare, fiber-less, prints
+        P0 coarse/fine ratio:   19.78    20.00    20.00    0.00
+        P1 coarse/fine ratio:   19.13    20.00    20.00    0.00
+    Columns 2-3 are optic_ctrl_reset's seed (10240 at shift 9 = 20.00) SURVIVING bosa_init,
+    and column 4 is the GLOBAL slot the oracle's 3-iteration loop never reaches.  If stock
+    performed this assignment those columns could not read 20.00.
+
+DELETED, NOT MOVED.  There is nowhere for them to go: the source field is never written, so
+any placement writes the same 0.  The correct initialiser is the one 999h already added in
+optic_ctrl_reset, which is where the oracle does it.
+
+⚠ WHY THIS WAS NOT OBVIOUS AND IS WORTH THE HEADER SPACE: the earlier deferral of the seed
+(patch 997's comment) reasoned that these fields "have their own live writers" and that
+seeding would change behaviour.  Both halves were true statements about the CODE and the
+wrong conclusion, because the "live writer" copies a field that is itself never written.  A
+writer is not a value.
+
+EXPECTED OBSERVABLE after this patch: /proc/driver/optic/monitor should report
+"P0/P1 gain c/f-ratio: 20.00" instead of 0.00 (the printer was corrected to the oracle's
+shift 9 / scale 100 by 999h, so the number is directly comparable to stock's columns 2-3).
+
+diff -urN a/src/drv_optic_bosa.c b/src/drv_optic_bosa.c
+--- a/src/drv_optic_bosa.c	2026-08-13 00:23:35.157562881 +0100
++++ b/src/drv_optic_bosa.c	2026-08-13 00:23:35.157779369 +0100
+@@ -853,9 +853,31 @@
+ 			return OPTIC_STATUS_INIT_FAIL;
+ 	}
+ 
+-	p_ctrl->calibrate.ratio_p0 = p_ctrl->config.monitor.ratio_coarse_fine;
+-	p_ctrl->calibrate.ratio_p1 = p_ctrl->config.monitor.ratio_coarse_fine;
+-
++	/* 999i / #198 — THE TWO ASSIGNMENTS THAT WERE HERE ARE DELETED, NOT MOVED.
++	   They were:
++	       p_ctrl->calibrate.ratio_p0 = p_ctrl->config.monitor.ratio_coarse_fine;
++	       p_ctrl->calibrate.ratio_p1 = p_ctrl->config.monitor.ratio_coarse_fine;
++	   and they wrote a PERMANENT ZERO into a DIVISOR.  config.monitor.ratio_coarse_fine
++	   has NO WRITER ANYWHERE IN THIS TREE: its only references were the declaration
++	   (drv_optic_common.h:875), these two reads, and comments -- one of which,
++	   drv_optic_mpd.c:119, already stated the reason: "ratio_coarse_fine is no longer
++	   configured: 7.5.1 MEASURES the coarse/fine ...".  7.5.1 dropped the field from the
++	   wire config, so this is 4.5.0 scaffolding that survived the port.
++	   ⭐ THE ORACLE DOES NOT DO THIS, proven two independent ways:
++	     · ctx_access lists 13 accessors of optic_control+0x51a and +0x520
++	       (optic_ctrl_reset, optic_proc_monitor_get, optic_calc_gain_correct,
++	        optic_calc_mpd_current_variation, optic_mpd_cfr_calibration,
++	        optic_mpd_p_calibration, optic_mpd_actual_levels, optic_mpd_codeword_set,
++	        optic_target_level_find, optic_debug_switch, cal_cfratio_set, cal_cfratio_get,
++	        cal_mpd_level_find) and optic_bosa_init is NOT one of them.
++	     · STOCK ON OUR OWN SPARE, fiber-less, prints
++	         P0 coarse/fine ratio:  19.78   20.00   20.00   0.00
++	       where 20.00 is optic_ctrl_reset's seed (10240 at shift 9) SURVIVING bosa_init.
++	       If stock did this assignment those columns could not read 20.00.
++	   🔴 MEASURED CONSEQUENCE, r161: with these lines present the seed landed by 999h was
++	     overwritten and /proc reported "P0/P1 gain c/f-ratio: 0.00", which is exactly the
++	     0 that drv_optic_mpd.c:725 divides by.  The pre-registered probe FAILED on r161 and
++	     that failure is what localised these two lines. */
+ 	ret = optic_mpd_init ( p_ctrl );
+ 	if (ret != OPTIC_STATUS_OK) {
+ 	 	OPTIC_DEBUG_ERR("optic_bosa_init/optic_ll_mpd_init: %d", ret);

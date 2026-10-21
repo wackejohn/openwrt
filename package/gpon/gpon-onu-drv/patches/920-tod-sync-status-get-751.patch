@@ -1,0 +1,730 @@
+#68: PORT gpe_tod_sync_status_get + the TOD read-back layer it needs — and fix three defects
+found in NON-stubbed code on the way there. LANDMINE COUNT: 4 -> 3.
+
+=== WHAT WAS PORTED (the stated goal) ===
+
+`gpe_tod_sync_status_get` was one of the four remaining ABI landmine stubs: it funnelled into
+onu_abi751_stub_p1, which memsets ONU_IO_BUF_SIZE = 8192 bytes into whatever pointer it is handed.
+Harmless on the ioctl path (buf IS p_dev->io_buf, 8192 B) but an 8172-byte kernel-stack overrun the
+moment a CLI wrapper passes &param — exactly how patch 580 panicked the box. It now has a real
+body, transcribed from oracle @0x24c60 (116 B), plus the three LL functions it needs:
+
+    tod_hilo2nsec     oracle @0x66d50 (108 B)  NEW
+    tod_reload_hw_get oracle @0x6719c (172 B)  NEW  (oracle name is `tod_reload_get` — see below)
+    tod_sync_get      oracle @0x66dbc (128 B)  NEW  + its 16-byte .bss shadow
+
+⛔ BODY FIRST, VERB SECOND — no CLI wrapper is wired to it here.
+
+THE OUTPUT MAP, from the disassembly:
+    out+0x00 multiframe_count        = register tod+0x18 sfcc      (@0x24c8c)
+    out+0x04 tod_seconds             = register tod+0x14 rlds      (@0x24c98)
+    out+0x08 tod_extended_seconds    = HARDCODED 0 by the oracle   (@0x24cb0, swl/swr $zero)
+    out+0x0c tod_nano_seconds        = tod_hilo2nsec(RLDNSHI, RLDNSLO)  (@0x24c9c/@0x24ca4)
+    out+0x10 tod_offset_pico_seconds = TOD sync shadow +0x0c       (@0x24cb8)
+Five u32 = 20 bytes, matching the ioctl's declared payload exactly (0x40140429; MIPS puts the 13
+size bits at 16, so 0x14 = 20).
+
+=== THE ARGUMENT-ORDER QUESTION, WHICH WAS THE WHOLE POINT OF THE HOLD ===
+
+The banked draft called tod_hilo2nsec(lo, hi); a later spec said (hi, lo). Getting it backwards
+silently corrupts every timestamp, so it was settled from the instruction stream and then
+cross-checked, not taken from either document:
+  1. REGISTER USAGE. tod_reload_get's output struct has the HI halfword at +0x04 and the LO
+     halfword at +0x06 (sh @0x6720c and @0x67200, from `ext $2,$19,0x10,0xe` = bits 16..29 and
+     `andi $19,0x7fff` = bits 0..14). The handler loads a0 from +0x04 (@0x24c88) and a1 from +0x06
+     (@0x24c94). So a0 = hi.  ⇒ (hi, lo). The draft was wrong.
+  2. SEMANTICS AGREE. Inside tod_hilo2nsec, a0 is multiplied by 100000 and a1 by 100000/31104. It
+     is the more-significant field that must carry the larger scale.
+  3. OUR OWN CODE AGREED ALL ALONG. tod_rldns2nsec pairs the 14-bit field with HI_STEP and the
+     15-bit field with the LO conversion — the same pairing, written independently.
+
+=== tod_hilo2nsec IS EXACT, NOT APPROXIMATE ===
+
+The oracle scales BOTH arguments by 100000 via an 8-instruction shift chain (x125 -> x625 -> x3125
+-> <<5), then does `multu` by 0x86D90545 on the lo term, `mfhi`, `>> 14`.
+
+    0x86D90545 = 2,262,369,605 = ceil(2^46 / 31104)
+
+so `(x * M) >> (32+14)` is textbook unsigned magic division by 31104, and the closed form is:
+
+    tod_hilo2nsec(hi, lo) = (hi & 0xffff) * 100000 + ((lo & 0xffff) * 100000) / 31104
+
+⭐ BOTH CONSTANTS ARE CONFIRMED THREE INDEPENDENT WAYS, which is what makes this a derivation
+rather than a plausible reading of a multiply:
+  (1) PHYSICS: 100000 ns at the GPON line rate of 2.48832 Gbit/s is exactly 248832 bits = 31104
+      bytes. So `lo` counts BYTE-TIMES, one byte-time = 8/2.48832e9 s = 3.21502057613 ns =
+      100000/31104, and `hi` is in 100 us units.
+  (2) OUR OWN 4.5.0 HEADER, written with no knowledge of this decode, already defines
+      TOD_RLDNS_LO_FREQ = 31104, TOD_RLDNS_LO_FREQ_SCALE = 100000, TOD_RLDNS_HI_STEP = 100000 and
+      TOD_GTC_DS_DEL_DIV = 248832 (the line rate). The named constants are used in the port.
+  (3) FIELD WIDTH: the 15-bit RLDNSLO field (max 32767) holds 31104 and nothing larger.
+
+⚠ The division TRUNCATES. The forward direction (tod_reload_get) uses onu_round_div; this reverse
+direction does not. That asymmetry is the oracle's — do not "fix" it into a round.
+
+=== THREE DEFECTS FOUND IN CODE THAT WAS NOT STUBBED ===
+
+These were not the target. They surfaced because porting the status getter required reading the
+sync getter beside it, and they are the more valuable half of this patch.
+
+(1) 🔴 INFORMATION LEAK in `gpe_tod_sync_get`, a LIVE, REGISTERED, non-stub handler.
+    It writes 4 of the struct's 5 fields and never touches the 5th. The ioctl path does not zero
+    the output buffer per call — drv_onu_linux.c:697 already says so in as many words — so the
+    _IOC_READ tail copy_to_user()s 4 stale kernel bytes from p_dev->io_buf on every call. Same
+    defect class as patch 700. Fixed by writing the field from tod_sync_get, which is where the
+    oracle gets it (@0x24c3c).
+
+(2) THE 5th FIELD'S NAME AND SIGNEDNESS ARE NOW ORACLE-CONFIRMED.
+    It was `uint32_t reserved_1`, carrying the comment "name proposed, not oracle-confirmed". The
+    oracle's own CLI help text enumerates the payload with C types in wire order:
+        strings -n 3 mod_onu.ko | grep -A8 'Long Form: gpe_tod_sync_status_get'
+          - uint32_t multiframe_count / tod_seconds / tod_extended_seconds / tod_nano_seconds
+          - int32_t  tod_offset_pico_seconds
+    ⇒ renamed to `tod_offset_pico_seconds` and retyped to int32_t. The SIGNEDNESS is the part that
+    matters: as unsigned, a negative offset reached userland as a huge positive number, and a clock
+    offset is inherently two-sided. The same help block also independently corroborates the whole
+    register decode field-for-field — `multiframe_count` really is SFCC, `tod_seconds` really is
+    RLDS — and confirms tod_extended_seconds is genuinely not populated.
+
+(3) A DOC COMMENT THAT WAS WRONG IN TWO PLACES, and disagreed with the code beneath it. The
+    inherited 4.5.0 "Hardware Programming Details" block above gpe_tod_sync_get claimed
+    `tod_extended_seconds = RLDNS.RLDNSHI(13:0)` (it is 0 in our code AND in the oracle; RLDNSHI is
+    the x100000 term of tod_nano_seconds) and `tod_nano_seconds = 31104/100000 * RLDNSLO` — the
+    factor INVERTED (0.311 instead of 3.215) and the RLDNSHI term missing entirely. The code was
+    always right; only the comment was backwards. Task #133's drift class.
+
+=== TWO CLAIMS IN THE OLD HOLD NOTE WERE WRONG, AND ONE WOULD HAVE BEEN A DEFECT ===
+
+⚠ "needs a TOD lock" — WRONG. The oracle's two callees do call onu_spin_lock_get, but with
+   a1 == 1, which per task #124 acquires NOTHING: it only reads CP0-Count to measure hold time
+   (a1==4 would be local_bh_disable; anything else returns -1 without locking). OUR
+   onu_spin_lock_get(id, flags) is a real spin_lock_irqsave with a different signature, so
+   transcribing the call literally would have been STRICTLY STRONGER THAN STOCK — the exact
+   divergence class #124 exists to remove, and a gratuitous IRQs-off window on a box that must meet
+   upstream burst timing. No lock is taken. The rest of drv_onu_ll_tod.c takes none either.
+⚠ "tod_hilo2nsec is ABSENT from our tree" — true BY NAME ONLY. tod_rldns2nsec was doing the
+   identical arithmetic on a raw register word. Proven identical, not assumed (see the refactor
+   note in the file), and it is now expressed THROUGH tod_hilo2nsec so one copy of the math exists.
+
+=== NAME COLLISION — THE TRAP IN THIS PORT ===
+
+⚠⚠ The oracle has a function literally named `tod_reload_get` and it is NOT ours:
+      ours   tod_reload_get(sec, nsec, corr, rld)  4 args, PURE COMPUTATION, no register access:
+             encodes a time value INTO reload fields.
+      oracle tod_reload_get(rld)                   1 arg, READS tod+0x10/0x14/0x18 and decodes OUT.
+They are near-inverses sharing a name. The oracle's is transcribed as `tod_reload_hw_get`; the
+`_hw_` is load-bearing. The compiler catches the 4-vs-1 arity today, but it would not catch someone
+deleting one as a duplicate of the other.
+⬜ The oracle's counterpart of our computation-direction function lives inside `tod_reload_update`
+(@0x66e3c, 864 B), which we have not ported.
+
+=== WHAT IS STILL 0, AND WHY THAT IS FAITHFUL ===
+
+`tod_offset_pico_seconds` reads 0 through both getters until tod_reload_update lands, because that
+is the shadow's ONLY writer in the oracle. This is proven exhaustively rather than spot-checked —
+every instruction in the module carrying a .bss LO16 relocation with operand -0x3120, which is 4
+sites total:
+    tod_sync_get      @0x66dec, @0x66df4   (reads — ported here)
+    tod_reload_update @0x66e80, @0x67140   (the writer — ABSENT)
+So "no producer" is a complete claim about every addressing form, not an absence of evidence. Stock
+reports 0 here too before its first successful sync. tod_reload_update is also what task #118 needs
+for PLOAM 0x17 Ranging_Adjustment, so it will arrive on its own schedule.
+
+⬜ DOCUMENTED, DELIBERATELY NOT FIXED HERE: the oracle's gpe_tod_sync_get reads ALL five outputs
+from the shadow and touches no register, i.e. the oracle separates
+    gpe_tod_sync_get        = CONFIG READ-BACK  -> shadow
+    gpe_tod_sync_status_get = LIVE STATUS       -> hardware registers
+whereas ours implements the status semantics inside the config getter. (Our own doc comment
+"read back the parameters of the latest call to gpe_tod_sync_set" describes the oracle, not our
+code.) NOT changed, because the shadow has no producer yet, so switching today would regress a
+working read-back to a constant zero; and reading the hardware approximates it closely since
+gpe_tod_sync_set writes those very registers. Revisit with tod_reload_update. Tracked on #68.
+
+=== ACCEPTANCE ===
+
+Compile-time: a new assert pins sizeof(struct gpe_tod_sync) == 20, which is what makes the
+handler's five by-name writes safe against a future resize.
+Build gate: 2r asserts, two-sidedly, that gpe_tod_sync_status_get no longer reaches the stub funnel
+AND that tod_hilo2nsec/tod_reload_hw_get/tod_sync_get are present with the (hi,lo) call in place.
+In-band: `onu` has no verb for this ioctl (deliberately — verb second), so acceptance is a raw
+ioctl 0x40140429 with the error field poisoned and the buffer canaried, asserting
+multiframe_count/tod_seconds track the SFCC/RLDS registers read independently via
+`onu onurg 32 <tod+0x18/0x14>`, extended_seconds == 0, and pico == 0.
+
+diff -ur a/src/drv_onu_abi751_stubs.c b/src/drv_onu_abi751_stubs.c
+--- a/src/drv_onu_abi751_stubs.c	2026-08-04 10:23:15.836694599 +0100
++++ b/src/drv_onu_abi751_stubs.c	2026-08-04 10:28:51.920516937 +0100
+@@ -91,15 +91,27 @@
+ enum onu_errorcode gpe_tod_pin_cfg_set(struct onu_device *p_dev, void *buf)
+ { return onu_abi751_stub_p1(p_dev, buf); }
+ /* gpe_tod_status_get: FAITHFUL-PORT in drv_onu_gpe.c (task #68) — stub removed. */
+-/* gpe_tod_sync_status_get: HOLD (task #68). Oracle @0x24c60 verified this session; it is a mini
+- * sub-port, NOT a paste: needs tod_hilo2nsec (ABSENT from our tree), tod_reload_hwget + tod_sync_get
+- * + a TOD lock + a .bss latch. STUBS_PORT_DRAFT.c had a real bug — it calls tod_hilo2nsec(lo,hi) but
+- * the oracle passes (hi,lo): oracle tod_reload_get stores RLDNSHI(bits16-29)@+4, RLDNSLO(bits0-14)@+6
+- * and the handler calls tod_hilo2nsec(+4=hi, +6=lo). Deeply fiber-less-inert (o[4] latch has no
+- * producer in our tree → always 0; register outputs meaningless without GPON sync). Corrected recipe
+- * banked in STUBS_PORT_DRAFT.md correction appendix. Stays stubbed until a focused TOD pass. */
+-enum onu_errorcode gpe_tod_sync_status_get(struct onu_device *p_dev, void *buf)
+-{ return onu_abi751_stub_p1(p_dev, buf); }
++/* gpe_tod_sync_status_get: FAITHFUL-PORT in drv_onu_gpe.c (task #68, patch 920) — stub removed.
++ * LANDMINE COUNT: 4 -> 3. The mini sub-port it was waiting on is now done: tod_hilo2nsec,
++ * tod_reload_hw_get and tod_sync_get all landed in drv_onu_ll_tod.c in the same patch.
++ * ⚠ THE OLD HOLD NOTE'S THREE SUBSTANTIVE CLAIMS WERE ALL RE-VERIFIED BEFORE PORTING, and two of
++ * them needed correcting:
++ *   ✅ (hi,lo) vs (lo,hi) — CONFIRMED, and the banked draft's (lo,hi) really was a bug. Settled
++ *      independently from register usage (lhu a0 <- reload+0x04 = HI @0x24c88; lhu a1 <- reload+0x06
++ *      = LO @0x24c94) rather than from the note, and the semantics agree since hi carries the x100000
++ *      scale. A third check: our own tod_rldns2nsec had the same pairing all along.
++ *   ⚠ "needs a TOD lock" — WRONG, and porting one would have been a defect. The oracle's callees do
++ *      call onu_spin_lock_get, but with type==1, which per task #124 acquires NOTHING (it only reads
++ *      CP0-Count to measure hold time). Ours is a real spin_lock_irqsave, so adding it would be
++ *      strictly stronger than stock. No lock is taken; see drv_onu_ll_tod.c.
++ *   ⚠ "tod_hilo2nsec ABSENT from our tree" — true BY NAME ONLY. We had tod_rldns2nsec doing the
++ *      identical arithmetic on a raw register word (proven identical, not assumed). It is now
++ *      expressed through tod_hilo2nsec so there is one copy of the math.
++ * ⚠ The o[4]-latch inertness claim STANDS and is now proven exhaustively rather than asserted: the
++ * shadow's only writer in the oracle is tod_reload_update, absent from our tree — established by
++ * enumerating every instruction in the module with a .bss LO16 relocation at operand -0x3120 (4
++ * sites: 2 reads in tod_sync_get, 2 in tod_reload_update). So tod_offset_pico_seconds reads 0, which
++ * is also what stock reports before its first successful sync. */
+ /* gpe_vinax_tag_cfg_set: FAITHFUL-PORT in drv_onu_gpe.c (task #70) — stub removed. */
+ /* gpe_vlan_meter_enable/disable: FAITHFUL-PORT in drv_onu_gpe.c (task #69) — stub removed. */
+ /* gpe_vlan_mode_set: FAITHFUL-PORT in drv_onu_gpe.c (task #64) — stub removed. */
+diff -ur a/src/drv_onu_cli.c b/src/drv_onu_cli.c
+--- a/src/drv_onu_cli.c	2026-08-04 10:23:15.833045777 +0100
++++ b/src/drv_onu_cli.c	2026-08-04 10:28:51.916903111 +0100
+@@ -4898,7 +4898,10 @@
+ 	if (ret != 4) {
+ 		return onu_cli_check_help("-h", usage, bufsize_max, p_out);
+ 	}
+-	param.reserved_1 = 0;	/* D70: zero new field, keep gpetss 4-arg syntax */
++	/* Renamed from `reserved_1` in patch 920: the oracle's own CLI help declares
++	   this field `int32_t tod_offset_pico_seconds`. Still zeroed here rather than
++	   parsed, to keep gpetss's 4-argument syntax identical to stock's. */
++	param.tod_offset_pico_seconds = 0;
+ 	fct_ret = gpe_tod_sync_set(p_dev, &param);
+ 	return sprintf(p_out, "errorcode=%d " ONU_CRLF, (int)fct_ret);
+ }
+diff -ur a/src/drv_onu_gpe.c b/src/drv_onu_gpe.c
+--- a/src/drv_onu_gpe.c	2026-08-04 10:23:15.835828130 +0100
++++ b/src/drv_onu_gpe.c	2026-08-04 10:28:51.919690362 +0100
+@@ -73,6 +73,17 @@
+ 	(sizeof(struct gtc_cfg) == 58) ? 1 : -1];
+ typedef char onu_gtc_dgasp_msg_is_20[
+ 	(sizeof(struct gtc_dgasp_msg) == 20) ? 1 : -1];
++/* TOD sync wire size (patch 920, task #68). The LIVE table declares BOTH
++   FIO_GPE_TOD_SYNC_SET/GET (0x80140426 / 0x40140428) and
++   FIO_GPE_TOD_SYNC_STATUS_GET (0x40140429) as 20 bytes — MIPS ioctl encoding puts
++   the 13 size bits at 16, so 0x14 = 20 — and the oracle's own CLI help lists
++   exactly five u32/int32 fields for each. gpe_tod_sync_status_get() below writes
++   all five by name, so if the struct is ever resized this assert fires here rather
++   than the handler silently writing past a 20-byte io_buf slot.
++   ⚠ The 5th field is int32_t tod_offset_pico_seconds (SIGNED, oracle-confirmed);
++   it was uint32_t reserved_1 before this patch. */
++typedef char onu_gpe_tod_sync_is_20[
++	(sizeof(struct gpe_tod_sync) == 20) ? 1 : -1];
+ #include "drv_onu_ll_ssb.h"
+ #include "drv_onu_gpe_interface.h"
+ #include "drv_onu_gtc_interface.h"
+@@ -8712,14 +8723,51 @@
+     latest call to gpe_tod_sync_set.
+ */
+ /** Hardware Programming Details
+-    multiframe_count    = SBS2.TOD.SFCC.SFCC(29:0)
+-   tod_seconds         = SBS2.TOD.RLDS.SEC(30:0)
+-   tod_extended_seconds = SBS2.TOD.RLDNS.RLDNSHI(13:0)
+-   tod_nano_seconds     = 31104/100000 * SBS2.TOD.RLDNS.RLDNSLO(14:0)
+-*/
++    multiframe_count     = SBS2.TOD.SFCC.SFCC(29:0)
++    tod_seconds          = SBS2.TOD.RLDS.SEC(30:0)
++    tod_extended_seconds = always 0 (not stored anywhere; see below)
++    tod_nano_seconds     = RLDNSHI(13:0) * 100000
++                           + RLDNSLO(14:0) * 100000/31104
++    tod_offset_pico_seconds = TOD sync shadow +0x0c
++
++    ⚠ THE PREVIOUS VERSION OF THIS COMMENT WAS WRONG IN TWO PLACES and is corrected
++    above (patch 920). It was inherited 4.5.0 text, and it disagreed with the code
++    sitting directly beneath it:
++      (a) it said `tod_extended_seconds = RLDNS.RLDNSHI(13:0)`. It is not: the code
++          sets that field to 0, the oracle sets it to 0 too (swl/swr $zero @0x24c44
++          in gpe_tod_sync_get and @0x24cb0 in gpe_tod_sync_status_get), and RLDNSHI
++          is in fact the x100000 term of tod_nano_seconds.
++      (b) it said `tod_nano_seconds = 31104/100000 * RLDNSLO`. The factor is
++          INVERTED — 31104/100000 is 0.311, whereas one RLDNSLO unit is one GPON
++          byte-time = 100000/31104 = 3.215 ns. The code has always had it the right
++          way round (LO_FREQ_SCALE / LO_FREQ); only the comment was backwards. It
++          also omitted the RLDNSHI term entirely.
++    Doc-vs-code drift of exactly the kind task #133 was raised for. Fixed here
++    because this function was being touched anyway.
++
++    ⬜ KNOWN, DELIBERATE DIVERGENCE — DOCUMENTED, NOT FIXED IN THIS PATCH, and it is
++    a genuine semantic difference rather than a style one. The oracle's
++    gpe_tod_sync_get@0x24bfc reads ALL of its output from the SOFTWARE SHADOW
++    (tod_sync_get) and touches no register at all:
++        out+0x00 <- shadow+0x00   out+0x04 <- shadow+0x04
++        out+0x08 <- 0             out+0x0c <- shadow+0x08   out+0x10 <- shadow+0x0c
++    So the oracle draws a clean line that our tree has CONFLATED:
++        gpe_tod_sync_get        = CONFIG READ-BACK  -> the shadow
++        gpe_tod_sync_status_get = LIVE STATUS       -> the hardware registers
++    and ours implements the status semantics inside the config getter. Notably OUR
++    OWN doc comment above ("read back the parameters of the latest call to
++    gpe_tod_sync_set") describes the oracle's behaviour, not this code's.
++    NOT CHANGED HERE, on purpose: the shadow's only writer in the oracle is
++    tod_reload_update, which we have not ported, so switching this getter to the
++    shadow today would REGRESS a working read-back to a constant zero. Reading the
++    hardware is a close approximation anyway, because gpe_tod_sync_set writes those
++    very registers. Revisit together with tod_reload_update (task #118); tracked on
++    task #68. */
+ enum onu_errorcode gpe_tod_sync_get(struct onu_device *p_dev,
+ 				    struct gpe_tod_sync *param)
+ {
++	struct tod_sync_shadow shadow;
++
+ 	UNUSED_PARAM_DEV;
+ 
+ 	param->multiframe_count = tod_sfcc_get();
+@@ -8728,7 +8776,84 @@
+ 	/* Ignore extended seconds till the year 2106 :-) */
+ 	param->tod_extended_seconds = 0;
+ 
+-	return ONU_STATUS_OK;
++	/* #920: CLOSE AN INFORMATION LEAK. This field (formerly `reserved_1`) was
++	   NEVER WRITTEN by this handler, and the ioctl path does not zero the output
++	   buffer per call — drv_onu_linux.c:697 says so explicitly — so the _IOC_READ
++	   tail copy_to_user()d 4 stale kernel bytes from p_dev->io_buf to userland on
++	   every call. Same defect class as patch 700.
++	   The value written is the oracle's: gpe_tod_sync_get@0x24c3c takes it from
++	   tod_sync_get's 4th word. That currently yields 0 (the shadow has no producer
++	   until tod_reload_update lands), which is ALSO exactly what stock reports
++	   before its first successful sync — so this closes the leak and moves toward
++	   the oracle at the same time, without inventing a value. */
++	tod_sync_get(&shadow);
++	param->tod_offset_pico_seconds = shadow.tod_offset_pico_seconds;
++
++	return ONU_STATUS_OK;
++}
++
++/** Read the live TOD synchronization STATUS.
++
++    #FAITHFUL-PORT (task #68, patch 920): oracle gpe_tod_sync_status_get@0x24c60
++    (116 B). Was one of the remaining ABI landmine stubs — it funnelled into
++    onu_abi751_stub_p1, which memsets ONU_IO_BUF_SIZE = 8192 bytes into whatever
++    pointer it is handed. Harmless on the ioctl path (buf IS p_dev->io_buf, 8192 B)
++    but an 8172-byte kernel-stack overrun the moment a CLI wrapper passes &param,
++    which is precisely how patch 580 panicked the box.
++    ⛔ BODY FIRST, VERB SECOND: this replaces the body only. No CLI wrapper is wired
++    to it here. LANDMINE COUNT: 4 -> 3.
++
++    THE ORACLE BODY, instruction by instruction:
++        24c64  a0 = sp+0x20                  ; p_dev is DISCARDED, unread
++        24c70  jal tod_reload_get(sp+0x20)   ; = our tod_reload_hw_get
++        24c74    delay: s0 = a1              ; capture the OUT pointer
++        24c78  jal tod_sync_get(sp+0x10)
++        24c88  lhu a0, sp+0x24               ; reload.nsec_high  (HI)
++        24c94  lhu a1, sp+0x26               ; reload.nsec_low   (LO)
++        24c9c  jal tod_hilo2nsec             ; (hi, lo) — THIS is what fixes the order
++        24c8c  out+0x00 = reload+0x08        ; sfcc
++        24c98  out+0x04 = reload+0x00        ; sec
++        24cb0  out+0x08 = 0                  ; tod_extended_seconds, hardcoded
++        24ca4  out+0x0c = tod_hilo2nsec(...)  ; tod_nano_seconds
++        24cb8  out+0x10 = sync+0x0c          ; tod_offset_pico_seconds
++        24cc8  return 0                       ; unconditional, no error path
++
++    FIVE u32 = 20 bytes, which matches the ioctl's declared payload exactly
++    (FIO_GPE_TOD_SYNC_STATUS_GET = 0x40140429; MIPS encoding gives dir=READ,
++    size=0x14=20). The field NAMES come from the oracle's own CLI help text, which
++    lists them with C types in wire order:
++        strings -n 3 mod_onu.ko | grep -A8 'Long Form: gpe_tod_sync_status_get'
++    and they corroborate the register decode field for field — `multiframe_count`
++    really is the superframe counter SFCC, `tod_seconds` really is RLDS.
++
++    ⚠ CONTRAST WITH gpe_tod_sync_get ABOVE, which is NOT a duplicate of this: that
++    one is a config read-back (shadow), this one is live status (registers). Only
++    the pico-second offset comes from the shadow in both.
++    ⚠ tod_extended_seconds is hardcoded 0 by the ORACLE, not by us. Reproduced.
++    ⚠ tod_offset_pico_seconds reads 0 until tod_reload_update is ported (task #118).
++    ⚠ Writes are unaligned (swl/swr) in the oracle because the wire struct is
++    packed; struct gpe_tod_sync is __PACKED__ here, so the compiler emits the same.
++    ⚠ NO LOCK, NO ERROR RETURN: the oracle has neither. Its two callees take the
++    type-1 no-op lock (task #124) and it returns 0 unconditionally. */
++enum onu_errorcode gpe_tod_sync_status_get(struct onu_device *p_dev, void *buf)
++{
++	struct gpe_tod_sync *param = (struct gpe_tod_sync *)buf;
++	struct tod_reload_hw reload;
++	struct tod_sync_shadow shadow;
++
++	UNUSED_PARAM_DEV;			/* oracle @0x24c64 overwrites a0 unread */
++
++	tod_reload_hw_get(&reload);		/* oracle @0x24c70 */
++	tod_sync_get(&shadow);			/* oracle @0x24c78 */
++
++	param->multiframe_count	= reload.sfcc;	/* oracle @0x24c8c: out+0x00 */
++	param->tod_seconds	= reload.sec;	/* oracle @0x24c98: out+0x04 */
++	param->tod_extended_seconds = 0;	/* oracle @0x24cb0: hardcoded zero */
++	/* oracle @0x24c9c/@0x24ca4 — argument order is (hi, lo), see tod_hilo2nsec */
++	param->tod_nano_seconds	= tod_hilo2nsec(reload.nsec_high, reload.nsec_low);
++	param->tod_offset_pico_seconds = shadow.tod_offset_pico_seconds;	/* @0x24cb8 */
++
++	return ONU_STATUS_OK;			/* oracle @0x24cc8: move $2,$zero */
+ }
+ 
+ /** Hardware Programming Details:
+diff -ur a/src/drv_onu_ll_tod.c b/src/drv_onu_ll_tod.c
+--- a/src/drv_onu_ll_tod.c	2026-08-04 10:23:15.834675783 +0100
++++ b/src/drv_onu_ll_tod.c	2026-08-04 10:28:51.918563784 +0100
+@@ -74,6 +74,80 @@
+ 	return tod_r32(rldns);
+ }
+ 
++/* #FAITHFUL-PORT (task #68, patch 920): oracle tod_hilo2nsec@0x66d50 (108 B).
++   Personally disassembled; every constant below is derived from the instruction
++   stream, then cross-checked THREE independent ways (see below).
++
++   The oracle body, annotated:
++       66d50  andi  $5,$5,0xffff            ; lo &= 0xffff
++       66d54..66d70  sll/subu/addu chain    ; lo *= 125 -> *625 -> *3125
++       66d78  sll   $5,$5,0x5               ; lo *= 32     => lo *= 100000
++       66d74/66d7c  lui 0x86d9 / addiu 0x545 ; M = 0x86D90545
++       66d80  multu $5,$2                   ; 64-bit product
++       66d84..66da8  the SAME x100000 chain on $4 (hi), result in $2
++       66dac  mfhi  $5                      ; high word of the product
++       66db0  srl   $5,$5,0xe               ; >> 14   => total shift 32+14 = 46
++       66db8  addu  $2,$5,$2                ; return lo_part + hi_part
++
++   ⭐ THE MAGIC MULTIPLY IS EXACT, NOT APPROXIMATE:
++       0x86D90545 = 2,262,369,605 = ceil(2^46 / 31104)
++   so `(x * M) >> 46` is textbook unsigned magic division by 31104. Hence the
++   whole function is, in closed form:
++
++       tod_hilo2nsec(hi, lo) = (hi & 0xffff) * 100000
++                             + ((lo & 0xffff) * 100000) / 31104
++
++   ⭐ WHY 31104 AND 100000 ARE THE RIGHT NUMBERS — three agreeing sources, which is
++   what makes this a derivation rather than a guess:
++     (1) PHYSICS: 100000 ns at the GPON line rate of 2.48832 Gbit/s is exactly
++         248832 bits = 31104 bytes, so `lo` counts BYTE-TIMES and one byte-time is
++         8 / 2.48832e9 s = 3.21502057613 ns = 100000/31104. `hi` is in 100 us units.
++     (2) OUR OWN 4.5.0 HEADER, written independently of this decode, already carries
++         both constants with exactly these values and meanings:
++             TOD_RLDNS_LO_FREQ       31104   (drv_onu_ll_tod.h:26)
++             TOD_RLDNS_LO_FREQ_SCALE 100000  (drv_onu_ll_tod.h:27)
++             TOD_RLDNS_HI_STEP       100000  (drv_onu_ll_tod.h:28)
++             TOD_GTC_DS_DEL_DIV      248832  (drv_onu_ll_tod.h:35) <- the line rate
++     (3) FIELD WIDTHS: the 15-bit RLDNSLO field (max 32767) comfortably holds 31104
++         and nothing larger, which is only consistent with (1).
++   The named constants are therefore used below rather than bare literals: they are
++   the oracle's values, verified, and already defined in this very header.
++
++   ⚠ THE 0xffff MASK IS THE ORACLE'S, AND IS DELIBERATELY REPRODUCED even though
++   both hardware fields are NARROWER (RLDNSHI 14 bits, RLDNSLO 15 bits). It is a
++   no-op for any value that came out of tod_reload_hw_get, which already extracted
++   14/15 bits; keeping it means a caller passing a wider value behaves exactly as
++   stock does instead of diverging.
++   ⚠ NO OVERFLOW for real inputs: 32767 * 100000 = 3,276,700,000 < 2^32. The oracle
++   truncates to 32 bits at the same point (it is a 32-bit `sll`), so C `uint32_t`
++   arithmetic reproduces its behaviour bit-for-bit, including at the edges.
++   ⚠ TRUNCATING division, not rounding. The forward direction (tod_reload_get,
++   below) uses onu_round_div; this reverse direction does NOT. That asymmetry is
++   the oracle's, and a round-trip therefore loses sub-byte-time precision on stock
++   exactly as it does here. Do not "fix" it into a round. */
++uint32_t tod_hilo2nsec(const uint32_t hi, const uint32_t lo)
++{
++	return (hi & 0xffff) * TOD_RLDNS_HI_STEP
++	     + ((lo & 0xffff) * TOD_RLDNS_LO_FREQ_SCALE) / TOD_RLDNS_LO_FREQ;
++}
++
++/* 4.5.0-only convenience wrapper: takes the RAW RLDNS register word, splits it into
++   the oracle's (hi, lo) pair and defers to tod_hilo2nsec.
++
++   ⚠ THE ORACLE HAS NO EQUIVALENT OF THIS FUNCTION — it never converts a raw RLDNS
++   word in one step. It always splits first (in tod_reload_hw_get, which extracts
++   bits 16..29 and 0..14 into separate struct members) and converts second. This
++   wrapper is kept because gpe_tod_sync_get already calls it, and it is now
++   expressed THROUGH tod_hilo2nsec so there is exactly one copy of the arithmetic.
++
++   BEHAVIOUR IS UNCHANGED BY THAT REFACTOR, and it is worth stating why precisely,
++   because "equivalent" is easy to assert and easy to get wrong:
++     - the previous body computed  h * HI_STEP + (l * LO_SCALE) / LO_FREQ  where
++       h = (rldns & 0x3FFF0000) >> 16  and  l = rldns & 0x7FFF;
++     - tod_hilo2nsec computes the identical expression, and its extra & 0xffff is a
++       no-op on a 14-bit h and a 15-bit l.
++   So this is a pure factoring change. It also means our raw-word path and the
++   oracle's split path can no longer drift apart. */
+ uint32_t tod_rldns2nsec(const uint32_t rldns)
+ {
+ 	uint32_t h, l;
+@@ -84,8 +158,7 @@
+ 	/* maximum value of l = 0x7fff (15 bits) */
+ 	l = (rldns & TOD_RLDNS_RLDNSLO_MASK) >> TOD_RLDNS_RLDNSLO_OFFSET;
+ 
+-	return h * TOD_RLDNS_HI_STEP + (l * TOD_RLDNS_LO_FREQ_SCALE) /
+-		TOD_RLDNS_LO_FREQ;
++	return tod_hilo2nsec(h, l);
+ }
+ 
+ void tod_reload_get(const uint32_t sec, const uint32_t nsec,
+@@ -113,6 +186,110 @@
+ 	rld->nsec_low	= nsec_l_val;
+ }
+ 
++/* ===== #FAITHFUL-PORT (task #68, patch 920): the oracle's TOD read-back layer =====
++
++   ⚠⚠ NAME COLLISION, READ THIS FIRST. The oracle has a function literally named
++   `tod_reload_get` (@0x6719c, 172 B) and it is NOT the function of that name
++   directly above. They are near-opposites:
++
++       ours   tod_reload_get(sec, nsec, corr, rld)  4 args, PURE COMPUTATION,
++              touches no register: encodes a time value INTO reload fields.
++       oracle tod_reload_get(rld)                   1 arg, READS THE HARDWARE
++              (tod+0x10/0x14/0x18) and decodes it OUT into a struct.
++
++   The 4.5.0 name was already taken by the inverse direction, so the oracle's
++   version is transcribed here as `tod_reload_hw_get`. The `_hw_` is load-bearing:
++   it is the only thing stopping a future reader from "reusing" one for the other.
++   (The compiler would catch the 4-vs-1 arity today, but it would not catch someone
++   deleting one as a duplicate of the other.)
++   ⬜ The oracle's counterpart of OUR computation-direction function lives inside
++   `tod_reload_update` (@0x66e3c, 864 B), which we do not have — see the shadow note
++   below and task #118. */
++
++/** Read the TOD reload registers.
++
++    #FAITHFUL-PORT: oracle tod_reload_get@0x6719c (172 B). Fills a 12-byte struct:
++        rld+0x00 (u32) = register tod+0x14 (rlds)   -> sec
++        rld+0x04 (u16) = bits 16..29 of tod+0x10    -> nsec_high  (ext $2,$19,0x10,0xe)
++        rld+0x06 (u16) = bits  0..14 of tod+0x10    -> nsec_low   (andi $19,0x7fff)
++        rld+0x08 (u32) = register tod+0x18 (sfcc)   -> sfcc
++    Register offsets confirmed against our own map: drv_onu_reg_tod.h gives
++    rldns=0x10, rlds=0x14, sfcc=0x18 — so the oracle's three raw reads are exactly
++    our tod_rldns_get() / tod_rlds_get() / tod_sfcc_get().
++
++    ⚠ THE READ ORDER IS THE ORACLE'S AND IS PRESERVED: rldns, then rlds, then sfcc
++    (jal sites @0x671d8, @0x671e8, @0x67208). None of these three is documented
++    clear-on-read, so the order should not matter — but "should not" is not a reason
++    to reorder a hardware access sequence, and keeping it costs nothing.
++
++    ⚠ NO LOCK IS TAKEN, and that IS the faithful choice. The oracle brackets this
++    body with onu_spin_lock_get(&global_onu_locks+0x78, 1, &hold) /
++    onu_spin_lock_release. Per task #124, the oracle's onu_spin_lock_get is NOT a
++    spinlock: with its second argument == 1 it does NOTHING but read CP0-Count to
++    measure hold time (a1==4 would be local_bh_disable; anything else returns -1
++    WITHOUT locking). So the oracle acquires no mutual exclusion here whatsoever.
++    OUR onu_spin_lock_get(id, flags) is a real spin_lock_irqsave with a different
++    signature, so calling it would be STRICTLY STRONGER than stock — the exact
++    divergence class #124 was raised to remove, and a gratuitous IRQs-off window on
++    a box that has to meet upstream burst timing. The rest of this file takes no
++    locks either, which is consistent. */
++void tod_reload_hw_get(struct tod_reload_hw *rld)
++{
++	uint32_t rldns;
++
++	rldns		= tod_rldns_get();	/* oracle @0x671d8: tod+0x10 read FIRST */
++	rld->sec	= tod_rlds_get();	/* oracle @0x671e8 -> sw rld+0x00 @0x671f0 */
++	/* oracle @0x671f8 ext $2,$19,0x10,0xe = bits 16..29 -> sh rld+0x04 @0x6720c */
++	rld->nsec_high	= (rldns & TOD_RLDNS_RLDNSHI_MASK) >> TOD_RLDNS_RLDNSHI_OFFSET;
++	/* oracle @0x671fc andi $19,0x7fff = bits 0..14 -> sh rld+0x06 @0x67200 */
++	rld->nsec_low	= (rldns & TOD_RLDNS_RLDNSLO_MASK) >> TOD_RLDNS_RLDNSLO_OFFSET;
++	rld->sfcc	= tod_sfcc_get();	/* oracle @0x67208 -> sw rld+0x08 @0x67218 */
++}
++
++/** The TOD sync shadow: what was last handed to gpe_tod_sync_set.
++
++    #FAITHFUL-PORT: oracle .bss+0x2CEE0, 16 bytes, reached as `lui 0x3` +
++    `-0x3120(reg)` with .bss HI16/LO16 relocations.
++
++    ⭐ ITS SIZE IS ITSELF EVIDENCE THE DECODE IS RIGHT. The wire struct
++    (struct gpe_tod_sync) has FIVE u32 fields = 20 bytes, but this shadow is only
++    FOUR words = 16. The missing one is tod_extended_seconds, and both oracle
++    getters hardcode that field to 0 rather than reading it from anywhere
++    (swl/swr $zero at 0x24c44 and 0x24cb0). A 16-byte shadow is consistent with
++    exactly one reading of the code, which is the one transcribed here.
++
++    ⚠⚠ THIS SHADOW HAS NO PRODUCER IN OUR TREE, DELIBERATELY, AND THAT IS FAITHFUL
++    TODAY. In the oracle its ONLY writer is tod_reload_update (@0x66e3c, 864 B),
++    which we have not ported. The access set was enumerated EXHAUSTIVELY rather
++    than spot-checked — every instruction in the whole module carrying a .bss LO16
++    relocation with operand -0x3120, which is 4 sites total:
++        tod_sync_get       @0x66dec, @0x66df4   (reads — ported here)
++        tod_reload_update  @0x66e80, @0x67140   (the writer — ABSENT from our tree)
++    So "no producer" is a complete claim about every addressing form, not an
++    absence of evidence. Until tod_reload_update lands (task #118 needs it anyway,
++    for PLOAM 0x17 Ranging_Adjustment), every field read back through here is 0 —
++    which is what stock would also report before its first successful sync.
++    ⚠ CONSEQUENCE FOR TOOLING: because nothing writes it, the compiler can prove it
++    constant and will place it in .rodata rather than .bss. That is correct, not a
++    defect, but it WILL be flagged by the mutable-static-proved-constant detector
++    (task #137) and must be ledgered there with this reason. */
++static struct tod_sync_shadow tod_sync_state;
++
++/** Read back the TOD sync shadow.
++
++    #FAITHFUL-PORT: oracle tod_sync_get@0x66dbc (128 B). A straight 16-byte copy of
++    the static above into the caller's struct (oracle stores at 0x66dfc/0x66e0c/
++    0x66e18/0x66e1c; the four stores are independent so their order carries no
++    meaning). Same no-lock reasoning as tod_reload_hw_get above — the oracle's
++    lock call is the type-1 no-op.
++
++    ⚠ The oracle leaves $2 holding the last word it loaded rather than setting a
++    return value, and BOTH its callers ignore the result, so this is void. */
++void tod_sync_get(struct tod_sync_shadow *out)
++{
++	*out = tod_sync_state;
++}
++
+ uint32_t tod_pps_get(void)
+ {
+ 	return tod_r32(ppssec);
+diff -ur a/src/drv_onu_ll_tod.h b/src/drv_onu_ll_tod.h
+--- a/src/drv_onu_ll_tod.h	2026-08-04 10:23:15.833722520 +0100
++++ b/src/drv_onu_ll_tod.h	2026-08-04 10:28:51.917633074 +0100
+@@ -45,6 +45,51 @@
+ 	uint16_t nsec_low;
+ };
+ 
++/** Structure filled by tod_reload_hw_get() — the RELOAD REGISTERS AS READ BACK.
++
++    #FAITHFUL-PORT (task #68, patch 920): the 12-byte struct the oracle's
++    tod_reload_get@0x6719c fills. Offsets are the oracle's:
++        +0x00 sec        (u32) <- register tod+0x14 rlds
++        +0x04 nsec_high  (u16) <- bits 16..29 of tod+0x10 rldns
++        +0x06 nsec_low   (u16) <- bits  0..14 of tod+0x10 rldns
++        +0x08 sfcc       (u32) <- register tod+0x18 sfcc
++    Naturally aligned; the oracle uses plain sw/sh, not swl/swr, so no packing.
++
++    ⚠ This is NOT struct tod_reload above, and the difference is not cosmetic:
++    tod_reload is the input to our computation-direction tod_reload_get() and has
++    no sfcc member. See the NAME COLLISION banner in drv_onu_ll_tod.c. */
++struct tod_reload_hw {
++	/** Reload seconds, from the RLDS register */
++	uint32_t sec;
++	/** Reload nanoseconds, high part: RLDNS bits 16..29 (14 bits) */
++	uint16_t nsec_high;
++	/** Reload nanoseconds, low part: RLDNS bits 0..14 (15 bits) */
++	uint16_t nsec_low;
++	/** Superframe counter, from the SFCC register */
++	uint32_t sfcc;
++};
++
++/** The TOD sync shadow — what was last handed to gpe_tod_sync_set.
++
++    #FAITHFUL-PORT (task #68, patch 920): the oracle's 16-byte .bss+0x2CEE0 object,
++    read by tod_sync_get@0x66dbc and written ONLY by tod_reload_update@0x66e3c
++    (which we have not ported — see the shadow comment in drv_onu_ll_tod.c).
++
++    ⭐ FOUR words, not five: struct gpe_tod_sync has five u32 fields, but
++    tod_extended_seconds is absent here because both oracle getters hardcode that
++    output field to 0 instead of storing it. The size is corroborating evidence. */
++struct tod_sync_shadow {
++	/** Multiframe counter, as last set */
++	uint32_t multiframe_count;
++	/** Time of Day seconds, as last set */
++	uint32_t tod_seconds;
++	/** Time of Day nanoseconds, as last set */
++	uint32_t tod_nano_seconds;
++	/** Time of Day offset in picoseconds, as last set. SIGNED — the oracle's own
++	    CLI help declares this field int32_t. */
++	int32_t tod_offset_pico_seconds;
++};
++
+ /** Stricture to specify TOD correction values
+ */
+ struct tod_corr {
+@@ -116,6 +161,51 @@
+ */
+ uint32_t tod_rldns2nsec(const uint32_t rldns);
+ 
++/** Convert an already-split (RLDNSHI, RLDNSLO) pair to nanoseconds.
++
++    #FAITHFUL-PORT (task #68, patch 920): oracle tod_hilo2nsec@0x66d50 (108 B).
++    Computes  (hi & 0xffff) * 100000 + ((lo & 0xffff) * 100000) / 31104,
++    i.e. hi in units of 100 us plus lo in GPON byte-times (100000/31104 =
++    3.21502057613 ns each, which is 8 bits at 2.48832 Gbit/s). Full derivation of
++    the oracle's magic multiply, and the three independent confirmations of both
++    constants, are in the function's header comment.
++
++    ⚠ ARGUMENT ORDER IS (hi, lo) AND GETTING IT BACKWARDS SILENTLY CORRUPTS EVERY
++    TIMESTAMP. A banked draft of this port had (lo, hi). Settled from the oracle's
++    own register usage: gpe_tod_sync_status_get loads a0 from reload+0x04 (the HI
++    halfword, lhu @0x24c88) and a1 from reload+0x06 (the LO halfword, lhu @0x24c94)
++    — and the semantics agree, since it is `hi` that carries the larger scale.
++
++    \param hi		RLDNSHI, bits 16..29 of the RLDNS register
++    \param lo		RLDNSLO, bits  0..14 of the RLDNS register
++
++    \return Nanoseconds
++*/
++uint32_t tod_hilo2nsec(const uint32_t hi, const uint32_t lo);
++
++/** Read the TOD reload registers back out of the hardware.
++
++    #FAITHFUL-PORT (task #68, patch 920): oracle tod_reload_get@0x6719c (172 B).
++    ⚠⚠ DO NOT CONFUSE WITH tod_reload_get() BELOW, WHICH IS A DIFFERENT FUNCTION
++    ENTIRELY — ours computes reload fields FROM a time value and reads no register;
++    this one READS THE REGISTERS. The oracle calls this one `tod_reload_get`; the
++    4.5.0 name was already taken, hence `_hw_`. See drv_onu_ll_tod.c.
++
++    \param rld		pointer to the reload-readback struct to fill
++*/
++void tod_reload_hw_get(struct tod_reload_hw *rld);
++
++/** Read back the TOD sync shadow (the parameters of the last gpe_tod_sync_set).
++
++    #FAITHFUL-PORT (task #68, patch 920): oracle tod_sync_get@0x66dbc (128 B).
++    ⚠ Returns all zeros until tod_reload_update is ported (task #118): that is the
++    shadow's only writer in the oracle, established by an exhaustive enumeration of
++    every addressing form. Faithful, and documented in drv_onu_ll_tod.c.
++
++    \param out		pointer to the shadow struct to fill
++*/
++void tod_sync_get(struct tod_sync_shadow *out);
++
+ /** Get Reload structure
+ 
+     \param sec		input seconds
+diff -ur a/src/include/drv_onu_gpe_interface.h b/src/include/drv_onu_gpe_interface.h
+--- a/src/include/drv_onu_gpe_interface.h	2026-08-04 10:23:15.831844799 +0100
++++ b/src/include/drv_onu_gpe_interface.h	2026-08-04 10:28:51.915847536 +0100
+@@ -1695,12 +1695,36 @@
+ 	uint32_t tod_extended_seconds;
+ 	/** Time of Day lower part, given in units of nanoseconds.*/
+ 	uint32_t tod_nano_seconds;
+-	/** 7.5.1 ABI addition @offset 16 — D70 (name proposed, not oracle-
+-	    confirmed). CONFIRMED LIVE on BOTH set (oracle gpe_tod_sync_set@0x27c84
+-	    feeds it into tod_reload_update alongside the other 3 numeric fields)
+-	    and get (gpe_tod_sync_get@0x24bfc populates it from tod_sync_get's 4th
+-	    return word) — NOT padding, unlike tod_extended_seconds. */
+-	uint32_t reserved_1;
++	/** Time of Day offset, given in units of picoseconds. SIGNED.
++
++	    7.5.1 ABI addition @offset 16. ⭐ THE NAME AND THE SIGNEDNESS ARE NOW
++	    ORACLE-CONFIRMED (2026-08-04, patch 920) — this field used to be called
++	    `reserved_1` with the note "name proposed, not oracle-confirmed". Both
++	    facts come from the oracle's OWN CLI help text, which enumerates the
++	    payload field-by-field with C types in wire order:
++
++	        strings -n 3 mod_onu.ko | grep -A8 'Long Form: gpe_tod_sync_status_get'
++	          - enum onu_errorcode errorcode
++	          - uint32_t multiframe_count
++	          - uint32_t tod_seconds
++	          - uint32_t tod_extended_seconds
++	          - uint32_t tod_nano_seconds
++	          - int32_t  tod_offset_pico_seconds     <-- THIS FIELD, and it is int32_t
++
++	    gpe_tod_sync_get advertises the IDENTICAL 5-field output, and 5 x 4 B = 20 B
++	    matches both ioctls' declared payload size (0x40140428 / 0x40140429, MIPS
++	    dir=READ size=0x14) exactly.
++
++	    ⚠ THE SIGNEDNESS IS THE PART THAT MATTERS: as `uint32_t` a negative offset
++	    was handed to userland as a huge positive number. An offset is inherently
++	    two-sided (the local clock can lead OR lag), so int32_t is not cosmetic.
++
++	    CONFIRMED LIVE on BOTH halves: set (oracle gpe_tod_sync_set@0x27c84 feeds it
++	    into tod_reload_update alongside the other 3 numeric fields) and get (oracle
++	    gpe_tod_sync_get@0x24bfc writes it from tod_sync_get's 4th word, @0x24c3c).
++	    NOT padding, unlike tod_extended_seconds — which the oracle really does
++	    hardcode to 0 (swl/swr $zero @0x24c44 and @0x24cb0). */
++	int32_t tod_offset_pico_seconds;
+ } __PACKED__;
+ 
+ /** Set or get the Time of Day asynchronously.

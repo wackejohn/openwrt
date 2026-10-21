@@ -1,0 +1,194 @@
+#192 / patch 970 — bert slot 7 held the WRONG VERB, and the mode was never stored.
+
+🔴 TWO DEFECTS, ONE ROOT: the BERT mode had no home in our ctrl, so the slot that reads it
+   could not exist, so the slot number got reused.
+
+   1. SLOT IDENTITY. 7.5.1 has FIO_BERT_MODE_GET at slot 7 and FIO_BERT_CNT_RESET at slot 8.
+      We had CNT_RESET at 7 and no slot 8 at all. ioctl numbers are POSITIONAL, so stock
+      asking for bert ioctl 7 — read the mode — reached our COUNTER RESET. A getter that
+      silently performs a state change. Same class as the mm slot-4 shift (patch 950) and #143.
+   2. THE STORE WAS MISSING. Our `bert_mode_set` translates the mode into a `bert_cfg` and
+      delegates to `bert_cfg_set` — and never records the mode. The oracle's
+      `optic_bert_mode_set` does `sw $5,0x914($4)` @0xe1d4. Without it ctrl->bert_mode stays 0
+      and every mode reads back as CONST_ZERO: a WRONG answer rather than an absent one, which
+      is the harder failure to notice.
+
+WHAT LANDS
+  · `optic_control.bert_mode` (uint32_t) — our name for oracle ctrl+0x914
+  · the store in `bert_mode_set`, before the delegation, matching the oracle
+  · `bert_mode_get` (oracle @0xdb90, 32 B) at slot 7
+  · `FIO_BERT_MODE_GET` (_IOR, 4 B) · `FIO_BERT_CNT_RESET` renumbered 7 -> 8
+  · `OPTIC_BERT_MAX` 8 -> 9
+
+⭐ THE FIELD IS ONE WORD WITH TWO WRITERS THAT AGREE — checked, because a shared word usually
+  means a union or an overload and here it means neither:
+    · `optic_bert_mode_set` @0xe1d4 stores the mode directly.
+    · `optic_bert_config_set` stores 0 when `fixed_pattern[0] == 0x00` (@0xde5c) and 1 when it
+      is 0xFF (@0xde74) — and `OPTIC_BERT_CONST_ZERO == 0`, `OPTIC_BERT_CONST_ONE == 1` in our
+      own enum. So config_set is INFERRING the same enum from the pattern, not overloading the
+      word. Nothing had to be invented to make that consistent.
+  ⚠ WIDTH CHECKED, NOT ASSUMED: all EIGHT accessors use `lw`/`sw`, and a deliberate search for
+    a narrow access at 0x914/0x915/0x916/0x917 found none. A `uint16_t` here would be the #186
+    defect exactly — on big-endian it would read the HIGH half and yield a plausible 0.
+
+🔴 THE FIELD IS NOT JUST A GETTER'S BACKING STORE, and that is why it is in `optic_control`
+  rather than a file-static beside `bert_mode_get`. Two functions still absent from our tree
+  READ it: `optic_mpd_actual_levels` (@0xb73c, @0xb880) and `optic_target_level_find` (@0xd00c).
+  Landing the field now is the DATA-FIRST step that unblocks both — the same ordering lesson as
+  #192's opening finding, applied deliberately this time instead of discovered at compile time.
+
+⬜ SLOTS 9 AND 10 ARE DELIBERATELY NOT HERE, and the reason is a measurement, not caution.
+  `bert_enable_wo_calib` (@0xe308) and `bert_disable_wo_calib` (@0xe3c0) are 8 bytes each — pure
+  tail calls into `bert_start` (@0xe22c, 144 B) and `bert_stop` (@0xe310, 100 B). **Both leaves
+  are genuinely absent from our tree: I grepped our SOURCE, not just the symtab**, because
+  symbol absence is not function absence and this project has been caught by that. Our
+  `bert_enable`/`bert_disable` do the start/stop work INLINE, so landing 9/10 means FACTORING
+  working code, not appending to it — a different and riskier change than this patch. Table
+  therefore goes to 9 of 11, and `optic_wire_check`'s SHORT-TABLE row is a monotonic ratchet
+  since patch 950, so the improvement passes rather than firing.
+
+SOURCE: `port_scoping/BERT_MM_EVENT_ORACLE_SPEC_2026-08-11.md` GROUP 1 — instruction-level for
+  all four slots plus the ctrl+0x914 accessor census with its own refute attempt. This patch is
+  transcription from that spec, not fresh RE. ⚠ That spec had ZERO pointers from any file until
+  today; `CLAUDE.md` §Docs of record now names it.
+
+BENCH EXPECTATION: none observable. Nothing in our bring-up issues a bert ioctl, and BERT is a
+  factory test path. What changes is what stock userland WOULD reach.
+
+GATE: build_verify 2dh.
+diff -urN a/src/drv_optic_api.h b/src/drv_optic_api.h
+--- a/src/drv_optic_api.h	2026-08-11 19:35:56.304851991 +0100
++++ b/src/drv_optic_api.h	2026-08-11 19:35:56.308068586 +0100
+@@ -266,6 +266,8 @@
+ 					  struct optic_int_coeff *param );
+ enum optic_errorcode bosa_stable_get ( struct optic_device *p_dev,
+ 				       struct optic_stable *param );
++enum optic_errorcode bert_mode_get ( struct optic_device *p_dev,
++				     struct optic_bert_mode *param );
+ enum optic_errorcode optic_pin_cfg_get ( struct optic_device *p_dev,
+ 					 struct optic_pin_config *param );
+ enum optic_errorcode mm_laser_temperature_set ( struct optic_device *p_dev,
+diff -urN a/src/drv_optic_bert.c b/src/drv_optic_bert.c
+--- a/src/drv_optic_bert.c	2026-08-11 19:35:56.304808609 +0100
++++ b/src/drv_optic_bert.c	2026-08-11 19:35:56.308028531 +0100
+@@ -432,6 +432,7 @@
+ enum optic_errorcode bert_mode_set ( struct optic_device *p_dev,
+                                      const struct optic_bert_mode *param )
+ {
++	struct optic_control *p_ctrl = p_dev->p_ctrl;
+ 	struct optic_bert_cfg bert_cfg;
+ 	uint8_t i;
+ 
+@@ -502,9 +503,45 @@
+ 		return OPTIC_STATUS_POOR;
+ 	}
+ 
++	/* 7.5.1 optic_bert_mode_set @0xe1d4 `sw $5,0x914($4)` — RECORD THE MODE.
++	   🔴 THIS STORE WAS MISSING and it is a real omission, not a cosmetic one: without it
++	   ctrl->bert_mode stays 0, so bert_mode_get would report CONST_ZERO for every mode, and
++	   the two un-ported readers (optic_mpd_actual_levels, optic_target_level_find) would
++	   later see a wrong mode rather than an absent one — the failure mode that is hardest to
++	   notice. Stored BEFORE the delegation, matching the oracle, so a failing bert_cfg_set
++	   still leaves the requested mode recorded. */
++	p_ctrl->bert_mode = (uint32_t) param->mode;
++
+ 	return bert_cfg_set ( p_dev, &bert_cfg );
+ }
+ 
++/* #FAITHFUL-PORT 7.5.1 bert_mode_get @0xdb90 (32 B) — #192, patch 970. Table slot 7.
++   Oracle body, all eight instructions:
++       beqz  $5, 0xdba8              ; if (param == NULL) -> return -1
++       lw    $2, 0x1460($4)          ; DELAY SLOT, UNCONDITIONAL: ctrl = p_dev->p_ctrl
++       lw    $3, 0x914($2)          ; the stored mode, a FULL 32-bit word
++       move  $2, $zero               ; ret = 0
++       jr    $ra
++       sw    $3, 0x0($5)             ; DELAY SLOT: *(uint32_t *)param = mode
++     0xdba8: jr $ra ; addiu $2,$zero,-0x1   ; the NULL arm returns literal -1
++   ⚠ The NULL check is UNREACHABLE THROUGH THE IOCTL — optic_ll_copy always passes
++     p_dev->io_buf, which is never NULL — and it is ported anyway, because it is two
++     instructions and the function is reachable from anywhere else that gains a caller.
++     The spec makes the same point; this is not an accident of transcription.
++   ⚠ Returns literal -1 (OPTIC_STATUS_ERR), NOT -5 and NOT -3011. Quoted from the operand. */
++enum optic_errorcode bert_mode_get ( struct optic_device *p_dev,
++				     struct optic_bert_mode *param )
++{
++	struct optic_control *p_ctrl = p_dev->p_ctrl;
++
++	if (param == NULL)
++		return OPTIC_STATUS_ERR;
++
++	param->mode = (enum optic_bert_modi) p_ctrl->bert_mode;
++
++	return OPTIC_STATUS_OK;
++}
++
+ /**
+    The bert counters are resetted.
+ 
+@@ -539,7 +576,9 @@
+ 					bert_status_get),
+ /*  6 */  TE1in  (FIO_BERT_MODE_SET,    sizeof(struct optic_bert_mode),
+ 					bert_mode_set),
+-/*  7 */  TE0    (FIO_BERT_CNT_RESET,   bert_counter_reset),
++/*  7 */  TE1out (FIO_BERT_MODE_GET,    sizeof(struct optic_bert_mode),
++					bert_mode_get),
++/*  8 */  TE0    (FIO_BERT_CNT_RESET,   bert_counter_reset),
+ };
+ 
+ /*! @} */
+diff -urN a/src/drv_optic_common.h b/src/drv_optic_common.h
+--- a/src/drv_optic_common.h	2026-08-11 19:35:56.304733759 +0100
++++ b/src/drv_optic_common.h	2026-08-11 19:35:56.305093484 +0100
+@@ -1219,6 +1219,20 @@
+ 	      writer — it is here because the three bytes are one config unit and
+ 	      splitting them would invite a second, divergent home for the pair. */
+ 	uint8_t tx_disable_irq;
++	/** 7.5.1 ctrl+0x914 — the LAST-SET BERT MODE, `enum optic_bert_modi` widened to 32 bits.
++	    ⚠ EVERY access in the oracle is `lw`/`sw`, verified by ctx_access across all EIGHT
++	      accessors, and a deliberate search for a narrow access at 0x914..0x917 found none.
++	      So this is a full word, not a byte in disguise — the #186 shape, checked for.
++	    ⭐ IT IS ONE FIELD WITH TWO WRITERS THAT AGREE, which is why it needs no union:
++	      optic_bert_mode_set stores the mode directly (@0xe1d4), and optic_bert_config_set
++	      stores 0 when fixed_pattern[0] == 0x00 (@0xde5c) and 1 when it is 0xFF (@0xde74) —
++	      and OPTIC_BERT_CONST_ZERO is 0 and OPTIC_BERT_CONST_ONE is 1, so config_set is
++	      INFERRING the same enum from the pattern rather than overloading the word.
++	    🔴 IT IS NOT JUST A GETTER'S BACKING STORE. Two functions we have not ported yet read
++	      it — optic_mpd_actual_levels (@0xb73c, @0xb880) and optic_target_level_find
++	      (@0xd00c) — so landing the field now is the DATA-FIRST step that unblocks both.
++	      That is the whole reason it is here rather than as a static beside bert_mode_get. */
++	uint32_t bert_mode;
+ };
+ /* driver context */
+ 
+diff -urN a/src/include/drv_optic_bert_interface.h b/src/include/drv_optic_bert_interface.h
+--- a/src/include/drv_optic_bert_interface.h	2026-08-11 19:35:56.304645924 +0100
++++ b/src/include/drv_optic_bert_interface.h	2026-08-11 19:35:56.307122000 +0100
+@@ -318,10 +318,26 @@
+    - OPTIC_STATUS_OK, if successful
+    - An error code in case of error.
+ */
+-#define FIO_BERT_CNT_RESET _IO(OPTIC_BERT_MAGIC, 7)
++/**
++   Read back the BERT mode last programmed.
++
++   \param optic_bert_mode Pointer to \ref optic_bert_mode.
++
++   \remarks 7.5.1 slot 7, oracle id 0x4004cd07 => _IOR, 4 bytes out. Payload is
++            `enum optic_bert_modi mode`, confirmed by the oracle's own usage[] text for
++            `bert_mode_get` / short form `bertmg`, so it is the SAME struct slot 6 takes.
++*/
++#define FIO_BERT_MODE_GET _IOR(OPTIC_BERT_MAGIC, 7, struct optic_bert_mode )
++
++/* 🔴 RENUMBERED 7 -> 8. This was a LIVE ABI DEFECT: 7.5.1 has FIO_BERT_MODE_GET at slot 7
++   and FIO_BERT_CNT_RESET at slot 8, and we had CNT_RESET at 7 with no slot 8 at all. ioctl
++   numbers are POSITIONAL, so stock asking for bert ioctl 7 (read the mode) reached our
++   COUNTER RESET — a getter that silently performs a state change. Same class as the mm slot-4
++   shift fixed in patch 950, and as #143. */
++#define FIO_BERT_CNT_RESET _IO(OPTIC_BERT_MAGIC, 8)
+ 
+ /** Number of BERT FIO functions. */
+-#define OPTIC_BERT_MAX                              8
++#define OPTIC_BERT_MAX                              9
+ 
+ 
+ /*! @} */

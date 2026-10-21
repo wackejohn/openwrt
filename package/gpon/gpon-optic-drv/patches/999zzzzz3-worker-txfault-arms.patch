@@ -1,0 +1,86 @@
+diff -urN a/src/drv_optic_common.c b/src/drv_optic_common.c
+--- a/src/drv_optic_common.c	2026-08-26 00:37:57.013949465 +0100
++++ b/src/drv_optic_common.c	2026-08-26 00:37:57.014491709 +0100
+@@ -2407,6 +2407,82 @@
+ 							p_src->data.pin_level );
+ 		}
+ 
++		/* ⭐⭐ 999zzzzz3 (W95 §4.8) — THE TX_FAULT ACTUATOR. Until now BOTH PRODUCERS OF
++		   id 8 EXISTED IN OUR TREE AND NOTHING CONSUMED THEM, so TX_FAULT was never once
++		   asserted to the host. Oracle `optic_thread_worker` @0x1c6c:
++		       1c74  lbu   $4, 0x778($18)     the "tx_fault" pin — an 8-BIT field
++		       1c7c  beq   $4, $2, 0x1d08     $2 = 0xff -> unconfigured, do nothing
++		       1c84  lwl/lwr $5, 0x8/0xb($17) data[0], unaligned 32-bit
++		       1c8c  jal   optic_gpio_set
++		       1c90  sltu  $5, $zero, $5      DELAY SLOT: a1 = (data[0] != 0) -> 0 or 1
++		   ⚠ `ctrl+0x778' is `abi_string'-grade, not a name inference: TWO independent sites
++		     pass the literal "tx_fault" to optic_gpio_init for this pin
++		     (optic_pin_cfg_set @0x12e98 and bosa_tx_fault_pin_output @0xf378), resolved
++		     through the R_MIPS_LO16 symbol index rather than a `strings' guess. Our
++		     `tx_fault_pin' is that field; the sibling `ctrl+0x779' is "tx_disable".
++		   🔴🔴 AND THE ONE THING A PORT GETS CATASTROPHICALLY WRONG HERE — `optic_gpio_set'
++		     IS NOT A LEVEL WRITE. Its whole body (oracle @0x14d70, 32 B) tail-jumps:
++		       value == 1 -> gpio_direction_input   (RELEASE to high-Z)
++		       value != 1 -> gpio_direction_output(pin, 0)  (actively drive LOW)
++		     That is the open-drain idiom: with the host's pull-up on TX_FAULT, releasing
++		     ASSERTS the fault and driving low DE-ASSERTS it. Implementing this as
++		     `gpio_set_value(pin, 1)' would drive push-pull and FIGHT THE HOST — different
++		     hardware behaviour, not a style difference. ✅ Our optic_gpio_set already has
++		     the oracle's semantics exactly (drv_optic_ll_gpio.c), so this arm just calls it. */
++		if (p_src->header.id == OPTIC_FIFO_TX_FAULT) {
++			if (p_ctrl->tx_fault_pin != OPTIC_PIN_UNUSED) {
++				const uint32_t *w = (const uint32_t *) &(p_src->data);
++				optic_gpio_set ( p_ctrl->tx_fault_pin,
++						 (w[0] != 0) ? 1 : 0 );
++			}
++		}
++
++		/* ⭐⭐ 999zzzzz3 (W95 §4.4) — THE ALARM -> TX_FAULT BRIDGE. id 4 does not touch the
++		   GPIO itself; it INJECTS a fresh id-8 element carrying the constant 1, which a
++		   LATER loop iteration consumes in the arm above. Oracle @0x1ca0:
++		       1ca8  lbu   $3, 0x778($18)     same unconfigured-pin gate, same 0xff sentinel
++		       1cb4  lwl/lwr $2, 0x8/0xb($17) data[0] = the ALARM CODE
++		       1cbc  beq   $2, $3(=3),  0x1cec   code 3 -> INJECT
++		       1cc4  beq   $2, $3(=7),  0x1cdc   code 7 -> test data[1] first
++		       1ccc  bne   $2, $3(=1),  0x1d08   code != 1 -> nothing
++		       1cdc  lwl/lwr $2, 0xc/0xf($17) data[1] = the SET/CLEAR flag (code 7 ONLY)
++		       1ce4  beqz  $2, 0x1d08           clearing -> nothing
++		       1cfc  addiu $6, $zero, 0x8       a2 = the NEW event id
++		       1d04  addiu $7, $sp, 0x18        DELAY SLOT: payload = the CONSTANT 1
++		   The injected payload is unconditionally 1 — `sp+0x18' is written once in the
++		   prologue (@0x1ac4) and never again, verified by grepping the whole bounded dump
++		   for `0x18($sp)': exactly one store.
++		   🔴 A HAZARD TO REPRODUCE, NOT TO FIX: codes 1 and 3 NEVER consult data[1], so an
++		     alarm CLEAR still asserts TX_FAULT for those two codes. That is reachable from
++		     the unprivileged `bosa_alarm_status_clear' ioctl via optic_alarm_state_reset.
++		     It is stock behaviour and the host sees it; do not "correct" it.
++		   ⚠ ONE DELIBERATE DEVIATION — the `len' guard. The oracle reads data[1]
++		     unconditionally on code 7, which is safe for ITS producer (optic_alarm always
++		     writes len 8, and so does ours). But W95 §5 shows `optic_cli_autogen_register'
++		     can inject an arbitrary {id, len, data} triple from the CLI, so a SHORT id-4
++		     element is reachable and an unguarded data[1] reads past the fifo element.
++		     We require len >= 8 before touching data[1]. In-range behaviour is identical. */
++		if (p_src->header.id == OPTIC_FIFO_ALARM) {
++			if (p_ctrl->tx_fault_pin != OPTIC_PIN_UNUSED) {
++				const uint32_t *w = (const uint32_t *) &(p_src->data);
++				bool inject = false;
++
++				if ((w[0] == 1) || (w[0] == 3))
++					inject = true;			/* oracle @0x1cbc/@0x1ccc */
++				else if (w[0] == 7)
++					inject = (len >= 8) && (w[1] != 0);   /* @0x1cdc-@0x1ce4 */
++
++				if (inject) {
++					uint32_t msg = 1;	/* the constant at sp+0x18 */
++					(void) optic_fifo_write (
++						&(p_ctrl->event_worker),
++						&(p_ctrl->fifo_worker),
++						OPTIC_FIFO_TX_FAULT,
++						(void *) &msg, sizeof(msg) );
++				}
++			}
++		}
++
+ 		if (p_ctrl->p_dev_head == NULL) {
+ 			optic_fifo_read ( &p_ctrl->fifo_worker, NULL, &len );
+ 			continue;

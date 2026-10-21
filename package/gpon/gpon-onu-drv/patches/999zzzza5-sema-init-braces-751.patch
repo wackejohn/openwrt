@@ -1,0 +1,58 @@
+FIX A KERNEL PANIC: gpe_fwd_lock was never initialised on any instance.
+
+r306 appended `sema_init(&onu_control[i].gpe_fwd_lock, 1)` to a BRACELESS `for`,
+so it executed once after the loop with i == MAX_ONU_INSTANCES -- an out-of-bounds
+write, and no real instance ever got its semaphore initialised.  The memset above
+then left every instance at count==0 with wait_list.next == NULL.
+
+Measured on the r311 RAM boot: omcid.real reached gpe_fwd_tables_cleanup at
+t=134 s, down_interruptible dereferenced sem->wait_list.next, and the box panicked
+(`Unable to handle kernel paging request at virtual address 00000000,
+epc == ___down_common+0x2c`).
+
+The latent bug shipped in r306/r307; r308 made it reachable by wiring the 18th
+acquire site into a function omcid calls during bring-up.
+
+GCC reported it in every build since r306 (-Wmisleading-indentation, naming both
+lines) and nothing read the warning.  Gate 4c now does.
+diff -urN a/src/drv_onu_linux.c b/src/drv_onu_linux.c
+--- a/src/drv_onu_linux.c	2026-08-31 17:43:35.927063900 +0100
++++ b/src/drv_onu_linux.c	2026-08-31 17:43:35.927430460 +0100
+@@ -2366,9 +2366,36 @@
+ 	   code got away with initialising it much further down (after device_create had already
+ 	   published /dev/onu0). Initialise it here, at the earliest correct point, so no ioctl
+ 	   or timer thread can ever meet an uninitialised-and-therefore-locked semaphore. */
+-	for (i = 0; i < MAX_ONU_INSTANCES; i++)
++	/* 🔴🔴 #999zzzza5 — THE BRACES ARE LOAD-BEARING AND THEIR ABSENCE PANICKED THE BOX.
++	   r306 appended the gpe_fwd_lock line to a BRACELESS `for`, so it ran ONCE after the
++	   loop with i == MAX_ONU_INSTANCES: an out-of-bounds write past onu_control, and NO
++	   real instance ever had gpe_fwd_lock initialised. The memset above then left every
++	   instance's semaphore at count==0 (permanently held) with wait_list.next == NULL.
++	   Measured on the r311 RAM boot: `omcid.real` issued the FIO that reaches
++	   gpe_fwd_tables_cleanup at t=134 s, `down_interruptible` dereferenced
++	   sem->wait_list.next, and the box took `CPU 0 Unable to handle kernel paging request
++	   at virtual address 00000000, epc == ___down_common+0x2c` -> Kernel panic.
++	   ⚠ THE COMMENT BELOW ALREADY WARNED ABOUT EXACTLY THIS FAILURE and the added line
++	   defeated it by sitting outside the loop -- a warning cannot protect code that does
++	   not execute.
++	   ⚠ AND GCC SAID SO, in every build since r306:
++	     drv_onu_linux.c:2369: warning: this 'for' clause does not guard...
++	       [-Wmisleading-indentation]
++	     drv_onu_linux.c:2371: note: ...this statement, but the latter is misleadingly
++	       indented as if it were guarded by the 'for'
++	   Eleven blessed images and seven green oracle-fidelity axes did not read it. Gate 4c
++	   now does.
++	   ⛔ Do NOT drop the braces again to "match the original one-liner". */
++	/* #124: cnt_lock is a SEMAPHORE, and the memset above leaves a semaphore at count==0
++	   -- i.e. permanently held. A zeroed spinlock reads as "unlocked", so the old code got
++	   away with initialising it much further down (after device_create had already
++	   published /dev/onu0). Initialise both here, at the earliest correct point, so no
++	   ioctl or timer thread can ever meet an uninitialised-and-therefore-locked
++	   semaphore. */
++	for (i = 0; i < MAX_ONU_INSTANCES; i++) {
+ 		sema_init(&onu_control[i].cnt_lock, 1);
+ 		sema_init(&onu_control[i].gpe_fwd_lock, 1);	/* #FAITHFUL D-wave8g */
++	}
+ 
+ 	for (i = 0; i < ARRAY_SIZE(onu_reg_tbl); i++) {
+ 		*onu_reg_tbl[i].reg = onu_probe(onu_reg_tbl[i].base,

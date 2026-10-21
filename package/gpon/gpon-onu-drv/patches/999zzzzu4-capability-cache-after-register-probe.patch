@@ -1,0 +1,69 @@
+r531 RAM-boot panic fix: the 7.5.1 capability cache is filled AFTER the register bases are mapped, where the oracle's
+onu_init calls onu_device_init -- not before the onu_reg_tbl probe loop.
+
+  The first boot since r522 (2026-09-16, r531) panicked at +27.8 s inside mod_onu's init_module:
+      CPU 0 Unable to handle kernel paging request at virtual address 0000000c
+      epc onu_register_read+0x10 <- status_chipid_get+0x2c <- onu_chip_get+0x14 <- gpe_device_capability_get+0xbc
+      <- init_module+0x144 ; Kernel panic - not syncing: Fatal exception ; panic=10 -> the spare rebooted into stock.
+  999zzzzt9 (r528, bless-only) placed gpe_capability_cache_init() right after the onu_control memset, before the
+  onu_reg_tbl loop that ioremaps every register base, on W328 §4.4's INFERENCE from the oracle's onu_device_init BODY
+  order ("its first act"). The oracle's onu_init .init.text order (DATA): __register_chrdev @0x128 -> __class_create
+  @0x16c -> device_create @0x1c0 -> onu_probe @0x20c -> ... -> kthread_create_on_node @0x370 -> onu_device_init @0x3dc
+  -> onu_cli_init @0x428. The register mapping precedes the device init. Our onu_device_init is merged into onu_init,
+  so the cache fill moves to the merged position: after the timer threads, immediately before onu_cli_init(), unwinding
+  through out_stop_timer_threads on failure. Eight blessed, unbooted images (r528-r531) carried the panic.
+
+Generator: port_scoping/patch_scripts/gen_999zzzzu4_capability_cache_after_probe.py. Spec: a4_specs/W328 (§4.4 corrected).
+
+diff -urN a/src/drv_onu_linux.c b/src/drv_onu_linux.c
+--- a/src/drv_onu_linux.c	2026-09-16 17:26:48.853049401 +0100
++++ b/src/drv_onu_linux.c	2026-09-16 17:26:48.854390752 +0100
+@@ -2817,20 +2817,6 @@
+ 
+ 	memset(onu_control, 0x00, sizeof(onu_control));
+ 
+-	/* #FAITHFUL-999zzzzt9 (W328 §3.2/§5.3, TASKS #405): ORACLE onu_device_init @0x20364-0x203a0 -- its FIRST act is
+-	   gpe_device_capability_get(ctrl + 0xF134); a non-zero rc prints $LC36 'GPE capability get failed,
+-	   ret=%d' at level 2 and propagates, and onu_init (.init.text+0x3e4) then prints 'device %u init
+-	   failed' and aborts with -ENODEV (`addiu $16,$zero,-0x13` @+0x404). Our onu_device_init is merged
+-	   into this function, so the two frames collapse to one exit with the observable -ENODEV; the cache
+-	   is the file-static in drv_onu_gpe.c. Placed after the onu_control memset and before the lock
+-	   inits, the oracle's order; out_unreg_class is what the neighbouring failure exits use. */
+-	res = (int)gpe_capability_cache_init();
+-	if (res != 0) {
+-		ONU_DEBUG_ERR("GPE capability get failed, ret=%d", res);
+-		res = -ENODEV;
+-		goto out_unreg_class;
+-	}
+-
+ 	/* #124: cnt_lock is now a SEMAPHORE, and the memset above leaves a semaphore at
+ 	   count==0 — i.e. permanently held. A zeroed spinlock reads as "unlocked", so the old
+ 	   code got away with initialising it much further down (after device_create had already
+@@ -2971,6 +2957,27 @@
+ 	   block irnen asserts (matches the live unit). */
+ 	onu_irq_add(&onu_control[0], IRQ_FSQM_FLAG | IRQ_FSQM_ERR_FLAG | IRQ_PRE_WDT_FLAG);
+ 
++	/* #FAITHFUL-999zzzzu4 (r531 boot panic; supersedes 999zzzzt9's placement, W328 §4.4): ORACLE onu_device_init
++	   @0x20364-0x203a0 opens with gpe_device_capability_get(ctrl + 0xF134); a non-zero rc prints
++	   'GPE capability get failed, ret=%d' at level 2 and propagates, and onu_init (.init.text+0x3e4)
++	   prints 'device %u init failed' and aborts with -ENODEV (`addiu $16,$zero,-0x13` @+0x404).
++	   WHERE in onu_init: the oracle's .init.text order is __register_chrdev @0x128, __class_create
++	   @0x16c, device_create @0x1c0, onu_probe @0x20c (the register bases), ..., kthread_create_on_node
++	   @0x370, onu_device_init @0x3dc, onu_cli_init @0x428 -- so the capability read runs AFTER the
++	   register mapping and the timer threads, right before the CLI init. That is here. 999zzzzt9
++	   placed it after the onu_control memset, before the onu_reg_tbl probe loop, from W328 §4.4's
++	   inference about the device_init BODY order; the first act of the module was then
++	   status_chipid_get through a NULL base: r531 `CPU 0 Unable to handle kernel paging request at
++	   virtual address 0000000c, epc onu_register_read+0x10, ra status_chipid_get+0x2c` ->
++	   gpe_device_capability_get+0xbc -> init_module+0x144, Kernel panic at +27.8 s, eight blessed
++	   images (r528-r531) carried it unbooted. The cache itself is the file-static in drv_onu_gpe.c. */
++	res = (int)gpe_capability_cache_init();
++	if (res != 0) {
++		ONU_DEBUG_ERR("GPE capability get failed, ret=%d", res);
++		res = -ENODEV;
++		goto out_stop_timer_threads;	/* the cache read the STATUS block through the mapped base */
++	}
++
+ #ifdef INCLUDE_CLI_SUPPORT
+ 	onu_cli_init();
+ #endif

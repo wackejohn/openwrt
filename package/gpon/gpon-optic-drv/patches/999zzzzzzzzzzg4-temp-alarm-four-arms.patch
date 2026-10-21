@@ -1,0 +1,154 @@
+Subject: [999zzzzzzzzzzg4] optic_check_temperature_alarm: the oracle's FOUR independent arms, each its own event, each rc checked; caller prints at level 2 (task #379, W302)
+
+WHAT THE ORACLE DOES (mod_optic.ko, optic_temperature_alarm_check @0x134e0, 368 B; W302 §1.1, llvm-objdump-18 -d -r):
+four sequential independent `if`s, each re-reading the alarm shadow (ctrl+0x8f4) and each calling optic_alarm(ctrl, code, val)
+with the val in the jal's delay slot -- (5,1) @0x13548, (5,0) @0x13588, (6,1) @0x135ec, (6,0) tail call @0x13634; after each of
+the first three, `bnez $2,0x13640` returns the rc immediately. Compares are `sltu` (unsigned); arms 2/4 have swapped operands
+(>= vs <=). Callee closure = {optic_shift_temp_back, optic_alarm}; no jalr. Caller optic_mm_calculate prints both diagnostics
+at level 2 (`addiu $4,$zero,0x2` @0xa394 / @0xa3bc).
+
+WHAT OURS DID: one (alarm, acode, aval) triple overwritten by each arm and ONE optic_alarm at the end -> a pass in which two arms
+fire posts ONE FIFO-4 event where stock posts two (MEASURED r505, thermal_alarm_test.sh step 9: bits 1 1, one `signal: alarm 6,1`,
+the 5,1 dropped); the rc discarded (caller's error branch dead; stock skips the rest of the pass on a full ring); a 4.5.0-only
+`config.callback_isr(alarm)` branch the oracle does not have (inert: NULL on every shipped build); caller at OPTIC_DEBUG_MSG (0).
+
+CHANGE: four arms, each `ret = optic_alarm(...)` + `if (ret) return ret;`, arm 4 `return optic_alarm(...)`; the `alarm`
+local and the callback_isr branch go; the two caller prints become OPTIC_DEBUG_ERR. Enum OPTIC_IRQ_TEMPALARM_* stays declared
+(interface header) — nothing else referenced it.
+
+BLAST RADIUS: one function + two print levels. reg_effect unchanged (no MMIO here). ret_set: optic_check_temperature_alarm's
+return set gains optic_alarm's rc (the oracle's shape). ko_audit/byte_account move on this function. arg_diff: 4 optic_alarm
+sites with constant (code,val) pairs {(5,1),(5,0),(6,1),(6,0)} == the oracle's. 2ck (print levels): two arms go 0 -> 2 where
+the oracle has 2 — re-read 2ck's expectation if it pins these two literals.
+
+GATE (2gh, two-binary): re_callees optic_alarm count in optic_check_temperature_alarm (ours) == in optic_temperature_alarm_check
+(oracle) == 4 (pre-registered; if GCC merges call sites the count drops and the clause must be re-aimed to the arg pairs);
+the callee set is exactly {optic_shift_temp_back, optic_alarm}; source: no `callback_isr` inside the function body; the two
+caller literals are emitted with level 2 (fn_literals/2ck).
+TEST: thermal_alarm_test.sh step 9 expectation flips from 1 line to 2 (5,1 and 6,1) — update the script when this lands.
+diff -urN a/src/drv_optic_calc.c b/src/drv_optic_calc.c
+diff -urN a/src/drv_optic_calc.c b/src/drv_optic_calc.c
+--- a/src/drv_optic_calc.c	2026-09-10 00:25:09.031359630 +0100
++++ b/src/drv_optic_calc.c	2026-09-10 00:25:09.033174594 +0100
+@@ -2213,7 +2213,6 @@
+ 	   exactly the case the alarm exists for, and it would not have fired. */
+ 	uint16_t temp_laser = optic_shift_temp_back (p_ctrl->calibrate.
+ 					             temperature_ext);
+-	enum optic_irq alarm = OPTIC_IRQ_NONE;
+ 	/* 7.5.1 alarm id + edge flag; see optic_alarm() and
+ 	   port_scoping/OPTIC_ALARM_ABI_FINDING_2026-08-09.md.
+ 	   PROVEN from the oracle's optic_temperature_alarm_check @0x134c0:
+@@ -2221,53 +2220,52 @@
+ 	     jal @0x135ec -> (6,1)   jal @0x13634 -> (6,0)
+ 	   ⚠ each `val` sits in the jal's DELAY SLOT, so it executes before the call and IS the
+ 	   argument -- not a following statement. */
+-	uint32_t acode = 0;
+-	uint8_t  aval  = 0;
+-
++	enum optic_errorcode ret;
+ 
++	/* #FAITHFUL-PORT(999zzzzzzzzzzg4) task #379, W302 §1.1/§4 — FOUR INDEPENDENT ARMS, EACH ITS OWN
++	   EVENT, EACH RC CHECKED. The oracle @0x134e0 (368 B) is four sequential `if`s that each re-read
++	   the alarm shadow (lw 0x8f4 @0x13558/0x135fc) and each call optic_alarm on their own:
++	     arm 1  bit14 clear && temp >= yellow_set   -> set bit14,  optic_alarm(5,1) @0x13548, bnez rc -> return @0x13550
++	     arm 2  bit14 set   && temp <= yellow_clear -> clr bit14,  optic_alarm(5,0) @0x13588, bnez rc -> return @0x13590
++	     arm 3  bit13 clear && temp >= red_set      -> set bit13,  optic_alarm(6,1) @0x135ec, bnez rc -> return @0x135f4
++	     arm 4  bit13 set   && temp <= red_clear    -> clr bit13,  return optic_alarm(6,0)      (tail call @0x13634)
++	   Every compare is `sltu` (UNSIGNED); arms 2/4 have the operands swapped, which is what turns
++	   >= into <=. No literal error constant exists in the span: the rc IS optic_alarm's (the ring
++	   write's). WAS (999zzzzzzz? era): one `alarm`/`acode`/`aval` triple overwritten by each arm
++	   and ONE optic_alarm at the end -- so a pass in which two arms fire (both thresholds moved
++	   under the reading in one goics, or an inverted clear>=set config) posted ONE event where
++	   stock posts two. MEASURED on r505 by thermal_alarm_test.sh step 9: bits 1 1, ONE `signal:
++	   alarm` line (6,1), the 5,1 dropped. And the rc was discarded, making the caller's
++	   `if (ret != OPTIC_STATUS_OK)` dead code and losing stock's skip-the-rest-of-the-pass on a
++	   full ring. The 4.5.0-only `config.callback_isr(alarm)` branch is REMOVED from this path:
++	   the oracle's callee closure here is exactly {optic_shift_temp_back, optic_alarm} — no jalr —
++	   and the pointer is NULL on every build we ship (the LL ISR sites in drv_optic_ll_int.c keep
++	   theirs; those are a different function). */
+ 	if ((irq->temp_alarm_yellow == false) &&
+ 	    (temp_laser >= p_ctrl->config.temp_alarm_yellow_set)) {
+-	    	irq->temp_alarm_yellow = true;
+-
+-		alarm = OPTIC_IRQ_TEMPALARM_YELLOW_SET;
+-		acode = OPTIC_ALARM_TEMP_YELLOW;  aval = 1;
++		irq->temp_alarm_yellow = true;
++		ret = optic_alarm ( p_ctrl, OPTIC_ALARM_TEMP_YELLOW, 1 );
++		if (ret != OPTIC_STATUS_OK)
++			return ret;
+ 	}
+ 	if ((irq->temp_alarm_yellow == true) &&
+ 	    (temp_laser <= p_ctrl->config.temp_alarm_yellow_clear)) {
+-	    	irq->temp_alarm_yellow = false;
+-
+-		alarm = OPTIC_IRQ_TEMPALARM_YELLOW_CLEAR;
+-		acode = OPTIC_ALARM_TEMP_YELLOW;  aval = 0;
++		irq->temp_alarm_yellow = false;
++		ret = optic_alarm ( p_ctrl, OPTIC_ALARM_TEMP_YELLOW, 0 );
++		if (ret != OPTIC_STATUS_OK)
++			return ret;
+ 	}
+-
+ 	if ((irq->temp_alarm_red == false) &&
+ 	    (temp_laser >= p_ctrl->config.temp_alarm_red_set)) {
+-	    	irq->temp_alarm_red = true;
+-
+-		alarm = OPTIC_IRQ_TEMPALARM_RED_SET;
+-		acode = OPTIC_ALARM_TEMP_RED;     aval = 1;
++		irq->temp_alarm_red = true;
++		ret = optic_alarm ( p_ctrl, OPTIC_ALARM_TEMP_RED, 1 );
++		if (ret != OPTIC_STATUS_OK)
++			return ret;
+ 	}
+-
+ 	if ((irq->temp_alarm_red == true) &&
+ 	    (temp_laser <= p_ctrl->config.temp_alarm_red_clear)) {
+-	    	irq->temp_alarm_red = false;
+-
+-		alarm = OPTIC_IRQ_TEMPALARM_RED_CLEAR;
+-		acode = OPTIC_ALARM_TEMP_RED;     aval = 0;
+-	}
+-
+-	if (alarm != OPTIC_IRQ_NONE) {
+-		if (p_ctrl->config.callback_isr != NULL) {
+-			/* 4.5.0-only direct-ISR hook; the oracle has no such branch. Kept
+-			   because it is a published API of ours and costs nothing when NULL,
+-			   which it is on every build we ship. */
+-			p_ctrl->config.callback_isr ( alarm );
+-		} else {
+-			/* WAS: an open-coded 4-byte optic_fifo_write of `alarm` plus an
+-			   OPTIC_DEBUG_MSG. That put a 4.5.0-encoded, half-width record on a
+-			   userland-visible FIFO where stock puts {code, val} in 8 bytes. */
+-			optic_alarm ( p_ctrl, acode, aval );
+-		}
++		irq->temp_alarm_red = false;
++		return optic_alarm ( p_ctrl, OPTIC_ALARM_TEMP_RED, 0 );
+ 	}
+ 
+ 	return OPTIC_STATUS_OK;
+diff -urN a/src/drv_optic_common.c b/src/drv_optic_common.c
+--- a/src/drv_optic_common.c	2026-09-10 00:25:09.031523110 +0100
++++ b/src/drv_optic_common.c	2026-09-10 00:25:09.033760573 +0100
+@@ -1740,14 +1740,20 @@
+ 			     become a control-flow change. */
+ 			ret = optic_temperature_store ( p_ctrl );
+ 			if (ret != OPTIC_STATUS_OK) {
+-				OPTIC_DEBUG_MSG("temperature store error" );
++				/* #FAITHFUL-PORT(999zzzzzzzzzzg4) W302 §4.3: the oracle passes level 2
++				   here (`addiu $4,$zero,0x2' @0xa394 before $LC5) — ERR, not MSG. The
++				   opposite direction from the patch-740 demotions (2ck), which is why it
++				   was mistaken for an already-swept case. */
++				OPTIC_DEBUG_ERR("temperature store error" );
+ 				continue;
+ 			}
+ 
+ #if (OPTIC_TEMPERATURE_ALARM == ACTIVE)
+ 			ret = optic_check_temperature_alarm ( p_ctrl );
+ 			if (ret != OPTIC_STATUS_OK) {
+-				OPTIC_DEBUG_MSG("temperature alarm check" );
++				/* level 2 as well: `addiu $4,$zero,0x2' @0xa3bc before $LC6. Reachable
++				   again now that optic_check_temperature_alarm returns the ring's rc. */
++				OPTIC_DEBUG_ERR("temperature alarm check" );
+ 				continue;
+ 			}
+ #endif

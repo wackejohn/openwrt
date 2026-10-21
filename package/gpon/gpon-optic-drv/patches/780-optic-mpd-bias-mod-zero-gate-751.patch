@@ -1,0 +1,148 @@
+#182 — optic_mpd_bias_get / _mod_get: the extra conjunct that forced bias_current to 0
+
+r134 reported `bias_current=0 modulation_current=0` with `tx_enable=1`, alarm bit 22 clear and
+`errorcode=0`. The oracle says that combination is IMPOSSIBLE, and that is what located the bug.
+
+THE ARITHMETIC THAT MAKES IT IMPOSSIBLE. optic_calc_reg2bias @0x5eb8 ends
+`addiu $2, $2, 0x28d` — **+653 added unconditionally on the success path** (reg2mod: +0x2d7 =
++727). A raw DAC readback of 0 therefore reports 653, not 0. Re-checked under all four
+rounding variants of the two divides: `reg2bias(any trim, raw=0) == 653` in every one.
+⇒ **A reported 0 means a branch was SKIPPED. It cannot mean "the hardware read zero."**
+⭐ Keep that as a diagnostic: **0 and 653 are different bugs.** 653 = "the path ran, the
+transmitter is idle." 0 = "the path did not run."
+
+The oracle has exactly ONE way to report 0 from this getter, and its whole body is 36 bytes:
+
+    a788  lw    $2, 0x8f4($4)      ; alarm shadow word
+    a78c  ext   $2, $2, 0x16, 0x1  ; bit 22 = rogue_ont_p0
+    a790  bnez  $2, 0xa7a0         ; set -> *out = 0, return 0
+    a798  j     0xa74c             ; else TAIL into the real body (anon, 60 B)
+    a7a0  sh    $zero, 0x0($5)
+    a7a4  jr    $ra                ; a7a8 move $2,$zero  => rc 0
+
+Nine instructions. There is no room for a second gate, and the callee closure of the tail body is
+exactly {optic_ll_mpd_bias_read, optic_calc_reg2bias}.
+
+OURS ANDed a second condition onto it:
+
+    if (mode == OPTIC_ENABLE && !tx_p0_interburst_alarm) { read the DAC }
+    else                                                 { *bias = 0; return OK; }
+
+where `mode` came from `optic_ll_dcdc_apd_get()`. That is 4.5.0-only: it makes the reported
+TRANSMIT bias current depend on whether the **DC/DC APD** — a receive-side bias supply — happens to
+be enabled. The two are unrelated, the oracle never calls that getter here, and on our clone the
+DC/DC APD is not enabled in hardware (optic_dcdc_apd_update fails every tick with -4008), so the
+conjunct was false and every reader got a hard 0.
+
+FIXED: drop the conjunct and the now-dead `optic_ll_dcdc_apd_get` call in BOTH getters. The bit-22
+half is KEPT and is oracle-exact — our `tx_p0_interburst_alarm` IS oracle bit 22 (rogue_ont_p0,
+alarm code 3), and `*out = 0; return OPTIC_STATUS_OK` on that path matches `sh $zero` +
+`move $2,$zero`.
+
+⚠ EVERY runtime call site passes `init = false` — 13 sites; only `cal_actual_bias_current_get`
+passes true — so this is the arm the entire driver uses, including optic_check_tx_alarm (770) and
+the oracle's own state-9 gate.
+
+⭐⭐ PRE-REGISTERED FALSIFICATION for the next boot, stated before the build:
+  `optic goiesg` must report **bias_current >= 653 AND modulation_current >= 727**, or bit 22 set.
+  Any other combination refutes this patch's premise rather than confirming it. A reading of
+  exactly 653/727 CONFIRMS the fix and separately says the TX regulator is idle — that would be a
+  DIFFERENT, next bug, not a failure of this one.
+
+⬜ NOT changed, deliberately: the `init` parameter and reg2bias/reg2mod's extra max/scale
+arguments are ours-extra against the oracle's arity-2/arity-3 shapes. They are 4.5.0 scaffolding
+with one real user, not the defect. Filed under #182.
+
+Spec: port_scoping/OPTIC_STATE9_AND_BIAS_ORACLE_SPEC_2026-08-09.md §B.
+GATE: build_verify.sh 2co.
+--- a/src/drv_optic_mpd.c
++++ b/src/drv_optic_mpd.c
+@@ -1987,7 +1987,6 @@
+ 					  uint16_t *bias )
+ {
+ 	enum optic_errorcode ret;
+-	enum optic_activation mode;
+ 	uint16_t dbias;
+ 
+ 	if (bias == NULL)
+@@ -1995,13 +1994,39 @@
+ 
+ 	if (init == true) {
+ 		dbias = p_ctrl->calibrate.dbias;
++		/* #FAITHFUL-780 (#182) -- THE EXTRA CONJUNCT WAS THE ZERO.
++		   Oracle optic_mpd_bias_get @0xa788 is THIRTY-SIX BYTES, nine instructions,
++		   and there is no room in it for anything but this:
++		       a788  lw    $2, 0x8f4($4)      ; alarm shadow word
++		       a78c  ext   $2, $2, 0x16, 0x1  ; bit 22 = rogue_ont_p0
++		       a790  bnez  $2, 0xa7a0         ; set -> *out = 0, return 0
++		       a798  j     0xa74c             ; else TAIL into the real body
++		       a7a0  sh    $zero, 0x0($5)
++		       a7a4  jr    $ra                ; a7a8 move $2,$zero  => rc 0
++		   ONE gate: bit 22. The `mode == OPTIC_ENABLE` conjunct we had ANDed onto it is
++		   4.5.0-only -- it made the reported current depend on whether the DC/DC APD
++		   (a RECEIVE-side bias supply) happened to be enabled, which has nothing to do
++		   with the transmit bias DAC. optic_ll_dcdc_apd_get goes with it: the oracle
++		   never calls it here (its callee set is optic_ll_mpd_bias_read + reg2bias).
++		   The bit-22 half is KEPT -- our tx_p0_interburst_alarm IS oracle bit 22, and
++		   `*out = 0; return OK` on that path is oracle-exact.
++
++		   🔴 HOW THIS WAS CAUGHT, because the method is the point: the oracle's
++		   optic_calc_reg2bias ends `addiu $2,$2,0x28d`, i.e. it adds +653
++		   UNCONDITIONALLY on the success path (mod: +727). So a reported 0 is
++		   ARITHMETICALLY IMPOSSIBLE from the measurement path -- a raw readback of 0
++		   still yields 653. r134 reported bias=0 with tx_enable=1, bit 22 clear and
++		   errorcode 0, which rules out all four oracle causes of a zero at once. The
++		   only remaining explanation was a branch the oracle does not have, and this
++		   was it. We DO emit the +0x28d floor, so the divergence had to be upstream.
++		   ⚠ EVERY runtime call site passes init=false (13 sites; only cal_actual_bias_
++		   current_get passes true), so this arm is the one the whole driver uses.
++		   Spec: port_scoping/OPTIC_STATE9_AND_BIAS_ORACLE_SPEC_2026-08-09.md §B.
++		   ⬜ NOT changed here: the `init` parameter itself, and reg2bias/reg2mod's extra
++		   max/scale arguments, are ours-extra vs the oracle's arity-2/arity-3 shapes.
++		   They are scaffolding with one real user, not the defect. Filed under #182. */
+ 	} else {
+-		ret = optic_ll_dcdc_apd_get ( &mode );
+-		if (ret != OPTIC_STATUS_OK)
+-			return ret;
+-
+-		if (mode == OPTIC_ENABLE &&
+-			p_ctrl->state.interrupts.tx_p0_interburst_alarm == false) {
++		if (p_ctrl->state.interrupts.tx_p0_interburst_alarm == false) {
+ 			ret = optic_ll_mpd_bias_read ( &dbias );
+ 			if (ret != OPTIC_STATUS_OK)
+ 				return ret;
+@@ -2009,7 +2034,6 @@
+ 			*bias = 0;
+ 			return OPTIC_STATUS_OK;
+ 		}
+-
+ 	}
+ 
+ 	ret = optic_calc_reg2bias ( p_ctrl->config.fuses.gain_dac_bias,
+@@ -2069,7 +2093,6 @@
+ 	enum optic_powerlevel powerlevel = p_ctrl->calibrate.powerlevel;
+ 	struct optic_fuses *fuses = &(p_ctrl->config.fuses);
+ 	struct optic_config_monitor *monitor = &(p_ctrl->config.monitor);
+-	enum optic_activation mode;
+ 	uint16_t dmod;
+ 
+ 	if (mod == NULL)
+@@ -2078,12 +2101,12 @@
+ 	if (init == true) {
+ 		dmod = p_ctrl->calibrate.dmod;
+ 	} else {
+-		ret = optic_ll_dcdc_apd_get ( &mode );
+-		if (ret != OPTIC_STATUS_OK)
+-			return ret;
+-
+-		if (mode == OPTIC_ENABLE &&
+-			p_ctrl->state.interrupts.tx_p0_interburst_alarm == false) {
++		/* #FAITHFUL-780: identical defect and identical fix -- see the block comment
++		   in optic_mpd_bias_get above. Oracle optic_mpd_mod_get @0xa6a0 gates on bit
++		   22 alone (`ext $2,$2,0x16,0x1` @0xa6c8) and never reads the DC/DC APD mode.
++		   Its zero path is `sh $zero,0($5)` @0xa6f0 + `move $2,$zero` @0xa6f8 = rc 0,
++		   which is what we keep. */
++		if (p_ctrl->state.interrupts.tx_p0_interburst_alarm == false) {
+ 			ret = optic_ll_mpd_mod_read ( &dmod );
+ 			if (ret != OPTIC_STATUS_OK)
+ 				return ret;

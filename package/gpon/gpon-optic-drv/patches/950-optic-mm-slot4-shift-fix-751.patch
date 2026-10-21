@@ -1,0 +1,355 @@
+#192 / patch 950 — the mm table's MISSING SLOT 4, and the seven verbs it was shifting.
+
+🔴 THE DEFECT, AND IT IS LIVE ON THE MEASUREMENT PATH
+  `FIO_MM_LASER_TEMPERATURE_SET` is 7.5.1's mm slot 4 and we never had it. Because ioctl
+  numbers are positional, its absence pushed EVERY later mm verb down by one:
+
+      slot  ORACLE                              OURS (before this patch)
+      ----  ----------------------------------  ----------------------------------
+        4   FIO_MM_LASER_TEMPERATURE_SET        (absent)
+        5   FIO_MM_1490_OPTICAL_VOLTAGE_GET     FIO_MM_1490_OPTICAL_CURRENT_GET
+        6   FIO_MM_1490_OPTICAL_CURRENT_GET     FIO_MM_1490_OPTICAL_POWER_GET
+        7   FIO_MM_1490_OPTICAL_POWER_GET       FIO_MM_1550_OPTICAL_VOLTAGE_GET
+        8   FIO_MM_1550_OPTICAL_VOLTAGE_GET     FIO_MM_1550_ELECTRICAL_VOLTAGE_GET
+        9   FIO_MM_1550_ELECTRICAL_VOLTAGE_GET  (absent)
+       10   FIO_MM_DDMI_ELECTRICAL_VOLTAGE_GET  (absent)
+
+  So stock userland asking for the 1490 optical VOLTAGE (ioctl 5) reached our CURRENT
+  handler, and so on for five verbs. Same class as #143, on the subsystem that #106/#182
+  just brought to life. ⚠ Our table's own `_IOC_NR(id) == index` self-check could NOT see
+  it: our macros numbered themselves consistently with our own (wrong) indices, so the
+  invariant held while the NUMBERS diverged from stock's. An internal consistency check
+  cannot detect an agreed-upon-but-wrong numbering; only a comparison against the oracle
+  can, which is what `./optic_table_dump.py --table mm --diff-only` does.
+  ⇒ ONE ABSENT ROW EXPLAINED SEVEN MISMATCHED SLOTS. That is the #192 thesis in miniature:
+    the absent functions and the ABI-table gaps are the same defect, so repair the TABLE.
+
+WHAT LANDS
+  1. `mm_laser_temperature_set` (oracle @0x8cbc, 272 B) at slot 4, and slots 5..9 renumber.
+     Table 9 -> 10 slots. Slot 10 (DDMI) is deliberately NOT here — see below.
+  2. `optic_float_init` (oracle @0x424c, 108 B), a leaf under the checked-arithmetic layer.
+
+ALL FIVE CALLEES WERE ALREADY PRESENT — measured with ./re_callees.py, not assumed:
+  optic_mult_u32 · optic_div_round_u32 · optic_shift_u32 (patch 910) ·
+  optic_temperature_nom2corr · optic_rangecheck_itemp_nom (already ported).
+  That is the data-first ordering working: 910 put the arithmetic in, so this is a
+  transcription rather than a chain of new dependencies.
+
+⭐ THE FOUR ctrl OFFSETS WERE MAPPED, AND TWO OF THEM BY ARGUMENT ROLE RATHER THAN BY NAME
+  (9 of 19 member names inferred from oracle field *meanings* did not exist in our tree the
+   last time this was done by guessing, so none of these is a guess):
+    ctrl+0x610 -> &config.range              arg 1 of optic_temperature_nom2corr, identical
+                                             to our existing call in optic_mm_temp_ext_get
+    ctrl+0x788 -> table_temperature_nom      arg 2 of the same call; `lw` = a POINTER
+    ctrl+0x578 -> calibrate.temperature_ext  the oracle's own mm_laser_temperature_get reads
+                                             `lhu 0x578`; ours reads this field
+    ctrl+0x658 -> config.measurement.tscal_ref  (our mm_cfg equivalent is
+                                             `config.measurement`; the existing
+                                             reader is optic_mm_temp_ext_get)
+  ⚠⚠ tscal_ref needed TWO INDEPENDENT CONSTRAINTS, because one is a guess. mm_cfg's WIRE
+    image is 54 B (matching slot 0/1 on both sides) but the ctrl-resident copy is NATURALLY
+    ALIGNED at 56 B. Only under the aligned layout does base 0x658 put `t_src` (uint32) at
+    exactly 0x688 — where the oracle does a 32-bit `lw` — and `vdd_scal` (uint16) at 0x68c,
+    the last field. Under the packed layout NEITHER lands. Two accesses agreeing on one base
+    is a measurement; one would have been a coincidence.
+
+DELIBERATE OMISSIONS, both stated so a later reader does not read them as oversights
+  ⬜ SLOT 10 (`mm_ddmi_electrical_voltage_get`, 188 B) is deferred to its own patch. It is
+     now unblocked — `optic_float_init` was its last missing callee, and its ctrl reads are
+     0x688/0x68c (mapped above) plus 0x4ee (an optic_mm_ctrl/optic_mm_init field, not yet
+     identified). Landing it here would mix an identity fix with a new field mapping and
+     make this patch's ratchet count ambiguous.
+  ⬜ THE PAYLOAD WIDTHS ARE NOT TOUCHED. Oracle slots 7 and 10 declare `out=4` where ours
+     declare 2, and the oracle's ioctl IDs encode 4 for slots 8/9 while its own table says 2
+     — i.e. the ORACLE IS SELF-INCONSISTENT here, the documented ORACLE-SELF-INCONSISTENT
+     class. Those rows live on `optic_wire_check`'s size axis and predate this patch.
+     ⭐ MEASURED ON STOCK before deciding to leave them: `optic mm1550ovg` = 8103,
+       `mm1550evg` = 8104, `mmdevg` = 53508 — real non-zero values, so whatever the copy
+       length actually is, stock's own path works and there is no urgent breakage to chase.
+       This is why the widths are a separate question from the identity.
+
+FAITHFULNESS NOTES ON THE TWO BODIES
+  · `param->temperature` is read as two `lbu` + shift (@0x8d14-0x8d24) — a manual BIG-ENDIAN
+    16-bit load, i.e. GCC on a packed field, NOT a byte swap. `(p[0]<<8)|p[1]` is the value.
+  · The 1000/1085 pair is a sensor-characteristic ratio applied twice (once to scale
+    tscal_ref, once to un-scale the product). Do not fold it into one constant.
+  · `optic_float_init` RETURNS EITHER THE VALUE OR A NEGATIVE ERROR in the same int32_t, by
+    two separate instructions (@0x428c a direct return, @0x42a0 `movn $2,$3,$3`). Keeping
+    that signature is what lets its call sites stay oracle-shaped.
+  · `seb $5,$6` @0x4264 is in a branch DELAY SLOT ⇒ `s` is sign-extended on both paths.
+
+BENCH EXPECTATION: NONE OBSERVABLE. Nothing in our bring-up issues an mm ioctl by number —
+  the internal measure thread calls optic_mm_* directly, not through the table — so the
+  renumbering changes no running behaviour. It changes what stock userland WOULD reach.
+
+GATE: build_verify 2df.
+diff -urN a/src/drv_optic_api.h b/src/drv_optic_api.h
+diff -urN a/src/drv_optic_api.h b/src/drv_optic_api.h
+--- a/src/drv_optic_api.h	2026-08-11 16:29:37.728244076 +0100
++++ b/src/drv_optic_api.h	2026-08-11 16:29:37.732169795 +0100
+@@ -266,6 +266,8 @@
+ 					  struct optic_int_coeff *param );
+ enum optic_errorcode bosa_stable_get ( struct optic_device *p_dev,
+ 				       struct optic_stable *param );
++enum optic_errorcode mm_laser_temperature_set ( struct optic_device *p_dev,
++						struct optic_temperature *param );
+ enum optic_errorcode bosa_tx_power_get ( struct optic_device *p_dev,
+ 					 uint32_t *power );
+ enum optic_errorcode bosa_tx_fault_pin_output ( struct optic_device *p_dev );
+diff -urN a/src/drv_optic_calc.c b/src/drv_optic_calc.c
+--- a/src/drv_optic_calc.c	2026-08-11 16:29:37.728157235 +0100
++++ b/src/drv_optic_calc.c	2026-08-11 16:29:37.732068145 +0100
+@@ -3500,6 +3500,46 @@
+ 
+ 
+ 
++/* #FAITHFUL-PORT 7.5.1 optic_float_init @0x424c (108 B) — #192, patch 950.
++   `(a << s) / b`, both steps through the checked-arithmetic layer patch 910 added.
++
++   Oracle control flow, and the two things that are easy to get wrong:
++       seb $5,$6                  ; @0x4264 — in the DELAY SLOT of `bnez $4`, so `s` is
++                                  ;   sign-extended to int8_t on BOTH paths
++       if (a == 0) { err = 0; v = 0; }          ; @0x4268 sw $zero, err
++       else { v = optic_shift_i32 ( a, s, &err );
++              if (err) return err; }            ; @0x4288/@0x428c — returns err AS THE VALUE
++       v = optic_div_round_i32 ( v, b, &err );
++       movn $2,$3,$3                            ; @0x42a0 — if (err) v = err
++       return v;
++   🔴 THE RETURN VALUE CONFLATES RESULT AND ERROR. Both failure arms put the negative
++     error code in $2, which is also where the quotient lives. That is not a decompilation
++     artefact — it is two separate instructions doing it deliberately (a direct return and
++     a conditional move), so a caller has to test for a negative. Our signature keeps
++     int32_t rather than adding an out-parameter, because changing it would make every
++     call site diverge from the oracle's.
++   ⚠ THIS IS A BLOCKER-REMOVER, NOT A FEATURE: it is the leaf under
++     `fcsi_tia_gain_set` -> `optic_init_mpdcf` -> `optic_tiagain_to_cfratio` and under
++     `mm_ddmi_electrical_voltage_get`, both of which are still absent. Porting it now is
++     the DATA-FIRST ordering — the leaf lands before the callers that need it. */
++int32_t optic_float_init ( const int32_t a, const int32_t b, const int8_t s )
++{
++	enum optic_errorcode err = OPTIC_STATUS_OK;
++	int32_t v = 0;
++
++	if (a != 0) {
++		v = optic_shift_i32 ( a, s, &err );
++		if (err != OPTIC_STATUS_OK)
++			return (int32_t) err;
++	}
++
++	v = optic_div_round_i32 ( v, b, &err );
++	if (err != OPTIC_STATUS_OK)
++		v = (int32_t) err;
++
++	return v;
++}
++
+ /* #FAITHFUL-PORT 7.5.1 optic_calc_mpd_tx_power (328 B) — #192, patch 930.
+    TX optical power from the two MPD loops. Net scale = 2^13 / 125 = 65.536.
+ 
+diff -urN a/src/drv_optic_common.h b/src/drv_optic_common.h
+--- a/src/drv_optic_common.h	2026-08-11 16:29:37.728092804 +0100
++++ b/src/drv_optic_common.h	2026-08-11 16:29:37.731695360 +0100
+@@ -1414,6 +1414,19 @@
+       would read this field exactly backwards. */
+ #define OPTIC_PIN_UNUSED 0xFF
+ 
++/** fixed-point "float" constructor (7.5.1 optic_float_init @0x424c, 108 B).
++    Computes `(a << s) / b` with the CHECKED helpers, i.e. `optic_shift_i32` then
++    `optic_div_round_i32`.
++    ⚠⚠ IT RETURNS EITHER THE VALUE OR A NEGATIVE ERROR CODE IN THE SAME int32_t, and that
++      is the oracle's design, not a porting shortcut: @0x428c returns `err` directly when
++      the shift fails, and @0x42a0 `movn $2,$3,$3` overwrites the quotient with `err` when
++      the divide fails. Callers therefore must treat a negative result as an error.
++    ⚠ `s` is an int8_t — @0x4264 `seb $5,$6` sits in the branch DELAY SLOT of the a!=0
++      test, so it is executed unconditionally.
++    ⚠ `a == 0` SKIPS THE SHIFT ENTIRELY and divides 0 by b (not a no-op: the divide can
++      still report division-by-zero, which the oracle propagates). */
++int32_t optic_float_init ( const int32_t a, const int32_t b, const int8_t s );
++
+ /** claim a GPIO (7.5.1 optic_gpio_init @0x14c00, 260 B). */
+ enum optic_errorcode optic_gpio_init ( const uint8_t pin, const uint8_t as_output,
+ 				       uint8_t *p_irq, const char *label );
+diff -urN a/src/drv_optic_mm.c b/src/drv_optic_mm.c
+--- a/src/drv_optic_mm.c	2026-08-11 16:29:37.728290814 +0100
++++ b/src/drv_optic_mm.c	2026-08-11 16:29:37.732541538 +0100
+@@ -1597,6 +1597,84 @@
+ 
+ /* ------------------------------------------------------------------------- */
+ 
++/* #FAITHFUL-PORT 7.5.1 mm_laser_temperature_set @0x8cbc (272 B) — #192, patch 950.
++   Program the laser temperature. This is THE ROW THAT WAS MISSING FROM SLOT 4, and its
++   absence is why every later mm ioctl number named the wrong quantity.
++
++   Oracle sequence, every callee resolved with ./re_callees.py (all five already ported):
++       if (param == NULL) return -1                      ; @0x8cd4 beqz $5
++       ctrl = p_dev->p_ctrl                              ; delay slot => unconditional
++       scale = mult_u32 ( config.measurement.tscal_ref, 1000 )     ; @0x8cdc lhu ctrl+0x658
++       scale = div_round_u32 ( scale, 1085 )              ; @0x8cfc 0x43d
++       t     = shift_u32 ( param->temperature, 4 )        ; @0x8d14 two lbu, big-endian
++       t     = mult_u32 ( scale, t )
++       t     = div_round_u32 ( t, 1000 )
++       ret = optic_temperature_nom2corr ( &config.range, table_temperature_nom,
++                                          t & 0xffff, &calibrate.temperature_ext )
++       if (ret) return ret
++       return optic_rangecheck_itemp_nom ( &config.range, calibrate.temperature_ext )
++   ⭐ The three ctrl offsets were MAPPED, not guessed, and two of them by an argument-role
++     match rather than a name:
++       ctrl+0x610 -> &config.range               (arg 1 of optic_temperature_nom2corr,
++                                                  identical to our existing call site in
++                                                  optic_mm_temp_ext_get)
++       ctrl+0x788 -> table_temperature_nom       (a POINTER — `lw`, arg 2 of the same call)
++       ctrl+0x578 -> calibrate.temperature_ext   (the oracle's own mm_laser_temperature_get
++                                                  reads `lhu 0x578`, ours reads this field)
++       ctrl+0x658 -> config.measurement.tscal_ref
++     ⚠ tscal_ref was fixed by a TWO-CONSTRAINT argument, because a single one is a guess:
++       mm_cfg's wire image is 54 B (matching slot 0/1 on both sides), but the ctrl-resident
++       copy is NATURALLY ALIGNED at 56 B. Under the aligned layout base 0x658 puts `t_src`
++       (uint32) exactly at 0x688 — where the oracle does a 32-bit `lw` — and `vdd_scal`
++       (uint16) at 0x68c. Under the PACKED layout neither lands correctly. Two independent
++       accesses agreeing on one base is what makes this a measurement rather than a guess.
++   ⚠ `param->temperature` is read as two `lbu` + shift (@0x8d14-0x8d24), i.e. a manual
++     BIG-ENDIAN 16-bit load. That is GCC handling a packed/unaligned struct field, not a
++     byte-swap: on this big-endian target `(p[0]<<8)|p[1]` IS the 16-bit value.
++   ⚠ EVERY arithmetic step is checked and every error is propagated immediately — five
++     early returns. The 1000/1085 pair is a sensor-characteristic ratio, not a unit
++     conversion; do not "simplify" it to a single constant. */
++enum optic_errorcode mm_laser_temperature_set ( struct optic_device *p_dev,
++						struct optic_temperature *param )
++{
++	struct optic_control *p_ctrl;
++	enum optic_errorcode ret = OPTIC_STATUS_OK;
++	uint32_t scale, t;
++
++	if (param == NULL)
++		return OPTIC_STATUS_ERR;
++
++	p_ctrl = p_dev->p_ctrl;
++
++	scale = optic_mult_u32 ( p_ctrl->config.measurement.tscal_ref, 1000, &ret );
++	if (ret != OPTIC_STATUS_OK)
++		return ret;
++	scale = optic_div_round_u32 ( scale, 1085, &ret );
++	if (ret != OPTIC_STATUS_OK)
++		return ret;
++
++	t = optic_shift_u32 ( param->temperature, 4, &ret );
++	if (ret != OPTIC_STATUS_OK)
++		return ret;
++
++	t = optic_mult_u32 ( scale, t, &ret );
++	if (ret != OPTIC_STATUS_OK)
++		return ret;
++	t = optic_div_round_u32 ( t, 1000, &ret );
++	if (ret != OPTIC_STATUS_OK)
++		return ret;
++
++	ret = optic_temperature_nom2corr ( &(p_ctrl->config.range),
++					   p_ctrl->table_temperature_nom,
++					   (uint16_t) (t & 0xFFFF),
++					   &(p_ctrl->calibrate.temperature_ext) );
++	if (ret != OPTIC_STATUS_OK)
++		return ret;
++
++	return optic_rangecheck_itemp_nom ( &(p_ctrl->config.range),
++					    p_ctrl->calibrate.temperature_ext );
++}
++
+ const struct optic_entry mm_function_table[OPTIC_MM_MAX] =
+ {
+ /*  0 */  TE1in  (FIO_MM_CFG_SET,                       sizeof(struct optic_mm_config),
+@@ -1607,15 +1685,17 @@
+ 							mm_die_temperature_get),
+ /*  3 */  TE1out (FIO_MM_LASER_TEMPERATURE_GET,         sizeof(struct optic_temperature),
+ 							mm_laser_temperature_get),
+-/*  4 */  TE1out (FIO_MM_1490_OPTICAL_VOLTAGE_GET,      sizeof(struct optic_current),
++/*  4 */  TE1in  (FIO_MM_LASER_TEMPERATURE_SET,         sizeof(struct optic_temperature),
++							mm_laser_temperature_set),
++/*  5 */  TE1out (FIO_MM_1490_OPTICAL_VOLTAGE_GET,      sizeof(struct optic_current),
+ 							mm_1490_optical_voltage_get),
+-/*  5 */  TE1out (FIO_MM_1490_OPTICAL_CURRENT_GET,      sizeof(struct optic_current),
++/*  6 */  TE1out (FIO_MM_1490_OPTICAL_CURRENT_GET,      sizeof(struct optic_current),
+ 							mm_1490_optical_current_get),
+-/*  6 */  TE1out (FIO_MM_1490_OPTICAL_POWER_GET,        sizeof(struct optic_power),
++/*  7 */  TE1out (FIO_MM_1490_OPTICAL_POWER_GET,        sizeof(struct optic_power),
+ 							mm_1490_optical_power_get),
+-/*  7 */  TE1out (FIO_MM_1550_OPTICAL_VOLTAGE_GET,      sizeof(struct optic_voltage),
++/*  8 */  TE1out (FIO_MM_1550_OPTICAL_VOLTAGE_GET,      sizeof(struct optic_voltage),
+ 							mm_1550_optical_voltage_get),
+-/*  8 */  TE1out (FIO_MM_1550_ELECTRICAL_VOLTAGE_GET,   sizeof(struct optic_voltage),
++/*  9 */  TE1out (FIO_MM_1550_ELECTRICAL_VOLTAGE_GET,   sizeof(struct optic_voltage),
+ 							mm_1550_electrical_voltage_get),
+ 
+ };
+diff -urN a/src/include/drv_optic_mm_interface.h b/src/include/drv_optic_mm_interface.h
+--- a/src/include/drv_optic_mm_interface.h	2026-08-11 16:29:37.727996856 +0100
++++ b/src/include/drv_optic_mm_interface.h	2026-08-11 16:29:37.731497732 +0100
+@@ -189,6 +189,21 @@
+ #define FIO_MM_LASER_TEMPERATURE_GET _IOR(OPTIC_MM_MAGIC, 3, struct optic_temperature)
+ 
+ /**
++   Program the laser temperature: convert a nominal temperature to the corrected
++   scale and store it in calibrate.temperature_ext.
++
++   \param optic_temperature  temperature, 16-bit, in the NOMINAL scale
++
++   \remarks 7.5.1 slot 4, and 🔴 THE SLOT THAT WAS MISSING. Its absence shifted
++            EVERY later mm verb down by one, so our ioctl numbers 5..8 named the
++            wrong quantity: stock asking for mm ioctl 5 (1490 optical VOLTAGE)
++            reached our 1490 optical CURRENT handler. One absent row, seven wrong
++            slots — the #143 class, on the live measurement path.
++   \remarks _IOW, not _IOR: it is the only mm verb with an INPUT (table 2/0).
++*/
++#define FIO_MM_LASER_TEMPERATURE_SET _IOW(OPTIC_MM_MAGIC, 4, struct optic_temperature)
++
++/**
+    Read back the measured optical receive voltage at 1490 nm.
+ 
+    \param optic_voltage Pointer to \ref optic_voltage.
+@@ -200,7 +215,7 @@
+    - OPTIC_STATUS_OK, if successful
+    - An error code in case of error.
+ */
+-#define FIO_MM_1490_OPTICAL_VOLTAGE_GET _IOR(OPTIC_MM_MAGIC, 4, struct optic_voltage_fine)
++#define FIO_MM_1490_OPTICAL_VOLTAGE_GET _IOR(OPTIC_MM_MAGIC, 5, struct optic_voltage_fine)
+ 
+ /**
+    Read back the measured optical receive current at 1490 nm.
+@@ -214,7 +229,7 @@
+    - OPTIC_STATUS_OK, if successful
+    - An error code in case of error.
+ */
+-#define FIO_MM_1490_OPTICAL_CURRENT_GET _IOR(OPTIC_MM_MAGIC, 5, struct optic_current_fine)
++#define FIO_MM_1490_OPTICAL_CURRENT_GET _IOR(OPTIC_MM_MAGIC, 6, struct optic_current_fine)
+ 
+ /**
+    Read back the measured optical receive power at 1490 nm.
+@@ -228,7 +243,7 @@
+    - OPTIC_STATUS_OK, if successful
+    - An error code in case of error.
+ */
+-#define FIO_MM_1490_OPTICAL_POWER_GET _IOR(OPTIC_MM_MAGIC, 6, struct optic_power)
++#define FIO_MM_1490_OPTICAL_POWER_GET _IOR(OPTIC_MM_MAGIC, 7, struct optic_power)
+ 
+ /**
+    Read back the measured optical receive voltage at 1550 nm.
+@@ -242,7 +257,7 @@
+    - OPTIC_STATUS_OK, if successful
+    - An error code in case of error.
+ */
+-#define FIO_MM_1550_OPTICAL_VOLTAGE_GET _IOR(OPTIC_MM_MAGIC, 7, struct optic_voltage_fine)
++#define FIO_MM_1550_OPTICAL_VOLTAGE_GET _IOR(OPTIC_MM_MAGIC, 8, struct optic_voltage_fine)
+ 
+ /**
+    Read back the measured electrical receive voltage at 1550 nm.
+@@ -256,9 +271,9 @@
+    - OPTIC_STATUS_OK, if successful
+    - An error code in case of error.
+ */
+-#define FIO_MM_1550_ELECTRICAL_VOLTAGE_GET _IOR(OPTIC_MM_MAGIC, 8, struct optic_voltage_fine)
++#define FIO_MM_1550_ELECTRICAL_VOLTAGE_GET _IOR(OPTIC_MM_MAGIC, 9, struct optic_voltage_fine)
+ 
+-#define OPTIC_MM_MAX 9
++#define OPTIC_MM_MAX 10
+ 
+ 
+ /*! @} */

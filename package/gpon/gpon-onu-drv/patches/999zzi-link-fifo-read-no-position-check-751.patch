@@ -1,0 +1,137 @@
+#230 — link_fifo_read must return only 0 or -1, and its caller must have no third arm.
+Together, these two 4.5.0 leftovers DROPPED OMCI FRAMES THAT STOCK PROCESSES.
+
+THE CALLEE. The oracle's link_fifo_read @0x5f484 contains, across its whole 296-byte body,
+exactly ONE negative immediate: `addiu $fp,$zero,-0x1` @0x5f574. Its return value is built
+purely from the EOP flag —
+
+    5f524  andi $2, $2, 0x1     ; eop
+    5f528  xori $fp, $2, 0x1    ; !eop
+    5f540  negu $fp, $fp        ; 0 if eop, -1 if not
+
+so it returns 0 (EOP seen) or -1 (length 0, or the loop ran to length without EOP). NOTHING
+ELSE. Ours additionally classified the EOP POSITION against `off = is_falcon_chip_a2x() ? 18 : 14`
+and returned -2 ("extended baseline not supported yet") or -3 ("EOP at wrong position"), each
+with an ONU_DEBUG_ERR. The oracle performs no position check at all.
+
+THE CALLER, and this is what made it bite. onu_gpe_omci_handle runs omci_read() ONLY on ret == 0.
+So every OMCI frame whose EOP did not land at exactly `off` was DISCARDED, with 32 ERR lines
+printed in its place. The oracle @0x2a0fc is a bare `bnez $2, 0x2a30c`: process on 0, otherwise
+fall straight through to link_data_request @0x2a30c — verified by enumerating every branch and
+relocation in the function, and there is no third arm anywhere in it. OMCI is the management
+channel, so this rejected precisely the extended-baseline messages our own dead comment was
+anticipating.
+
+WHAT IS NOT CHANGED. The *pos algebra, which was the open question this patch's investigation
+closed. The oracle's `*pos += 2` at 0x5f560 sits in the DELAY SLOT of `beq $17,$21,0x5f578`
+@0x5f55c, so it applies on the exit iteration too; ours achieves the same by doing the trailing
+link_data_read + `*pos += 2` unconditionally AFTER the loop. Equivalent, and untouched here.
+There are exactly two stores to *pos in the oracle (`sw $zero` @0x5f510, `sw $2` @0x5f560).
+
+⭐ HOW IT SURFACED. The ko_audit row is `OURS-EXTRA-CALLEE link_fifo_read: we call
+['onu_debug_print']; the oracle never does`. This project classifies the ~97 debug-print rows as
+functionally inert and warns only about the MISSING direction possibly hiding a dropped branch.
+This is the OURS-EXTRA mirror of that hazard: the two extra prints were the visible edge of two
+extra ERROR RETURNS. An extra onu_debug_print is not automatically cosmetic either — check what
+its arm RETURNS before filing it as diagnostic-only.
+
+⚠ NOT BENCH-OBSERVABLE. onu_gpe_omci_handle runs on OMCI traffic, which needs a PON. The oracle
+disassembly is the evidence, per §"the oracle must be SUFFICIENT".
+
+Source: port_scoping/COP_MESSAGE_LINK_FIFO_SPEC_2026-08-14.md §PART 3, independently re-verified.
+diff -urN a/src/drv_onu_gpe.c b/src/drv_onu_gpe.c
+--- a/src/drv_onu_gpe.c	2026-08-14 01:40:29.385110350 +0100
++++ b/src/drv_onu_gpe.c	2026-08-14 01:40:29.388254871 +0100
+@@ -11193,18 +11193,20 @@
+ */
+ int onu_gpe_omci_handle(struct onu_control *ctrl)
+ {
+-	int ret, i;
++	int ret;
+ 	struct onu_pdu_info info;
+ 
+ 	ret = link_fifo_read(1, &ctrl->link_fifo_pos,
+ 						   ONU_GPE_LINK_BUF_SIZE, &ctrl->link_fifo_data[0]);
++	/* #FAITHFUL-PORT (#230): the oracle has NO third arm. @0x2a0fc is a bare
++	   `bnez $2, 0x2a30c` — ret == 0 processes the frame, anything else falls straight through
++	   to link_data_request @0x2a30c. The `ret < -1` buffer dump was 4.5.0 scaffolding paired
++	   with link_fifo_read's -2/-3 returns, which 999zzi also removes; with the callee fixed
++	   this arm is unreachable, and keeping it would leave a dead 32-iteration ERR loop wired
++	   to a condition that can no longer occur. */
+ 	if (ret == 0) {
+ 		link_info_read(&ctrl->link_fifo_data[0], &info);
+ 		omci_read(ctrl, &info);
+-	} else if (ret < -1) {
+-		for(i=0;i<ONU_GPE_LINK_BUF_SIZE;i++) {
+-			ONU_DEBUG_ERR("[%0d] 0x%x", i, ctrl->link_fifo_data[i]);
+-		}
+ 	}
+ 	link_data_request(1);
+ 
+diff -urN a/src/drv_onu_ll_ssb.c b/src/drv_onu_ll_ssb.c
+--- a/src/drv_onu_ll_ssb.c	2026-08-14 01:40:29.385024398 +0100
++++ b/src/drv_onu_ll_ssb.c	2026-08-14 01:40:29.386142565 +0100
+@@ -314,14 +314,34 @@
+ 
+ int link_fifo_read(const uint8_t idx, uint32_t *pos, const uint32_t max_size, uint32_t *data)
+ {
+-	uint32_t i, len, off;
++	/* #FAITHFUL-PORT (#230): LINK_FIFO_READ_HAS_NO_POSITION_CHECK.
++	   🔴 WE USED TO CLASSIFY THE EOP POSITION AND RETURN -2 / -3. The oracle does not, and its
++	   whole 296-byte body contains EXACTLY ONE negative immediate — `addiu $fp,$zero,-0x1`
++	   @0x5f574. The return is built entirely from the EOP flag:
++	       5f524  andi $2,$2,0x1        ; eop
++	       5f528  xori $fp,$2,0x1       ; !eop
++	       5f540  negu $fp,$fp          ; 0 if eop, -1 if not
++	   so link_fifo_read returns ONLY 0 (EOP seen) or -1 (empty, or ran to length with no EOP).
++	   The `off = a2x ? 18 : 14` window and the "extended baseline not supported yet" arm are
++	   4.5.0 scaffolding — same family as the `ignore_error` finding.
++
++	   ⚠⚠ THIS WAS NOT COSMETIC: IT DROPPED OMCI FRAMES. Our only caller,
++	   onu_gpe_omci_handle, runs omci_read() ONLY on ret == 0, so any OMCI frame whose EOP did
++	   not land at exactly `off` was discarded and 32 ERR lines were printed instead. The oracle
++	   @0x2a0fc is a bare `bnez $2, 0x2a30c` — process on 0, otherwise fall straight through to
++	   link_data_request, with no third arm anywhere in the function. OMCI is the management
++	   channel, so this rejected exactly the extended-baseline messages the dead comment above
++	   the check was anticipating.
++
++	   ⭐ HOW IT WAS FOUND, worth keeping: the ko_audit row here is `OURS-EXTRA-CALLEE
++	   link_fifo_read: we call ['onu_debug_print']; the oracle never does`. CLAUDE.md classes
++	   the ~97 debug-print rows as functionally inert and warns only about the MISSING
++	   direction hiding a dropped branch. This is the OURS-EXTRA MIRROR — our two extra prints
++	   were the visible edge of two extra ERROR RETURNS. An extra print is not automatically
++	   cosmetic either; check what its arm RETURNS. */
++	uint32_t i, len;
+ 	int ret = -1;
+ 
+-	if(is_falcon_chip_a2x())
+-		off = 18;
+-	else
+-		off = 14;
+-
+ 	len = link_length_read(idx);
+ 	if (len == 0)
+ 		return ret;
+@@ -338,20 +358,8 @@
+ 	if (link_sop(idx) || *pos >= max_size)
+ 		*pos = 0;
+ 
+-	if (link_eop(idx)) {
+-		/* to support extended baseline
+-		   change (off + 2) to the range of (off + 2) till 36 */
+-		if (*pos == off) {
+-			ret = 0;
+-		} else if (*pos > off && *pos < 36) {
+-			/* extended baseline */
+-			ONU_DEBUG_ERR("extended baseline not supported yet (%d)\n", *pos);
+-			ret = -2;
+-		} else {
+-			ONU_DEBUG_ERR("EOP at wrong position %d\n", *pos);
+-			ret = -3;
+-		}
+-	}
++	if (link_eop(idx))
++		ret = 0;				/* oracle @0x5f528/@0x5f540 */
+ 
+ 	link_data_read(idx, &data[*pos]);
+ 	*pos += 2;

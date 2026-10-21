@@ -1,0 +1,159 @@
+Faithful 7.5.1: the MM averaging DEPTH is 20 for every type, and the fill phase must
+include the sample it just stored
+
+⭐ THIS PATCH REVERSES #FAITHFUL-790 / #182, WHICH WAS A MISREADING. That block quoted
+`$7 = 5` / `$7 = 1` from the sample-store path and called them "FIVE samples" / "ONE sample".
+`$7` is the EWMA percent weight. The DEPTH is `$6`, which it never looked at. Both call sites:
+
+    9290  sltiu $8, $2, 0xc         ; type < 12 ?
+    929c  addiu $6, $zero, 0x14     ; a2 = DEPTH  = 20   <- arm A (type >= 12)
+    92a4  addiu $7, $zero, 0x5      ; a3 = WEIGHT =  5      (delay slot)
+    92cc  addiu $6, $zero, 0x14     ; a2 = DEPTH  = 20   <- arm B (type <  12)
+    92d4  addiu $7, $zero, 0x1      ; a3 = WEIGHT =  1      (delay slot)
+
+The depth is 0x14 on BOTH arms. Only the weight differs, and we already carry those two
+numbers correctly as OPTIC_MM_FILTER_FACTOR_MEASURE / _GAIN_OFFS — so the old macro was the
+same two values doing a second, wrong job.
+
+SECOND DEFECT, independent of the first and strictly a bug: mm_prepare_avg stored the new
+sample at `history[type][m_index[type]]` and then summed `j = 0 .. m_index[type]-1`, i.e. it
+EXCLUDED the slot it had just written. On the very first sample m_index is 0, the loop body
+never ran, `j` stayed 0, the `if (j > 0)` was false, and **average[type] was left at zero** —
+with every later average lagging one sample behind for the life of the walk. The oracle walks
+the whole window and stops at the first unfilled slot instead (anon@0x9018, 0x9058-0x90e0), so
+the new sample is always counted.
+⚠ The oracle ADDS the terminating zero to its sum (the `addu` sits in the `beqz`'s delay slot)
+but does not COUNT it. Adding zero is a no-op, so our loop is equivalent, not byte-identical —
+asserting the property, not the emission.
+
+⚠⚠ WHAT THIS WILL PROBABLY BREAK, PREDICTED IN ADVANCE RATHER THAN DISCOVERED
+The old block's own reasoning names the real defect: the temperature types (12/13/14 internal,
+15 external) sit at the END of the walk, and "with the FSM re-driving its config sequence (the
+measured 2->3->4->8 cycle) the walk is restarted long before it ever reaches them". The init
+walk now costs 19 x 20 = ~380 ticks at 50 ms ≈ 19 s again, instead of ~47.
+⇒ THE ORACLE PAYS THE SAME 380 TICKS AND DOES NOT HAVE THE SYMPTOM. So the short window was a
+WORKAROUND for the FSM restart, mislabelled #FAITHFUL, and it MASKED the actual defect.
+If `temperature_int`/`_ext` read 0 on the next boot, that is the FSM cycle — now unmasked and
+the next thing to fix. ⛔ Do NOT re-shorten the window to make the symptom go away; that is
+what produced this patch.
+
+⚠ BOUNDS CHECKED, NOT ASSUMED: mm_prepare_avg is only called under
+`measure_index[type] < OPTIC_MM_AVG_DEPTH(type)` (drv_optic_mm.c:554), so the store index is at
+most depth-1 = 19, and measure_history[][]'s second dimension is already
+OPTIC_MM_INIT_AVERAGE_DEPTH = 20. No array grows and no indexer needs re-checking.
+
+⬜ NOT PORTED, stated rather than skipped: the oracle also wraps the index (`idx = 0` when
+`weight == 0 && idx == depth`), turning the window into a ring. That arm needs weight 0, which
+on the oracle is the depth-4 RSSI call site — a path we have not ported, and mm_prepare_avg does
+not receive the weight.
+
+GATE 2cp IS RE-AIMED IN THE SAME CHANGE, because it encoded the misreading: it asserted the
+`? 5 : 1` ternary as "the oracle's per-type window" and would have blocked this fix. It now
+asserts the corrected property in five parts — the depth macro is the flat constant, BOTH
+weights survive as weights, and the fill-phase sum is bounded by the depth rather than by
+m_index.
+
+Evidence: port_scoping/a4_specs/W31_MM_PREPARE_ARITY_AND_DDMI_LANDING.md ITEM 3, which also
+corrects OPTIC_MEASUREMENT_ENGINE_ORACLE_SPEC_2026-08-09.md's inverted `movz` reading.
+
+diff -urN a/src/drv_optic_common.h b/src/drv_optic_common.h
+--- a/src/drv_optic_common.h	2026-08-20 15:29:38.246854121 +0100
++++ b/src/drv_optic_common.h	2026-08-20 15:29:38.247249193 +0100
+@@ -83,33 +83,33 @@
+ /* number of measurement values to build first average value (for filter) */
+ #define OPTIC_MM_INIT_AVERAGE_DEPTH       20
+ 
+-/* #FAITHFUL-790 (#182) -- THE ORACLE'S AVERAGING WINDOW IS PER-TYPE, NOT ONE CONSTANT.
+-   Oracle, in the sample-store path @0x9290-0x92d4:
+-       sltiu $8, $2, 0xc      ; type < 12 ?
+-       ...   $7 = 5           ; type >= 12  -> FIVE samples
+-       ...   $7 = 1           ; type <  12  -> ONE sample
+-   We used a single depth of 20 for EVERY type, which is 4x the oracle's window for the
+-   temperature/power types and 20x for the gain/offset sweep.
+-   🔴 WHY THAT IS NOT MERELY SLOW. The measure walk only advances to the next type once
+-   `measure_index[type]` reaches the depth, so the whole init walk costs
+-       19 types x 20 samples = ~380 measure ticks   (ours)
+-   against the oracle's
+-       12 types x 1 + 7 types x 5 = ~47 ticks.
+-   The internal-temperature types are 12/13/14 and the external is 15, i.e. they sit at the
+-   END of that walk -- so with the FSM re-driving its config sequence (the measured 2->3->4->8
+-   cycle) the walk is restarted long before it ever reaches them, and
+-   calibrate.temperature_int/_ext stay at their initialised 0 forever. That is exactly what
+-   /proc/driver/optic/temperatures shows on r135: samples ARE being taken, and every one of
+-   them reads [ *, 0, 0 ].
+-   ⚠ OPTIC_MM_INIT_AVERAGE_DEPTH stays 20 as the measure_history[] ARRAY DIMENSION -- it is an
+-   upper bound and 5 <= 20, so the storage is simply over-provisioned. Only the GATES move to
+-   the per-type value. Do not shrink the array to 5 without re-checking every indexer.
+-   ⚠ 12 is OPTIC_MEASURE_VDD_HALF, which is the oracle's own boundary constant (0xc), not a
+-   number chosen to fit. Types 12,13,14 = internal temperature sub-measurements, 15 = external
+-   temperature -- the four the whole optic FSM is waiting on.
+-   Spec: port_scoping/OPTIC_MEASUREMENT_ENGINE_ORACLE_SPEC_2026-08-09.md §5. */
+-#define OPTIC_MM_AVG_DEPTH(type) \
+-	(((type) >= OPTIC_MEASURE_VDD_HALF) ? 5 : 1)
++/* 🔴🔴 #FAITHFUL-790 / #182 WAS A MISREADING, AND IT IS CORRECTED HERE (999zzzs).
++   THE DEPTH IS 20 ON BOTH ARMS. The old block quoted `$7 = 5` / `$7 = 1` from the
++   sample-store path and called them "FIVE samples" / "ONE sample". It never looked at `$6`.
++   Both call sites, read again in full:
++       9290  sltiu $8, $2, 0xc          ; type < 12 ?
++       929c  addiu $6, $zero, 0x14      ; a2 = DEPTH  = 20   <-- arm A (type >= 12)
++       92a4  addiu $7, $zero, 0x5       ; a3 = WEIGHT =  5      (delay slot)
++       92cc  addiu $6, $zero, 0x14      ; a2 = DEPTH  = 20   <-- arm B (type <  12)
++       92d4  addiu $7, $zero, 0x1       ; a3 = WEIGHT =  1      (delay slot)
++   `$6` is the fill-phase depth and it is 0x14 on BOTH arms; `$7` is an EWMA PERCENT WEIGHT,
++   used only as `average = (value*w + average*(100 - w)) / 100` inside the helper. We already
++   carry those two numbers correctly as OPTIC_MM_FILTER_FACTOR_MEASURE / _GAIN_OFFS, so the
++   old macro was the SAME two values doing a second, wrong job.
++
++   ⚠⚠ AND THE OLD BLOCK'S OWN REASONING NAMES THE REAL DEFECT, so read it before "fixing" this
++   back. It said the temperature types sit at the END of a ~380-tick walk and "with the FSM
++   re-driving its config sequence (the measured 2->3->4->8 cycle) the walk is restarted long
++   before it ever reaches them". THE ORACLE PAYS THE SAME 380 TICKS AND DOES NOT HAVE THE
++   SYMPTOM. ⇒ shortening the depth was a WORKAROUND for the FSM restart, mislabelled #FAITHFUL,
++   and it MASKED the actual defect. Removing it makes that defect measurable again, which is the
++   point. If temperature_int/_ext read 0 after this patch, the cause is the FSM cycle and it is
++   now the thing to fix — do NOT re-shorten the window.
++   ⚠ Bounds are unaffected and this was checked, not assumed: mm_prepare_avg is only called
++   under `measure_index[type] < OPTIC_MM_AVG_DEPTH(type)` (drv_optic_mm.c:554), so the store
++   index is at most depth-1 = 19 and measure_history[][]'s second dimension is already 20.
++   Spec: port_scoping/a4_specs/W31_MM_PREPARE_ARITY_AND_DDMI_LANDING.md ITEM 3. */
++#define OPTIC_MM_AVG_DEPTH(type)		OPTIC_MM_INIT_AVERAGE_DEPTH
+ /* filter factor (weight of current measurement value) */
+ #define OPTIC_MM_FILTER_FACTOR_MEASURE     5
+ #define OPTIC_MM_FILTER_FACTOR_GAIN_OFFS   1
+diff -urN a/src/drv_optic_mm.c b/src/drv_optic_mm.c
+--- a/src/drv_optic_mm.c	2026-08-20 15:29:38.246980007 +0100
++++ b/src/drv_optic_mm.c	2026-08-20 15:29:38.247394345 +0100
+@@ -496,8 +496,31 @@
+ 	/* fill init-average table */
+ 	meas->measure_history[type][m_index[type]] = read;
+ 
+-	/* build average */
+-	for (j=0; j < m_index[type]; j++) {
++	/* 🔴 #FAITHFUL 999zzzs: THE SUM MUST INCLUDE THE SAMPLE WE JUST STORED.
++	   The old bound was `j < m_index[type]`, i.e. the slot written one line above was
++	   EXCLUDED. On the very first sample m_index is 0, so the loop body never ran, `j`
++	   stayed 0, the `if (j > 0)` was false and average[type] was left at ZERO — and every
++	   later average lagged one sample behind for the life of the walk.
++	   The oracle's fill phase (anon@0x9018, 0x9058-0x90e0) walks the WHOLE window and stops
++	   at the first UNFILLED slot instead:
++	       sum = 0; cnt = 0;
++	       while (cnt < depth) { v = history[type][cnt]; if (v == 0) break; sum += v; cnt++; }
++	       if (cnt) average[type] = div_round(sum, cnt);
++	   so the new sample is always counted, because it is at index m_index and every slot
++	   below it is already non-zero.
++	   ⚠ The oracle ADDS the terminating zero to its sum (`addu $9,$9,$8` sits in the delay
++	   slot of the `beqz` at 0x90b0) but does NOT count it. Adding zero is a no-op, so the
++	   loop below is equivalent rather than byte-identical — asserting the PROPERTY, not the
++	   emission.
++	   ⬜ NOT PORTED HERE, and stated rather than silently skipped: the oracle also wraps the
++	   index (`idx = 0` when `weight == 0 && idx == depth`, 0x90f0/0x9104), which turns the
++	   window into a ring. That arm is reachable only with weight 0, which on the oracle is
++	   the depth-4 RSSI call site — a different call path we have not ported. mm_prepare_avg
++	   does not receive the weight, so adding the wrap would mean changing its signature for
++	   a path that cannot currently reach it. */
++	for (j = 0; j < OPTIC_MM_AVG_DEPTH(type); j++) {
++		if (meas->measure_history[type][j] == 0)
++			break;
+ #if ((OPTIC_DEBUG == ACTIVE) && (OPTIC_DEBUG_PRINTOUT_MMSTACK == ACTIVE))
+ 		OPTIC_DEBUG_ERR("optic_mm_measure(%d): hist %d",
+ 				type, meas->measure_history[type][j]);

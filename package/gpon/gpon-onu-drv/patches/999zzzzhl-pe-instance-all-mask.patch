@@ -1,0 +1,178 @@
+PE-table instance: fix the callers, and un-do 999zzzzgt's over-port
+
+Closes the `Possible wrong table entry instance N, table id M' flood the user
+reported on the r475 boot. 404 lines in
+port_scoping/boot_captures/r475_OOM_EVIDENCE_20260907-004436.txt, and they are
+TWO unrelated populations that this patch fixes for two different reasons:
+
+    104  instance 255, table ids 3/5/7   WRITE path — our callers were wrong
+    300  instance 1/2/4/8, ids 3/4/9/14  READ path  — the warn arm is ours-only
+
+⚠ 999zzzzgt (mine) is half right. It restored a real oracle arm on the WRITE
+path and ALSO copied it onto the READ path, where the oracle is silent.
+
+THE ORACLE IS DELIBERATELY ASYMMETRIC BETWEEN THE TWO DIRECTIONS.  Both
+dispatchers are UNNAMED bodies behind tiny stubs -- gpe_table_entry_intcmd is
+36 B @0x33524 and gpe_table_entry_intresp is 48 B @0x32d28, so `readelf -sW'
+sizes name the stubs and llvm-objdump labels the bodies `sce_pe_table_entry_*
++0xNNN' by nearest-preceding-symbol. The bodies are the gaps:
+
+  WRITE dispatcher  unnamed 0x317d4..0x31a88   (calls _write @0x31a4c)
+    319ec  and   $2,$6,$2          instance & ~0x3F
+    319f0  beqz  $2,0x31a0c        clean -> second check      <-- ONLY escape
+    319fc  jal   onu_debug_print   $LC256, reject
+    31a04  j     0x31a74
+    31a08    addiu $2,$zero,-0x5   DELAY SLOT: -5
+    31a0c  addiu $2,$zero,0x3f
+    31a10  beq   $6,$2,0x31a24     == 0x3F -> silent
+    31a1c  jal   onu_debug_print   $LC257, level 2, WARNS and proceeds
+  ⇒ 0xFF is REJECTED (-5); anything but exactly 0x3F warns.  ZERO 0xff immediates.
+
+  READ dispatcher   unnamed 0x31c78..0x31dcc   (calls _read @0x31d50)
+    31cf4  and   $2,$6,$2          instance & ~0x3F
+    31cf8  beqz  $2,0x31d24        clean -> proceed
+    31d00  addiu $2,$zero,0xff
+    31d04  beq   $6,$2,0x31d24     == 0xFF -> ALSO proceed
+    31d14  jal   onu_debug_print   $LC256, reject
+  ⇒ 0xFF is EXEMPT, and there is NO warn arm: the body references $LC255,
+    $LC256 and $LC259 and NOT $LC257, with ZERO 0x3f immediates.
+  POSITIVE CONTROL, same probe on the write body: 0x3f = 1, $LC257 present.
+  And sce_pe_table_entry_read itself (@0x31a88, 496 B) has 0 x 0x3f, 0 x $LC257,
+  and its single onu_debug_print is $LC258 (the RD-table-size error).
+
+WHAT CHANGES (6 edits, 3 parts):
+
+ 1. FOUR PE CALLERS 0xFF/255 -> ONU_GPE_ALL_PE_MASK.  Sourced from the oracle's
+    OWN caller, not inferred from the callee's bound: gpe_lan_port_table_init
+    @0x3af98 loads `addiu $18,$zero,0x3f' @0x3afc4 and stores it to
+    entry.instance @0x3affc beside id 0x43. Its COP sibling
+    gpe_ds_gem_port_table_init @0x3af0c is the negative control and KEEPS 0xff
+    (@0x3af34). So 0xFF is the COP value and 0x3F the PE value, and we had the
+    COP value on four PE tables:
+      drv_onu_gpe.c:409          LAN_PORT       (the id-3 flood)
+      drv_onu_gpe_tables.c:4499  PCP_DECODING   (id 5)
+      drv_onu_gpe_tables.c:4525  PCP_ENCODING   (the id-7 flood)
+      drv_onu_gpe_tables.c:5360  ACL_FILTER     (A1X-gated, inert on our chip)
+    drv_onu_gpe.c:376 DS_GEM_PORT is LEFT AT 0xFF on purpose — COP table.
+
+ 2. WRITE reject arm loses the ours-only `&& entry.instance != 0xff'.  Only safe
+    because part 1 removed every internal caller that relied on it.
+
+ 3. READ warn arm DELETED — ours-only. This is the 300 lines, and every one of
+    them was instance 1/2/4/8 from gpe_pe_table_display's per-PE /proc dump
+    (`entry.instance = 1 << pe_idx', drv_onu_gpe_tables.c:7817), i.e. the boot
+    capture's own reads being warned about by a line stock never prints.
+    The READ reject arm KEEPS its 0xff exemption — that one is faithful
+    (@0x31d00/@0x31d04). Do not unify the two arms.
+
+INERT ON THE DATAPATH: the only consumer of the field is
+`entry->instance & (1 << pe_idx)' for pe_idx < num_pe (drv_onu_gpe_tables.c:914
+and :966), so 0xFF and 0x3F select the same engines.
+
+RESIDUAL, STATED NOT HIDDEN: drv_onu_cli_misc.c:145 passes a flat 255 on the CLI
+`set' path for both table classes, where the GET path immediately below is
+already class-aware (instance 1 for PE). After part 2 a CLI `set' on a PE table
+with no explicit instance returns -5 — which is what 7.5.1 does with the same
+input, so it is faithful, but the oracle's own CLI default has not been measured
+and that is worth doing before anyone calls the CLI path finished.
+
+diff -urN a/src/drv_onu_gpe.c b/src/drv_onu_gpe.c
+--- a/src/drv_onu_gpe.c	2026-09-07 11:18:04.216099575 +0100
++++ b/src/drv_onu_gpe.c	2026-09-07 11:18:04.220049305 +0100
+@@ -406,7 +406,19 @@
+ 		memset(&entry, 0x00, sizeof(entry));
+ 
+ 		entry.id = ONU_GPE_LAN_PORT_TABLE_ID;
+-		entry.instance = 0xFF;
++		/* #FAITHFUL-999zzzzhl THE ORACLE'S INSTANCE VALUE IS PER TABLE CLASS, AND
++		   WE HAD THE COP VALUE ON A PE TABLE. gpe_lan_port_table_init @0x3af98
++		   loads `addiu $18,$zero,0x3f' @0x3afc4 and stores it to entry.instance
++		   (`sw $18,0x14($sp)' @0x3affc) beside id 0x43 = PE_MIN_ID+3 @0x3afc0.
++		   Its COP sibling gpe_ds_gem_port_table_init @0x3af0c is the negative
++		   control and KEEPS 0xff (`addiu $17,$zero,0xff' @0x3af34, stored
++		   @0x3af64 beside id 0x19) -- inert there, because the COP arm of
++		   gpe_table_entry_intcmd overwrites entry.instance with cop_id.
++		   0xff on a PE WRITE is rejected by the oracle with -5, and anything
++		   other than exactly 0x3f also trips its warning (@0x31a10).
++		   Behaviourally inert on the write path itself: sce_pe_table_entry_write
++		   tests only `instance & (1 << pe_idx)' for pe_idx < num_pe. */
++		entry.instance = ONU_GPE_ALL_PE_MASK;
+ 		entry.index = i;
+ 
+ 		ret = gpe_table_entry_set(p_dev, &entry);
+diff -urN a/src/drv_onu_gpe_tables.c b/src/drv_onu_gpe_tables.c
+--- a/src/drv_onu_gpe_tables.c	2026-09-07 11:18:04.216523151 +0100
++++ b/src/drv_onu_gpe_tables.c	2026-09-07 11:18:04.224149464 +0100
+@@ -1458,8 +1458,16 @@
+ 			return ONU751_VALUE_RANGE_ERR;
+ 		}
+ 
+-		if ((entry.instance & (~ONU_GPE_ALL_PE_MASK)) &&
+-		     entry.instance != 0xff) {
++		/* #FAITHFUL-999zzzzhl THE `!= 0xff' EXEMPTION HERE WAS OURS-ONLY AND IS
++		   GONE. The oracle's WRITE dispatcher (unnamed body 0x317d4..0x31a88,
++		   reached from the 36-byte gpe_table_entry_intcmd stub @0x33524) holds
++		   ZERO 0xff immediates; `beqz $2,0x31a0c' @0x319f0 is the only escape,
++		   so 7.5.1 REJECTS instance 0xFF on a PE WRITE with -5 (@0x319e4, in the
++		   j's delay slot) and performs no write. Safe to restore only because
++		   this patch also fixed every internal caller that passed 0xFF here.
++		   WARNING: THE READ PATH IS THE OPPOSITE AND ITS EXEMPTION STAYS -- see
++		   gpe_table_entry_intresp below. Do not "unify" the two arms. */
++		if (entry.instance & (~ONU_GPE_ALL_PE_MASK)) {
+ 			ONU_DEBUG_ERR(	"Invalid table entry instance %d, "
+ 					"table id %d", 	entry.instance,
+ 							table_id);
+@@ -1743,12 +1751,20 @@
+ 			return ONU751_VALUE_RANGE_ERR;
+ 		}
+ 
+-		/* #FAITHFUL-999zzzzgt the same second arm as above — see the decode
+-		   there. $LC257 @0x31a14, LEVEL 2, WARNS and does not return. */
+-		if (param->instance != ONU_GPE_ALL_PE_MASK)
+-			ONU_DEBUG_ERR(	"Possible wrong table entry instance %d, "
+-					"table id %d", 	param->instance,
+-							table_id);
++		/* #FAITHFUL-999zzzzhl NO WARN ARM ON THE READ PATH -- 999zzzzgt
++		   over-ported it here from the WRITE dispatcher. The oracle's read
++		   dispatcher (unnamed body 0x31c78..0x31dcc, from the 48-byte
++		   gpe_table_entry_intresp stub @0x32d28) references $LC255, $LC256 and
++		   $LC259 but NOT $LC257, and holds ZERO 0x3f immediates; it exempts
++		   0xff instead (`addiu $2,$zero,0xff' @0x31d00 + `beq $6,$2,0x31d24'
++		   @0x31d04), which is exactly why the reject above keeps its exemption
++		   while the write arm loses it. POSITIVE CONTROL on the same probe: the
++		   write dispatcher reads 0x3f=1 with $LC257 PRESENT.
++		   Cost of the over-port: 300 of the 404 `Possible wrong table entry
++		   instance' lines in r475_OOM_EVIDENCE_20260907-004436.txt, every one of
++		   them instance 1/2/4/8 emitted by gpe_pe_table_display's per-PE /proc
++		   dump (entry.instance = 1 << pe_idx) -- the capture tool's own reads,
++		   warned about by a line stock never prints. */
+ 
+ 		param->id = table_id;
+ 
+@@ -4496,7 +4512,7 @@
+ 
+ 	memset(&entry, 0, sizeof(entry));
+ 
+-	entry.instance = 255;
++	entry.instance = ONU_GPE_ALL_PE_MASK;  /* #FAITHFUL-999zzzzhl see drv_onu_gpe.c */
+ 	entry.id = ONU_GPE_PCP_DECODING_TABLE_ID;
+ 
+ 	for (i = 0; i < ONU_GPE_PCP_DECODING_TABLE_SIZE; i++) {
+@@ -4522,7 +4538,7 @@
+ 
+ 	memset(&entry, 0, sizeof(entry));
+ 
+-	entry.instance = 255;
++	entry.instance = ONU_GPE_ALL_PE_MASK;  /* #FAITHFUL-999zzzzhl see drv_onu_gpe.c */
+ 	entry.id = ONU_GPE_PCP_ENCODING_TABLE_ID;
+ 
+ 	for (i = 0; i < ONU_GPE_PCP_ENCODING_TABLE_SIZE; i++) {
+@@ -5357,7 +5373,7 @@
+ 		return ONU751_VALUE_RANGE_ERR;
+ 
+ 	entry.id = ONU_GPE_ACL_FILTER_TABLE_ID;
+-	entry.instance = 0xFF;
++	entry.instance = ONU_GPE_ALL_PE_MASK;  /* #FAITHFUL-999zzzzhl see drv_onu_gpe.c */
+ 	entry.index = param->acl_filter_index;
+ 
+ 	entry.data.acl_filter.valid = 1;

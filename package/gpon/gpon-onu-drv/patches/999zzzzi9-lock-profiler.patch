@@ -1,0 +1,248 @@
+Port the oracle's lock hold-time PROFILER (task #347, DEVIATIONS B22 -> closed)
+
+WHAT THE ORACLE DOES (W238, personally re-read against port_scoping/oracle_751/ko/mod_onu.ko):
+  onu_spin_lock_init  @0x4cc58  28 B   [0x4]=0, [0x0]=a1 (name), [0xc]=0, [0x10]=0, [0x14]=0
+  onu_spin_lock_get   @0x4cc7c  80 B   mode 1 -> @0x4cca8 `mfc0 $3,$9' + @0x4ccb4 `sw $3,0x8($16)' (stamp);
+                                       mode 4 -> @0x4cca0 jal local_bh_disable, then the same tail;
+                                       other  -> @0x4ccb8 -1, no stamp
+  onu_spin_lock_release @0x4cd18 160 B held = mfc0($9) - [0x8]; if ([0x4] < held, sltu) { [0x4]=held; [0xc]=a3 };
+                                       [0x10]++; [0x14] |= onu_context_flag_get(); then the mode dispatch
+                                       (mode 1 -> 0 @0x4cd80, mode 4 -> jal local_bh_enable @0x4cd90 -> 0,
+                                       other -> -1 @0x4cda0).  a3 = the CALLER's name literal at every site.
+  The object is 24 B (global_onu_locks: .bss+0x25838, 16 slots; plus the embedded fifo/psm objects).
+
+WHAT OURS DID: since 999zzzzi0 the mode dispatch was exact but `onu_lock_t' was a dead spinlock_t and
+the statistics block (write-only in the oracle: 238 relocations, 0 loads) was left unported as a
+recorded deviation (B22).  Under the 2026-09-08 ruling (no divergences; only bugs with no functional
+behaviour are exempt) a write-only profiler is behaviour, not a bug, so it is ported.
+
+WHAT THIS PATCH DOES: `onu_lock_t' becomes `struct onu_lock' with the oracle's six fields at the
+oracle's offsets; init/get/release write exactly the oracle's stores (get_cp0_count() is the same
+`mfc0 $9' the oracle uses); release takes the 4th argument (caller name) through a macro that
+passes __func__, so the 158 call sites are untouched and the SYMBOL stays onu_spin_lock_release.
+onu_context_flag_get loses its __maybe_unused (it now has its caller).  psm_lock's static
+initialiser names the slot.  The IFXOS user-space build gets the same signature with a3 unused.
+
+GATE (proposed, 6d3, two-binary): `mfc0 $r,$9' count in onu_spin_lock_get == oracle's (1) and in
+onu_spin_lock_release == oracle's (1); the release's store-offset set to the lock object must
+contain {0x4, 0xc, 0x10, 0x14} on both sides; BROKEN on an unreadable side.
+BLAST RADIUS: onu_lock_t grows (spinlock_t is 0/4 B on UP) so every struct embedding it shifts --
+DWARF-derived offsets only (struct_offset.py), no wire layout involved (kernel-internal objects);
+string_diff: the oracle-only caller-name literals now appear on our side too (rows retire, ratchet
+goes DOWN); ko_audit: onu_spin_lock_release's callee set gains onu_context_flag_get unless GCC inlines
+it (ARTEFACT class), SIZE rows for both primitives move toward the oracle's 80/160 B.
+HAZARDS: none -- plain stores, no atomics (like the oracle), no lock taken, no sleep; lock_audit's
+mode decode reads $5 at the call site, unaffected by the added $7 argument.
+
+diff -urN a/src/drv_onu_api.h b/src/drv_onu_api.h
+--- a/src/drv_onu_api.h	2026-09-08 17:33:47.162171293 +0100
++++ b/src/drv_onu_api.h	2026-09-08 17:33:47.163930904 +0100
+@@ -150,12 +150,33 @@
+ 	((ONU_VER_FW_MIN_MAJOR << 24) + (ONU_VER_FW_MIN_MINOR << 16) + \
+ 	(ONU_VER_FW_MIN_PATCH << 8) + ONU_VER_FW_MIN_INTERN)
+ 
++#ifdef __KERNEL__
++/* #FAITHFUL-999zzzzi9 (task #347) -- THE LOCK OBJECT IS THE ORACLE'S 24-BYTE HOLD-TIME PROFILER
++   SLOT, NOT A spinlock_t.  7.5.1 keeps `global_onu_locks' (.bss+0x25838, 16 x 24 B) and the
++   embedded fifo/psm objects in exactly this shape (W238 §2.5, field map read off the three
++   primitive bodies): +0x00 name (onu_spin_lock_init a1) . +0x04 max hold in CP0-Count ticks .
++   +0x08 entry stamp . +0x0c worst holder (onu_spin_lock_release a3, the caller's name) .
++   +0x10 acquisition count . +0x14 context flags (onu_context_flag_get OR-ed).  Since 999zzzzi0 the
++   primitives exclude nothing in mode 1 and only softirqs in mode 4, so a spinlock_t was already a
++   dead type; the statistics block is the one part of the primitives that was still unported.
++   Defined here, before struct onu_fifo, because the fifo EMBEDS one (W238 §3.1: the fifo object is
++   the a0 of onu_fifo_write/_read's lock calls). */
++struct onu_lock {
++	const char *name;	/* +0x00 */
++	uint32_t max_hold;	/* +0x04 */
++	uint32_t stamp;		/* +0x08 */
++	const char *worst;	/* +0x0c */
++	uint32_t count;		/* +0x10 */
++	uint32_t ctx_flags;	/* +0x14 */
++};
++#endif
++
+ /** FIFO management entity */
+ struct onu_fifo {
+ #ifdef __KERNEL__
+ 	/**
+-	FIFO lock */
+-	spinlock_t lock;
++	FIFO lock -- the oracle's 24-byte profiler slot (#FAITHFUL-999zzzzi9) */
++	struct onu_lock lock;
+ #else
+ 	/**
+ 	FIFO lock */
+@@ -488,7 +509,7 @@
+ };
+ 
+ #ifdef __KERNEL__
+-typedef spinlock_t onu_lock_t;
++typedef struct onu_lock onu_lock_t;	/* #FAITHFUL-999zzzzi9: the 24-byte profiler slot, defined above struct onu_fifo */
+ typedef struct semaphore onu_sema_t;
+ #define onu_snprintf snprintf
+ #elif !defined(ONU_LIBRARY)
+@@ -541,7 +562,18 @@
+    mask and wakes the PSM FSM; it writes NO hardware register (see the retracted IRQ-92-storm
+    theory in CLAUDE.md). Called directly from gtc_us_handle on GTC_USISTAT_RANGE. */
+ enum onu_errorcode psm_event_set(uint32_t ev);
+-int32_t onu_spin_lock_release(onu_lock_t *id, uint32_t mode, ulong_t flags);
++/* #FAITHFUL-999zzzzi9 (task #347) -- the oracle's release is a FOUR-argument function: a3 is the
++   CALLER'S NAME STRING, stored as the worst holder when this release sets a new max hold
++   (W238 §2.2, `lock[0xc] = $7').  Every one of the oracle's ~200 release sites passes its own
++   function's name literal (W238 §3.1 column `a3 name string'), which is what __func__ yields --
++   including for a static that GCC inlines, where __func__ stays the INLINED function's name, as
++   the oracle's `onu_fifo_clone_entry' inside onu_worker_thread shows.  The 3-argument spelling is
++   kept for the 158 call sites via a macro whose expansion names the function in parentheses (so
++   the macro does not recurse); the SYMBOL stays `onu_spin_lock_release' for every gate. */
++int32_t (onu_spin_lock_release)(onu_lock_t *id, uint32_t mode, ulong_t flags,
++				const char *name);
++#define onu_spin_lock_release(id, mode, flags) \
++	(onu_spin_lock_release)((id), (mode), (flags), __func__)
+ 
+ /* #124 THE ORACLE'S SLEEPING LOCK. onu_spin_lock_get is NOT the oracle's counter lock:
+    the oracle's @0x4CC7C is a TYPED wrapper (arg 1 = do nothing, 4 = local_bh_disable,
+diff -urN a/src/drv_onu_devio.c b/src/drv_onu_devio.c
+--- a/src/drv_onu_devio.c	2026-09-08 17:33:47.162475188 +0100
++++ b/src/drv_onu_devio.c	2026-09-08 17:33:47.165207854 +0100
+@@ -524,8 +524,12 @@
+ }
+ 
+ /* #FAITHFUL-999zzzzi0 (task #310) -- see onu_spin_lock_get above. */
+-int32_t onu_spin_lock_release(onu_lock_t *id, uint32_t mode, ulong_t c)
++int32_t (onu_spin_lock_release)(onu_lock_t *id, uint32_t mode, ulong_t c,
++				const char *name)
+ {
++	/* #FAITHFUL-999zzzzi9 (task #347): the kernel build's a3 (caller name, fed to the profiler)
++	   has no consumer in the IFXOS user-space build -- there is no profiler slot here. */
++	(void)name;
+ 	if (mode != ONU_LOCK_MODE_NONE && mode != ONU_LOCK_MODE_BH)
+ 		return -1;
+ 	IFXOS_MutexRelease(id);
+diff -urN a/src/drv_onu_gpe.c b/src/drv_onu_gpe.c
+--- a/src/drv_onu_gpe.c	2026-09-08 17:33:47.162528999 +0100
++++ b/src/drv_onu_gpe.c	2026-09-08 17:33:47.167261564 +0100
+@@ -1292,7 +1292,7 @@
+    exclusive. Ours takes a real lock: strictly stronger, and it cannot deadlock because no holder
+    calls anything (the oracle's own span @0x40034->@0x40064 contains no calls either).
+    Decode: a4_specs/W160_PSM_THREAD_LOOP.md §4.2. */
+-static onu_lock_t psm_lock = __SPIN_LOCK_UNLOCKED(psm_lock);
++static onu_lock_t psm_lock = { .name = "psm" };	/* #FAITHFUL-999zzzzi9: the slot name the oracle passes (psm_init @0x41644, $LC38 'psm') */
+ 
+ /* ⚠ `psm_event_set` MOVED, it did not disappear. #FAITHFUL-PORT(999zzzzb3) landed the full
+    version — the one that actually WAKES the FSM thread — beside the rest of the PSM engine,
+diff -urN a/src/drv_onu_linux.c b/src/drv_onu_linux.c
+--- a/src/drv_onu_linux.c	2026-09-08 17:33:47.162385019 +0100
++++ b/src/drv_onu_linux.c	2026-09-08 17:33:47.165117244 +0100
+@@ -1876,7 +1876,14 @@
+ 
+ int32_t onu_spin_lock_init(onu_lock_t *id, const char *p_name)
+ {
+-	spin_lock_init(id);
++	/* #FAITHFUL-999zzzzi9 (task #347) -- ORACLE onu_spin_lock_init @0x4cc58, 28 B: [0x4]=0,
++	   [0x0]=a1, [0xc]=0, [0x10]=0, [0x14]=0, return 0 (W238 §2.5).  The stamp (+0x8) is not
++	   written by init on either side.  onu_spin_lock_delete @0x4cc74 is `jr $ra; move $2,$zero'. */
++	id->max_hold = 0;
++	id->name = p_name;
++	id->worst = NULL;
++	id->count = 0;
++	id->ctx_flags = 0;
+ 	return 0;
+ }
+ 
+@@ -1915,14 +1922,18 @@
+    removing it would churn 157 call sites for no behaviour. */
+ int32_t onu_spin_lock_get(onu_lock_t *id, uint32_t mode, ulong_t *flags)
+ {
+-	(void)id;
+ 	(void)flags;
+ 
++	/* #FAITHFUL-999zzzzi9 (task #347) -- the CP0-Count STAMP is now reproduced: both accepted
++	   modes fall into the same tail @0x4cca8 `mfc0 $3,$9' / @0x4ccb4 `sw $3,0x8($16)'; the
++	   unknown-mode arm @0x4ccb8 returns -1 WITHOUT stamping (W238 §2.1). */
+ 	switch (mode) {
+ 	case ONU_LOCK_MODE_NONE:	/* @0x4cc8c -> @0x4cca8, stamp + return 0 */
++		id->stamp = get_cp0_count();
+ 		return 0;
+-	case ONU_LOCK_MODE_BH:		/* @0x4cca0 jal local_bh_disable */
++	case ONU_LOCK_MODE_BH:		/* @0x4cca0 jal local_bh_disable, then the same tail */
+ 		local_bh_disable();
++		id->stamp = get_cp0_count();
+ 		return 0;
+ 	default:			/* @0x4ccb8 addiu $2,$zero,-0x1 */
+ 		return -1;
+@@ -1958,17 +1969,10 @@
+     in the module ever reads — 238 relocations, zero loads. It is ported for completeness of the
+     lock-statistics block, not for behaviour.
+ 
+-    ⛔ `__maybe_unused` IS DELIBERATE AND IS NOT A LOOSE END. The oracle's one caller stores this
+-    into `lock+0x14` of ITS lock object, and OUR `onu_lock_t` has no such field: it is a kernel
+-    `spinlock_t` that, since 999zzzzi0, nothing ever acquires. ⚠ THIS PARAGRAPH USED TO SAY
+-    `onu_spin_lock_release` "is a real `spin_unlock_irqrestore`" and called the divergence
+-    long-standing and deliberate — 999zzzzi0 (task #310) REMOVED that divergence: both primitives
+-    now honour the oracle's mode argument, so mode 1 acquires nothing on our side either.
+-    What remains unported is only the STATISTICS BLOCK, and it is unported because, measured,
+-    NOTHING in the oracle ever reads it back. ⇒ The function is ported exactly; the store is not,
+-    because the store's destination does not exist on our side. Wire it the day our lock type
+-    grows the oracle's 24-byte profiler. */
+-static uint32_t onu_context_flag_get(void) __maybe_unused;
++    #FAITHFUL-999zzzzi9 (task #347): WIRED. Since this patch `onu_lock_t` IS the oracle's 24-byte
++    profiler slot and `onu_spin_lock_release` ORs this value into `lock+0x14` exactly as the oracle
++    does (@0x4cd18 body, W238 §2.2). The `__maybe_unused` that used to sit here is gone with the
++    reason for it. */
+ static uint32_t onu_context_flag_get(void)
+ {
+ 	const uint32_t pc = (uint32_t)preempt_count();
+@@ -1989,11 +1993,29 @@
+    local_bh_enable' @0x4cd90 -> 0; anything else -> `addiu $2,$zero,-0x1' @0x4cda0.
+    Ours was spin_unlock_irqrestore.  See the note on the get side for why the statistics block
+    and the a3 name argument are not reproduced. */
+-int32_t onu_spin_lock_release(onu_lock_t *id, uint32_t mode, ulong_t flags)
++int32_t (onu_spin_lock_release)(onu_lock_t *id, uint32_t mode, ulong_t flags,
++				const char *name)
+ {
+-	(void)id;
++	uint32_t held;
++
+ 	(void)flags;
+ 
++	/* #FAITHFUL-999zzzzi9 (task #347) -- ORACLE onu_spin_lock_release @0x4cd18, 160 B, the
++	   STATISTICS BLOCK, executed for EVERY mode including the -1 arm (W238 §2.2):
++	     held = mfc0($9) - lock[0x8]            (subu)
++	     if (lock[0x4] < held)  { lock[0x4] = held; lock[0xc] = a3 }   (sltu -- UNSIGNED)
++	     lock[0x10]++
++	     lock[0x14] |= onu_context_flag_get()
++	   and only THEN the mode dispatch.  Plain stores, no atomics -- like the oracle (W238 §2.4:
++	   zero ll/sc/sync in the seven primitives); the fields are a diagnostic, not exclusion. */
++	held = get_cp0_count() - id->stamp;
++	if (id->max_hold < held) {
++		id->max_hold = held;
++		id->worst = name;
++	}
++	id->count++;
++	id->ctx_flags |= onu_context_flag_get();
++
+ 	switch (mode) {
+ 	case ONU_LOCK_MODE_NONE:	/* @0x4cd74 / @0x4cd80 */
+ 		return 0;
+diff -urN a/src/drv_onu_ploam.c b/src/drv_onu_ploam.c
+--- a/src/drv_onu_ploam.c	2026-09-08 17:33:47.162900678 +0100
++++ b/src/drv_onu_ploam.c	2026-09-08 17:33:47.167838318 +0100
+@@ -81,12 +81,12 @@
+     lock, and .data+0x168 reads all-zero, i.e. stock relies on a compile-time-initialised
+     static. Calling onu_spin_lock_init() from ploam_context_init() therefore showed up as an
+     OURS-EXTRA-CALLEE divergence and failed the gate — correctly.
+-    ⚠ We use __SPIN_LOCK_UNLOCKED rather than stock's bare zero: an all-zero spinlock_t is only
+-    a valid unlocked lock when CONFIG_DEBUG_SPINLOCK/lockdep are OFF (they add a magic field and
+-    a lockdep map). The initialiser is correct in every config, still emits no runtime call, and
+-    so is faithful to the oracle's structure while being safe on 6.12. */
++    #FAITHFUL-999zzzzi9 (task #347): since the lock object is the oracle's 24-byte profiler slot,
++    the initialiser IS stock's bare zero -- an all-zero slot (no name, no stamp), exactly what
++    .data+0x168 reads in 7.5.1.  (Before this patch it was __SPIN_LOCK_UNLOCKED on a spinlock_t,
++    which a lockdep config would have needed; that type is gone.) */
+ #ifdef __KERNEL__
+-STATIC onu_lock_t ploam_tx_lock = __SPIN_LOCK_UNLOCKED(ploam_tx_lock);
++STATIC onu_lock_t ploam_tx_lock = { 0 };
+ #else
+ STATIC onu_lock_t ploam_tx_lock;
+ #endif

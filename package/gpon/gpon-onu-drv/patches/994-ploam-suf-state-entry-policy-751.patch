@@ -1,0 +1,228 @@
+# --- PLOAM: the SUF alarm is a STATE-ENTRY POLICY, not an event latch (#152 S3)
+#
+# Patch 993 landed 7 alarm latches and left the mechanism HALF BUILT: it noted
+# "the 8 mask-clears" as outstanding and described the remainder as an alarm
+# RESET policy driven by five `andi ...,0x60` instructions.
+#
+# ⚠⚠ THAT DESCRIPTION WAS WRONG IN TWO WAYS, both corrected here by measurement:
+#
+#  (1) The five `andi $x,$y,0x60` instructions do NOT touch the alarm word.
+#      They operate on ploam_ctx+0x10, and 0x60 is PLOAM_LOS|PLOAM_LOF (0x20|
+#      0x40) — i.e. they are the LOS/LOF test that already opens every one of
+#      our fsm_oN handlers. They merely SIT NEXT TO the alarm stores because
+#      GCC interleaved the two, which is also why the alarm stores landed in
+#      the branch delay slots.
+#  (2) The real split is 16 `ori` SETS and 5 `and` mask-CLEARS, not 13 and 8.
+#      Measured with `./ctx_access.py 0x734`: 21 stores to ploam_ctx+0x734
+#      module-wide, classified by reading each one.
+#
+# WHAT THIS PATCH LANDS — the complete SUF sub-mechanism, all 8 states:
+#
+#     fsm_o0 0x6b2dc  SET    `ori 0x40`  @0x6b2fc   (already in 993)
+#     fsm_o1 0x6b240  SET    `ori 0x40`  @0x6b260   NEW
+#     fsm_o2 0x6ae7c  SET    `ori 0x40`  @0x6aea4   NEW
+#     fsm_o3 0x6aab0  SET    `ori 0x40`  @0x6aad8   NEW
+#     fsm_o4 0x6a6a0  SET    `ori 0x40`  @0x6a6c8   NEW
+#     fsm_o5 0x6a510  CLEAR  `and ~0x40` @0x6a53c   NEW
+#     fsm_o6 0x6a1b4  CLEAR  `and ~0x40` @0x6a1e4   NEW
+#     fsm_o7 0x6a0ac  — does not touch the SUF BIT (⚠ it DOES write the alarm
+#	     word, at 0x6a16c: the DIS clear. See the correction note.)
+#
+# That is G.984.3's Start-Up Failure exactly: asserted in every pre-operational
+# state, retired on reaching O5 (Operation) or O6 (Intermittent LOS, still
+# activated). O7 (Emergency Stop) deliberately preserves whatever SUF was,
+# because an emergency stop says nothing about start-up.
+#
+# ⚠ EVERY ONE OF THE SEVEN STORES IS IN A BRANCH DELAY SLOT. Not one belongs to
+# the branch it appears to follow. Transcribing any of them into the guarded arm
+# yields an alarm that is correct most of the time — the worst failure mode for
+# something only observable through a getter.
+#
+# BEHAVIOURAL EFFECT: before this patch `ploam_suf` had exactly ONE writer in our
+# tree (993's fsm_o0) and no clearer, so it could latch once and never retire.
+# Now it tracks the FSM.
+#
+# ⭐ THIS ONE IS TESTABLE IN BAND, FIBER-LESS, AND THE PREDICTION IS WRITTEN DOWN
+# BEFORE THE BOOT: with no fiber the ONU cannot leave the pre-operational states,
+# so the SUF-setting handlers are the only ones that ever run ⇒
+# `onu gtcag` must report **ploam_suf=1**. On r90/r91/r92 it read 0 (measured,
+# port_scoping/ploam_ring_alarm_probe_991_2026-08-05.txt). If it still reads 0
+# after this patch, the state handler is not being entered at all and THAT is the
+# finding — the patch is then retained as fidelity-only and the question moves to
+# why fsm_oN never runs.
+# ⚠ The clear side (fsm_o5/o6) is NOT reachable fiber-less by construction, so it
+# rests on the disassembly above. Do not claim it was validated.
+#
+# HOW THE STATE HANDLERS WERE IDENTIFIED — they are all name-stripped statics, so
+# objdump's `<nearest_global+0xNNN>` labels are actively misleading here. The
+# authoritative source is the dispatch table: `ploam_state_handlers[8]` at
+# `.rodata+0x1e558`, eight R_MIPS_32 relocations against the `.text` section
+# symbol, resolved by reading the addends out of the section bytes. It is
+# corroborated by `ploam_o5_handlers` (the one NAMED table, at `.rodata+0x1e578`,
+# 100 B) beginning at exactly `0x1e558 + 8*4`.
+#
+# ⚠ PATCH NUMBERING: OpenWrt applies patches in LEXICAL filename order, so a
+# `1000-` file sorts BEFORE `990-`. Keep this series in the 9xx range (see the
+# 991 header for the hunk failure that taught us this).
+#
+# ⬜ DELIBERATELY NOT BUNDLED — the remaining alarm stores each live inside a
+# function whose body is ported by a later patch in this bundle, so they belong
+# there: the MIS set/clear pair in the O5 PST handler (@0x69394 / @0x693a0 —
+# polarity is the entire point and must not be guessed), the DIS clear in
+# ploam_fsm_state_set (@0x6a16c), the DACT clear (@0x6b18c) and two more DIS
+# latches (@0x6ae28, @0x6b1e8).
+#
+--- a/src/drv_onu_ploam.c
++++ b/src/drv_onu_ploam.c
+@@ -1764,7 +1764,48 @@
+ 	   @0x6b2f8), so it executes on BOTH arms. Reading it as part of the
+ 	   else-branch — the natural reading, since the ori precedes the test —
+ 	   would mean SUF never latches on the O7 path. Same delay-slot trap as
+-	   patch 970's aging-time store and 991's ring consume. */
++	   patch 970's aging-time store and 991's ring consume.
++
++	   ⭐⭐ THE WHOLE POLICY, measured (patch 994 completes it). SUF is not
++	   an event latch at all — it MIRRORS THE STATE, and every one of the
++	   oracle's eight state handlers agrees:
++
++	     fsm_o0 0x6b2dc  SET   `ori 0x40` @0x6b2fc   (this function)
++	     fsm_o1 0x6b240  SET   `ori 0x40` @0x6b260
++	     fsm_o2 0x6ae7c  SET   `ori 0x40` @0x6aea4
++	     fsm_o3 0x6aab0  SET   `ori 0x40` @0x6aad8
++	     fsm_o4 0x6a6a0  SET   `ori 0x40` @0x6a6c8
++	     fsm_o5 0x6a510  CLEAR `and ~0x40` @0x6a53c
++	     fsm_o6 0x6a1b4  CLEAR `and ~0x40` @0x6a1e4
++	     fsm_o7 0x6a0ac  — does not touch the SUF BIT (⚠ it DOES write the alarm
++	     word, at 0x6a16c: the DIS clear. See the correction note.)
++
++	   = "Start-Up Failure is asserted in every pre-operational state and
++	   retired on reaching O5/O6", which is exactly G.984.3's SUF. O7
++	   (Emergency Stop) deliberately preserves whatever SUF was, because an
++	   emergency stop is not a statement about start-up.
++
++	   ⚠ ALL SEVEN STORES ARE IN BRANCH DELAY SLOTS. Not one of them belongs
++	   to the branch it appears to follow. Transcribing any of them into the
++	   guarded arm gives an alarm that is right most of the time, which is
++	   the worst kind of wrong here.
++	   ⚠ The identification of the neighbouring `andi $2,$2,0x60` on
++	   ctx+0x10 is independently confirmed: PLOAM_LOS is 0x0020 and
++	   PLOAM_LOF is 0x0040, so `event & 0x60` IS the LOS/LOF test that
++	   opens each of these handlers in our tree already.
++
++	   ⬜ NOT in patch 994, on purpose — the remaining alarm work needs
++	   decodes that were still running when this landed: the MIS set/clear
++	   pair in the O5 PST handler (oracle @0x69394 / @0x693a0, whose
++	   POLARITY is the whole point and must not be guessed), the DIS clear
++	   in ploam_fsm_state_set @0x6a16c, the DACT clear @0x6b18c and the two
++	   further DIS latches @0x6ae28 / @0x6b1e8. Each of those lives inside a
++	   function whose body is being ported in a later patch of this bundle,
++	   so it belongs there rather than here.
++
++	   INVENTORY, so nobody has to re-derive it: there are exactly 21 stores
++	   to ploam_ctx+0x734 in the whole module — 16 `ori` sets and 5 `and`
++	   mask-clears. Enumerate them with `./ctx_access.py 0x734`. */
+ 	ploam_ctx->alarm |= PLOAM_ALARM_SUF;
+ 
+ 	if (ploam_ctx->emergency_stop_state) {
+@@ -1787,6 +1827,16 @@
+ STATIC int fsm_o1(struct ploam_context *ploam_ctx,
+ 			 union ploam_dn_msg *msg)
+ {
++	/* #FAITHFUL-PORT (#152 S3, patch 994): the SUF (Start-Up Failure)
++	   alarm is a STATE-ENTRY POLICY, not an event latch. Every oracle
++	   state handler O0..O4 opens by SETTING it and O5/O6 by CLEARING it;
++	   fsm_o7 leaves the SUF BIT alone. See the block comment above fsm_o0.
++	   ORACLE fsm_o1 @0x6b240: `lw $2,0x734($4)` @0x6b24c / `ori $2,$2,0x40`
++	   @0x6b258 / `sw $2,0x734($16)` @0x6b260 — and that store sits in the
++	   DELAY SLOT of `jal onu_timer_stop` @0x6b25c, so it is unconditional
++	   and lands BEFORE the timer calls. */
++	ploam_ctx->alarm |= PLOAM_ALARM_SUF;
++
+ 	/* kill the timer for safety reason */
+ 	onu_timer_stop(ONU_TIMER_TO1);
+ 	onu_timer_stop(ONU_TIMER_TO2);
+@@ -1829,6 +1879,16 @@
+ STATIC int fsm_o2(struct ploam_context *ploam_ctx,
+ 			 union ploam_dn_msg *msg)
+ {
++	/* #FAITHFUL-PORT (#152 S3, patch 994): the SUF (Start-Up Failure)
++	   alarm is a STATE-ENTRY POLICY, not an event latch. Every oracle
++	   state handler O0..O4 opens by SETTING it and O5/O6 by CLEARING it;
++	   fsm_o7 leaves the SUF BIT alone. See the block comment above fsm_o0.
++	   ORACLE fsm_o2 @0x6ae7c: `lw $3,0x734($4)` @0x6ae8c / `ori $3,$3,0x40`
++	   @0x6ae98 / `sw $3,0x734($4)` @0x6aea4 in the DELAY SLOT of
++	   `beqz $2,0x6aed4` @0x6aea0 ⇒ unconditional, i.e. it is NOT part of
++	   the LOS/LOF branch that immediately follows. */
++	ploam_ctx->alarm |= PLOAM_ALARM_SUF;
++
+ 	if (ploam_ctx->event & PLOAM_LOS || ploam_ctx->event & PLOAM_LOF) {
+ 		fsm_los_lof_print(ploam_ctx);
+ 		ploam_fsm_state_set(ploam_ctx, PLOAM_STATE_O1);
+@@ -1879,6 +1939,15 @@
+ STATIC int fsm_o3(struct ploam_context *ploam_ctx,
+ 			 union ploam_dn_msg *msg)
+ {
++	/* #FAITHFUL-PORT (#152 S3, patch 994): the SUF (Start-Up Failure)
++	   alarm is a STATE-ENTRY POLICY, not an event latch. Every oracle
++	   state handler O0..O4 opens by SETTING it and O5/O6 by CLEARING it;
++	   fsm_o7 leaves the SUF BIT alone. See the block comment above fsm_o0.
++	   ORACLE fsm_o3 @0x6aab0: `lw $3,0x734($4)` @0x6aac0 / `ori $3,$3,0x40`
++	   @0x6aacc / `sw $3,0x734($16)` @0x6aad8 in the DELAY SLOT of
++	   `beqz $4,0x6ab0c` @0x6aad4 ⇒ unconditional. */
++	ploam_ctx->alarm |= PLOAM_ALARM_SUF;
++
+ 	/* ONU detects LOS or LOF */
+ 	if (ploam_ctx->event & PLOAM_LOS || ploam_ctx->event & PLOAM_LOF) {
+ 		onu_timer_stop(ONU_TIMER_TO1);
+@@ -1938,6 +2007,15 @@
+ STATIC int fsm_o4(struct ploam_context *ploam_ctx,
+ 			 union ploam_dn_msg *msg)
+ {
++	/* #FAITHFUL-PORT (#152 S3, patch 994): the SUF (Start-Up Failure)
++	   alarm is a STATE-ENTRY POLICY, not an event latch. Every oracle
++	   state handler O0..O4 opens by SETTING it and O5/O6 by CLEARING it;
++	   fsm_o7 leaves the SUF BIT alone. See the block comment above fsm_o0.
++	   ORACLE fsm_o4 @0x6a6a0: `lw $3,0x734($4)` @0x6a6b0 / `ori $3,$3,0x40`
++	   @0x6a6bc / `sw $3,0x734($16)` @0x6a6c8 in the DELAY SLOT of
++	   `beqz $4,0x6a6fc` @0x6a6c4 ⇒ unconditional. */
++	ploam_ctx->alarm |= PLOAM_ALARM_SUF;
++
+ 	/* ONU detects LOS or LOF */
+ 	if (ploam_ctx->event & PLOAM_LOS || ploam_ctx->event & PLOAM_LOF) {
+ 		onu_timer_stop(ONU_TIMER_TO1);
+@@ -2025,6 +2103,17 @@
+ STATIC int fsm_o5(struct ploam_context *ploam_ctx,
+ 			 union ploam_dn_msg *msg)
+ {
++	/* #FAITHFUL-PORT (#152 S3, patch 994): the SUF (Start-Up Failure)
++	   alarm is a STATE-ENTRY POLICY, not an event latch. Every oracle
++	   state handler O0..O4 opens by SETTING it and O5/O6 by CLEARING it;
++	   fsm_o7 leaves the SUF BIT alone. See the block comment above fsm_o0.
++	   ORACLE fsm_o5 @0x6a510 CLEARS it: `lw $4,0x734($4)` @0x6a528 /
++	   `addiu $3,$zero,-0x41` @0x6a52c (= ~0x40) / `and $4,$4,$3` @0x6a530 /
++	   `sw $4,0x734($16)` @0x6a53c in the DELAY SLOT of `beqz $3,0x6a5a0`
++	   @0x6a538 ⇒ unconditional. Reaching O5 is what retires a start-up
++	   failure, so this is the only path that can ever clear SUF. */
++	ploam_ctx->alarm &= ~PLOAM_ALARM_SUF;
++
+ 	/* ONU detects LOS or LOF */
+ 	if (ploam_ctx->event & PLOAM_LOS || ploam_ctx->event & PLOAM_LOF) {
+ 		gtc_tx_enable(false);
+@@ -2105,6 +2194,17 @@
+ STATIC int fsm_o6(struct ploam_context *ploam_ctx,
+ 			 union ploam_dn_msg *msg)
+ {
++	/* #FAITHFUL-PORT (#152 S3, patch 994): the SUF (Start-Up Failure)
++	   alarm is a STATE-ENTRY POLICY, not an event latch. Every oracle
++	   state handler O0..O4 opens by SETTING it and O5/O6 by CLEARING it;
++	   fsm_o7 leaves the SUF BIT alone. See the block comment above fsm_o0.
++	   ORACLE fsm_o6 @0x6a1b4 CLEARS it: `lw $4,0x734($4)` @0x6a1cc /
++	   `addiu $3,$zero,-0x41` @0x6a1d0 / `and $4,$4,$3` @0x6a1d8 /
++	   `sw $4,0x734($16)` @0x6a1e4 in the DELAY SLOT of `beqz $3,0x6a1f4`
++	   @0x6a1e0 ⇒ unconditional. O6 is Intermittent-LOS, i.e. still
++	   ACTIVATED, so start-up has not failed. */
++	ploam_ctx->alarm &= ~PLOAM_ALARM_SUF;
++
+ 	if (ploam_ctx->event & PLOAM_LOS || ploam_ctx->event & PLOAM_LOF)
+ 		ploam_ctx->event &= ~(PLOAM_LOS | PLOAM_LOF);
+ 		/* nothing to do - we are already in state 6 */

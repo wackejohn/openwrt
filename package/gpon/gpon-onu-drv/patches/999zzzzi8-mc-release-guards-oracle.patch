@@ -1,0 +1,210 @@
+B4: the two mc-release guards — ONE is a divergence and goes, ONE is the oracle's own and stays
+
+⚠ THIS PATCH IS NOT SYMMETRIC, AND THAT IS THE FINDING. DEVIATIONS B4 registers "mc filter
+release guard ×2" as a single sanctioned deviation on the premise that the oracle's
+`release_mc_filter_channel` clears its 8 rows unconditionally and therefore "must gate it too,
+for the same reason". Measured against the binary, the oracle gates ONE of the two call sites
+and not the other. Half the row was right.
+
+WHAT THE ORACLE DOES (port_scoping/oracle_751/ko/mod_onu.ko, decoded for this patch)
+  The helper: anon@0x3769c, [0x3769c,0x37810). 8 iterations, index = a2 + i, table id 0x22 (34).
+  Per row it READS, and ONLY IF mode == 6 (`bne $20,$21,0x3779c` @0x376ec, $21 = 6) AND
+  data[4] bit 31 (`lbu $2,0x2c($sp)` / `and $2,$23,$2`, $23 = 0xffffff80) AND the family tag
+  data[1] bits[2:0] == mode (`lbu $2,0x27($sp)` / `andi 0x7` / `bne $2,$20`) does it drop the
+  cross-referenced table-27 row. THEN, on every path, it memsets and rewrites the row
+  (@0x3779c-0x377c4). The 8-row clear is UNCONDITIONAL — B4's premise is correct.
+  ./re_callees.py --callers gives FIVE call sites. Two are the delete workers:
+   · anon@0x38838 — the SHORT worker. Both gpe_short_fwd_mac_mc_port_delete @0x38a40 and
+     gpe_short_fwd_ipv4_mc_port_delete @0x38ae8 have it as their ONLY unresolved local callee.
+     Its release is @0x389d8, mode 4. The whole predicate is the remaining port map:
+     `lw $2,0x6c($sp)` / `lhu $3,0x36($sp)` / `nor` / `and` / `andi $3,$2,0xf` /
+     `bnez $3,0x389f4` @0x389b0-0x389c4. NO msf_enable test. The rc is IGNORED ($2 is dead —
+     `move $4,$18` / `jal 0x35ea8` follow immediately).
+   · anon@0x38594 — the LONG worker, the only unresolved callee of
+     gpe_long_fwd_ipv6_mc_port_delete @0x387b0. Its release is @0x38744, mode 6, and it IS
+     gated: `lbu $2,0x32($sp)` / `andi $2,$2,0x8` / `bnez $2,0x38740` @0x38718-0x38720. The
+     word is data[2] (`lw $6,0x30($sp)` @0x386f0); byte 2 bit 3 is BIT 11 = msf_enable
+     (31..24 dummy_learning_time_stamp, 23..22 unused2, 21 igmp, 20..12 source_filter_pointer,
+     11 msf_enable — and the delay slot `ext $6,$6,0xc,0x9` extracts exactly 20..12).
+     The rc IS checked: `beqz $2,0x38728` @0x3874c, else `j 0x38794` returning $2.
+
+WHAT OURS DID (port_scoping/snapshots/src_r487)
+  · drv_onu_gpe_tables.c `gpe_short_fwd_mc_port_delete` (= anon@0x38838): guarded on
+    `entry.data.short_fwd_table_mac_mc.msf_enable`. DIVERGENCE ⇒ the guard is deleted here.
+  · drv_onu_gpe.c `mc_port_lookup_insert_age_commit` (= anon@0x38594): guarded on
+    `mac_row.data.short_fwd_table_mac_mc.msf_enable`. NOT a divergence — that is the oracle's
+    own predicate, byte for byte ⇒ the guard STAYS. What did diverge is the return code: ours
+    discarded it where the oracle propagates it. Fixed here.
+
+WHY THIS IS FAITHFUL, AND THE RESIDUAL WE ACCEPT
+  #345: a divergence from the oracle is a port item unless it prevents a #346-class defect
+  (out-of-bounds write, crash, leak, divide-by-zero, printing uninitialised memory). The
+  short-worker guard prevents none of those. What it prevented is a LOGIC consequence: channel
+  0 is a real allocatable channel (find_free_mc_filter_channel scans heads 0, 8, 16 …,
+  DEVIATIONS B16), so a group with no source filter carries pointer 0 and the now-unguarded
+  release clears table-34 rows 0..7 — whoever owns channel 0. That is stock's behaviour on
+  this exact path, the write is IN BOUNDS of table 34, and it cannot crash or disclose memory.
+  ⚠ It IS a real behavioural change on the MAC/IPv4 short-delete path, which the old comment
+  called "NO-OP for the whole MAC family by construction". The orchestrator should land it as
+  such, not as a no-op.
+  ⛔ Do NOT "unify" the two sites afterwards. The oracle is asymmetric and W210 said so first;
+  this patch is the second, independent confirmation.
+
+TREE-STATE CHECK: `guard=None` — every added CODE line already exists verbatim elsewhere in
+drv_onu_gpe.c (the same call spelled with `base_idx`), so no needle can satisfy both guard 1
+and guard 5. Guard 2 covers it instead: all three anchors quote text this patch DELETES, so an
+already-patched tree fails with ANCHOR FAIL rather than silently regenerating. Tree state was
+additionally verified with `patch -p1 --dry-run` (rc 0).
+
+GATE CLAUSE PROPOSED
+  (c1) SOURCE, both directions, so the asymmetry cannot drift back:
+       · drv_onu_gpe_tables.c: 0 occurrences of
+         `msf_enable)` on the line above `gpe_mc_filter_channel_release(` — assert
+         grep -A1 'short_fwd_table_mac_mc.msf_enable)' | grep -c 'mc_filter_channel_release' == 0
+       · drv_onu_gpe.c: EXACTLY 1 `if (mac_row.data.short_fwd_table_mac_mc.msf_enable) {` and
+         exactly 1 `ret = release_mc_filter_channel(p_dev, 6,` inside it.
+  (c2) EMISSION, two-binary and the stronger clause: in OUR unstripped mod_onu.ko,
+       `gpe_short_fwd_mc_port_delete` must contain NO branch on the msf_enable bit between its
+       port-map test and its `jal <release>` — assert that the only conditional branch between
+       the port-map `andi …,0xf` and the release call is the port-map one, and that
+       `mc_port_lookup_insert_age_commit` still HAS a bit-11 test plus a branch on the
+       release's rc. ⚠ Assert the PROPERTY: the bit test may emit as `andi 0x800`, `ext …,0xb,1`
+       or a byte `lbu`+`andi 0x8` — accept any, key on the operand position, never the encoding.
+  (c3) ./caller_diff.py --module onu: the edge counts into the release helper must not change
+       (this patch adds and removes no call).
+
+BLAST RADIUS
+  · ko_audit SIZE rows: `gpe_short_fwd_mc_port_delete` shrinks by one test;
+    `mc_port_lookup_insert_age_commit` grows by one compare+branch. Two SIZE deltas expected.
+  · ret_set (gate 6u): `mc_port_lookup_insert_age_commit` can now return the release helper's
+    codes (the table-34/27 COP errors) where before it could not. This is an ADDED return-code
+    edge and it is the oracle's — expect a 6u row and adjudicate it as MATCHES-ORACLE, not as
+    an ours-only code.
+  · reg_effect: unchanged — no MMIO, only table COP traffic through existing helpers.
+  · string_diff / fn_literals: unchanged, no print added or removed.
+  · DEVIATIONS: row B4 must be REWRITTEN, not deleted — see W258 §3 for the proposed text. The
+    `#FAITHFUL-DEVIATION(mc filter release guard)` marker count drops from 2 to 0.
+
+diff -urN a/src/drv_onu_gpe.c b/src/drv_onu_gpe.c
+--- a/src/drv_onu_gpe.c	2026-09-08 17:42:58.767995351 +0100
++++ b/src/drv_onu_gpe.c	2026-09-08 17:42:58.772355516 +0100
+@@ -3812,16 +3812,36 @@
+ 	 * and W127 records exactly one. W134 proposed the a3_check arm alone, which LEAKS on the
+ 	 * other one -- so the placement is load-bearing, not cosmetic.
+ 	 *
+-	 * #FAITHFUL-DEVIATION(mc filter release guard) -- SECOND OF TWO SITES, same reason as the
+-	 * one in drv_onu_gpe_tables.c: release_mc_filter_channel CLEARS its 8 rows
+-	 * UNCONDITIONALLY (only the ipv6-unuse is gated by the ownership test), and pointer 0 is a
+-	 * REAL allocatable channel, so an unguarded call on a group owning none would zero
+-	 * table-0x22 rows 0..7 -- which the allocator hands to whoever asks first. msf_enable is
+-	 * the field that declares source_filter_pointer meaningful. The oracle must gate it too,
+-	 * for the same reason; the exact predicate is NOT decoded (W135 sec Q4.3). */
+-	if (mac_row.data.short_fwd_table_mac_mc.msf_enable)
+-		release_mc_filter_channel(p_dev, 6,
++	 * ✅ #FAITHFUL-999zzzzi8 (W258, B4, task #345) -- THE GUARD AT THIS SITE IS THE
++	 * ORACLE'S OWN, AND IT STAYS. This paragraph used to end "the exact predicate is NOT
++	 * decoded (W135 sec Q4.3)" and to justify the test as a deliberate deviation. It is not
++	 * a deviation: the oracle has the same test, decoded from the binary for this patch.
++	 *   LONG worker = anon@0x38594, 540 B, the single unresolved callee of
++	 *   gpe_long_fwd_ipv6_mc_port_delete @0x387b0 (./re_callees.py). Its release call is
++	 *   @0x38744, and the predicate immediately above it is
++	 *       0x38718  lbu   $2, 0x32($sp)   <- byte 2 of data[2] (the word itself is loaded
++	 *                                          @0x386f0 as `lw $6,0x30($sp)')
++	 *       0x3871c  andi  $2, $2, 0x8     <- bit 3 of that byte = BIT 11 of the word
++	 *       0x38720  bnez  $2, 0x38740     <- taken only when the bit is SET
++	 *       0x38740  addiu $5, $zero, 0x6  <- mode 6
++	 *       0x38744  jal   0x3769c         <- release; delay slot `ext $6,$6,0xc,0x9'
++	 *   data[2] bit 11 IS msf_enable: the word is dummy_learning_time_stamp 31..24,
++	 *   unused2 23..22, igmp 21, source_filter_pointer 20..12, msf_enable 11 -- and 20..12
++	 *   is exactly what the delay slot extracts (DEVIATIONS B16). So ours already matched.
++	 * ✅ WHAT DID NOT MATCH, AND IS FIXED HERE: the oracle PROPAGATES the release's return
++	 * code. @0x3874c `beqz $2, 0x38728' continues only on 0; a non-zero rc falls through to
++	 * `j 0x38794' @0x38754 -- the epilogue -- with the error still in $2. Ours discarded it,
++	 * so a failing table-34 read or write was swallowed and this function returned the
++	 * teardown's rc instead. One `if (ret != ONU_STATUS_OK) return ret;' closes it.
++	 * ⚠ The SHORT worker is the opposite case on BOTH counts -- no msf_enable test and the
++	 * rc ignored (anon@0x38838, @0x389cc-0x389e4; see the sibling comment in
++	 * drv_onu_gpe_tables.c). ⛔ Do not "unify" the two sites: the oracle is asymmetric. */
++	if (mac_row.data.short_fwd_table_mac_mc.msf_enable) {
++		ret = release_mc_filter_channel(p_dev, 6,
+ 			mac_row.data.short_fwd_table_mac_mc.source_filter_pointer);
++		if (ret != ONU_STATUS_OK)
++			return ret;
++	}
+ 
+ 	if (a3_check != 0) {
+ 		return ipv6_reduction_unuse_row(p_dev, key16);
+diff -urN a/src/drv_onu_gpe_tables.c b/src/drv_onu_gpe_tables.c
+--- a/src/drv_onu_gpe_tables.c	2026-09-08 17:42:58.767838897 +0100
++++ b/src/drv_onu_gpe_tables.c	2026-09-08 17:42:58.769666835 +0100
+@@ -3292,36 +3292,40 @@
+ 			 * clear an IPv6 group's 8 rows WITHOUT decrementing its reduction refcount,
+ 			 * i.e. destructive rather than merely inert.
+ 			 *
+-			 * #FAITHFUL-DEVIATION(mc filter release guard). release_mc_filter_channel
+-			 * CLEARS its 8 rows UNCONDITIONALLY (only the ipv6-unuse is gated by the
+-			 * ownership test), so an unguarded call on a group owning no channel -- every
+-			 * MAC group, and every IPv4 group with no source filter -- would zero
+-			 * table-0x22 rows 0..7, which the allocator hands to whoever asks first. The
+-			 * oracle must gate it too, for the same reason; msf_enable is the field that
+-			 * declares source_filter_pointer meaningful. =>  NO-OP for the whole MAC family
+-			 * by construction.
+-			 * ✅ #PHASE2-DECODED(mc release guard) 2026-09-05 — THE PREDICATE IS NO LONGER
+-			 * UNKNOWN. This entry used to end "the exact predicate is NOT decoded (W135 sec
+-			 * Q4.3)", and W210 decoded it: ALL FIVE oracle call sites of the release helper
+-			 * (anon@0x3769c) ARE guarded, but ASYMMETRICALLY --
+-			 *   . the LONG delete worker gates on remaining-port-map == 0 AND msf_enable, and
+-			 *     CHECKS the return code;
+-			 *   . the SHORT delete worker gates on the port map ALONE and IGNORES the rc.
+-			 * The body is confirmed: 8 rows of table 34 cleared unconditionally, plus TWO
+-			 * gates this entry did not know about -- mode == 6 and data[3] bit 31.
+-			 * => OUR msf_enable gate is therefore NARROWER than the short worker's (which does
+-			 * not test it) and NARROWER than the long worker's (which also tests the port map).
+-			 * It stays: it is the conservative direction, it makes the MAC family a no-op as
+-			 * described, and widening it to match requires the port-map recomputation we do
+-			 * not have. The residual is now STATED rather than unknown.
+-			 * ORACLE ADDRESS FOR THIS MECHANISM: release helper anon@0x3769c; the rc-checking
+-			 * loop-back is `beqz $2` @0x38470 (W210 also refutes W135's claim that this
+-			 * branch's condition could not be established -- it tests the release's OWN return
+-			 * value, and on 0 loops back to re-program the just-freed channel). */
+-			if (entry.data.short_fwd_table_mac_mc.msf_enable)
+-				gpe_mc_filter_channel_release(p_dev, 4,
+-					entry.data.short_fwd_table_mac_mc.
+-							source_filter_pointer);
++			 * ✅ #FAITHFUL-999zzzzi8 (W258, B4, task #345) -- THE msf_enable GUARD IS
++			 * GONE FROM THIS SITE, and the tag it carried (#FAITHFUL-DEVIATION, mc filter
++			 * release guard) is retired: it was a DIVERGENCE, measured against the binary
++			 * for this patch, not a sanctioned one.
++			 *   . both gpe_short_fwd_mac_mc_port_delete @0x38a40 and
++			 *     gpe_short_fwd_ipv4_mc_port_delete @0x38ae8 call ONE shared worker,
++			 *     anon@0x38838 (./re_callees.py on each: a single unresolved local target,
++			 *     the same address). That worker is THIS function.
++			 *   . its release call is @0x389d8, and the instructions ahead of it are the
++			 *     WHOLE predicate: `lw $2,0x6c($sp)' / `lhu $3,0x36($sp)' / `nor' / `and' /
++			 *     `andi $3,$2,0xf' / `bnez $3,0x389f4' -- the remaining port map, alone.
++			 *     Then `lw $6,0x30($sp)' (data[2]) / `move $4,$18' /
++			 *     `addiu $5,$zero,0x4' (mode 4) / `jal 0x3769c' with `ext $6,$6,0xc,0x9'
++			 *     in the delay slot (data[2] bits 20..12 = source_filter_pointer,
++			 *     DEVIATIONS B16). There is NO test of bit 11 (msf_enable) on the path,
++			 *     and $2 is dead after the call -- the next instructions are `move $4,$18'
++			 *     / `jal 0x35ea8' -- so the oracle IGNORES the rc here. We do too.
++			 * ⚠ WHAT WE GIVE UP, STATED RATHER THAN HIDDEN: channel 0 is a real allocatable
++			 * channel (find_free_mc_filter_channel scans heads 0, 8, 16 ...; DEVIATIONS B16),
++			 * so a group with no source filter carries pointer 0 and this call now clears
++			 * table-34 rows 0..7 -- whoever owns channel 0. That is stock's own behaviour.
++			 * It is NOT a #346-class defect: the write is IN BOUNDS of table 34 and cannot
++			 * crash, leak or disclose memory. It is a logic consequence, and #345 rules that
++			 * a logic divergence from the oracle is not a resting place.
++			 * ⭐ THE ASYMMETRY IS REAL AND BOTH HALVES ARE NOW PINNED: the LONG worker
++			 * (anon@0x38594, our mc_port_lookup_insert_age_commit) DOES test msf_enable
++			 * (`lbu $2,0x32($sp)' / `andi $2,$2,0x8' / `bnez $2,0x38740' @0x38718-0x38720;
++			 * byte 2 bit 3 of data[2] IS bit 11 = msf_enable) and DOES check the rc. W210
++			 * said this first and it is confirmed here. ⛔ Do NOT "make the two sites
++			 * consistent" -- the oracle is not consistent.
++			 * The mode LITERAL 4 is unchanged and still right (W135 sec Q2.3). */
++			gpe_mc_filter_channel_release(p_dev, 4,
++				entry.data.short_fwd_table_mac_mc.
++						source_filter_pointer);
+ 			/* #FAITHFUL D-wave8g: WORKER call, lock-free inner (W148 C1). */
+ 			gpe_short_fwd_delete_nolock(p_dev, &entry);
+ 		} else

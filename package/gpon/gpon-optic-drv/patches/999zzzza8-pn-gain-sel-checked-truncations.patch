@@ -1,0 +1,181 @@
+Faithful 7.5.1: optic_calc_pn_gain_sel — 7 checked calls (SIGNED), the two 16-bit truncations we
+dropped, and the fused shift/divide pairs split apart (W52 PART 2, oracle @0x4a04)
+
+⭐ FOUR SHIFT AMOUNTS, ALL CONFIRMED AGAINST OUR OWN CONSTANTS BEFORE A LINE WAS WRITTEN — this is
+the check that makes the rest safe, and it is what 999zzzz9 taught:
+    oracle $5 = 3  @0x4a98   vs  VOLTAGE_FINE(14) - RESISTOR_FINE(11) = 3
+    oracle $5 = 14 @0x4ae0   vs  OPTIC_FLOAT2INTSHIFT_VOLTAGE_FINE    = 14
+    oracle $5 = 11 @0x4b24   vs  OPTIC_FLOAT2INTSHIFT_RESISTOR_FINE   = 11
+    oracle  k = 5  @0x4b68   vs  OPTIC_GAIN_SELECTOR_MAX - 1          = 5
+    oracle limit 0x8000 @0x4b78  vs  2 << OPTIC_FLOAT2INTSHIFT_VOLTAGE_FINE = 32768
+Every one lines up, so the formula was already right and this patch changes only WHERE the checks
+and truncations sit. Had any disagreed, converting the divides would have locked a wrong constant in
+behind three fresh error checks.
+
+🔴 1. THE UNFUSING IS THE SUBSTANCE. Ours computed `div(A << 3, 1000)` and
+`div(extnom_max << 14, 1000)` each as ONE expression. The oracle shifts, CHECKS the shift, TRUNCATES
+to 16 bits, and only then divides. A fused expression cannot express either step, which is exactly
+the 999zzzz9 shape: two chains with the same total shift that are not interchangeable.
+
+🔴 2. TWO 16-BIT TRUNCATIONS WE HAD DROPPED, both in a `bnez` DELAY SLOT so both execute
+unconditionally on the way to their shift:
+    4a90  andi $4,$4,0xffff    truncates A before the << 3
+    4b1c  andi $4,$3,0xffff    truncates E before the << 11
+W52 measured the consequence for the second: E legitimately reaches 1,073,725 and 7.5.1 keeps
+51,325. ⚠ HONEST SCOPE: for our inputs it is benign — `tabletemp_extnom_max` is a temperature in K
+(~350), so E is about 5,866 and no bits are lost. It goes in because the input is config-supplied,
+so today's benign value is not a guarantee, and because a dropped truncation is invisible until the
+one input that needs it.
+
+🔴 3. SIGNED, NOT UNSIGNED. All four divides are `optic_div_round_i32` in the oracle (0x4a7c,
+0x4ac0, 0x4b08, 0x4b4c); we called the UNSIGNED wrapper. Identical on non-negative operands — which
+these are — but the signed helper has a -4702 `div sign loss` arm the unsigned one does not, so the
+substitution silently removed a report rather than changing a value.
+
+⚠ 4. ONE STORE DELIBERATELY PRECEDES ITS ERROR CHECK. Oracle 0x4ac8 `sh $2,0x170($16)` comes BEFORE
+the 0x4acc `lw` / 0x4ad0 `bnez`, so on a failure of that third call stock has ALREADY written
+`voltage_offset_pn`. We match by storing at the same point instead of after the check. The field is
+`uint16_t`, matching the oracle's `sh` write and its `lhu` read-back at 0x4b64 — a negative value
+would come back as 65536 + C on both sides.
+
+⚠ 5. THE ONLY GENUINELY REACHABLE ERROR ARM is the last divide's: its divisor is a FIELD, not a
+literal (0x4b48 `lhu $5,0x658($16)` = `tscal_ref`), so an unprogrammed 0 produces -4701. The three
+`/1000` sites cannot divide by zero, and the shifts cannot overflow for these magnitudes — they are
+ported for the sequence, not for the arm.
+
+⚠ WHAT IS NOT PORTED: the three inlined `val == 0` early-outs before shifts #2, #4 and #6 (oracle
+0x4a94, 0x4adc, 0x4b20 with `sw $zero,0x10($sp)` in their delay slots). Those are
+`optic_shift_u32`'s OWN zero-operand test, hoisted to the call site by GCC — calling the named
+helper reproduces them, and hand-writing them would be ours-only code (W54).
+
+🔴 CORRECTED AFTER THE r211 BOOT — THE ATTRIBUTION RULE THIS HEADER ORIGINALLY GAVE WAS VACUOUS.
+It said "watch `gain_selector_pn` and `voltage_offset_pn`". **Neither is readable.** Measured: both
+names appear ZERO times in `drv_optic_cli.c`, so no `optic` verb exposes either, and neither is among
+`clone_probe`'s 29 captured fields. An attribution rule keyed to an unreadable value is exactly the
+shape CLAUDE.md forbids — "a probe that cannot distinguish 'no signal' from 'not measuring' must
+report BROKEN PROBE and never render a verdict."
+
+⇒ WHAT r211 ACTUALLY CONFIRMS ABOUT THIS PATCH, stated at its real strength: bring-up is unbroken,
+`state_history` still reaches 9 once and stays, and the DOWNSTREAM temperature chain — which consumes
+`gain_selector_pn` — is unchanged (r210 vs r211 differ only in live servo/temperature fields, with
+`bias_current=2376` at 332 K against stock's 2376 at 335 K). That is a negative result on collateral
+damage, NOT a confirmation of the seven-call sequence. The sequence is confirmed from the ORACLE:
+all four shift amounts and the loop start matched our own constants exactly before a line was written.
+
+⚠ IF A DIRECT CONFIRMATION IS EVER WANTED, the instrument is a RATE-LIMITED diagnostic print, not a
+getter — CLAUDE.md's rule for a driver value unreachable through any ioctl or proc entry. Rule 2 says
+it is not needed: the oracle settled this one.
+
+⭐ THE SEPARATION FROM r210 WAS STILL CORRECT, for a different reason than the one first written:
+this function feeds the same PN measurement path r210's temperature change lands in, so bundling them
+would have left any temperature anomaly split between two candidate causes — which is what #208 cost.
+Keeping them apart is what makes "r211 changed only live fields" a usable statement about r210 too.
+
+diff -urN a/src/drv_optic_calc.c b/src/drv_optic_calc.c
+--- a/src/drv_optic_calc.c	2026-08-22 09:49:23.725229188 +0100
++++ b/src/drv_optic_calc.c	2026-08-22 09:49:23.727461035 +0100
+@@ -649,6 +649,7 @@
+ 	struct optic_calibrate *cal = &(p_ctrl->calibrate);
+ 	struct optic_config *config = &(p_ctrl->config);
+ 	struct optic_measurement *measure = &(cal->measurement);
++	enum optic_errorcode ret = OPTIC_STATUS_OK;
+ 	uint8_t shift, i;
+ 	uint32_t temp;
+ 	int16_t um_max;
+@@ -684,20 +685,75 @@
+ 
+ 	shift = OPTIC_FLOAT2INTSHIFT_VOLTAGE_FINE -
+ 	        OPTIC_FLOAT2INTSHIFT_RESISTOR_FINE;
+-	/* -> mV */
+-	temp = optic_uint_div_rounded ( temp, 1000 );
+-	/*  -> V */
+-	temp = optic_uint_div_rounded ( temp * (1 << shift), 1000 );
+ 
+-	measure->voltage_offset_pn = temp;
++	/* #FAITHFUL (W52 PART 2, oracle optic_calc_pn_gain_sel @0x4a04): SEVEN checked calls,
++	   alternating div_round_i32 / shift_u32, with TWO 16-BIT TRUNCATIONS between them. Ours
++	   made four UNSIGNED wrapper divides, wrote every shift as `* (1 << k)`, and dropped both
++	   truncations. All four shift amounts were confirmed against our own constants before
++	   writing this: oracle $5 = 3 / 14 / 11 at 0x4a98 / 0x4ae0 / 0x4b24, and
++	   VOLTAGE_FINE(14) - RESISTOR_FINE(11) = 3, VOLTAGE_FINE = 14, RESISTOR_FINE = 11.
++	   ⚠ SIGNED, not unsigned: the oracle calls optic_div_round_i32 at all four sites (0x4a7c,
++	   0x4ac0, 0x4b08, 0x4b4c). Identical on non-negative operands, but the signed helper also
++	   reports -4702 `div sign loss`, which the unsigned one has no arm for.
++	   🔴 THE UNFUSING IS THE POINT, NOT COSMETIC. Ours computed `div(A << 3, 1000)` in ONE
++	   expression; the oracle does the shift, CHECKS it, TRUNCATES to 16 bits, and only then
++	   divides. Fusing hides both the check and the truncation -- the same shape as 999zzzz9,
++	   where two chains with the same total shift were not interchangeable. */
++
++	/* -> mV.  Step 1: the multiply above is INLINE in the oracle too (W52's exhaustive
++	   addiu census finds no mult helper in this function). */
++	temp = optic_div_round_i32 ( (int32_t) temp, 1000, &ret );
++	if (ret != OPTIC_STATUS_OK)
++		return ret;
++
++	/* 🔴 TRUNCATION 1 of 2 -- oracle 4a90 `andi $4,$4,0xffff`, in the DELAY SLOT of the
++	   4a8c `bnez`, so it executes on the way to the shift regardless. Without it the <<3
++	   operand is the full 32-bit A. */
++	temp = temp & 0xffff;
++
++	temp = optic_shift_u32 ( temp, (int8_t) shift, &ret );
++	if (ret != OPTIC_STATUS_OK)
++		return ret;
+ 
+ 	/*  -> V */
+-	temp = optic_uint_div_rounded ( config->range.tabletemp_extnom_max *
+-			(1 << OPTIC_FLOAT2INTSHIFT_VOLTAGE_FINE), 1000 );
+-
+-	temp = temp * (1 << OPTIC_FLOAT2INTSHIFT_RESISTOR_FINE);
++	temp = optic_div_round_i32 ( (int32_t) temp, 1000, &ret );
++	if (ret != OPTIC_STATUS_OK)
++		return ret;
++
++	/* ⚠ THE ORACLE STORES THIS BEFORE ITS ERROR CHECK (4ac8 `sh $2,0x170($16)` precedes the
++	   4acc `lw` / 4ad0 `bnez`), so on a failure of THIS call stock has already written the
++	   field. We match by storing here rather than after the check above. voltage_offset_pn is
++	   uint16_t, matching the oracle's `sh` write and `lhu` read-back at 4b64. */
++	measure->voltage_offset_pn = temp;
+ 
+-	temp = optic_uint_div_rounded ( temp, config->measurement.tscal_ref );
++	/*  -> V.  Steps 4-5: shift THEN divide, each checked separately. */
++	temp = optic_shift_u32 ( config->range.tabletemp_extnom_max,
++	                         OPTIC_FLOAT2INTSHIFT_VOLTAGE_FINE, &ret );
++	if (ret != OPTIC_STATUS_OK)
++		return ret;
++
++	temp = optic_div_round_i32 ( (int32_t) temp, 1000, &ret );
++	if (ret != OPTIC_STATUS_OK)
++		return ret;
++
++	/* 🔴 TRUNCATION 2 of 2 -- oracle 4b1c `andi $4,$3,0xffff`, again in a `bnez` delay slot.
++	   W52 measured the consequence: E legitimately reaches 1,073,725 and 7.5.1 keeps 51,325.
++	   ⚠ For OUR realistic inputs it is benign -- tabletemp_extnom_max is a temperature in K
++	   (~350), so E is about 5,866 and no bits are lost -- but the truncation is what stock
++	   does, and the input is config-supplied, so the benign case is not the only case. */
++	temp = temp & 0xffff;
++
++	temp = optic_shift_u32 ( temp, OPTIC_FLOAT2INTSHIFT_RESISTOR_FINE, &ret );
++	if (ret != OPTIC_STATUS_OK)
++		return ret;
++
++	/* Step 7: the divisor is a FIELD, not a literal (oracle 4b48 `lhu $5,0x658($16)`), so
++	   this is the one site in the chain where -4701 is genuinely reachable -- tscal_ref is
++	   config-supplied and an unprogrammed 0 lands here. */
++	temp = optic_div_round_i32 ( (int32_t) temp,
++	                             (int32_t) config->measurement.tscal_ref, &ret );
++	if (ret != OPTIC_STATUS_OK)
++		return ret;
+ 
+ 	um_max = measure->voltage_offset_pn + temp;
+ 
+@@ -711,7 +767,9 @@
+ 	}
+ 	measure->gain_selector_pn = i;
+ 
+-	return OPTIC_STATUS_OK;
++	/* the oracle returns its err slot; on the success path that is 0 (W52 2.4, every one of
++	   the seven calls returns the slot verbatim through the two epilogue entries). */
++	return ret;
+ }
+ 
+ static enum optic_errorcode optic_calc_table_get ( struct optic_control *p_ctrl,

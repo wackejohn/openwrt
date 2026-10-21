@@ -1,0 +1,282 @@
+#154 PON-RUNTIME: LAN LOOP DETECTION + lan_ingress_port_enable — the top of the worklist
+=======================================================================================
+Spec: port_scoping/LAN_LOOP_DETECTION_ORACLE_SPEC_2026-08-07.md. Every address below was
+personally re-verified against the oracle disassembly before writing, not taken from the spec
+(and see "A REFUTED CLAIM" below — one spec claim was WRONG and is corrected here).
+
+WHAT LANDS
+  lan_ingress_port_enable        @0x485d4    32 B   drv_onu_gpe.c   (was ABSENT)
+  the loop-detection reader      @0x68338-0x683e8 + @0x685c4-0x68614, inside
+                                 onu_gpe_lan_exception_handle (our inlined helper)
+  ONU_EVENT_LAN_LOOP_DETECT = 21                    drv_onu_event_interface.h
+  lan_loop_det[].seq[3]          oracle ctrl+0x102C0 + 12*v
+  lan_loop_det_mac[4][6]         oracle ctrl+0x102F0 + 6*idx
+
+CLOSES ko_audit baseline rows (1 CRITICAL + 3 HIGH = the head of
+PON_PRIORITY_WORKLIST_2026-08-07.txt):
+  ORACLE-ONLY-CALLED  lan_ingress_port_enable
+  MISSING-CALLEE      onu_gpe_egress_cpu_port_handle   (lan_ingress_port_enable, event_add)
+  OURS-EXTRA-CALLEE   onu_gpe_egress_cpu_port_handle
+  SIZE-UNDERSIZE      onu_gpe_egress_cpu_port_handle   (ours 440 B vs oracle 1224 B)
+
+IT IS LOOP DETECTION, NOT "LCT MAC LEARNING"
+--------------------------------------------
+The comment this patch replaces said the oracle does "LCT MAC-learning + event notification"
+here. That is WRONG and it mis-describes the data model. Nothing is learned from the wire. The
+driver TRANSMITS probe frames (lan_port_loop_detection_packet_send) carrying OUR OWN per-port
+source MAC plus a sequence number; this handler recognises OUR OWN probe coming back on a UNI —
+i.e. the cable is looped — and disables that UNI's ingress queue, then raises event 21.
+The memcmp at 0x68388 therefore compares the frame's source MAC against the MAC WE TRANSMIT WITH.
+
+A REFUTED CLAIM, and why the error was cheap
+--------------------------------------------
+PON_CRITICAL_ABSENT_ORACLE_SPEC_2026-08-07.md said lan_ingress_port_enable's port argument came
+from `ext $4,$4,0x6,0x2` @0x68334. Wrong, and the question was ill-posed:
+  * $4 is clobbered TWICE after that — `sll $4,$4,0x3` @0x6836c and `addiu $4,$21,0xe` @0x6837c
+    (it becomes a memcmp argument).
+  * 0x683a0 is NOT reached from that flow. @0x68398 is an unconditional `j 0x685c4` with 0x6839c
+    as its delay slot; block 0x683a0's ONLY predecessor is the BACK-EDGE `bne $2,$6,0x683a0`
+    @0x68610. It is a LOOP BODY. "Is the register reloaded between A and B" presumes straight-line
+    flow that does not exist — address order is not execution order.
+  * The real argument is `lbu $4,-0x226($3)` @0x685e0 with $3 = $20 + $22 + idx and
+    $22 = onu_control + 0x10000 (`addu $22,$fp,$22` @0x682b4)  =>  ctrl+0xFDDA + idx.
+That spec had explicitly MARKED that one claim as unverified, and it was the one that was wrong.
+Marking unverified claims is what made this cost one disassembly instead of a wrong patch.
+
+THREE INDEX LEVELS — the #161 trap, live
+-----------------------------------------
+  idx = (pkt[1] >> 6) & 3            the LOGICAL UNI port   -> the MAC table (6*idx), event payload
+  v   = ctrl[0xFDDA + idx]           the mapped index       -> seq[] (12*v), the flags (+v), and
+                                                               the lan_ingress_port_enable argument
+  3-v                                the lane reversal applied INSIDE lan_ingress_port_enable
+Collapsing any two of these is a real defect. Confirmed two-sided: the transmitter @0x45b78
+indexes 0x102C0 by v and 0x102F0 by the logical port — the same split.
+⭐ onu_lport2pport.map IS ctrl+0xFDDA, so v is our existing pport and no new mapping was needed.
+
+THREE DELAY-SLOT TRAPS, all load-bearing
+-----------------------------------------
+  1. `sw $2,0x2c4($5)` @0x68614 is in the DELAY SLOT of the `bne` @0x68610 => last_rx_seq is
+     written on BOTH paths, matched or not. Putting it inside the `if` would be wrong.
+  2. `sb $2,0x2b5($21)` @0x683e8 is in the DELAY SLOT of `j 0x68554` => the latch set is
+     unconditional within the taken arm.
+  3. `move $5,$zero` @0x683c8 sets a1=0 AND destroys the live $5 (the seq pointer), which is why
+     the oracle stores ack_seq at 0x683c0 BEFORE the call. Our C keeps that order.
+
+WHY `__noipa__` — AND WHY `noinline, noclone` WAS NOT ENOUGH
+--------------------------------------------------------------
+The single call site passes a literal enable=0. Three separate GCC behaviours had to be blocked,
+and I only worked that out by BUILDING IT TWICE AND READING THE GATE:
+
+ 1. INLINING / CLONING. Without the attributes GCC emits `lan_ingress_port_enable.constprop.0`
+    (or inlines it away) and the BARE NAME is absent from the symtab — so ko_audit's
+    ORACLE-ONLY-CALLED row keeps firing even though the code is present. The documented
+    .constprop trap that has broken gates here twice.
+
+ 2. THE SPELLING. `__attribute__((noinline, noclone))` DOES NOT COMPILE in kernel code, because
+    `noinline` is itself a macro (compiler_attributes.h: `#define noinline
+    __attribute__((__noinline__))`), so it self-expands to
+    `__attribute__((__attribute__((__noinline__)), noclone))` => "expected ')' before
+    '__attribute__'". Build #1 died on exactly this.
+    🔴 THE MISLEADING PART: the visible error was 9500 lines LATER — "implicit declaration of
+    lan_ingress_port_enable" at the CALL SITE, because the rejected definition never registered.
+    => When a call site reports an implicit declaration of a function you just defined, the defect
+    is at the DEFINITION.
+
+ 3. IPA CONSTANT PROPAGATION — and this is the one that produced a REAL DIVERGENCE. Build #2
+    compiled clean with `__noinline__, __noclone__`, the symbol existed, both target rows retired
+    — and ko_audit immediately reported *** NEW *** `ARITY-DRIFT lan_ingress_port_enable: oracle
+    reads 2 arg reg(s), ours 1`. `noclone` forbids making a CLONE; it does not stop GCC
+    specialising a static function that has exactly one caller, so `enable` was folded to 0 and
+    $5 was never read. The oracle reads BOTH $4 and $5. `__noipa__` blocks interprocedural
+    analysis outright (and subsumes noinline+noclone), restoring the 2-argument read.
+    ⭐ THE GENERAL LESSON: the attribute that preserves a SYMBOL is not the attribute that
+    preserves a SIGNATURE. And note what caught it — not review, not the compiler, but the arity
+    dimension of the ratchet, on the very first run after the build.
+
+CHECKING THE WRITERS FIRST WAS LOAD-BEARING TOO
+------------------------------------------------
+The gate reads lan_loop_det[v].field_a. Had lan_port_loop_detection_cfg_set not really written it,
+GCC would have proved it constant-zero and DELETED THE WHOLE BLOCK — the patch would compile,
+bless, and do nothing. It does write it (drv_onu_gpe.c:1532, a real body). Verified before writing.
+=> Before porting any gated reader, prove the gate is actually written.
+
+HONEST LIMITATION — THE DETECTOR CANNOT FIRE YET
+-------------------------------------------------
+Our lan_port_loop_detection_packet_send (drv_onu_abi751_stubs.c) does NOT set the probe MAC or
+increment tx_seq, so lan_loop_det_mac[] stays all-zero and no real frame can match the memcmp.
+The DETECTOR is complete and correct; it cannot fire until the transmitter is ported (task #170).
+ * It is NOT dead code: memcmp against a zero-initialised static is opaque to GCC, so the block is
+   emitted and the MISSING-CALLEE row does clear.
+ * static_audit will correctly report lan_loop_det_mac as never-WRITTEN. LEDGER it against #170.
+ * NO BENCH PROBE CAN VALIDATE THIS ARM, fibre-less or otherwise. Do not pre-register a
+   falsification that bottoms out in "send a looped frame and see". The oracle is the evidence.
+
+DELIBERATELY NOT IN THIS PATCH (each is its own feature, all still missing)
+---------------------------------------------------------------------------
+ * the monitor/promiscuous tap (net_cb_list[6], a memcpy'd copy on CPU port 70)
+ * the cbidx==7 path (pkt[2]==0xFE, two memmoves) — ⚠ its second memmove reads past the
+   post-first-move valid length; re-derived twice and the arithmetic holds. Do NOT "fix" it.
+ * the LCT-VLAN strip (ctrl+0xFF11/0xFF12, stride 292)
+ * ports 69/71: the oracle NEVER calls ssb_egress_data_read for i in {1,3} (0x68580 -> 0x68588 ->
+   release) while we do. Our in-tree comment asserts the opposite and is WRONG. Behavioural
+   effect is a spurious FIFO drain on two ports with no datapath. Left for a follow-up because it
+   is bench-observable and would confuse attribution if mixed into this patch.
+
+--- a/src/drv_onu_gpe.c
++++ b/src/drv_onu_gpe.c
+@@ -1509,7 +1509,69 @@
+    0x2b5(latch), 0x2b9(field_c)} (stride 1, so pport<4 is the oracle's own array invariant). ctrl+
+    0x1xxxx -> file-static [4] indexed by pport. get out={lport, field_a@+4, field_c@+8}. set: field_a=
+    (in[4]!=0), field_c=(in[8]!=0); iff field_c CHANGES, clear the latch byte (oracle @0x46018). */
+-static struct { uint8_t field_a; uint8_t latch; uint8_t field_c; } lan_loop_det[4];
++/* #FAITHFUL-999z: the oracle's OWN CLI usage[] text names these fields — `lan_port_loop_detection
++   _cfg_set` takes {uint32_t lport, uint32_t detection_enable, uint32_t lan_port_auto_shutdown}.
++   So field_a(+0x2b1) = detection_enable and field_c(+0x2b9) = lan_port_auto_shutdown. Names kept
++   as-is to hold the diff down; recorded here because the recovered names are the useful part.
++   ⚠ NOTE: the RX handler gates ONLY on detection_enable(+0x2b1) and the latch(+0x2b5). It never
++   reads auto_shutdown(+0x2b9) — that byte only decides whether cfg_set clears the latch. Verified
++   by absence: no `0x2b9` displacement exists anywhere in onu_gpe_egress_cpu_port_handle.
++
++   seq[3] = the oracle's 12-byte-stride array at ctrl+0x102C0 + 12*v:
++       seq[0] tx_seq      incremented by lan_port_loop_detection_packet_send (NOT ported, see below)
++       seq[1] last_rx_seq written unconditionally by the RX handler
++       seq[2] ack_seq     the value that suppresses a repeat report
++   ⭐ The oracle's `v` IS our `pport`: its index comes from ctrl+0xFDDA, which is onu_lport2pport.map,
++   so this array shares lan_loop_det[]'s existing index and needs no new mapping. */
++static struct {
++	uint8_t field_a;	/* +0x2b1 detection_enable */
++	uint8_t latch;		/* +0x2b5 already-reported latch */
++	uint8_t field_c;	/* +0x2b9 lan_port_auto_shutdown */
++	uint32_t seq[3];	/* oracle ctrl+0x102C0 + 12*v: tx / last_rx / ack */
++} lan_loop_det[4];
++
++/* Our own loop-detection probe source MAC, per LOGICAL port (oracle ctrl+0x102F0 + 6*idx).
++   ⚠⚠ INDEXED BY THE LOGICAL PORT, NOT BY pport — the oracle uses BOTH indices in this one
++   feature and mixing them is exactly the #161 defect. Confirmed two-sided: the transmitter
++   lan_port_loop_detection_packet_send @0x45b78 indexes 0x102C0 by v and 0x102F0 by the logical
++   port, the same split the RX side uses.
++   🔴 NEVER WRITTEN YET: our lan_port_loop_detection_packet_send does not set it (task #170), so it
++   stays all-zero and no real frame can match the memcmp below. The DETECTOR is complete and
++   correct; it simply cannot fire until the transmitter lands. static_audit will (correctly) report
++   this as never-WRITTEN — ledger it against #170 rather than silencing it. */
++static uint8_t lan_loop_det_mac[4][6];
++
++/* #FAITHFUL-999z: oracle lan_ingress_port_enable @0x485d4, 32 B — a pure tail-call wrapper.
++       485d4 andi  $4,$4,0x3
++       485e8 lw    $4, 0x0($2)        ; arg1 = phys[port & 3], .rodata+0x1C580
++       485ec j     iqm_iqueue_enable_set   ; TAIL CALL (`j`, not `jal`)
++       485f0 andi  $5,$5,0xff         ; DELAY SLOT: arg2 = enable & 0xff
++   .rodata+0x1C580 measured = 00000003 00000002 00000001 00000000 = {3,2,1,0}, i.e. the logical->
++   physical lane reversal #162 established for gpe_scheduler_get and drv_onu_lan.c:1559 already
++   applies. Independently re-verified for this patch.
++   ⚠⚠ `__noipa__` IS LOAD-BEARING, not style. The single call site passes a literal
++   enable=0, so GCC would otherwise emit `lan_ingress_port_enable.constprop.0` (or inline it away)
++   and the BARE NAME would be absent from the symtab — leaving ko_audit's ORACLE-ONLY-CALLED row
++   firing even though the code is present. That is the documented .constprop trap that has broken
++   gates here twice.
++   🔴 AND THE SPELLING MATTERS: `__attribute__((noinline, noclone))` DOES NOT COMPILE in kernel
++   code. `noinline` is itself a MACRO (include/linux/compiler_attributes.h:
++   `#define noinline __attribute__((__noinline__))`), so it self-expands to
++   `__attribute__((__attribute__((__noinline__)), noclone))` => "expected ')' before
++   '__attribute__'". The reserved `__noinline__`/`__noclone__` forms cannot be macros, so they are
++   the only safe spelling here. First build of this patch failed exactly this way, and the
++   MISLEADING part is that the visible error was 9500 lines later — "implicit declaration of
++   lan_ingress_port_enable" at the CALL SITE, because the rejected definition never registered.
++   ⇒ When a call site reports an implicit declaration of a function you just defined, the defect
++   is at the DEFINITION, not the call. */
++static __attribute__((__noipa__))
++int lan_ingress_port_enable(uint32_t port, uint8_t enable)
++{
++	static const uint32_t phys[4] = { 3, 2, 1, 0 };	/* oracle .rodata+0x1C580 */
++
++	iqm_iqueue_enable_set(phys[port & 3], (enable & 0xff) ? true : false);
++	return 0;
++}
+ 
+ enum onu_errorcode lan_port_loop_detection_cfg_get(struct onu_device *p_dev, const void *in, void *out)
+ {
+@@ -10959,12 +11021,62 @@
+ 	/* exception header byte[3] == ctrl: bits(4:0) = exception index */
+ 	ex_idx = hdr->byte.ctrl & 0x1f;
+ 
+-	/* SPECTAG: LCT / management (special-tag 0xfffa) exception. Delivered
+-	 * raw to the exception netdev. The 7.5.1 driver additionally performs
+-	 * LCT MAC-learning + event notification here; that is not required for
+-	 * RX delivery and is not reproduced (see driver-port notes). */
+-	if (ex_idx == ONU_GPE_EXCEPTION_OFFSET_SPECTAG)
++	/* SPECTAG: LCT / management (special-tag 0xfffa) exception, delivered raw
++	 * to the exception netdev.
++	 *
++	 * #FAITHFUL-999z: before that delivery the oracle runs LOOP DETECTION.
++	 * ⚠ THE OLD COMMENT HERE CALLED THIS "LCT MAC-learning" AND THAT WAS WRONG.
++	 * Nothing is learned from the wire. The driver TRANSMITS probe frames
++	 * (lan_port_loop_detection_packet_send) carrying OUR OWN per-port source MAC
++	 * plus a sequence number; this handler recognises our own probe coming back
++	 * on a UNI, which means the cable is looped, and responds by disabling that
++	 * UNI's ingress queue and raising event 21.
++	 * Spec: port_scoping/LAN_LOOP_DETECTION_ORACLE_SPEC_2026-08-07.md
++	 * Oracle: onu_gpe_egress_cpu_port_handle 0x68338-0x683e8 + 0x685c4-0x68614. */
++	if (ex_idx == ONU_GPE_EXCEPTION_OFFSET_SPECTAG) {
++		/* oracle 0x68320: len < 9 -> straight to the exception netdev */
++		if (net_buf->len >= 9) {
++			const uint8_t *pkt = net_buf->data;
++			uint8_t idx = (pkt[1] >> 6) & 0x3;	/* LOGICAL port, 0x68334 */
++			uint8_t hlen = pkt[7];			/* 0x68338 */
++			uint16_t etype;
++
++			/* 0x68344-0x6835c: the two bytes at pkt[8+hlen] form the tag */
++			if ((uint32_t)hlen + 9u < net_buf->len) {
++				etype = ((uint16_t)pkt[8 + hlen] << 8) | pkt[9 + hlen];
++				/* 0x68360: must be the 0xFFFA special tag, and
++				 * 0x68388: the source MAC must be OUR probe MAC */
++				if (etype == 0xFFFAu &&
++				    memcmp(pkt + 14, lan_loop_det_mac[idx], 6) == 0) {
++					uint8_t v = onu_lport2pport.map[idx];	/* ctrl+0xFDDA */
++					uint32_t seq;
++
++					/* 0x685e8/0x68600: UNALIGNED 32-bit read (lwl/lwr) */
++					memcpy(&seq, pkt + hlen + 10, sizeof(seq));
++
++					if (v < ARRAY_SIZE(lan_loop_det)) {
++						/* 🔴 0x68614 sits in the DELAY SLOT of the
++						 * `bne` @0x68610, so last_rx_seq is written on
++						 * BOTH paths. Do NOT move it inside the if. */
++						lan_loop_det[v].seq[1] = seq;
++
++						if (seq != lan_loop_det[v].seq[2] &&
++						    lan_loop_det[v].field_a &&	/* 0x683a8 enable */
++						    !lan_loop_det[v].latch) {	/* 0x683b4 latch */
++							lan_loop_det[v].seq[2] = seq;	/* 0x683c0 */
++							lan_ingress_port_enable(v, 0);	/* 0x683c4, a1=0 */
++							event_add(ctrl,
++								  ONU_EVENT_LAN_LOOP_DETECT,
++								  &idx, 1);	/* 0x683d8, a3=1 */
++							/* 🔴 0x683e8 is also a DELAY SLOT store */
++							lan_loop_det[v].latch = 1;
++						}
++					}
++				}
++			}
++		}
+ 		return ONU_NET_NETDEV_EXC_PORT;
++	}
+ 
+ 	/* exception header byte[1] == ingress_info: bits(7:6) = LAN port index */
+ 	lan_port_idx = (hdr->byte.ingress_info >> 6) & 0x3;
+--- a/src/include/drv_onu_event_interface.h
++++ b/src/include/drv_onu_event_interface.h
+@@ -85,6 +85,14 @@
+ #define ONU_EVENT_BRIDGE_TCA                       16
+ /** GPE Threshold Crossing Alarm - Bridge Port Counter */
+ #define ONU_EVENT_BRIDGE_PORT_TCA                  17
++/** LAN port loop detected — our own loop-detection probe frame came back on a UNI.
++    #FAITHFUL-999z: the oracle raises this from onu_gpe_egress_cpu_port_handle @0x683d8 as
++    `event_add(ctrl, 0x15, &logical_port, 1)` — `addiu $5,$zero,0x15` @0x683d0, payload one byte
++    (`sb $2,0x58($sp)` @0x685e4 = the LOGICAL port index), length 1 in the DELAY SLOT @0x683dc.
++    ⚠ 0x15 == 21, and this 4.5.0 header only went up to 17 — 7.5.1 extended the event space.
++    ⚠ IDs 18, 19 and 20 are still UNMAPPED: this defines only the one the oracle demonstrably
++    uses. Do not invent the gap; recover each from the binary when something needs it. */
++#define ONU_EVENT_LAN_LOOP_DETECT                  21
+ 
+ /** ioctl trace buffer size */
+ #define ONU_IOCTL_TRACE_MAX_SIZE_BYTE              1024

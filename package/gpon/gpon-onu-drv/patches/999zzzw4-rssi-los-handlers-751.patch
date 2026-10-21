@@ -1,0 +1,127 @@
+Port the RSSI-LOS handler pair and the anonymous SyncE teardown helper they share.
+
+onu_rssi_synce_los_handle (oracle @0x20e10, 112 B), onu_rssi_los_handle (@0x20e80, 100 B) and
+anon@0x1eed8 (76 B). Decoded in a4_specs/W117 and re-verified here.
+
+WHY THIS IS WORTH MORE THAN TWO ROWS: these are the ONLY writers of the RSSI-LOS latch that patch
+999zzzw1 reads in two places. That patch had to mark synce_b1364d `volatile` precisely because
+nothing wrote it — GCC would otherwise have proved it permanently zero and folded both arms away.
+With these landed the field has a real producer.
+
+⛔ THE TWO HANDLERS ARE NOT SYMMETRIC AND A SYMMETRIC PORT WOULD CRASH. The difference is which
+register the onu_control relocation lands in, and it changes the ARGUMENT TYPE:
+  synce: `lui $4,0x0` (rt = $a0, raw 3c040000) DESTROYS a0, so the helper gets &onu_control — a
+         POINTER;
+  los:   `lui $17,0x1` (rt = $s1, raw 3c110001) leaves a0 alone, so onu_los_pin_update gets `los` —
+         an INTEGER, the one-bit argument.
+Porting the second like the first dereferences the integer 1 as a pointer.
+
+⚠ AND THEIR ORDER DIFFERS TOO. In the los variant onu_los_pin_update runs on EVERY los != 0 call,
+BEFORE the latch is consulted; only the log line is edge-gated. Hoisting it inside the edge test
+would drop the repeat updates stock performs. In the synce variant the whole body is edge-gated.
+
+⚠ BOTH LATCH STORES ARE UNCONDITIONAL CONVERGENCE POINTS — `latch := los` on every path, including
+the los == 0 path that does nothing else. Edge detection lives entirely in the READ of the old
+value. Making the store conditional breaks the next call's edge detection.
+
+⛔ REGISTRATION IS DELIBERATELY NOT INCLUDED, and it is a pre-existing decision. The oracle installs
+onu_rssi_los_handle unconditionally in onu_init (.init.text+0x454,
+optic_register_los_pin_update(onu_rssi_los_handle)) and the synce variant from
+lan_synce_pin_cfg_set. Our tree does not ship optic_register_los_pin_update: task #108 established
+that its only mod_optic consumer is optic_check_rx_alarm, which reaches the BOSA alarm family and
+is deferred under the non-laser-first rule (the note is in drv_onu_abi751_stubs.c). These three
+therefore land correct and reviewed now, and become live the day that optic-side edge does;
+synce_b1364d stays volatile until then.
+
+⚠ A PRIOR SPEC'S "this field has no writer" WAS ABOUT OUR TREE, NOT THE BINARY — the second
+recorded instance of that exact confusion on this field. The binary has had two writers all along.
+
+diff -urN a/src/drv_onu_gpe.c b/src/drv_onu_gpe.c
+--- a/src/drv_onu_gpe.c	2026-08-27 23:57:40.052179844 +0100
++++ b/src/drv_onu_gpe.c	2026-08-27 23:57:40.053878091 +0100
+@@ -5772,6 +5772,85 @@
+ }
+ 
+ /** One SyncE tick. See the block comment above for the four delay-slot order facts. */
++/* ===== #FAITHFUL-PORT: the RSSI-LOS handler pair and their teardown helper =====
++   Oracle `onu_rssi_synce_los_handle` @0x20e10 (112 B), `onu_rssi_los_handle` @0x20e80 (100 B) and
++   the anonymous helper @0x1eed8 (76 B). Decoded in a4_specs/W117, re-verified here.
++
++   ⭐ WHY THIS MATTERS BEYOND TWO ROWS: these are the ONLY writers of the RSSI-LOS latch
++   (`synce_b1364d`, oracle ctrl+0x1364D). Patch 999zzzw1 reads it in two places — the SyncE COUNTER
++   block and synce_los_pin_hold — and had to mark it `volatile` precisely because nothing wrote it.
++   With these landed the field has a real producer.
++
++   ⛔⛔ THE TWO HANDLERS ARE NOT SYMMETRIC, AND A SYMMETRIC PORT WOULD CRASH. The difference is
++   which register the `onu_control` relocation lands in, and it changes the ARGUMENT TYPE:
++     · synce: `20e34 lui $4,0x0` R_MIPS_HI16 onu_control  -> **$a0 is DESTROYED**, so the call at
++       0x20e50 passes `&onu_control` — a POINTER.
++     · los:   `20ea4 lui $17,0x1` R_MIPS_HI16 onu_control -> lands in $s1, so **$a0 SURVIVES** and
++       the call at 0x20ea8 passes `los` — an INTEGER (the one-bit argument).
++   Raw encodings settle it: `3c040000` (rt = $a0) versus `3c110001` (rt = $s1). Porting the second
++   like the first would dereference the integer 1 as a pointer.
++
++   ⚠ BOTH LATCH STORES ARE UNCONDITIONAL CONVERGENCE POINTS — `latch := los` on every path,
++   including the los == 0 path that does nothing else. The edge detection lives entirely in the
++   READ of the old value, not in the write. Making the store conditional breaks edge detection on
++   the very next call.
++
++   ⚠ The `los` argument is ONE BIT at the call site (`ext $4,$4,0x1d,0x1` in the caller's jalr
++   delay slot) and both handlers are `void` — neither sets a return value on any path.
++
++   ⛔ REGISTRATION IS DELIBERATELY NOT INCLUDED, and this is a pre-existing decision, not an
++   oversight. The oracle installs `onu_rssi_los_handle` unconditionally in `onu_init`
++   (`.init.text+0x454`: `optic_register_los_pin_update(onu_rssi_los_handle)`) and
++   `onu_rssi_synce_los_handle` from `lan_synce_pin_cfg_set`. Our tree does not ship
++   `optic_register_los_pin_update` — task #108 established that its ONLY mod_optic consumer is
++   `optic_check_rx_alarm`, which reaches the BOSA alarm family and is deferred under the
++   non-laser-first rule (see the note in drv_onu_abi751_stubs.c). ⇒ These three land now, correct
++   and reviewed; they become live the day that optic-side edge does. `synce_b1364d` therefore stays
++   `volatile` until then. */
++
++/** #FAITHFUL-PORT: the oracle's anonymous SyncE teardown, `anon@0x1eed8` (76 B).
++    Exactly the inverse of the SyncE start sequence in lan_synce_timer_tick: hand the failure to
++    lan_synce_fail_handle, FLOAT the recovered-clock TS pin, stop the NTR, then clear the down
++    counter and the lock word.
++    ⚠ `andi $4,$4,0xff` sits in the `jal onu_gpio_dir_input_set` DELAY SLOT, so the pin is
++    truncated to 8 bits — the same masking lan_synce_timer_tick's own float site uses. */
++static void synce_los_teardown(void)
++{
++	lan_synce_fail_handle(&onu_control[0]);			/* @0x1eee4 */
++	(void)onu_gpio_dir_input_set(synce_u32(&synce_pin_store[4]) & 0xff);	/* @0x1eefc */
++	(void)optic_ntr_enable(0);				/* @0x1ef04, a0 = 0 */
++	synce_b13511 = 0;					/* @0x1ef0c */
++	synce_status_word = 0;					/* @0x1ef10 */
++}
++
++/** #FAITHFUL-PORT: oracle `onu_rssi_synce_los_handle` @0x20e10, 112 B.
++    On a RISING edge only (latch was 0), tear the SyncE clock down and log; then latch. */
++void onu_rssi_synce_los_handle(const uint32_t los)
++{
++	if (los != 0) {						/* @0x20e20 */
++		if (synce_b1364d == 0) {			/* @0x20e48 — RISING EDGE ONLY */
++			synce_los_teardown();			/* @0x20e50, a0 = &onu_control */
++			ONU_DEBUG_MSG("LOS pin asserted by RSSI LOS");	/* @0x20e60, level 1 */
++		}
++	}
++	synce_b1364d = (uint8_t)los;				/* @0x20e68 — ALWAYS */
++}
++
++/** #FAITHFUL-PORT: oracle `onu_rssi_los_handle` @0x20e80, 100 B.
++    ⚠ NOTE THE ORDER, which differs from its sibling: the pin update runs on EVERY los != 0 call,
++    BEFORE the latch is consulted (`jal onu_los_pin_update` @0x20ea8, then `lbu` @0x20eb0). Only
++    the log line is edge-gated. Hoisting the call inside the edge test would drop the repeat
++    updates stock performs. */
++void onu_rssi_los_handle(const uint32_t los)
++{
++	if (los != 0) {						/* @0x20e90 */
++		onu_los_pin_update(los);			/* @0x20ea8 — a0 = los, an INTEGER */
++		if (synce_b1364d == 0)				/* @0x20eb4 — RISING EDGE ONLY */
++			ONU_DEBUG_MSG("LOS pin asserted by RSSI LOS");	/* @0x20ec4, level 1 */
++	}
++	synce_b1364d = (uint8_t)los;				/* @0x20ed0 — ALWAYS */
++}
++
+ void lan_synce_timer_tick(struct onu_control *ctrl)
+ {
+ 	const uint32_t mode = synce_u32(&synce_cfg_store[0]);	/* B1 @0x21b8c */

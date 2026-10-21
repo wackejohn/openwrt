@@ -1,0 +1,699 @@
+Port the 7.5.1 optic_ll_mpd_level_find (@0x17770, 3300 B) — THE KEYSTONE
+
+This is the function four separate absent functions were waiting on, and NOTHING was tracking it,
+because both sides already had a function of that exact name.  `coverage_ledger` and `port_queue`
+ask "is the NAME present" and it was, so they were structurally blind.  ko_audit DID see the
+divergence — two baseline rows, OURS-EXTRA-CALLEE and MISSING-CALLEE — but nobody had joined those
+rows to the engine work they were blocking.
+
+  ORACLE @0x17770 = 3300 B, SEVEN args: a golden-section bisection (probe points 782/2048 and
+    1266/2048, the two 1/phi ratios) that brackets where the comparator duty crosses 128, then a
+    two-sided walk-out, then one optic_ll_mpd_level_search_fine sweep — all of it THREE times with
+    a median-of-3.
+  OURS            = ~1716 B, SIX args: the 4.5.0 BFD-comparator binary search with gain halving.
+    Shares ZERO callees with the oracle's.
+
+⇒ They are not two spellings of one algorithm.  The oracle's name now holds the oracle's function;
+the 4.5.0 body is RENAMED to optic_ll_mpd_level_find_bfd and keeps its single caller
+(optic_mpd_level_search) working unchanged.  Renaming rather than replacing is deliberate: that
+caller is reached from cal_mpd_level_find, a live ioctl, so swapping its leaf in the same patch
+that adds a new function would be two changes behind one gate with no way to attribute a
+regression.  ⬜ Which of the two should ultimately serve cal_mpd_level_find is left OPEN — and note
+the 4.5.0 body is the only one that has ever run on our bench.
+
+⛔⛔ IT MUST NEVER RUN IN ATOMIC CONTEXT, and the reason is the bound, not the average.  Every
+measurement busy-waits in optic_ll_mpd_duty_measure at up to rounds x 5 x 255 us; one invocation
+issues ten measurement SITES, two walk loops of ~83 iterations, and a full sweep, three times.
+The emitted bounds give a worst case of roughly 28 MINUTES.  Our lock is spin_lock_irqsave where
+the oracle's is local_bh_disable, and in stock this whole engine already runs inside an IFXOS
+MUTEX (optic_mpd_actual_levels holds ctrl+0x108 across it).  A mutex is sleepable; a spinlock is
+not.  This function takes no lock and calls nothing that takes one — serialisation is the caller's.
+
+TWO DELIBERATE SAFETY DEVIATIONS, both BENCH_DEVIATION, both the same call this project already
+made for the DS-PLOAM ring-full spin:
+
+ (1) THE BISECTION IS CAPPED, BECAUSE THE ORACLE'S CAN SPIN FOREVER.  This is proven, not
+     suspected.  The HI boundary re-check block (0x17efc..0x17fe0) runs when its request flag $19
+     is set, and $19 is written NOWHERE inside that range — an exhaustive scan of all 13 writes to
+     $19 in the whole function.  Its exit re-enters the loop head with $19 still set, and `hi` is
+     clamped to +max_level, so if the duty at +max_level stays < 229 the block repeats forever.
+     The LO side mirrors it exactly.  ⚠ THE ENTRY GATES DO NOT EXCLUDE THIS: duty(-max) =
+     duty(+max) = 100 passes all three gates and satisfies both spin conditions.
+     OPTIC_LL_LEVEL_FIND_MAX_ROUNDS = 512 bounds it — far above any legitimate path (a converging
+     golden section needs ~8 rounds, boundary expansion at most ~2*max_level/steps ~= 83 per side,
+     stagnation 4), so it cannot truncate a real search; it turns a hang into a reported failure.
+ (2) cfratio == 0 IS REJECTED UP FRONT.  The oracle never tests it, and all ten of its encode
+     calls hand it to optic_ll_mpd_cfratio_code, whose `q / cfratio` is a RAW divide.  The sweep
+     path is protected (arg13 != 0 routes to a different encoder); the ten direct calls are not.
+
+🔴🔴 AND IT FOUND A SECOND LIVE WIRE-ABI DEFECT OF THE 999g CLASS — -4309/-4310 ARE MPD CODES IN
+7.5.1, NOT APD CODES.  Measured in both directions:
+  · the oracle emits -0x10d5 (-4309) and -0x10d6 (-4310) from THIS function's two printing gates,
+    "level too high / too low for comparator";
+  · the oracle's optic_search_apd_saturation @0x6570 (488 B) — the counterpart of the one function
+    of ours that used -4310 — returns -0x11fa (-4602), -0x11fb (-4603) or -1, and NEVER -4310.
+So the APD meaning of those two numbers is 4.5.0's alone, exactly like the -4309-vs--4504 case
+999g fixed.  WHICH -46xx IS WHICH WAS DECODED, NOT GUESSED: @0x65d0 `beqz $2,0x65f4` sends the
+interpolation helper's SUCCESS to the success block, and the failure path prints the failed return
+then jumps with `addiu $2,$zero,-0x11fa` IN ITS DELAY SLOT — so the ipol failure, which is exactly
+our drv_optic_calc.c:2799 site, is -4602.
+⇒ OPTIC_STATUS_IPOL_APD keeps its name and moves to -4602 (its one caller needs no edit);
+OPTIC_STATUS_RANGE_APD is deleted (ZERO users since 999g moved its only one to -4504, and holding
+-4309 would collide).
+⬜ FILED AS #205, NOT FIXED HERE: OPTIC_STATUS_APD_TBL (-4311) and OPTIC_STATUS_REGULATION (-4312)
+are the same shape — the oracle emits ZERO occurrences of either literal, yet each has one live
+returner in our tree.  Each needs its oracle counterpart identified the way -4602 was.
+
+FOUR DECODE FACTS THAT CHANGE THE CODE, not just its correctness:
+ · THE DESCRIPTOR HAS FOUR INSTANCES, not the two the cfratio spec documented.  ch 0/1 are new and
+   share code register pma+0x1a8; ch 2/3 use p0level/p1level.  ⭐ The register NAMES confirm the
+   semantics independently: pma+0x1a8 is gpon_bfd_slice_pdi_tiaoffset, which is exactly
+   optic_ll_mpd_dac_get's `ch<2 -> pma+0x1a8` rule and why our own enum optic_dac_type has THREE
+   members for FOUR channels.
+ · m11 (invert) IS 0 FOR CHANNELS 0 AND 3, and m11 == 0 MEANS INVERT.  So channels 0 and 3 invert
+   and 1 and 2 do not.  Backwards, this silently inverts every threshold test on two channels
+   only — the hardest kind of error to see on a bench.
+ · m10 IS NOT DEAD.  The cfratio spec recorded it UNKNOWN; here it selects the INITIAL golden probe
+   point (ch 3 starts low, ch 0/1/2 start high).  First known reader.
+ · THE 128 TEST APPEARS IN TWO ENCODINGS (`lbu`+`slti 0x80` in one arm, `lb`+`bgez` in the other).
+   Asserted as the property, never the opcode.
+⚠ max_level TRUNCATES where cf_to_level ROUNDS — the oracle's asymmetry, not a slip.  And the
+severity of the two error prints is INVERTED: a NON-ZERO `quiet` argument DOWNGRADES them to WRN.
+⚠ `-1` is a literal minus one, not a member of the MPD block; all 15 oracle call sites propagate it
+verbatim to userland.  Our OPTIC_STATUS_ERR is exactly -1, so returning it is byte-identical.
+
+Spec: port_scoping/OPTIC_LL_MPD_LEVEL_FIND_ORACLE_SPEC_2026-08-13.md
+Task #192.
+diff -urN a/src/drv_optic_ll_mpd.c b/src/drv_optic_ll_mpd.c
+--- a/src/drv_optic_ll_mpd.c	2026-08-13 10:54:57.473227783 +0100
++++ b/src/drv_optic_ll_mpd.c	2026-08-13 10:54:57.474557166 +0100
+@@ -499,7 +499,27 @@
+ 	return OPTIC_STATUS_OK;
+ }
+ 
+-enum optic_errorcode optic_ll_mpd_level_find ( const enum optic_loop_mode burstmode,const enum optic_search_type
++/* 999n / #192 — RENAMED from `optic_ll_mpd_level_find`.
++   ⚠⚠ THIS IS THE 4.5.0 BODY AND IT IS A DIFFERENT FUNCTION FROM THE ORACLE'S.  Both sides had a
++     function of that exact name, which is precisely why every coverage tool was blind to the
++     divergence for months: `coverage_ledger` and `port_queue` ask "is the NAME present", and it
++     was.  ko_audit DID see it — two baseline rows, OURS-EXTRA-CALLEE and MISSING-CALLEE — but
++     nothing joined those rows to the engine work they were blocking.
++   MEASURED, both sides:
++     ORACLE optic_ll_mpd_level_find @0x17770 = 3300 B, SEVEN args, a golden-section bisection +
++       two walk-out loops + one level_search_fine sweep, three times over with a median-of-3.
++     THIS FUNCTION            = ~1716 B, SIX args, an iterative BFD-comparator binary search with
++       gain halving (CNT_REACT_MAX/CNT_SAT_MAX).  Shares ZERO callees with the oracle's.
++   ⇒ They are not two spellings of one algorithm, so the oracle's name now holds the oracle's
++     function (below) and this one keeps its single 4.5.0 caller, optic_mpd_level_search, working
++     unchanged.  Renaming rather than deleting is deliberate: optic_mpd_level_search is reached
++     from cal_mpd_level_find (a live ioctl), and replacing its leaf would change that verb's
++     behaviour in the same patch that adds a new one — two changes, one gate, no way to
++     attribute a regression.
++   ⬜ WHICH OF THE TWO SHOULD SERVE cal_mpd_level_find IS A SEPARATE, OPEN QUESTION.  Do not
++     assume this one is wrong merely because it is 4.5.0: it is the only body that has ever run
++     on our bench. */
++enum optic_errorcode optic_ll_mpd_level_find_bfd ( const enum optic_loop_mode burstmode,const enum optic_search_type
+ 					       type,
+ 					       const bool read_p0,
+ 					       int32_t gain,
+@@ -1455,6 +1475,484 @@
+ 	return OPTIC_STATUS_MPD_LEVEL_NOT_FOUND;
+ }
+ 
++/**
++   Build one of the FOUR 12-word DAC register-layout descriptors.
++   #FAITHFUL-PORT the channel/status dispatch at the head of 7.5.1
++   optic_ll_mpd_level_find (@0x177c8..0x178d0).
++
++   ⭐ THE FOUR INSTANCES ARE NOT A GUESS — every cell is a raw immediate or a `pma` relocation in
++     the oracle, and ch=2/ch=3 reproduce OPTIC_LL_MPD_CFRATIO_ORACLE_SPEC §0.3's independently
++     derived "DAC 2"/"DAC 3" columns EXACTLY.  ch=0/ch=1 are new in this decode.
++   ⭐ AND THE REGISTER NAMES CONFIRM THE SEMANTICS: pma+0x1a8 is
++     gpon_bfd_slice_pdi_tiaoffset, +0x1ac is p0level, +0x1b0 is p1level.  So ch 0 and 1 are the
++     TIA-offset DAC and ch 2/3 are the P0/P1 level DACs — which is exactly
++     optic_ll_mpd_dac_get's `ch<2 -> pma+0x1a8` rule, and it is why our own
++     `enum optic_dac_type` has THREE members for FOUR channels.
++   ⚠ ch 0/2 read the LOW half of the status word (cmp bits 4:0, seq bits 14:5); ch 1/3 read the
++     HIGH half (cmp 19:15, seq 29:20).  The 4-way switch is written out rather than folded into a
++     parity test, so no inference sits between the oracle and this table.
++   ⚠⚠ `invert` (m11) IS 0 FOR CHANNELS 0 AND 3 AND 1 FOR CHANNELS 1 AND 2, AND m11 == 0 MEANS
++     *INVERT* (cfratio §7.2's `nor`).  So channels 0 and 3 invert and 1 and 2 do not.  Getting
++     this backwards silently inverts every threshold comparison in the search and the failure
++     shows up as "the level was never found" on two channels only.
++   ⚠ `cfr_sel` (m10) is 1 for ch 3 alone, and it is NOT dead here: it picks the INITIAL
++     golden-section probe point (see optic_ll_mpd_level_find).  This is the first known reader.
++*/
++static enum optic_errorcode optic_ll_mpd_layout_build ( const uint32_t ch,
++                                                        const uint32_t sel,
++                                                        struct optic_ll_mpd_dac_layout
++                                                        *layout )
++{
++	/* m1..m4 are channel-independent: 0 / 8 / 9 / 0x11.  Two unrelated oracle sites agree
++	   (this function and optic_ll_mpd_cfratio_p_find's own stack-local build). */
++	layout->coarse_shift   = 0;
++	layout->coarse_sign_bit = 8;
++	layout->fine_shift     = 9;
++	layout->fine_sign_bit  = 0x11;
++
++	switch (ch) {
++	case 0:
++		layout->code_reg     = (void *) &pma->gpon_bfd_slice_pdi_tiaoffset;
++		layout->comp_mask    = 0x1f;
++		layout->comp_shift   = 0;
++		layout->change_mask  = 0x7fe0;
++		layout->change_shift = 5;
++		layout->cfr_sel      = 0;
++		layout->invert       = 0;
++		break;
++	case 1:
++		layout->code_reg     = (void *) &pma->gpon_bfd_slice_pdi_tiaoffset;
++		layout->comp_mask    = 0xf8000;
++		layout->comp_shift   = 15;
++		layout->change_mask  = 0x3ff00000;
++		layout->change_shift = 20;
++		layout->cfr_sel      = 0;
++		layout->invert       = 1;
++		break;
++	case 2:
++		layout->code_reg     = (void *) &pma->gpon_bfd_slice_pdi_p0level;
++		layout->comp_mask    = 0x1f;
++		layout->comp_shift   = 0;
++		layout->change_mask  = 0x7fe0;
++		layout->change_shift = 5;
++		layout->cfr_sel      = 0;
++		layout->invert       = 1;
++		break;
++	case 3:
++		layout->code_reg     = (void *) &pma->gpon_bfd_slice_pdi_p1level;
++		layout->comp_mask    = 0xf8000;
++		layout->comp_shift   = 15;
++		layout->change_mask  = 0x3ff00000;
++		layout->change_shift = 20;
++		layout->cfr_sel      = 1;
++		layout->invert       = 0;
++		break;
++	default:
++		/* oracle @0x177f0: `j 0x18424` with -0xfa1 in the delay slot, NO print */
++		return OPTIC_STATUS_POOR;
++	}
++
++	if (sel == 1)
++		layout->status_reg =
++			(void *) &pma->gpon_bfd_slice_pdi_comparator_statusib;
++	else if (sel == 0)
++		layout->status_reg =
++			(void *) &pma->gpon_bfd_slice_pdi_comparator_status;
++	else
++		/* oracle @0x183dc: the SAME -4001, from a second site */
++		return OPTIC_STATUS_POOR;
++
++	return OPTIC_STATUS_OK;
++}
++
++/** One (encode, measure) pair — the shape all TEN oracle measurement sites share. */
++static enum optic_errorcode optic_ll_mpd_probe ( const struct optic_ll_mpd_dac_layout *layout,
++                                                 const int16_t level,
++                                                 const uint16_t cfratio,
++                                                 const int16_t rounds,
++                                                 uint8_t *duty )
++{
++	uint32_t code;
++	enum optic_errorcode ret;
++
++	ret = optic_ll_mpd_cfratio_code ( level, cfratio, layout, &code );
++	if (ret != OPTIC_STATUS_OK)
++		return ret;
++
++	return optic_ll_mpd_duty_measure ( layout, rounds, code, duty );
++}
++
++/**
++   THE MPD THRESHOLD-LEVEL SEARCH — golden-section bisection, then a two-sided walk-out, then one
++   fine sweep; all of it three times with a median-of-3.
++   #FAITHFUL-PORT 7.5.1 optic_ll_mpd_level_find @0x17770 (3300 B, frame 0x110).
++   Spec: port_scoping/OPTIC_LL_MPD_LEVEL_FIND_ORACLE_SPEC_2026-08-13.md
++
++   ⛔⛔ NEVER CALL THIS FROM ATOMIC CONTEXT — NOT UNDER spin_lock_irqsave, NOT WITH IRQs OFF, NOT
++     FROM A HARDIRQ OR SOFTIRQ.  It is a pure busy-wait engine: every measurement spins in
++     optic_ll_mpd_duty_measure at up to rounds x 5 x 255 us, and one invocation issues ten
++     measurement SITES (far more executions), two walk loops of up to ~83 iterations each, and a
++     full optic_ll_mpd_level_search_fine sweep — three times over.  The emitted bounds give a
++     worst case of roughly 28 MINUTES.
++     ⚠ The realistic figure is orders of magnitude smaller, but the BOUND is what decides the
++       locking question, and the bound is minutes.  Our lock is spin_lock_irqsave where the
++       oracle's is local_bh_disable, so stock legally sleeps exactly where we cannot.  In stock
++       this whole engine already runs inside an IFXOS MUTEX (optic_mpd_actual_levels holds
++       ctrl+0x108 across it) — a mutex is sleepable; a spinlock is not.
++   ⚠ This function takes NO lock and calls nothing that takes one; serialisation is the caller's.
++   ⚠ It touches NO optic_control field and performs no MMIO of its own (the oracle does neither —
++     verified by a full 347-access census).  Everything reaches hardware through the descriptor.
++
++   🔴🔴 TWO DELIBERATE, DOCUMENTED SAFETY DEVIATIONS.  Both are BENCH_DEVIATION, not oversights,
++     and the same call this project already made for the DS-PLOAM ring-full spin:
++
++     (1) THE BISECTION IS CAPPED.  The oracle's two boundary re-check blocks re-enter themselves
++         WITHOUT clearing their own request flag, and the bound they push is CLAMPED, so the
++         state can become stationary and the loop NEVER EXITS.  Proven, not suspected: in
++         0x17efc..0x17fe0 the flag register $19 is written NOWHERE (exhaustive scan of all 13
++         writes in the function), the exit re-enters the loop head with $19 still set, and `hi`
++         is clamped to +max_level — so if the duty at +max_level stays < 229 the block repeats
++         forever.  The LO side mirrors it exactly.  ⚠ THE ENTRY GATES DO NOT EXCLUDE THIS:
++         duty(-max) = duty(+max) = 100 passes all three gates and satisfies both spin conditions.
++         ⇒ OPTIC_LL_LEVEL_FIND_MAX_ROUNDS bounds the loop.  It is far above any legitimate path
++         (a converging golden section needs ~8 steps; boundary expansion at most ~2*max_level/steps
++         ~= 83 per side; stagnation adds 4), so it cannot truncate a real search — it only turns
++         a hang into a reported failure.
++     (2) cfratio == 0 IS REJECTED UP FRONT.  The oracle never tests it, and all ten of its
++         encode calls pass it to optic_ll_mpd_cfratio_code, whose `q / cfratio` is a RAW divide.
++         Unlike the sweep path (which arg13 != 0 routes to a different encoder), the ten direct
++         calls have no protection at all.  Returning an error converts an architecturally
++         UNPREDICTABLE result into a defined one and cannot change behaviour on any input the
++         oracle itself handles.
++
++   THE SHAPE, block for block (execution order — address order is NOT execution order):
++     B1/B2   4-way channel dispatch + 2-way status dispatch          -> -4001 on either
++     B3/B4   two fixed probes at -max_level and +max_level, rounds 5
++     B5      both duties >= 179  -> TWO prints, return -4310
++     B6      both duties <  77   -> TWO prints, return -4309
++     B7      duty(-max) >= 179 && duty(+max) < 77 -> return -1, NO print
++     x3 {
++       bisection: probe at lo + round(K*span/2048), K in {782, 1266} (golden section)
++         K <  1024 -> measure probe (rounds 3) then hi (rounds 5); K becomes 1266
++         K >= 1024 -> measure probe (rounds 3) then lo (rounds 5); K toggles
++         boundary re-checks (rounds 5) when a bound was expanded
++         while (span > 2*steps && stagnation < 4)
++       walk-down from lo by steps until duty < 27   (rounds 7)
++       walk-up   from hi by steps until duty >= 229 (rounds 7)
++       optic_ll_mpd_level_search_fine over [start-2*steps, end+2*steps], clamped
++     }
++     median of the three results -> *level, return 0
++
++   ⚠ `max_level = (((cfratio * 255) >> 9) + 255) & 0xffff` TRUNCATES where cf_to_level ROUNDS —
++     that asymmetry is the oracle's, not a transcription slip.  The `& 0xffff` then narrows, and
++     max_level <= 32767 requires cfratio <= 0xFF01; producers clamp cfratio to 0xfe00, which
++     leaves 127 to spare.  A port that removes that clamp re-opens a domain inversion.
++   ⚠ THE 128 TEST APPEARS IN TWO ENCODINGS in the oracle (`lbu`+`slti 0x80` in one arm,
++     `lb`+`bgez` in the other).  Same property, different opcodes — asserted as the property.
++   ⚠ THE SEVERITY OF THE TWO ERROR PRINTS IS INVERTED RELATIVE TO INTUITION: a NON-ZERO `quiet`
++     argument DOWNGRADES them to WRN.  Both prints in a block always use the same level.
++   ⚠ AND THE WORDING IS COUNTER-INTUITIVE ON PURPOSE: duty >= 179 yields "level too low" and
++     duty < 77 yields "level too high", because the measured byte is inversely related to level
++     in the oracle's model.  Do not "fix" the strings to match the comparison.
++   ⚠ `-1` IS A LITERAL MINUS ONE, NOT A MEMBER OF THE MPD ERROR BLOCK.  All 15 oracle call sites
++     propagate it verbatim to userland.  Our OPTIC_STATUS_ERR is exactly -1, so returning it is
++     byte-identical — but it must never be "tidied" into -4001.
++   ⚠ optic_div_round_i32(product, 2048) is NOT product >> 11: it rounds half-away-from-zero on
++     the magnitude, re-applies the sign, and reports -4701/-4702/-4703.
++   ⚠ The out pointer is NOT NULL-checked, faithfully — the oracle dereferences it only on the
++     three success paths, and so do we.
++*/
++enum optic_errorcode optic_ll_mpd_level_find ( const uint32_t sel,
++                                               const uint32_t ch,
++                                               const uint32_t cfratio,
++                                               const uint32_t steps,
++                                               const uint8_t settle,
++                                               const uint32_t quiet,
++                                               int16_t *level )
++{
++	struct optic_ll_mpd_dac_layout layout;
++	enum optic_debug_levels lvl;
++	int16_t result[3];
++	int32_t max_level;
++	uint16_t cfr = (uint16_t) cfratio;
++	uint16_t step = (uint16_t) steps;
++	uint8_t duty_neg = 0, duty_pos = 0, duty = 0;
++	enum optic_errorcode ret;
++	uint32_t pass;
++
++	ret = optic_ll_mpd_layout_build ( ch, sel, &layout );
++	if (ret != OPTIC_STATUS_OK)
++		return ret;
++
++	/* 🔴 SAFETY DEVIATION (2) — see the header note. */
++	if (cfr == 0) {
++		OPTIC_DEBUG_ERR("%s: cfratio is 0 — refusing (the oracle would divide by it)",
++		                __func__);
++		return OPTIC_STATUS_ERR;
++	}
++
++	max_level = (int32_t) (int16_t) ((uint16_t)
++	            ((((cfratio * 255) >> 9) + 255) & 0xffff));
++
++	/* B3/B4 — the two fixed extreme probes, rounds 5 each. */
++	ret = optic_ll_mpd_probe ( &layout, (int16_t) (-max_level), cfr, 5, &duty_neg );
++	if (ret != OPTIC_STATUS_OK)
++		return ret;
++	ret = optic_ll_mpd_probe ( &layout, (int16_t) max_level, cfr, 5, &duty_pos );
++	if (ret != OPTIC_STATUS_OK)
++		return ret;
++
++	/* arg6 != 0 DOWNGRADES to WRN — inverted relative to intuition, see the header. */
++	lvl = (quiet != 0) ? OPTIC_DBG_WRN : OPTIC_DBG_ERR;
++
++	/* B5 */
++	if ((duty_neg >= 179) && (duty_pos >= 179)) {
++		optic_debug_print ( lvl, "%s: level too low for comparator", __func__ );
++		optic_debug_print ( lvl, "dac_id = %d level = %d / %d",
++		                    (int) ch, (int) duty_neg, (int) duty_pos );
++		return OPTIC_STATUS_MPD_LEVEL_TOO_LOW;
++	}
++	/* B6 */
++	if ((duty_neg < 77) && (duty_pos < 77)) {
++		optic_debug_print ( lvl, "%s: level too high for comparator", __func__ );
++		optic_debug_print ( lvl, "dac_id = %d level = %d / %d",
++		                    (int) ch, (int) duty_neg, (int) duty_pos );
++		return OPTIC_STATUS_MPD_LEVEL_TOO_HIGH;
++	}
++	/* B7 — comparator polarity inverted.  Literal -1, and NO print. */
++	if ((duty_neg >= 179) && (duty_pos < 77))
++		return OPTIC_STATUS_ERR;
++
++	for (pass = 0; pass < 3; pass++) {
++		int32_t lo = -max_level;
++		int32_t hi = max_level;
++		/* m10 == 1 (channel 3 only) starts at the LOWER golden point. */
++		int32_t k = (layout.cfr_sel == 1) ? 782 : 1266;
++		int32_t stagnation = 0;
++		int32_t probe;
++		int32_t span;
++		int16_t found;
++		bool recheck_hi = false, recheck_lo = false;
++		bool grown_hi = false, grown_lo = false;
++		uint32_t rounds_guard = 0;
++
++		span = (int32_t) (uint16_t) (hi - lo);
++
++		while ((span > (int32_t) (2 * step)) && (stagnation < 4)) {
++			/* 🔴 SAFETY DEVIATION (1) — the oracle can spin here forever. */
++			if (++rounds_guard > OPTIC_LL_LEVEL_FIND_MAX_ROUNDS) {
++				OPTIC_DEBUG_ERR("%s: bisection did not converge in %u rounds "
++				                "(dac_id=%d) — bounded to avoid the oracle's "
++				                "non-terminating boundary re-check",
++				                __func__,
++				                (unsigned) OPTIC_LL_LEVEL_FIND_MAX_ROUNDS,
++				                (int) ch);
++				break;
++			}
++
++			if (recheck_hi) {
++				/* BRH — re-measure the HI bound, rounds 5. */
++				ret = optic_ll_mpd_probe ( &layout, (int16_t) hi, cfr, 5,
++				                           &duty );
++				if (ret != OPTIC_STATUS_OK)
++					return ret;
++				if (duty < 229) {
++					hi += step;
++					if (hi > max_level)
++						hi = max_level;
++					grown_hi = true;
++					/* NOTE: recheck_hi deliberately NOT cleared — this is
++					   the oracle's own shape, and it is what the guard
++					   above bounds. */
++				} else {
++					if (grown_hi) {
++						recheck_lo = true;  /* leave the bisection */
++						hi += step;
++						if (hi > max_level)
++							hi = max_level;
++					}
++					hi -= step;   /* unconditional on both arms */
++				}
++			} else if (recheck_lo) {
++				/* BRL — the exact mirror, rounds 5. */
++				ret = optic_ll_mpd_probe ( &layout, (int16_t) lo, cfr, 5,
++				                           &duty );
++				if (ret != OPTIC_STATUS_OK)
++					return ret;
++				if (duty >= 27) {
++					lo -= step;
++					if (lo < -max_level)
++						lo = -max_level;
++					grown_lo = true;
++					recheck_hi = false;
++				} else {
++					if (grown_lo) {
++						recheck_hi = true;  /* leave the bisection */
++						lo -= step;
++						if (lo < -max_level)
++							lo = -max_level;
++					}
++					lo += step;   /* unconditional on both arms */
++					if (recheck_hi)
++						break;
++				}
++			} else {
++				/* BP — the golden-section probe point. */
++				int32_t delta = optic_mult_i32 ( k, span, &ret );
++
++				if (ret != OPTIC_STATUS_OK)
++					return ret;
++				delta = optic_div_round_i32 ( delta, 2048, &ret );
++				if (ret != OPTIC_STATUS_OK)
++					return ret;
++				probe = (int16_t) (((uint16_t) lo) + (uint16_t) delta);
++
++				if (k < 1024) {
++					/* BL — lower probe (rounds 3), then hi (rounds 5). */
++					ret = optic_ll_mpd_probe ( &layout, (int16_t) probe,
++					                           cfr, 3, &duty );
++					if (ret != OPTIC_STATUS_OK)
++						return ret;
++					stagnation++;
++					if (duty < 128) {
++						grown_lo = false;
++						stagnation = 0;
++					} else {
++						probe = lo;  /* discard the probe */
++					}
++
++					ret = optic_ll_mpd_probe ( &layout, (int16_t) hi,
++					                           cfr, 5, &duty );
++					if (ret != OPTIC_STATUS_OK)
++						return ret;
++					if (duty < 229) {
++						hi += step;
++						if (hi > max_level)
++							hi = max_level;
++						grown_hi = true;
++					} else if (grown_hi) {
++						recheck_lo = true;
++						hi += step;
++						if (hi > max_level)
++							hi = max_level;
++					}
++
++					lo = probe;
++					k = 1266;
++					recheck_hi = false;
++				} else {
++					/* BU — upper probe (rounds 3), then lo (rounds 5). */
++					ret = optic_ll_mpd_probe ( &layout, (int16_t) probe,
++					                           cfr, 3, &duty );
++					if (ret != OPTIC_STATUS_OK)
++						return ret;
++					stagnation++;
++					if (duty >= 128) {
++						hi = probe;
++						grown_hi = false;
++						stagnation = 0;
++					}
++
++					ret = optic_ll_mpd_probe ( &layout, (int16_t) lo,
++					                           cfr, 5, &duty );
++					if (ret != OPTIC_STATUS_OK)
++						return ret;
++					if (duty >= 27) {
++						lo -= step;
++						if (lo < -max_level)
++							lo = -max_level;
++						grown_lo = true;
++						recheck_hi = false;
++					} else if (grown_lo) {
++						recheck_hi = true;
++						lo -= step;
++						if (lo < -max_level)
++							lo = -max_level;
++					}
++
++					/* the golden toggle: 1266 <-> 782 */
++					k = (k != 1266) ? 1266 : 782;
++					recheck_lo = false;
++				}
++			}
++
++			span = (int32_t) (uint16_t) (hi - lo);
++		}
++
++		/* ---- phase 2: walk both bounds out, rounds 7 ---- */
++		while (lo > -max_level) {
++			int32_t next;
++
++			ret = optic_ll_mpd_probe ( &layout, (int16_t) lo, cfr, 7, &duty );
++			if (ret != OPTIC_STATUS_OK)
++				return ret;
++			next = lo - step;
++			if (next < -max_level)
++				next = -max_level;
++			if (duty < 27)
++				break;
++			lo = (int16_t) next;
++		}
++
++		while (hi < max_level) {
++			int32_t next;
++
++			ret = optic_ll_mpd_probe ( &layout, (int16_t) hi, cfr, 7, &duty );
++			if (ret != OPTIC_STATUS_OK)
++				return ret;
++			next = hi + step;
++			if (next > max_level)
++				next = max_level;
++			if (duty >= 229)
++				break;
++			hi = (int16_t) next;
++		}
++
++		/* ---- BSF: one fine sweep over the widened bracket ---- */
++		{
++			int32_t start = lo - (int32_t) (2 * step);
++			int32_t end = hi + (int32_t) (2 * step);
++
++			if (start < -max_level)
++				start = -max_level;
++			if (end > max_level)
++				end = max_level;
++
++			found = 0;
++			ret = optic_ll_mpd_level_search_fine ( &layout, cfratio, 0,
++			                                       step, (int16_t) end,
++			                                       (int16_t) start, settle,
++			                                       &found );
++			if (ret != OPTIC_STATUS_OK)
++				return ret;
++			result[pass] = found;
++		}
++	}
++
++	/* ---- BM: median of three, all SIGNED ---- */
++	{
++		int16_t a = result[0], b = result[1], c = result[2];
++		int16_t med;
++
++		if (b >= a) {
++			if (a >= c)
++				med = a;
++			else if (a < b)
++				med = (b < c) ? b : c;
++			else
++				med = a;
++		} else {
++			if (c >= a)
++				med = a;
++			else
++				med = (b < c) ? c : b;
++		}
++		*level = med;
++	}
++
++	return OPTIC_STATUS_OK;
++}
++
+ enum optic_errorcode optic_ll_mpd_dac_set ( enum optic_dac_type dac,
+                                             const int16_t coarse,
+ 					    const int16_t fine )
+diff -urN a/src/drv_optic_ll_mpd.h b/src/drv_optic_ll_mpd.h
+--- a/src/drv_optic_ll_mpd.h	2026-08-13 10:54:57.473339391 +0100
++++ b/src/drv_optic_ll_mpd.h	2026-08-13 10:54:57.474641704 +0100
+@@ -128,7 +128,10 @@
+ 					      int16_t *level );
+ #endif
+ enum optic_errorcode optic_ll_mpd_disable_powersave(void);
+-enum optic_errorcode optic_ll_mpd_level_find ( const enum optic_loop_mode burstmode, const enum optic_search_type
++/** 999n — the 4.5.0 BFD binary search.  RENAMED: the oracle's `optic_ll_mpd_level_find` is a
++    DIFFERENT 3300-byte function (golden-section + walk-out + median-of-3) and now owns that
++    name; see the note on the definition. */
++enum optic_errorcode optic_ll_mpd_level_find_bfd ( const enum optic_loop_mode burstmode, const enum optic_search_type
+ 					       type,
+ 					       const bool read_p0,
+ 					       int32_t gain,
+@@ -167,6 +170,25 @@
+                                                 const int16_t fine,
+                                                 const uint16_t cfratio,
+                                                 int16_t *level );
++/** 999n — the bisection iteration cap.  See the SAFETY DEVIATION note on
++    optic_ll_mpd_level_find: the oracle's boundary re-check blocks can spin forever, so the
++    loop is bounded.  512 is far above any legitimate path (a converging golden section needs
++    ~8 rounds, boundary expansion at most ~2*max_level/steps ~= 83 per side, stagnation 4), so
++    this cannot truncate a real search — it turns a hang into a reported failure. */
++#define OPTIC_LL_LEVEL_FIND_MAX_ROUNDS 512
++
++/** 999n — the 7.5.1 MPD threshold-level search (oracle @0x17770, 3300 B).
++    ⛔ NEVER from atomic context: worst case ~28 minutes of busy-waiting.  Takes no lock;
++    serialisation belongs to the caller (in stock, an IFXOS mutex held by
++    optic_mpd_actual_levels).  ⚠ NOT the same function as optic_ll_mpd_level_find_bfd. */
++enum optic_errorcode optic_ll_mpd_level_find ( const uint32_t sel,
++                                               const uint32_t ch,
++                                               const uint32_t cfratio,
++                                               const uint32_t steps,
++                                               const uint8_t settle,
++                                               const uint32_t quiet,
++                                               int16_t *level );
++
+ /** 999l — the fine-index sweep.  ⛔ NEVER under a spinlock: it busy-waits for tens
+     of seconds in the worst case (see the body comment).  The two static helpers it
+     drives, optic_ll_mpd_cfratio_code and optic_ll_mpd_duty_measure, stay file-local
+diff -urN a/src/drv_optic_mpd.c b/src/drv_optic_mpd.c
+--- a/src/drv_optic_mpd.c	2026-08-13 10:54:57.473387291 +0100
++++ b/src/drv_optic_mpd.c	2026-08-13 10:54:57.473974838 +0100
+@@ -489,7 +489,8 @@
+ #endif
+ 		loop=(1<<MEAN_CNT);
+ 		while(loop--){
+-			ret = optic_ll_mpd_level_find ( burstmode, type, read_p0, gain, level, level_c );
++			/* 999n: renamed leaf — this is the 4.5.0 search, unchanged. */
++			ret = optic_ll_mpd_level_find_bfd ( burstmode, type, read_p0, gain, level, level_c );
+ 
+ 
+ 			if ( ret == OPTIC_STATUS_MPD_COMPTIMEOUT ) {
+diff -urN a/src/include/drv_optic_error.h b/src/include/drv_optic_error.h
+--- a/src/include/drv_optic_error.h	2026-08-13 10:54:57.473456871 +0100
++++ b/src/include/drv_optic_error.h	2026-08-13 10:54:57.474685446 +0100
+@@ -130,10 +130,34 @@
+ 	/** Coarse and fine level search type seems not to be aligned */
+ 	OPTIC_STATUS_LEVELSEARCH_TYPE_CONFLICT = -4308,
+ 
+-	/** APD ragne error */
+-	OPTIC_STATUS_RANGE_APD = -4309,
+-	/** APD polarity error */
+-	OPTIC_STATUS_IPOL_APD = -4310,
++	/* 999n / #192 — 🔴 -4309 AND -4310 BELONG TO THE MPD COMPARATOR-LEVEL ERRORS IN 7.5.1,
++	   NOT TO THE APD.  This is a SECOND instance of the defect 999g fixed (where our APD
++	   range check returned -4309 and the oracle returns -4504), found while porting
++	   optic_ll_mpd_level_find, and it is wire-visible: stock omcid/ocal read the 7.5.1 values.
++	   MEASURED, both directions:
++	     · the oracle emits -0x10d5 (-4309) and -0x10d6 (-4310) from optic_ll_mpd_level_find's
++	       two printing gates, "level too high/too low for comparator";
++	     · the oracle's optic_search_apd_saturation @0x6570 (488 B) — the counterpart of the ONE
++	       function of ours that used -4310 — returns -0x11fa (-4602), -0x11fb (-4603) or -1,
++	       and NEVER -4310.  So the APD meaning of these numbers is 4.5.0's alone.
++	   ⚠ WHICH -46xx IS WHICH WAS DECODED, NOT GUESSED: @0x65d0 `beqz $2,0x65f4` sends the
++	     interpolation helper's SUCCESS to the success block; the failure path prints the failed
++	     return and then `j 0x6614` with `addiu $2,$zero,-0x11fa` IN ITS DELAY SLOT.  So the
++	     ipol failure — exactly our drv_optic_calc.c:2799 site — is -4602.  -4603 is a different
++	     APD failure we do not currently produce.
++	   ⇒ OPTIC_STATUS_IPOL_APD KEEPS ITS NAME AND MOVES TO -4602, so its one caller needs no
++	     edit; OPTIC_STATUS_RANGE_APD is DELETED because it has ZERO users (999g moved its only
++	     one to -4504) and holding -4309 would collide with the MPD meaning.
++	   ⬜ FILED, NOT FIXED HERE (#205): OPTIC_STATUS_APD_TBL (-4311) and OPTIC_STATUS_REGULATION
++	     (-4312) are the same shape — the oracle emits **zero** occurrences of either literal,
++	     yet each has one live returner in our tree.  They need their oracle counterparts
++	     identified the same way -4602 was, and that is a separate measurement per code. */
++	/** MPD: measured duty < 77 at BOTH extremes — the level is too HIGH for the comparator */
++	OPTIC_STATUS_MPD_LEVEL_TOO_HIGH = -4309,
++	/** MPD: measured duty >= 179 at BOTH extremes — the level is too LOW for the comparator */
++	OPTIC_STATUS_MPD_LEVEL_TOO_LOW = -4310,
++	/** APD interpolation failed (7.5.1 optic_search_apd_saturation @0x65f0) */
++	OPTIC_STATUS_IPOL_APD = -4602,
+ 	/** APD table error */
+ 	OPTIC_STATUS_APD_TBL = -4311,
+ 	/** APD regulation error */

@@ -1,0 +1,375 @@
+#134: lan_cfg_set never raised the LAN capability flag ctrl+0xFDEC, and never seeded the LED shadows
+
+THE DEFECT, in one line: the 7.5.1 lan_cfg_set ends by writing 1 to ctrl+0xFDEC and stock runs it
+on every boot (lan.sh:514 `onu lancs`), so on stock that flag is 1 — ours never wrote it anywhere,
+so it was 0 forever.
+
+HOW IT WAS FOUND — it fell out of a patch that FAILED ITS OWN GATE. Patch 880 (the
+lan_port_common_led_cfg_set landmine de-fang) was a correct, fully-decoded port that compiled to
+SIX INSTRUCTIONS: `return in ? -6012 : -1`. Because our `lan_led_capability` static is never
+written anywhere in drv_onu_gpe.c, GCC proved the opening capability gate always fires and
+dead-code-eliminated the entire body. Gate 2o (assert the handler reaches its payload memcpy)
+caught it; my first instinct was that the gate was too strict — GCC does inline small
+constant-size memcpys, which is a plausible story — and disassembling instead of theorising showed
+the function had no body at all. Had the gate been relaxed to "stub_p1 is gone", a 6-instruction
+stub would have shipped as a port. A content gate that fails is a claim to check, not a nuisance
+to weaken.
+
+ORACLE EVIDENCE — `ctx_access.py --ctrl 0xfdec`, which searches BOTH addressing forms
+(ploam_context+0x144c and the -0x214($reg) form off a ctrl+0x10000 base — the negative-displacement
+trap that cost a whole retraction in the ploam counter episode). It finds 18 accesses:
+
+    sb  (write) 0x042a9c  lan_init          $zero    -> clear
+    sb  (write) 0x042d6c  lan_cfg_set       1        -> set        <-- THE MISSING WRITE
+    lbu (read)  x16       lan_cfg_get · lan_port_common_led_cfg_set · lan_port_individual_led_cfg_set
+                          · lan_port_capability_cfg_set · lan_port_cfg_set · lan_port_status_get
+                          · wol_cfg_set/get · lan_port_enable/disable · lan_port_cfg_get
+                          · lan_loop_cfg_set/get · both LED getters · lan_netdev_os_init
+
+Exactly two writers, sixteen readers. The write itself, disassembled:
+
+    42d58  bne   $18, $3, 0x42c94     ; loop while port != 4
+    42d5c  addiu $16, $16, 0x124      ; delay slot: per-port stride 292
+    42d60  lui   $2, 0x1
+    42d64  addu  $20, $20, $2         ; $20 = ctrl (lw $20,0x2d94($4) @0x42b58) + 0x10000
+    42d68  addiu $2, $zero, 1
+    42d6c  sb    $2, -0x214($20)      ; ctrl+0xFDEC = 1
+    42d70  j     0x42db0              ; epilogue
+    42d74  move  $2, $zero            ; delay slot: return ONU_STATUS_OK
+
+It is the last store in the function, after the four-port loop completes, on the success path only.
+
+⚠ THE NAME IN OUR SOURCE WAS MISLEADING AND IS CORRECTED HERE. The static was commented "GPHY
+present flag", and a second comment claimed our -0x177c returns were "faithful: no GPHY". Neither
+survives contact with the disassembly: nothing in either writer consults a PHY, and the flag simply
+means "lan_cfg_set has run" — which is why the sixteen readers report LAN_STATUS_NOT_INITIALIZED.
+Our two LED getters were therefore returning -6012 where stock returns data. Not faithful; a live
+divergence with a comment asserting the opposite.
+
+WHAT ELSE THE SAME BASIC BLOCK DOES, and why it is in this patch rather than a later one: the loop
+the flag write follows is the LED-shadow default fill. Raising the flag without it would swap one
+divergence for another — the getters would go from -6012 to returning all-zero where stock returns
+real defaults. Same oracle basic block, same function, one patch. Every store transcribed from
+0x42cbc-0x42d54 (swl/swr pairs because the oracle's blocks start at an odd address, ctrl+0xFEB1;
+ours are aligned so they are plain assignments):
+
+    common[p]        words 1..4 = 0            word 5 = 1
+    individual[p][0] words 2..5 = 7, 0, 0, 0
+    individual[p][1] words 2..5 = 0, 0, 0, 7
+    individual[p][2] words 2..5 = 11, 10, 9, 4
+
+Words 0/1 of every block are deliberately not written by the oracle (echoed pport / lan_led_index,
+filled by a SET) and stay at BSS zero, matching stock's kzalloc'd context. Field names come from the
+oracle's own CLI usage[] text: common = pport, scan, nacs, complex_blink, slow_blink_freq,
+fast_blink_freq; individual = pport, lan_led_index, on, slow_blink, fast_blink, pulse.
+
+⭐ THE DECODE HAS AN INDEPENDENT SECOND SOURCE, which is the part worth reusing. 4.5.0's own
+lan_gphy_led_init() writes the same defaults into the GPHY MMD LED registers, and it agrees field
+for field with values recovered from a 7.5.1 disassembly:
+
+    4.5.0 MMD_LEDC_HIGH = NACS_NONE|SBF_F02HZ|FBF_F04HZ   <-> common word 5 = 1 (F04HZ), words 2/4 = 0
+    4.5.0 MMD_LEDC_LOW  = CBLINK_NONE|SCAN_NONE           <-> common words 1, 3 = 0
+    4.5.0 MMD_LED0_HIGH = CON_LINK10XX                    <-> led 0 "on" = 7 (LINK10XX)
+    4.5.0 MMD_LED1_HIGH = CON_NONE                        <-> led 1 "on" = 0
+    4.5.0 MMD_LED1_LOW  = PULSE_TXACT|PULSE_RXACT         <-> led 1 "pulse" = 7 (TXACT|RXACT|COL)
+
+Two sources written years apart from opposite sides of the ABI. The only disagreement is that 7.5.1
+adds COL to LED 1's pulse mask, and that it configures a third LED at all (led 2 = on:ABIST,
+slow:ANEG, fast:EEE, pulse:COL — no 4.5.0 twin, 7.5.1-only). That agreement is what promotes the
+byte-level transcription from "plausible" to "confirmed".
+
+TWO CORRECTIONS TO EXISTING COMMENTS, both from the oracle's own address arithmetic:
+  - lan_individual_led_cfg was documented as ctrl+0xFEC8 + lport*288 + led*56 + 1. Wrong on both
+    strides. lan_port_individual_led_cfg_get@0x46aa8 computes ((lport<<3)+(lport<<6)+lport)<<2 =
+    lport*292, plus (led<<5)-(led<<3) = led*24, plus 0xfec8, plus ctrl, plus 1.
+  - the common block is ctrl+0xFEB1 + lport*292 (same 73<<2 shape @0x46974). Both copy 24 B.
+  Only the relative layout matters for our file-statics; the 292-byte stride is a property of
+  onu_control. The arrays are retyped uint8_t[24] -> uint32_t[6] so the field assignments are
+  natural and aligned; the wire image is byte-identical.
+
+BLAST RADIUS, MEASURED NOT ASSUMED. In OUR tree lan_led_capability has exactly three references,
+all in drv_onu_gpe.c: this new function and the two LED getters. We have NOT ported the
+NOT_INITIALIZED gate into the other fourteen readers, so raising the flag changes the behaviour of
+precisely two functions, both of which answer -0x177c to every caller today and neither of which is
+reachable from any registered verb or boot script. Adding those fourteen gates is a separate,
+deliberate change — two of them (lan_port_cfg_set, lan_port_capability_cfg_set) sit on paths omcid
+drives at boot, so they are not a ride-along.
+
+⚠ lan_cfg_set RUNS ON EVERY BOOT. That is why this is its own image and its own boot rather than
+being folded into the LED patch it unblocks.
+
+⚠ ONE DELIBERATE PLACEMENT DIVERGENCE: the oracle interleaves the shadow fill with
+eim_short_preamble_enable_set inside a single loop. We call lan_led_cfg_defaults_apply() once at the
+tail instead. The shadows are memory nothing else in the function reads, so the state at exit is
+identical, and a single call site keeps a future bisect one variable wide. Order WITHIN the accessor
+is preserved exactly: defaults first, capability flag last — the flag is what un-gates the readers,
+so raising it first would expose an all-zero window.
+
+⚠ AND ONE THING DELIBERATELY NOT REMOVED, recorded in-source at the call site: our
+`lan_gphy_led_init()` loop is 4.5.0-only — the oracle's lan_cfg_set has no call of that shape. It is
+inert here (it opens with phy_addr == -1 -> LAN_STATUS_NO_SUPPORT, and every mdio_dev_addr[] slot is
+-1 by construction of the 7.5.1 wire) but it costs two ONU_DEBUG_WRN lines stock does not print.
+That is a boot-log-parity item of the #130 family and belongs in its own patch.
+
+ACCEPTANCE. New gate 2p asserts in BOTH directions that lan_cfg_set reaches
+lan_led_cfg_defaults_apply (by relocation) and that the accessor is present and non-empty, so a
+half-applied patch fails either way. Behavioural acceptance is that patch 880, re-applied on top as
+its own image, now compiles to a real body instead of six instructions — that is the whole point of
+this patch and it is checked by 880's own gate 2o. Standing bench bar unchanged: both ping
+directions, SSH, rx_dropped=0, IRQ-92 delta 0, carrier=1, no panic.
+
+⚠ ko_audit AND THE ACCESSOR — what I predicted, and what actually happened. I expected a new
+OURS-EXTRA-CALLEE on lan_cfg_set (the oracle inlines both writes, so it has no function to match our
+accessor) and planned to LEDGER it. MEASURED: the run reports 0 NEW. The reason is the tool's known
+granularity limit, not correctness — the baseline is a SET of (kind, name), and
+`OURS-EXTRA-CALLEE lan_cfg_set` was ALREADY a row, covering the 4.5.0-only GPHY MDIO chain
+(eim_gphy_cfg_addr_set, eim_phy_addr_set, eim_phy_autopoll_*, and lan_mmd_access's inlined
+eim_mdio_data_read/write). `lan_led_cfg_defaults_apply` simply joined that list under the same key.
+So the gate was blind here BY DESIGN LIMIT, and it is worth saying so out loud rather than reading
+"0 NEW" as independent confirmation. It is deliberately NOT promoted to LEDGER: the row also covers
+real, unexamined 4.5.0 debt, and ledgering it would silence that too.
+
+⭐ WHAT DID GIVE INDEPENDENT CONFIRMATION, from a metric that knows nothing of the reasoning: two
+ko_audit baseline rows went STALE on this build — [MISSING-CALLEE] lan_port_common_led_cfg_get and
+[MISSING-CALLEE] lan_port_individual_led_cfg_get. Both getters had been folded to `return -6012` by
+the same dead-code elimination that killed patch 880's body, so their callee sets were empty; with
+the capability static now writable in-TU, both have real bodies again and match the oracle. Deleted
+from the baseline the same day, per the tool's own instruction (onu 831 -> 829 lines).
+
+⭐ AND THE COMPILER REPRODUCED THE ORACLE'S STORE SEQUENCE OFFSET FOR OFFSET, which is the strongest
+check available without hardware. Our accessor at .text+0x22e08 (136 B) emits, inside its four-port
+loop: `sw $4(=7), 0x8($2)` · zeros at 0x0c/0x10/0x14 · zeros at 0x20/0x24/0x28 · `sw $4(=7), 0x2c` ·
+0xb/0xa/0x9/0x4 at 0x38/0x3c/0x40/0x44, and for the common block zeros at 0x04..0x10 with 1 at 0x14
+— the same offsets, in the same order, with the same register reuse of the constant 7 for two
+different fields, as oracle 0x42cbc-0x42d54. Then `sb $5(=1), lan_led_capability` LAST, in the jr
+delay slot, exactly as the oracle puts its `sb` last before the epilogue. Source written from the
+disassembly; compiler independently reproduced the disassembly.
+
+diff -ur a/src/drv_onu_gpe_api.h b/src/drv_onu_gpe_api.h
+--- a/src/drv_onu_gpe_api.h	2026-08-01 14:29:57.029338525 +0100
++++ b/src/drv_onu_gpe_api.h	2026-08-01 14:30:07.779918796 +0100
+@@ -510,6 +510,26 @@
+ uint32_t gpe_enqueue_flush(struct onu_control *ctrl, const uint16_t epn);
+ 
+ void gpe_enqueue_modify(struct onu_control *ctrl, const uint16_t qid, const bool ena);
++
++/**
++   Apply the tail of the 7.5.1 lan_cfg_set: seed the per-port LED shadows with the
++   oracle's power-on defaults and then raise the LAN "configured" capability flag
++   (oracle ctrl+0xFDEC).
++
++   #FAITHFUL-PORT (task #134, patch 890). In the oracle both writes are INLINE in
++   lan_cfg_set@0x42b18 — the shadow fill inside its four-port loop (0x42c94-0x42d54)
++   and the flag as the last store before the epilogue (0x42d6c). They live behind an
++   accessor here only because the three objects they touch are FILE-STATICS in
++   drv_onu_gpe.c (our standard treatment for divergent onu_control offsets, see the
++   ctrl+0x1xxxx rule) while lan_cfg_set lives in drv_onu_lan.c. There is no oracle
++   function of this name; ko_audit carries the resulting OURS-EXTRA-CALLEE on
++   lan_cfg_set as a LEDGER entry with that verdict.
++
++   ORDER MATTERS AND IS PRESERVED: defaults first, capability flag last. The flag is
++   what un-gates the readers, so raising it before the shadows are seeded would expose
++   an all-zero window.
++*/
++void lan_led_cfg_defaults_apply(void);
+ #endif
+ 
+ /*! @} */
+diff -ur a/src/drv_onu_gpe.c b/src/drv_onu_gpe.c
+--- a/src/drv_onu_gpe.c	2026-08-01 14:29:57.027635608 +0100
++++ b/src/drv_onu_gpe.c	2026-08-01 14:31:25.648603163 +0100
+@@ -4374,13 +4374,122 @@
+ 
+ /* #FAITHFUL-PORT (task #66): LAN 802.1x auth cfg + LED cfg getters. .ko-verified via the TOD/LAN agent.
+    802.1x: LAN_PORT table (0x43/0x3F/lport<4), data[4] bit28 = inverted auth-enable; set also mirrors the
+-   enable into the global SCE constant #1 bit0 (master 802.1x-active flag). LED getters: gated by a GPHY
+-   capability byte (oracle ctrl+0xFDEC; 0 on our GPHY-less SFP -> return -0x177c), then a 24B per-port shadow
+-   (file-static). The LED setters (phy_led_c/i_set) are BLOCKED (helper absent) so these shadows stay default;
+-   on our bench the capability gate returns -0x177c first anyway (faithful: no GPHY). */
+-static uint8_t lan_led_capability;			/* oracle ctrl+0xFDEC (GPHY present flag) */
+-static uint8_t lan_common_led_cfg[4][24];		/* oracle ctrl+0xFEB0+lport*292+1 */
+-static uint8_t lan_individual_led_cfg[4][3][24];	/* oracle ctrl+0xFEC8+lport*288+led*56+1 */
++   enable into the global SCE constant #1 bit0 (master 802.1x-active flag). LED getters: gated by the
++   capability byte at oracle ctrl+0xFDEC, then a 24 B per-port shadow (file-static).
++
++   ⚠ TWO CLAIMS IN THE ORIGINAL VERSION OF THIS COMMENT WERE WRONG — corrected 2026-08-01 (task #134):
++     - "GPHY present flag" — it is NOT a GPHY-presence probe. ctx_access.py finds exactly two writers
++       in the oracle: lan_init clears it @0x42a9c and lan_cfg_set SETS IT TO 1 @0x42d6c, unconditionally,
++       as the last store before its epilogue. Nothing about it consults a PHY. It means "lan_cfg_set has
++       run", i.e. LAN_STATUS_NOT_INITIALIZED (-0x177c) is what the 16 readers are really reporting.
++     - "on our bench the capability gate returns -0x177c first anyway (faithful: no GPHY)" — that was
++       NOT faithful. lan.sh runs `onu lancs` on every boot, so on stock the flag is 1 and the getters
++       return data. We never performed the write, so ours returned -0x177c forever. Fixed by patch 890.
++
++   ⚠ THE lan_individual_led_cfg OFFSET COMMENT WAS ALSO WRONG (lport*288 + led*56). Re-derived from the
++   oracle getter's own address arithmetic at lan_port_individual_led_cfg_get@0x46aa8-0x46ad4:
++       $2 = ((lport<<3) + (lport<<6) + lport) << 2      = lport * 292
++       $2 += (led<<5) - (led<<3)                        = led * 24
++       $2 += 0xfec8 ; $2 += ctrl ; $2 += 1
++   so the element is at ctrl + 0xFEC9 + lport*292 + led*24, and the common block likewise at
++   ctrl + 0xFEB1 + lport*292 (lan_port_common_led_cfg_get@0x46974-0x46990, same 73<<2 shape). Both copy
++   24 B. The C arrays below carry only the RELATIVE layout, which is what has to match; the oracle's
++   292-byte per-port stride is a property of onu_control, not of these shadows.
++
++   Typed uint32_t (was uint8_t[24]) so the default seeding in lan_led_cfg_defaults_apply() below can
++   assign fields naturally and aligned. The wire image is unchanged: six big-endian u32 = the same 24 B
++   the getters memcpy out. */
++static uint8_t lan_led_capability;			/* oracle ctrl+0xFDEC — "lan_cfg_set has run" */
++static uint32_t lan_common_led_cfg[4][6];		/* oracle ctrl+0xFEB1+lport*292, 24 B */
++static uint32_t lan_individual_led_cfg[4][3][6];	/* oracle ctrl+0xFEC9+lport*292+led*24, 24 B */
++
++/**
++   #FAITHFUL-PORT (task #134, patch 890): the tail of the 7.5.1 lan_cfg_set@0x42b18.
++
++   TWO THINGS THE ORACLE DOES AND WE DID NOT.
++
++   (1) THE PER-PORT LED SHADOW DEFAULTS, written inside its four-port loop. $16 walks the common
++   block (ctrl+0xFEB1 + i*292, `addiu $16,$16,0x124` in the delay slot at 0x42d5c) and $2 = $16+0x18
++   is the individual block. Every store, transcribed from 0x42cbc-0x42d54 — swl/swr pairs because the
++   oracle's blocks start at an odd address; ours are aligned, so plain assignment:
++       $16+0x04/08/0c/10 = 0 , $16+0x14 = 1                     -> common  words 1..4 = 0, word 5 = 1
++       $2 +0x08 = 7 , +0x0c/10/14 = 0                           -> led 0   words 2..5 = 7,0,0,0
++       $2 +0x20/24/28 = 0 , +0x2c = 7                           -> led 1   words 2..5 = 0,0,0,7
++       $2 +0x38 = 0xb , +0x3c = 0xa , +0x40 = 9 , +0x44 = 4     -> led 2   words 2..5 = 11,10,9,4
++   Words 0 and 1 of every block are deliberately NOT written by the oracle (they are the echoed
++   pport / lan_led_index, filled by a SET call) and stay at their BSS zero, exactly as stock's
++   kzalloc'd context does.
++
++   FIELD NAMES come from the oracle's own CLI usage[] text (`strings -n 3 mod_onu.ko | grep -A25
++   'Long Form: lan_port_common_led_cfg_get'`), which lists the payload in wire order:
++       common     = pport, scan, nacs, complex_blink, slow_blink_freq, fast_blink_freq
++       individual = pport, lan_led_index, on, slow_blink, fast_blink, pulse
++
++   ⭐ AND THE DECODE IS CORROBORATED BY A COMPLETELY INDEPENDENT SOURCE — 4.5.0's own
++   lan_gphy_led_init() in drv_onu_lan.c, which pokes the same defaults into the GPHY's MMD LED
++   registers: LEDC_HIGH = NACS_NONE|SBF_F02HZ|FBF_F04HZ (nacs 0, slow_freq 0, fast_freq 1 == our
++   common word 5 = 1), LEDC_LOW = CBLINK_NONE|SCAN_NONE (0, 0), LED0_HIGH = CON_LINK10XX (== led 0
++   "on" = 7), LED1_HIGH = CON_NONE (== led 1 "on" = 0), LED1_LOW = PULSE_TXACT|PULSE_RXACT (led 1 is
++   the activity LED; 7.5.1 uses 7 = TXACT|RXACT|COL, i.e. it adds collision). Two sources written
++   years apart from different sides of the ABI agree field for field. led 2 has no 4.5.0 twin — it is
++   7.5.1-only and reads as a diagnostic LED (on=ABIST, slow=ANEG, fast=EEE, pulse=COL).
++
++   (2) THE CAPABILITY FLAG, `sb 1, ctrl+0xFDEC` at 0x42d6c — literally the last store before the
++   epilogue, after the loop has completed (`bne $18, $3(=4), 0x42c94`), and reached only on the path
++   that returns ONU_STATUS_OK. Sixteen oracle LAN handlers read it as a NOT_INITIALIZED gate.
++
++   ⚠ WHY THIS IS ITS OWN PATCH RATHER THAN PART OF THE LED WORK: our lan_led_capability is a static
++   in this file that was never written anywhere in this translation unit, so GCC proved it constant-0
++   and DEAD-CODE-ELIMINATED the whole of patch 880's lan_port_common_led_cfg_set down to six
++   instructions (`return in ? -6012 : -1`) — a faithful source that compiled to a stub. Making it
++   externally writable from here is what un-blocks that patch. See AUDIT_FIX_LOG, patch 880 stanza.
++
++   ⚠ BLAST RADIUS, MEASURED NOT ASSUMED: in OUR tree the flag has exactly three references, all in
++   this file — this function and the two LED getters. We have not ported the NOT_INITIALIZED gate into
++   the other 14 readers, so raising the flag changes the behaviour of precisely two functions, both
++   of which currently answer -0x177c to every caller and neither of which is reachable from any verb
++   or boot script today. (Adding those 14 gates is a separate, deliberate change — see #66's lead on
++   lan_port_cfg_set / lan_port_capability_cfg_set, both of which omcid drives at boot.)
++
++   ⚠ PLACEMENT DIVERGENCE, deliberate: the oracle interleaves the shadow fill with
++   eim_short_preamble_enable_set inside one loop. We call this once at the tail of lan_cfg_set instead.
++   The shadows are pure memory that nothing else in the function reads, so the state at function exit
++   is identical; keeping it to a single call site also keeps a future bisect one variable wide.
++*/
++void lan_led_cfg_defaults_apply(void)
++{
++	uint32_t p;
++
++	for (p = 0; p < 4; p++) {
++		/* common: scan, nacs, complex_blink, slow_blink_freq all NONE/F02HZ; fast = F04HZ */
++		lan_common_led_cfg[p][1] = 0;			/* scan             @0x42cbc */
++		lan_common_led_cfg[p][2] = 0;			/* nacs             @0x42cc4 */
++		lan_common_led_cfg[p][3] = 0;			/* complex_blink    @0x42ccc */
++		lan_common_led_cfg[p][4] = 0;			/* slow_blink_freq  @0x42cd4 */
++		lan_common_led_cfg[p][5] = 1;			/* fast_blink_freq  @0x42cdc = F04HZ */
++
++		/* LED 0 — link indicator */
++		lan_individual_led_cfg[p][0][2] = 7;		/* on         @0x42ce8 = LINK10XX */
++		lan_individual_led_cfg[p][0][3] = 0;		/* slow_blink @0x42cf0 */
++		lan_individual_led_cfg[p][0][4] = 0;		/* fast_blink @0x42cf8 */
++		lan_individual_led_cfg[p][0][5] = 0;		/* pulse      @0x42d00 */
++
++		/* LED 1 — activity indicator */
++		lan_individual_led_cfg[p][1][2] = 0;		/* on         @0x42d08 = NONE */
++		lan_individual_led_cfg[p][1][3] = 0;		/* slow_blink @0x42d10 */
++		lan_individual_led_cfg[p][1][4] = 0;		/* fast_blink @0x42d18 */
++		lan_individual_led_cfg[p][1][5] = 7;		/* pulse      @0x42d20 = TXACT|RXACT|COL */
++
++		/* LED 2 — diagnostic indicator (no 4.5.0 twin; 7.5.1-only) */
++		lan_individual_led_cfg[p][2][2] = 0xb;		/* on         @0x42d2c = ABIST */
++		lan_individual_led_cfg[p][2][3] = 0xa;		/* slow_blink @0x42d3c = ANEG */
++		lan_individual_led_cfg[p][2][4] = 9;		/* fast_blink @0x42d44 = EEE */
++		lan_individual_led_cfg[p][2][5] = 4;		/* pulse      @0x42d50 = COL */
++	}
++
++	/* LAST, exactly as the oracle orders it (@0x42d6c, after the loop, before the epilogue). */
++	lan_led_capability = 1;
++}
+ 
+ enum onu_errorcode lan_port_802_1x_auth_cfg_get(struct onu_device *p_dev, const void *in, void *out)
+ {
+@@ -4442,13 +4551,13 @@
+ 	uint32_t lport = *(const uint32_t *)in;
+ 
+ 	(void)p_dev;
+-	if (lan_led_capability == 0)		/* oracle: GPHY capability absent -> -0x177c */
++	if (lan_led_capability == 0)		/* oracle @0x46918: lan_cfg_set has not run -> -0x177c */
+ 		return (enum onu_errorcode)-0x177c;
+ 	if (lport >= 4) {
+ 		ONU_DEBUG_ERR("lan_port_common_led_cfg_get: invalid lport %u", lport);
+ 		return ONU751_VALUE_RANGE_ERR;
+ 	}
+-	memcpy(out, lan_common_led_cfg[lport], 24);
++	memcpy(out, lan_common_led_cfg[lport], sizeof(lan_common_led_cfg[lport]));	/* 24 B, oracle @0x46994-0x469f0 */
+ 	return ONU_STATUS_OK;
+ }
+ 
+@@ -4458,13 +4567,14 @@
+ 	uint32_t lport = i[0], led = i[1];
+ 
+ 	(void)p_dev;
+-	if (lan_led_capability == 0)		/* -0x177c */
++	if (lan_led_capability == 0)		/* oracle @0x46a18: lan_cfg_set has not run -> -0x177c */
+ 		return (enum onu_errorcode)-0x177c;
+ 	if (lport >= 4 || led >= 3) {
+ 		ONU_DEBUG_ERR("lan_port_individual_led_cfg_get: invalid lport %u led %u", lport, led);
+ 		return ONU751_VALUE_RANGE_ERR;
+ 	}
+-	memcpy(out, lan_individual_led_cfg[lport][led], 24);
++	memcpy(out, lan_individual_led_cfg[lport][led],
++	       sizeof(lan_individual_led_cfg[lport][led]));	/* 24 B, oracle @0x46ad8-0x46b34 */
+ 	return ONU_STATUS_OK;
+ }
+ 
+diff -ur a/src/drv_onu_lan.c b/src/drv_onu_lan.c
+--- a/src/drv_onu_lan.c	2026-08-01 14:29:57.031013239 +0100
++++ b/src/drv_onu_lan.c	2026-08-01 14:31:43.750319380 +0100
+@@ -480,11 +480,28 @@
+ 		sizeof(param->mdio_dev_addr));
+ 
+ #if ONU_GPE_MAX_ETH_UNI > 2
++	/* ⚠ 4.5.0-ONLY, and it is INERT here — recorded, deliberately not removed by patch 890.
++	   The 7.5.1 lan_cfg_set calls nothing of this shape: its four-port loop
++	   (0x42c94-0x42d54) calls only eim_short_preamble_enable_set and otherwise just fills
++	   the LED shadow, which is what lan_led_cfg_defaults_apply() below now reproduces.
++	   lan_gphy_led_init pokes real GPHY MMD LED registers over MDIO, but it opens with
++	   `phy_addr_get() == ONU_LAN_MDIO_ADDR_NULL -> LAN_STATUS_NO_SUPPORT`, and every
++	   mdio_dev_addr[] slot is -1 by construction of the 7.5.1 wire, so it returns before
++	   touching MDIO. Cost is two ONU_DEBUG_WRN lines stock does not print. Removing it is
++	   a boot-log-parity change of the #130 family and belongs in its own patch. */
+ 	for (i = 2; i < ONU_GPE_MAX_ETH_UNI; i++)
+ 		if (lan_gphy_led_init(ctrl, i) != ONU_STATUS_OK)
+ 			ONU_DEBUG_WRN("GPHY LEDs init failed, port=%u!", i);
+ #endif
+ 
++	/* #FAITHFUL-PORT (task #134, patch 890): the tail of the oracle's lan_cfg_set — seed the
++	   per-port LED shadows with its defaults (0x42cbc-0x42d54) and then raise the LAN
++	   capability flag ctrl+0xFDEC (`sb 1` @0x42d6c, the last store before the epilogue).
++	   Reached only on this ONU_STATUS_OK path, exactly as the oracle reaches it. The two
++	   writes live behind an accessor because their targets are file-statics in
++	   drv_onu_gpe.c; full oracle decode is in that function's header comment. */
++	lan_led_cfg_defaults_apply();
++
+ 	return ONU_STATUS_OK;
+ }
+ 

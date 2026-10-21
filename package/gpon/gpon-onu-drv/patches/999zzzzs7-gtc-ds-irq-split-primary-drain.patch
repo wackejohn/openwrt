@@ -1,0 +1,602 @@
+W315/W316 — restore the oracle's gtc_ds interrupt SPLIT: drain the DS-PLOAM FIFO in a HARD-IRQ
+PRIMARY, run the FSM in the THREAD. Fixes the ~18 s PLOAM-loss cycle seen on the first fibre run.
+
+SYMPTOM (outside tester, FTTR OLT, wake_logs/bootlog_ram.txt — the first time the PON side of this
+port has ever run): the ONU ranges to O5, then every ~18 s
+
+  [onu] PLOAM Rx - message lost
+  [onu] PLOAM loss detected, it could cause unencrypted GEM ports, forcing OLT reconfig
+
+and re-ranges; `sched: RT throttling activated` at 136 s and `sched: DL replenish lagged too much`
+at 139 s bracket the first loss. Stock on fibre (the live unit, read-only) prints the "message
+lost / not in O5" pair ONCE at boot and then sits in O5 with gtc_ds firing ~1/s.
+
+CAUSE, ours-only, and provable from our source alone (W316 §4): since 2026-07 we registered gtc_ds
+with primary = NULL and IRQF_ONESHOT, and ran the oracle's PRIMARY work (the FIFO drain,
+onu_gtc_ds_ploam_handle @0x1fc70) INSIDE the threaded onu_gtc_ds_handle — placed AFTER that
+function's own 0x98C0 poll early-out, which returns when no alarm bit is set and the software ring
+is EMPTY. That is exactly the state an ordinary "one PLOAM arrived" interrupt finds: return without
+draining, without acking DSISTAT_1.RXDAT; the level line is still asserted; IRQF_ONESHOT unmasks it
+on thread exit; it fires again immediately. The irq/101-gtc_ds thread storms at SCHED_FIFO 50
+(the only RT consumer in the system — IFXOS_ThreadPriorityModify is an empty stub on both sides,
+W319 §1), the kernel throttles it, the FIFO nobody read overflows, RXOFL takes the -3 arm, and our
+own faithful O5 recovery (gtc_tx_control(0,1) + O1) tears down a working session. The bench could
+never show it: RXDAT never sets without an OLT.
+
+ORACLE (W315, re-derived from mod_onu.ko, all DATA):
+  irq_tbl @.data+0x7b0, 8 entries, stride 0x18; entry 0 (gtc_ds) is the ONLY one with a primary:
+    .rel.data 0x7b8 -> .text+0x4abac (primary), 0x7bc -> .text+0x4ab10 (thread_fn),
+    consumed as a1/a2 of request_threaded_irq @0x4bde8.
+  flags: 0x100, raised to 0x2100 (|IRQF_ONESHOT) by `movz $20,$2,$21` @0x4bdb0 ONLY when the
+    primary is NULL — so gtc_ds is registered WITHOUT oneshot.
+  PRIMARY anon@0x4abac (0x48 B, 3 jals, no conditional branch, returns literal 2 = IRQ_WAKE_THREAD):
+    4abbc jal onu_gtc_ds_ploam_handle   ; while DSSTAT_1.RXDAT: gtc_ploam_rd into ring[(wr+1)&0x7f],
+                                        ;   commit wr on rc 0; loop exit -> write-1 DSISTAT_1 bit 0
+    4abc4 jal onu_synce_gtc_lof_handle
+    4abd8 jal gtc_downstream_imask_set  ; a0 = cached dsimask & 1 (andi @0x4abdc): RXDAT-only window
+  THREAD anon@0x4ab10: onu_gtc_ds_handle(ctrl, 8) — whose callee set has NO gtc_ploam_rd — then
+    gtc_downstream_imask_set(cached) restores 0x18C1; returns 1.
+  Hard-IRQ safety of the primary's closure: udelay, printk, timer arm/disarm, MMIO GPIO,
+    optic_tx_enable/optic_ntr_enable. No mutex, no semaphore, no sleep (W315 §2.2; ours measured
+    identically over mod_onu.r517.ko + mod_optic.r517.ko).
+
+FIX: onu_gtc_ds_ploam_handle becomes a function again (the if(RXDAT){drain; -3 arm} block moved
+verbatim out of onu_gtc_ds_handle, plus the oracle's NORMAL-exit ack @0x1fe64 that we only had in
+the -3 arm); onu_isr_gtc_ds_primary = ploam_handle + onu_synce_gtc_lof_handle + imask narrow +
+IRQ_WAKE_THREAD; struct onu_irq_table gains irq_prim (oracle +0x08), all eight rows updated;
+request_threaded_irq passes the primary and oneshots ONLY the seven primary-less lines. The
+thread half is unchanged. onu_gtc_ds_handle keeps its early-out (oracle @0x215c0) — correct now
+that the primary runs first. IRQF_PROBE_SHARED (the oracle's 0x100) is a sharing-diagnostic bit
+with no behaviour on an unshared line and is not passed.
+
+GATES OWED (re-aimed in this bundle): 2bm now slices onu_gtc_ds_ploam_handle, the oracle's own
+function name, instead of onu_gtc_ds_handle; ko_audit rows OURS-EXTRA-CALLEE/SIZE-OVERSIZE for
+onu_gtc_ds_handle and ORACLE-ONLY-CALLED for onu_gtc_ds_ploam_handle retire.
+
+Spec: port_scoping/a4_specs/W315_GTC_DS_IRQ_SPLIT_PRIMARY_VS_THREAD_ORACLE.md (oracle),
+      port_scoping/a4_specs/W316_OUR_IRQ_THREAD_MODEL_AND_PLOAM_STARVATION.md (ours).
+
+diff -urN a/src/drv_onu_api.h b/src/drv_onu_api.h
+--- a/src/drv_onu_api.h	2026-09-15 09:59:04.051576909 +0100
++++ b/src/drv_onu_api.h	2026-09-15 09:59:04.053094952 +0100
+@@ -1069,6 +1069,17 @@
+ 				     uint32_t timer_no);
+ 
+ /**
++   #FAITHFUL-999zzzzs7 — the DS-PLOAM PRODUCER (oracle onu_gtc_ds_ploam_handle @0x1fc70): drains the
++   hardware PLOAM FIFO into ploam_ctx->ds_ring and acks DSISTAT_1.RXDAT. HARD-IRQ CONTEXT —
++   called from onu_isr_gtc_ds_primary only, like the oracle's single caller anon@0x4abac.
++
++   \param ctrl - device control
++
++   \return 0 (the oracle's caller discards the value and returns IRQ_WAKE_THREAD)
++*/
++int onu_gtc_ds_ploam_handle(struct onu_control *ctrl);
++
++/**
+    GTC interrupt handler
+ 
+    \param ctrl - device control
+diff -urN a/src/drv_onu_common.c b/src/drv_onu_common.c
+--- a/src/drv_onu_common.c	2026-09-15 09:59:04.051442697 +0100
++++ b/src/drv_onu_common.c	2026-09-15 09:59:04.052954979 +0100
+@@ -622,13 +622,217 @@
+    returns a non-zero, non-(-3) code without consuming a FIFO entry. */
+ #define ONU_PLOAM_DS_DRAIN_MAX		(2 * PLOAM_DS_RING_SIZE)
+ 
+-enum onu_errorcode onu_gtc_ds_handle(struct onu_control *ctrl,
+-				     uint32_t timer_no)
++/* #FAITHFUL-999zzzzs7 (W315 §4 / W316 §4, 2026-09-15): THE DS-PLOAM PRODUCER, IN HARD-IRQ CONTEXT.
++   ORACLE onu_gtc_ds_ploam_handle @0x1fc70 (540 B), whose ONLY caller is the gtc_ds PRIMARY
++   handler anon@0x4abac (jal @0x4abbc). Entry gate @0x1fc88-0x1fcc4: DSISTAT_1.RXDAT or
++   DSSTAT_1.RXDAT set, else return 0. Then a rotated do-while (single back-edge @0x1fe30 ->
++   @0x1fccc) that drains the WHOLE hardware FIFO while DSSTAT_1.RXDAT, one gtc_ploam_rd per
++   iteration into ring[(wr+1)&0x7f], committing wr only on rc 0; loop exit tail-jumps
++   onu_register_write(gtc+0x70, 1) @0x1fe64 = ACK RXDAT. The -3 (overflow) arm @0x1fd5c-0x1fe04
++   is below, unchanged from 999x.
++   🔴 WHY THIS IS ITS OWN FUNCTION AGAIN AND NOT A BLOCK INSIDE onu_gtc_ds_handle. From 2026-07
++   to r517 we ran this drain INSIDE the threaded onu_gtc_ds_handle, after its 0x98C0 poll
++   early-out — and that early-out returns when no alarm bit is set and the ring is EMPTY, which
++   is exactly the state an RXDAT-only interrupt arrives in. Result on fibre (first PON-side run
++   of the port, wake_logs/bootlog_ram.txt): no drain, no ack, level line still asserted,
++   IRQF_ONESHOT re-enables it on thread exit -> the irq/101-gtc_ds thread storms at SCHED_FIFO 50
++   (`sched: RT throttling activated` @136 s, `DL replenish lagged too much` @139 s), the FIFO it
++   never read overflows, RXOFL takes the -3 arm, and our own faithful O5 recovery tears the
++   session down every ~18 s. The oracle cannot reach that state: its drain runs here, in the
++   PRIMARY, before its thread leg ever asks "is the ring empty". The early-out in
++   onu_gtc_ds_handle is CORRECT for the thread — it is the oracle's @0x215c0 — once this
++   function has run first. The bench could never show it: RXDAT never sets without an OLT.
++   ⚠ HARD-IRQ SAFETY, measured (W316 §2.4 ours, W315 §2.2 oracle): the transitive closure of
++   this function plus onu_synce_gtc_lof_handle reaches only __udelay, printk, add_timer /
++   timer_delete, MMIO GPIO direction calls and the cross-module optic_tx_enable /
++   optic_ntr_enable — no mutex, no semaphore, no sleep. The oracle runs the identical closure
++   from its primary. onu_gtc_ds_handle (the thread) is the one that takes IFXOS_MutexGet.
++   ⚠ Return value: the oracle returns 0 on the no-data path and whatever its tail calls leave in
++   $2 otherwise; its caller ignores it and returns IRQ_WAKE_THREAD unconditionally. Ours returns
++   0 everywhere for the same reason. */
++int onu_gtc_ds_ploam_handle(struct onu_control *ctrl)
+ {
+-	enum onu_errorcode ret = ONU_STATUS_OK;
++	struct ploam_context *ploam_ctx = &ctrl->ploam_ctx;
++	vuint32_t downstr_gtc_dsistat_1, downstr_gtc_dsstat_1;
+ 	int read_msg = -1;
+ 	/* #FAITHFUL-PORT (#152): ring producer indices, oracle $3/$17 @0x1fce0 */
+ 	uint8_t oldprod, newprod;
++
++	downstr_gtc_dsistat_1 = gtc_r32(downstr_gtc_dsistat_1);	/* @0x1fc88 */
++	downstr_gtc_dsstat_1 = gtc_r32(downstr_gtc_dsstat_1);	/* @0x1fcb0 */
++
++	/* PLOAMd received (ploamd fifo is not empty) */
++	if ((downstr_gtc_dsistat_1 & GTC_DSISTAT_1_RXDAT)
++	    || (downstr_gtc_dsstat_1 & GTC_DSSTAT_1_RXDAT)) {
++		unsigned int drain_guard = 0;
++
++		/* #FAITHFUL-PORT (#149): the oracle's onu_gtc_ds_ploam_handle passes the
++		   `ignore_ploam_rx_loss_enable` test-mode flag as gtc_ploam_rd's 4th argument,
++		   loading it in the DELAY SLOT of its own `jal` (`lbu $7,0x565e($8)` @0x1fd3c),
++		   and on the resulting -3 (overflow, message abandoned) drains the FIFO via
++		   gtc_ploam_rd_flush (`jal` @0x1fd5c).
++		   ⭐ This also gives tm_ignore_ploam_rx_loss_enable its FIRST READER: static_audit
++		   (#137) had it as WRITE-ONLY-ABSENT, i.e. GCC could see nothing ever read it. Two
++		   independent tools pointing at the same gap. */
++		/* #FAITHFUL-PORT (#152, patch 991): READ STRAIGHT INTO THE RING.
++
++		   Oracle `onu_gtc_ds_ploam_handle` @0x1fccc-0x1fd4c. Its four
++		   gtc_ploam_rd arguments are the whole design:
++		      $4 = &ring[newprod]      the slot being filled
++		      $5 = &ring[oldprod]      the PREVIOUS slot == msg_prev
++		      $6 = &repeat[newprod]    the per-slot repeat count
++		      $7 = the test-mode flag (patch 990)
++		   ⭐ So the ring supplies msg_prev structurally — which is why
++		   patch 990's note said the oracle never needs gtc_ploam_rd to
++		   write msg_prev back. Our old 1-deep ds_msg_previous WAS this
++		   mechanism, flattened to one slot.
++		   ⚠ The repeat count is CARRIED FORWARD from the previous slot
++		   BEFORE the read (@0x1fd30-0x1fd34), so a run of identical
++		   messages accumulates instead of resetting each time.
++		   ⚠ The producer index advances ONLY on a successful read: the
++		   oracle's `sb $17,-0xfa6($16)` @0x1fd4c is the delay slot of
++		   the `j` on the SUCCESS path, not of the failure branch.
++		   ⚠ FULL-RING CHECK FIRST (@0x1fd14 `bne $2,$17`): if the new
++		   producer index would collide with the consumer the oracle
++		   logs and returns -3 WITHOUT calling gtc_ploam_rd, so the
++		   hardware FIFO is left for the flush below to drain. */
++		/* #FAITHFUL-PORT (#110, patch 999x): THE ORACLE DRAINS THE FIFO IN A LOOP.
++		   `onu_gtc_ds_ploam_handle` @0x1fc70 is a ROTATED do-while — established by
++		   enumerating every branch target in 0x1fc70..0x1fe8c and finding exactly ONE
++		   back-edge, @0x1fe30 -> @0x1fccc. The loop test @0x1fe18 re-reads dsstat_1
++		   (`onu_register_read(gtc+0x00)`) and re-enters while RXDAT is still set.
++		   ⇒ Ours read AT MOST ONE MESSAGE PER HANDLER INVOCATION. On fiber a PLOAM
++		   burst left the remainder sitting in the hardware FIFO until the next
++		   interrupt — and our -3 arm then FLUSHED them, i.e. the backlog was
++		   discarded rather than delivered.
++		   ⚠ A NON-ZERO, NON-(-3) RETURN KEEPS DRAINING (@0x1fd54 `bne $19,$2` with
++		   $2 = -3). Only -3 leaves the loop. Ours stopped on any non-zero.
++		   ⚠ The success path jumps STRAIGHT to the loop test (@0x1fd48 `j 0x1fe18`
++		   with `sb $17,-0xfa6($16)` in the delay slot), so the producer advances and
++		   the next iteration begins with no further work in between. */
++		do {
++			oldprod = ploam_ctx->ds_ring_prod;
++			newprod = (uint8_t)((oldprod + 1) & PLOAM_DS_RING_MASK);
++
++			if (ploam_ctx->ds_ring_cons == newprod) {
++				/* ORACLE $LC24 @.rodata.str1.4+0xaebc, printed at
++				   level 2 = ONU_DBG_ERR (@0x1fd1c/@0x1fd20). */
++				ONU_DEBUG_ERR("PLOAM Rx - fifo overflow");
++				read_msg = -3;
++				break;
++			}
++
++			ploam_ctx->ds_ring_repeat[newprod] =
++					ploam_ctx->ds_ring_repeat[oldprod];
++
++			read_msg =
++			    gtc_ploam_rd(&ploam_ctx->ds_ring[newprod],
++					 &ploam_ctx->ds_ring[oldprod],
++					 &ploam_ctx->ds_ring_repeat[newprod],
++					 tm_ignore_ploam_rx_loss_enable);
++
++			/* 🔴 DELETED HERE by 999x: an `onu_ploam_log(ONU_EVENT_PLOAM_DS, ...)`
++			   on this success path. It was a genuine DUPLICATE, not a
++			   decomposition artefact. The oracle has exactly TWO onu_ploam_log
++			   call sites in the whole module — `ploam_fsm+0x74` @0x69b5c (DS) and
++			   `ploam_msg_send+0x28` @0x69d58 (US) — and we already implement BOTH
++			   at the matching sites (drv_onu_ploam.c:2998 with size 0xc, and
++			   :113/:148). So every downstream message was logged TWICE: once when
++			   it entered the ring, once when the FSM consumed it.
++			   ⚠ It matters more with the drain loop than it did without one: a
++			   burst of N messages would have pushed 2N events into the per-FD event
++			   FIFO that #157 sizes from the event mask, i.e. we could overflow the
++			   very FIFO stock dimensions for the single-log rate. */
++			if (read_msg == 0)
++				ploam_ctx->ds_ring_prod = newprod;
++			else if (read_msg == -3)
++				break;
++		} while ((gtc_r32(downstr_gtc_dsstat_1) & GTC_DSSTAT_1_RXDAT)
++			 && ++drain_guard < ONU_PLOAM_DS_DRAIN_MAX);
++
++		/* #FAITHFUL-DEVIATION(ds_ploam drain bound) — DEVIATIONS A14, task #110.
++		   ⚠ MARKER ADDED 2026-09-09 by 999zzzzr5 (#326): this site carried a
++		   `#FAITHFUL-PORT` block and no deviation-class marker at all, so the
++		   regenerable census at the head of DEVIATIONS.md could not rediscover it
++		   and the register UNDER-counted by one. The prose below is unchanged and
++		   was already correct; only the marker is new. Gate 2bm pins the bound.
++		   DEFENSIVE BOUND — ours-extra, deliberately. The oracle's loop is bounded
++		   only by the hardware FIFO emptying. Two of our own exits are naturally
++		   bounded (a successful read advances prod, so after at most
++		   PLOAM_DS_RING_SIZE-1 of them the ring-full arm breaks out), but a
++		   gtc_ploam_rd that keeps returning a non-zero, non-(-3) code WITHOUT
++		   consuming a FIFO entry would spin forever with RXDAT stuck set. This runs
++		   in interrupt context on a board whose only hard recovery is a physical
++		   re-seat, so the bound costs nothing and the alternative is unrecoverable.
++		   Same precedent as lock_audit's rationale: a verbatim transcription can
++		   inherit a hazard stock tolerates but we cannot. */
++		if (drain_guard >= ONU_PLOAM_DS_DRAIN_MAX)
++			ONU_DEBUG_ERR("PLOAM ds drain loop hit the %u-iteration bound",
++				      (unsigned int)ONU_PLOAM_DS_DRAIN_MAX);
++
++		if (read_msg == -3) {
++			/* #FAITHFUL-PORT (#110, patch 999x): THE OVERFLOW RECOVERY ARM.
++			   ORACLE @0x1fd5c-0x1fe04, and WE IMPLEMENTED NONE OF IT beyond the
++			   flush. This is the most PON-consequential gap left in #110: on
++			   fiber, an overflow used to leave us sitting in O5 still
++			   transmitting against a PLOAM stream we have lost sync with —
++			   exactly what an OLT rogue-detects.
++			   ⚠ Order is the oracle's: flush, then ACK, then reset the ring. */
++			gtc_ploam_rd_flush();				/* @0x1fd5c */
++			gtc_w32(GTC_DSISTAT_1_RXDAT,
++				downstr_gtc_dsistat_1);			/* @0x1fd6c */
++			/* RING RESET (@0x1fd80 `sb $zero,-0xfa5($2)` = cons,
++			   @0x1fd84 `sb $zero,-0xfa6($2)` = prod). Ours left the indices
++			   where they were, so the post-overflow ring still held stale
++			   entries the consumer would read as fresh. */
++			ploam_ctx->ds_ring_cons = 0;
++			ploam_ctx->ds_ring_prod = 0;
++			if (ploam_ctx->curr_state == PLOAM_STATE_O5) {	/* @0x1fd8c */
++				/* ORACLE $LC25 @.rodata.str1.4+0xaed8. */
++				ONU_DEBUG_ERR("PLOAM loss detected, it could cause "
++					      "unencrypted GEM ports, forcing OLT "
++					      "reconfig");
++				/* CUT UPSTREAM, then force O1. `gtc_tx_control(0,1)`
++				   @0x1fda4 is the 2-arg form landed by 999n (#158) —
++				   a0 = enable 0, a1 = ploam_request_only 1.
++				   `ploam_fsm_state_set(&ctrl->ploam_ctx, O1)` @0x1fdd4 is
++				   a TAIL CALL (`j`, $ra already restored), so in the
++				   oracle the PLOAM handler RETURNS here; its caller (the
++				   gtc_ds PRIMARY handler @0x4abac) then returns
++				   IRQ_WAKE_THREAD and the threaded half runs ploam_fsm
++				   immediately. Since 999zzzzs7 ours has the SAME shape:
++				   this function returns to onu_isr_gtc_ds_primary, which
++				   returns IRQ_WAKE_THREAD, and onu_isr_gtc_ds (the thread)
++				   runs onu_gtc_ds_handle -> ploam_fsm. */
++				gtc_tx_control(0, 1);			/* @0x1fda4 */
++				ploam_fsm_state_set(ploam_ctx,
++						    PLOAM_STATE_O1);	/* @0x1fdd4 */
++			} else {
++				/* ORACLE $LC26 @.rodata.str1.4+0xaf28, tail call @0x1fe00. */
++				ONU_DEBUG_ERR("PLOAM loss detected, but not in O5");
++			}
++		} else {
++			/* #FAITHFUL-999zzzzs7 — THE NORMAL DRAIN END ACKS RXDAT. ORACLE @0x1fe5c/@0x1fe64:
++			   the loop exit (DSSTAT_1.RXDAT clear) tail-jumps
++			   onu_register_write(gtc+0x70, 1) — a write-1 to DSISTAT_1 bit 0 AFTER the
++			   drain. We used to ack RXDAT only inside the -3 arm and otherwise
++			   relied on onu_gtc_ds_handle's end-of-handler ack — which its own
++			   0x98C0 early-out skips when the ring is empty, so an RXDAT-only
++			   interrupt was never acked at all (W316 §4: the level line re-fires,
++			   the irq/101-gtc_ds thread storms at FIFO 50, `sched: RT throttling
++			   activated`, and the FIFO it never drained overflows — the 18 s
++			   PLOAM-loss cycle in wake_logs/bootlog_ram.txt). */
++			gtc_w32(GTC_DSISTAT_1_RXDAT, downstr_gtc_dsistat_1);	/* @0x1fe64 */
++		}
++	}
++
++	return 0;
++}
++
++enum onu_errorcode onu_gtc_ds_handle(struct onu_control *ctrl,
++				     uint32_t timer_no)
++{
++	enum onu_errorcode ret = ONU_STATUS_OK;
+ 	/* #110 D7 Part B (999y): the SyncE mode read by the sync leg, oracle $2 @0x21668. */
+ 	uint32_t synce_mode;
+ #if 0				/* (defined(LINUX) && defined(__KERNEL__)) */
+@@ -788,170 +992,14 @@
+ 	/* SF */
+ 	gtc_refresh_rdi();
+ 
+-	/* PLOAMd received (ploamd fifo is not empty) */
+-	if ((downstr_gtc_dsistat_1 & GTC_DSISTAT_1_RXDAT)
+-	    || (downstr_gtc_dsstat_1 & GTC_DSSTAT_1_RXDAT)) {
+-		unsigned int drain_guard = 0;
+-
+-		/* #FAITHFUL-PORT (#149): the oracle's onu_gtc_ds_ploam_handle passes the
+-		   `ignore_ploam_rx_loss_enable` test-mode flag as gtc_ploam_rd's 4th argument,
+-		   loading it in the DELAY SLOT of its own `jal` (`lbu $7,0x565e($8)` @0x1fd3c),
+-		   and on the resulting -3 (overflow, message abandoned) drains the FIFO via
+-		   gtc_ploam_rd_flush (`jal` @0x1fd5c).
+-		   ⭐ This also gives tm_ignore_ploam_rx_loss_enable its FIRST READER: static_audit
+-		   (#137) had it as WRITE-ONLY-ABSENT, i.e. GCC could see nothing ever read it. Two
+-		   independent tools pointing at the same gap. */
+-		/* #FAITHFUL-PORT (#152, patch 991): READ STRAIGHT INTO THE RING.
+-
+-		   Oracle `onu_gtc_ds_ploam_handle` @0x1fccc-0x1fd4c. Its four
+-		   gtc_ploam_rd arguments are the whole design:
+-		      $4 = &ring[newprod]      the slot being filled
+-		      $5 = &ring[oldprod]      the PREVIOUS slot == msg_prev
+-		      $6 = &repeat[newprod]    the per-slot repeat count
+-		      $7 = the test-mode flag (patch 990)
+-		   ⭐ So the ring supplies msg_prev structurally — which is why
+-		   patch 990's note said the oracle never needs gtc_ploam_rd to
+-		   write msg_prev back. Our old 1-deep ds_msg_previous WAS this
+-		   mechanism, flattened to one slot.
+-		   ⚠ The repeat count is CARRIED FORWARD from the previous slot
+-		   BEFORE the read (@0x1fd30-0x1fd34), so a run of identical
+-		   messages accumulates instead of resetting each time.
+-		   ⚠ The producer index advances ONLY on a successful read: the
+-		   oracle's `sb $17,-0xfa6($16)` @0x1fd4c is the delay slot of
+-		   the `j` on the SUCCESS path, not of the failure branch.
+-		   ⚠ FULL-RING CHECK FIRST (@0x1fd14 `bne $2,$17`): if the new
+-		   producer index would collide with the consumer the oracle
+-		   logs and returns -3 WITHOUT calling gtc_ploam_rd, so the
+-		   hardware FIFO is left for the flush below to drain. */
+-		/* #FAITHFUL-PORT (#110, patch 999x): THE ORACLE DRAINS THE FIFO IN A LOOP.
+-		   `onu_gtc_ds_ploam_handle` @0x1fc70 is a ROTATED do-while — established by
+-		   enumerating every branch target in 0x1fc70..0x1fe8c and finding exactly ONE
+-		   back-edge, @0x1fe30 -> @0x1fccc. The loop test @0x1fe18 re-reads dsstat_1
+-		   (`onu_register_read(gtc+0x00)`) and re-enters while RXDAT is still set.
+-		   ⇒ Ours read AT MOST ONE MESSAGE PER HANDLER INVOCATION. On fiber a PLOAM
+-		   burst left the remainder sitting in the hardware FIFO until the next
+-		   interrupt — and our -3 arm then FLUSHED them, i.e. the backlog was
+-		   discarded rather than delivered.
+-		   ⚠ A NON-ZERO, NON-(-3) RETURN KEEPS DRAINING (@0x1fd54 `bne $19,$2` with
+-		   $2 = -3). Only -3 leaves the loop. Ours stopped on any non-zero.
+-		   ⚠ The success path jumps STRAIGHT to the loop test (@0x1fd48 `j 0x1fe18`
+-		   with `sb $17,-0xfa6($16)` in the delay slot), so the producer advances and
+-		   the next iteration begins with no further work in between. */
+-		do {
+-			oldprod = ploam_ctx->ds_ring_prod;
+-			newprod = (uint8_t)((oldprod + 1) & PLOAM_DS_RING_MASK);
+-
+-			if (ploam_ctx->ds_ring_cons == newprod) {
+-				/* ORACLE $LC24 @.rodata.str1.4+0xaebc, printed at
+-				   level 2 = ONU_DBG_ERR (@0x1fd1c/@0x1fd20). */
+-				ONU_DEBUG_ERR("PLOAM Rx - fifo overflow");
+-				read_msg = -3;
+-				break;
+-			}
+-
+-			ploam_ctx->ds_ring_repeat[newprod] =
+-					ploam_ctx->ds_ring_repeat[oldprod];
+-
+-			read_msg =
+-			    gtc_ploam_rd(&ploam_ctx->ds_ring[newprod],
+-					 &ploam_ctx->ds_ring[oldprod],
+-					 &ploam_ctx->ds_ring_repeat[newprod],
+-					 tm_ignore_ploam_rx_loss_enable);
+-
+-			/* 🔴 DELETED HERE by 999x: an `onu_ploam_log(ONU_EVENT_PLOAM_DS, ...)`
+-			   on this success path. It was a genuine DUPLICATE, not a
+-			   decomposition artefact. The oracle has exactly TWO onu_ploam_log
+-			   call sites in the whole module — `ploam_fsm+0x74` @0x69b5c (DS) and
+-			   `ploam_msg_send+0x28` @0x69d58 (US) — and we already implement BOTH
+-			   at the matching sites (drv_onu_ploam.c:2998 with size 0xc, and
+-			   :113/:148). So every downstream message was logged TWICE: once when
+-			   it entered the ring, once when the FSM consumed it.
+-			   ⚠ It matters more with the drain loop than it did without one: a
+-			   burst of N messages would have pushed 2N events into the per-FD event
+-			   FIFO that #157 sizes from the event mask, i.e. we could overflow the
+-			   very FIFO stock dimensions for the single-log rate. */
+-			if (read_msg == 0)
+-				ploam_ctx->ds_ring_prod = newprod;
+-			else if (read_msg == -3)
+-				break;
+-		} while ((gtc_r32(downstr_gtc_dsstat_1) & GTC_DSSTAT_1_RXDAT)
+-			 && ++drain_guard < ONU_PLOAM_DS_DRAIN_MAX);
+-
+-		/* #FAITHFUL-DEVIATION(ds_ploam drain bound) — DEVIATIONS A14, task #110.
+-		   ⚠ MARKER ADDED 2026-09-09 by 999zzzzr5 (#326): this site carried a
+-		   `#FAITHFUL-PORT` block and no deviation-class marker at all, so the
+-		   regenerable census at the head of DEVIATIONS.md could not rediscover it
+-		   and the register UNDER-counted by one. The prose below is unchanged and
+-		   was already correct; only the marker is new. Gate 2bm pins the bound.
+-		   DEFENSIVE BOUND — ours-extra, deliberately. The oracle's loop is bounded
+-		   only by the hardware FIFO emptying. Two of our own exits are naturally
+-		   bounded (a successful read advances prod, so after at most
+-		   PLOAM_DS_RING_SIZE-1 of them the ring-full arm breaks out), but a
+-		   gtc_ploam_rd that keeps returning a non-zero, non-(-3) code WITHOUT
+-		   consuming a FIFO entry would spin forever with RXDAT stuck set. This runs
+-		   in interrupt context on a board whose only hard recovery is a physical
+-		   re-seat, so the bound costs nothing and the alternative is unrecoverable.
+-		   Same precedent as lock_audit's rationale: a verbatim transcription can
+-		   inherit a hazard stock tolerates but we cannot. */
+-		if (drain_guard >= ONU_PLOAM_DS_DRAIN_MAX)
+-			ONU_DEBUG_ERR("PLOAM ds drain loop hit the %u-iteration bound",
+-				      (unsigned int)ONU_PLOAM_DS_DRAIN_MAX);
+-
+-		if (read_msg == -3) {
+-			/* #FAITHFUL-PORT (#110, patch 999x): THE OVERFLOW RECOVERY ARM.
+-			   ORACLE @0x1fd5c-0x1fe04, and WE IMPLEMENTED NONE OF IT beyond the
+-			   flush. This is the most PON-consequential gap left in #110: on
+-			   fiber, an overflow used to leave us sitting in O5 still
+-			   transmitting against a PLOAM stream we have lost sync with —
+-			   exactly what an OLT rogue-detects.
+-			   ⚠ Order is the oracle's: flush, then ACK, then reset the ring. */
+-			gtc_ploam_rd_flush();				/* @0x1fd5c */
+-			gtc_w32(GTC_DSISTAT_1_RXDAT,
+-				downstr_gtc_dsistat_1);			/* @0x1fd6c */
+-			/* RING RESET (@0x1fd80 `sb $zero,-0xfa5($2)` = cons,
+-			   @0x1fd84 `sb $zero,-0xfa6($2)` = prod). Ours left the indices
+-			   where they were, so the post-overflow ring still held stale
+-			   entries the consumer would read as fresh. */
+-			ploam_ctx->ds_ring_cons = 0;
+-			ploam_ctx->ds_ring_prod = 0;
+-			if (ploam_ctx->curr_state == PLOAM_STATE_O5) {	/* @0x1fd8c */
+-				/* ORACLE $LC25 @.rodata.str1.4+0xaed8. */
+-				ONU_DEBUG_ERR("PLOAM loss detected, it could cause "
+-					      "unencrypted GEM ports, forcing OLT "
+-					      "reconfig");
+-				/* CUT UPSTREAM, then force O1. `gtc_tx_control(0,1)`
+-				   @0x1fda4 is the 2-arg form landed by 999n (#158) —
+-				   a0 = enable 0, a1 = ploam_request_only 1.
+-				   `ploam_fsm_state_set(&ctrl->ploam_ctx, O1)` @0x1fdd4 is
+-				   a TAIL CALL (`j`, $ra already restored), so in the
+-				   oracle the PLOAM handler RETURNS here; its caller (the
+-				   gtc_ds PRIMARY handler @0x4abac) then returns
+-				   IRQ_WAKE_THREAD and the threaded half runs ploam_fsm
+-				   immediately. Ours is the COMBINED handler, so falling
+-				   through to this function's own ploam_fsm() call IS that
+-				   composition — not an extra step. */
+-				gtc_tx_control(0, 1);			/* @0x1fda4 */
+-				ploam_fsm_state_set(ploam_ctx,
+-						    PLOAM_STATE_O1);	/* @0x1fdd4 */
+-			} else {
+-				/* ORACLE $LC26 @.rodata.str1.4+0xaf28, tail call @0x1fe00. */
+-				ONU_DEBUG_ERR("PLOAM loss detected, but not in O5");
+-			}
+-		}
+-	}
+-
+-	/* #FAITHFUL-PORT (#110 D7 Part B, patch 999y): the oracle's gtc_ds PRIMARY handler
+-	   anon@0x4abac calls `onu_synce_gtc_lof_handle(ctrl)` @0x4abc4 IMMEDIATELY AFTER
+-	   `onu_gtc_ds_ploam_handle` @0x4abbc, so this is the faithful position relative to the DS-PLOAM
+-	   work above.
+-	   ⚠ ORDERING CAVEAT, stated rather than glossed: in the oracle the PLOAM handle and this call
+-	   both run in the HARDIRQ primary, strictly BEFORE any of onu_gtc_ds_handle (the threaded
+-	   half). Ours is the COMBINED handler, so the sync/GTCLOF legs above — which are the threaded
+-	   half's work — have already run by the time we get here. The relative order of ploam-handle
+-	   then lof-handle IS preserved, which is what this call site is about; the absolute
+-	   interleaving with the A-half differs by construction and is the standing consequence of the
+-	   combined decomposition, not something this patch introduces. */
+-	onu_synce_gtc_lof_handle(ctrl);				/* @0x4abc4 */
++	/* #FAITHFUL-999zzzzs7 (W315/W316): the DS-PLOAM drain and the SyncE-LOF handling that sat here
++	   from 2026-07 to r517 now run in the HARD-IRQ PRIMARY — onu_isr_gtc_ds_primary ->
++	   onu_gtc_ds_ploam_handle (above) -> onu_synce_gtc_lof_handle — exactly where the oracle
++	   runs them (anon@0x4abac @0x4abbc/@0x4abc4). THIS function is the oracle's THREAD/TIMER
++	   leg @0x21544 (984 B), whose callee set has NO gtc_ploam_rd: it CONSUMES the ring (one
++	   ploam_fsm per wake), it never fills it. The 0x98C0 early-out at the top of this function
++	   is that leg's own @0x215c0 and is only correct because the primary has already drained
++	   and acked; do not move the drain back here. */
+ 	/* BER interval expired */
+ 	if ((downstr_gtc_dsistat_1 & ploam_ctx->
+ 	     dsimask) & GTC_DSISTAT_1_BERINTV) {
+diff -urN a/src/drv_onu_linux.c b/src/drv_onu_linux.c
+--- a/src/drv_onu_linux.c	2026-09-15 09:59:04.051790641 +0100
++++ b/src/drv_onu_linux.c	2026-09-15 09:59:04.059003225 +0100
+@@ -146,7 +146,11 @@
+ 	uint32_t irq_num;
+ 	/** IRQ name. Will be displayed under /proc/interrupts */
+ 	char *irq_name;
+-	/** ISR handler */
++	/** #FAITHFUL-999zzzzs7: hard-IRQ PRIMARY handler, or NULL. Oracle irq_tbl entry +0x08 —
++	    non-NULL for exactly ONE of the eight entries (gtc_ds), .rel.data 0x7b8 ->
++	    .text+0x4abac (W315 §1.2). */
++	irq_hndl_fct_t irq_prim;
++	/** ISR handler — the THREAD half when irq_prim is set (oracle entry +0x0c) */
+ 	irq_hndl_fct_t irq_hndl;
+ 	/** true if irq handler requested */
+ 	bool installed;
+@@ -156,6 +160,7 @@
+ 	volatile unsigned long duration;
+ };
+ 
++STATIC irqreturn_t onu_isr_gtc_ds_primary(int irq, void *ctrl);
+ STATIC irqreturn_t onu_isr_gtc_ds(int irq, void *ctrl);
+ STATIC irqreturn_t onu_isr_gtc_us(int irq, void *ctrl);
+ STATIC irqreturn_t onu_isr_iqm(int irq, void *ctrl);
+@@ -184,23 +189,37 @@
+    a thread), so the oracle model is storm-proof by construction. This also resolves the
+    "fsqm IRNEN armed at source but unserviced" inconsistency (fsqm_irq_handle now ported =
+    IRNCR read/decode/W1C-ack). Evidence: IRQ_WIRING_ORACLE_FINDINGS.md §1.
+-   GTC_DS stays single-handler: the oracle SPLITS it (primary onu_gtc_ds_ploam_handle + thread
+-   onu_gtc_ds_handle) but our onu_gtc_ds_handle is the COMBINED collect+FSM handler (it calls
+-   ploam_fsm(), common.c) — re-audit CONFIRMED functionally equivalent, no split needed. */
++   #FAITHFUL-999zzzzs7 (2026-09-15) — GTC_DS IS SPLIT AGAIN, AS THE ORACLE SPLITS IT. This paragraph
++   used to read: "GTC_DS stays single-handler: the oracle SPLITS it (primary
++   onu_gtc_ds_ploam_handle + thread onu_gtc_ds_handle) but our onu_gtc_ds_handle is the COMBINED
++   collect+FSM handler — re-audit CONFIRMED functionally equivalent, no split needed." THAT WAS
++   WRONG, and the first fibre run of the port (wake_logs/bootlog_ram.txt, an outside tester's
++   FTTR OLT) is the measurement: with the drain inside the thread and behind the thread's own
++   0x98C0/ring-empty early-out, an RXDAT-only interrupt returned without draining or acking,
++   the level line re-fired on every ONESHOT unmask, irq/101-gtc_ds stormed at SCHED_FIFO 50
++   (`sched: RT throttling activated`), the FIFO overflowed, and the -3 arm tore down a working
++   O5 session every ~18 s. The bench never showed it because RXDAT never sets fibre-less.
++   ORACLE (W315 §1.2/§1.3/§2, re-derived from the binary): irq_tbl @.data+0x7b0, stride 0x18;
++   entry 0 (gtc_ds) is the ONLY entry with a primary (.rel.data 0x7b8 -> .text+0x4abac); the
++   flags immediate is 0x100 (IRQF_PROBE_SHARED, 3.10 numbering) raised to 0x2100 by
++   `movz $20,$2,$21` @0x4bdb0 ONLY when the primary is NULL — i.e. IRQF_ONESHOT for the seven
++   primary-less lines and NO oneshot for gtc_ds, whose primary acks RXDAT itself and narrows
++   DSIMASK_1 to RXDAT for the thread window. Ours below mirrors that exactly (IRQF_PROBE_SHARED
++   is a sharing-diagnostic bit with no behaviour on an unshared line and is not passed). */
+ struct onu_irq_table onu_irq_tbl[] = {
+-	{FALCON_IRQ_GTC_DS,	  "gtc_ds",  onu_isr_gtc_ds,	   false, 0},
+-	{FALCON_IRQ_GTC_US,	  "gtc_us",  onu_isr_gtc_us,	   false, 0},
+-	{FALCON_IRQ_IQM,	  "iqm",     onu_isr_iqm,	   false, 0},
+-	{FALCON_IRQ_TMU,    	  "tmu",     onu_isr_tmu,	   false, 0},
+-	{FALCON_IRQ_CONFIG_BREAK, "cfg_brk", onu_isr_config_break, false, 0},
+-	{FALCON_IRQ_TOD,    	  "tod",     onu_isr_tod,	   false, 0},
+-	{FALCON_IRQ_LINK1,    	  "link",    onu_isr_link,	   false, 0},
++	{FALCON_IRQ_GTC_DS,	  "gtc_ds",  onu_isr_gtc_ds_primary,	onu_isr_gtc_ds,	   false, 0},
++	{FALCON_IRQ_GTC_US,	  "gtc_us",  NULL,	onu_isr_gtc_us,	   false, 0},
++	{FALCON_IRQ_IQM,	  "iqm",     NULL,	onu_isr_iqm,	   false, 0},
++	{FALCON_IRQ_TMU,    	  "tmu",     NULL,	onu_isr_tmu,	   false, 0},
++	{FALCON_IRQ_CONFIG_BREAK, "cfg_brk", NULL,	onu_isr_config_break, false, 0},
++	{FALCON_IRQ_TOD,    	  "tod",     NULL,	onu_isr_tod,	   false, 0},
++	{FALCON_IRQ_LINK1,    	  "link",    NULL,	onu_isr_link,	   false, 0},
+ 	/* #FAITHFUL-AUDIT SCE (name corrected 2026-07-23): oracle onu_irq_tbl entry 8 =
+ 	   hwirq 92, name "config" (@.rodata 0x1485c — live /proc/interrupts shows "CONFIG"),
+ 	   thread_fn @0x4a6f4 = sce_istat_get(ack all 4 banks) -> istat2-b28 -> psm_event_set.
+ 	   NOT dormant: the oracle unmasks ictrl2 bit28 at the end of EVERY PE fw download
+ 	   (gpe_sce_download @0x252c4, never cleared) — SCE92_ORACLE_FINDINGS.md. */
+-	{FALCON_IRQ_SCE,    	  "config",  onu_isr_sce,	   false, 0}
++	{FALCON_IRQ_SCE,    	  "config",  NULL,	onu_isr_sce,	   false, 0}
+ };
+ 
+ static struct class *gpon_class;
+@@ -1395,6 +1414,28 @@
+ 		onu_irq_tbl[idx].duration = diff;
+ }
+ 
++/* #FAITHFUL-999zzzzs7 (W315 §2 / §7): THE gtc_ds HARD-IRQ PRIMARY — ORACLE anon@0x4abac (0x48 B, zero
++   conditional branches, three jals, returns literal 2 = IRQ_WAKE_THREAD unconditionally):
++       4abbc  jal onu_gtc_ds_ploam_handle      ; drain the FIFO into the ring, ack RXDAT
++       4abc4  jal onu_synce_gtc_lof_handle     ; LOF (DSISTAT_1 bit 6)
++       4abd8  jal gtc_downstream_imask_set     ; a0 = cached dsimask & 1 (andi @0x4abdc) — quiesce
++   The thread half (onu_isr_gtc_ds below, oracle anon@0x4ab10) then runs onu_gtc_ds_handle and
++   RESTORES the full mask. Between the two, DSIMASK_1 is RXDAT-only, so a fresh PLOAM can still
++   interrupt and be drained here while every alarm source waits for the thread; that is why the
++   split line is registered WITHOUT IRQF_ONESHOT (see the table header).
++   ⚠ This runs in hard-IRQ context. Its closure is udelay/printk/timers/MMIO only (see
++   onu_gtc_ds_ploam_handle's header); anything that sleeps belongs in onu_isr_gtc_ds. */
++STATIC irqreturn_t onu_isr_gtc_ds_primary(int irq, void *ctrl)
++{
++	struct onu_control *c = (struct onu_control *)ctrl;
++
++	(void)onu_gtc_ds_ploam_handle(c);			/* @0x4abbc */
++	onu_synce_gtc_lof_handle(c);				/* @0x4abc4 */
++	gtc_downstream_imask_set(c->ploam_ctx.dsimask &
++				 GTC_DSIMASK_1_RXDAT);		/* @0x4abd8, andi 0x1 @0x4abdc */
++	return IRQ_WAKE_THREAD;					/* literal 2 @0x4abe8 */
++}
++
+ STATIC irqreturn_t onu_isr_gtc_ds(int irq, void *ctrl)
+ {
+ 	unsigned long t = jiffies;
+@@ -1772,10 +1813,15 @@
+ 				   with the level line MASKED (IRQF_ONESHOT) until it completes. Stops the
+ 				   fiber-less hardirq re-fire livelock and makes event_add/down() in the body
+ 				   legal (thread ctx). request_irq(flags=0) was the port-flattening bug. */
++				/* #FAITHFUL-999zzzzs7: oracle @0x4bde8 — a1 = entry+0x08 (primary), a2 = entry+0x0c
++				   (thread_fn), flags = 0x100 | (primary ? 0 : 0x2000) via `movz` @0x4bdb0. A
++				   primary-less line MUST be oneshot (the kernel refuses otherwise); the split
++				   line must NOT be, or its primary could never re-run to drain a PLOAM that
++				   arrives while the thread half is still running. */
+ 				res = request_threaded_irq(onu_irq_tbl[i].irq_num,
+-					     NULL,
++					     onu_irq_tbl[i].irq_prim,
+ 					     onu_irq_tbl[i].irq_hndl,
+-					     IRQF_ONESHOT,
++					     onu_irq_tbl[i].irq_prim ? 0 : IRQF_ONESHOT,
+ 					     onu_irq_tbl[i].irq_name,
+ 					     &onu_control[0]);
+ 				if (res) {

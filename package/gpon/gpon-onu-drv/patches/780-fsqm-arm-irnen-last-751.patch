@@ -1,0 +1,212 @@
+FSQM: arm IRNEN LAST, as the oracle does (fidelity; does NOT fix the ACCMEM) — #132
+
+🔴🔴 RESULT FIRST, BECAUSE MY ROOT CAUSE WAS WRONG. Measured on image r63: the boot-time
+`FSQM Error (0x00001000): ACCMEM` + `FSQM Error (0x00000000)` pair is STILL PRESENT, unchanged,
+and IRQ 147 still reads 2. The reordering below is oracle-faithful and boot-validated with zero
+regression, so it is RETAINED as a fidelity fix — but the title's original claim ("kills the
+boot-time ACCMEM") was FALSE and the mechanism argued further down is RETRACTED. #132 stays OPEN.
+
+WHAT SURVIVES (still verified, still worth having):
+  - the oracle writes IRNEN TWICE and the EARLY one is a ZERO (@0x536c8 `move $5,$zero`), which is
+    what fsqm_basic_init's own "- all interrupts disabled" contract already promised;
+  - the ARM (0x1111000) is the LAST register write in oracle fsqm_init, @0x53890-0x5389c, right
+    before the epilogue at 0x538a0;
+  - our build now matches that instruction-for-instruction (see VERIFIED IN THE BUILT OBJECT below);
+  - the earlier in-tree note WAS half right in the way described: it saw only the second write and
+    so replaced the early zero instead of adding a late arm. That much stands.
+
+WHAT IS RETRACTED: the claim that the LLT-population loop is what trips ACCMEM, and therefore that
+closing the "armed while LSARNG is unprogrammed" window would silence it. If that were the whole
+story r63 would be quiet. It is not.
+
+WHAT THE FAILURE RULES OUT AND WHAT IT LEAVES. fsqm_init is called from GPE init
+(drv_onu_gpe.c:4734/:5031), NOT from module load — so it runs at ~t=92 s, which matches the error
+timestamp exactly; the site is right, the mechanism is not. Two candidates remain:
+  (a) the ACCMEM latch is set even while MASKED, and arming at the end merely REVEALS it. The
+      register doc supports this being possible: IRNCR "shows the currently active interrupt events
+      MASKED WITH the corresponding enable bits of IRNEN", i.e. IRNCR is a masked VIEW of a separate
+      latch. ⚠ But then stock should log too, and stock logs zero — so if (a) is true, something
+      else about stock's sequence clears or avoids the latch, and we have not found it. Note the
+      oracle does NOT re-clear IRNCR before arming (no +0x10 write in its tail).
+  (b) the violating access happens AFTER the arm, i.e. later in GPE/PE bring-up rather than in
+      fsqm_init at all — in which case the LLT loop was never the source.
+NEXT DIAGNOSTIC, and it discriminates (a) from (b) in ONE boot: add a temporary read of IRNICR
+(+0x14, "returns the UNMASKED interrupt events") immediately after fsqm_llt_init() and immediately
+before the arm, and log it. Non-zero there ⇒ (a), the loop violates and the latch is sticky through
+masking. Zero there ⇒ (b), and the hunt moves downstream of fsqm_init. Also worth capturing
+tailcapr (+0x20) inside the ISR before the W1C ack — it holds the OFSQ TAIL captured at the
+violation and would name the offending LSA; reading it later is useless (live r63 reads 0).
+
+SEVERITY IS UNCHANGED AND STILL LOW, measured not assumed: ctrl=0x1 so ALLOC_FRZ (bit 1) is CLEAR,
+so no violation ever stopped allocation; live r63 pool healthy (ofsc=0x47c7 = 18375 free of an
+18400 range, lsarng=0x47ff0020 => MINLSA=32/MAXLSA=18431, irncr=0, tailcapr=0).
+
+r63 BARS (no regression): BIDIRECTIONAL OK, inbound 4/4 RTT 1.637/1.975/2.810 ms, tcp/22 live,
+lct0+exc carrier=1, IRQ-92 delta/10 s = 0, 0 panic/BUG/Oops/Call-Trace, 770's gains all held
+("timer N is pending" 0, "size 0" 0, no raw RXDBG printk), COP TICK 100/100.
+
+--- original patch rationale below; read it with the retraction above in mind ---
+
+
+Fixes the recurring boot pair
+    FSQM Error (0x00001000): ACCMEM
+    FSQM Error (0x00000000):
+which stock does NOT print (its dmesg has zero FSQM lines, and IRQ 147 reads 0 in
+port_scoping/stock_bench_baseline/interrupts_106s.txt). It is an INIT-ORDER defect of ours, not a
+datapath fault — and it was introduced by an earlier "faithfulness" fix that was HALF RIGHT.
+
+WHAT THE BIT MEANS. ACCMEM = FSQM IRNCR bit 12, documented in drv_onu_reg_fsqm.h:393 as "RAM Access
+Violation — a memory access was done either with an ADDRESS OR DATA outside the allowed address
+range [MINLSA...MAXLSA] ... When CTRL.ALLOC_FRZ is enabled, the allocation is subsequently stopped.
+This bit is edge-sensitive." fsqm_llt_init() populates the free list with `wdata = i + 1` into
+ram[i]; those DATA words are LSAs and are range-checked against LSARNG. LSARNG is programmed only at
+the END of fsqm_llt_init, so throughout the population loop it still holds its reset value and every
+entry looks out-of-range. With IRNEN already armed, the first such write latched ACCMEM => one
+logged error per boot; the second line (0x00000000) is a duplicate ISR entry that found IRNCR
+already W1C-acked by the first.
+
+THE ROOT CAUSE, AND THE EARLIER MISTAKE. The oracle writes IRNEN **TWICE**, and the previous note in
+fsqm_basic_init saw only the second one. It read:
+    "oracle fsqm_init@0x5388c writes 0x1111000 to fsqm IRNEN ... We wrote 0 ... Restore the oracle
+     value."
+so it replaced the EARLY zero with the arm value, instead of ADDING a late arm. Both oracle writes,
+disassembled:
+    @0x536c4  lw    $4, 0x0($17)          ; fsqm base
+    @0x536c8  move  $5, $zero             ; <== value 0
+    @0x536cc  jal   reg_w32
+    @0x536d0  addiu $4, $4, 0x18          ; IRNEN  (delay slot)   => IRNEN = 0, EARLY
+    ...
+    @0x5388c  lw    $4, 0x0($17)
+    @0x53890  lui   $5, 0x111
+    @0x53894  addiu $5, $5, 0x1000        ; <== 0x1111000
+    @0x53898  jal   reg_w32
+    @0x5389c  addiu $4, $4, 0x18          ; IRNEN  (delay slot)   => ARM, LAST WRITE
+    @0x538a0  lw    $ra, 0x2c($sp)        ; epilogue
+The early zero is exactly what fsqm_basic_init's own contract comment already promised
+("- all interrupts disabled"), so the two halves now agree.
+
+Full oracle fsqm_init order (@0x53588, 840 B), decoded instruction by instruction:
+  IRNEN=0 @0x536d0 · irnicr=0 @0x536e0 · ofsc,fsqt0..4 @0x536f0-0x53740 ·
+  LLT population LOOP @0x53760-0x5379c (`bnez $2, 0x53760`) · ofsq @0x537f4 · ofsc @0x53808 ·
+  LSARNG @0x5382c · ofsq @0x53838 · io_buf_rd/wr @0x5383c-0x53888 · IRNEN=0x1111000 @0x5389c.
+⭐ Note the oracle runs the SAME loop with the SAME un-programmed LSARNG and logs nothing — so the
+mechanism is not about LSARNG timing at all, it is purely that the exposure window is zero-length.
+That also disposes of a worry worth recording: if masked events were latched and merely revealed on
+arming, moving the arm would only DELAY the error. Stock demonstrably arms last and logs zero, so on
+this hardware they are not.
+
+NOT A MASKING DIFFERENCE. Our IRNEN VALUE was already oracle-exact (0x1111000 = bits 12/16/20/24 =
+ACCMEM/FRMEM/FROVLO/ALLNIL). Stock arms the same four bits. The only difference was WHEN.
+
+SEVERITY BEFORE THE FIX: benign, and MEASURED on r62 rather than assumed — ctrl=0x1 so ALLOC_FRZ
+(bit 1) was CLEAR, and the datasheet only stops allocation on a violation when that bit is set. The
+pool was healthy: ofsc=0x47c7 (18375 free of an 18400-entry range), lsarng=0x47ff0020 =>
+MINLSA=32/MAXLSA=18431, ofsq=0x427b427f (both pointers in range), irncr=irnicr=tailcapr=0. Worth
+fixing anyway because an armed error interrupt across a knowingly-inconsistent window is a
+false-alarm generator, and these are the bits that must mean something once fiber brings real
+segment churn.
+
+VERIFIED IN THE BUILT OBJECT, not just the source. fsqm_basic_init/fsqm_llt_init inline into
+fsqm_init (@0x144, 976 B). Both IRNEN writes are present with the right values and the tail is
+instruction-for-instruction the oracle's, down to the same 0x2c($sp) return slot:
+    ours   0x254 lw $4,0($17) · 0x258 move $5,$zero · 0x25c jal · 0x260 addiu $4,$4,0x18   (=0)
+    ours   0x424 lw $4,0($17) · 0x428 lui $5,0x111 · 0x42c addiu $5,$5,0x1000 · 0x430 jal ·
+           0x434 addiu $4,$4,0x18 · 0x438 lw $ra,0x2c($sp)                                 (=arm)
+Also confirmed fsqm_init is the SOLE writer of FSQM IRNEN in the tree: fsqm_irq_set/_get have no
+callers, and no other file touches fsqm's irnen.
+
+ACCEPTANCE (this wave adds no new symbol, so MARKER_SYM stays at 760's onu_timer_thread and
+build_verify's check 2b section byte-identity is what authenticates freshness; the boot IS the
+acceptance): `FSQM Error` count 0 in dmesg (was 2) · IRQ 147 count 0 (stock baseline 0) · and no
+regression on the r62 bars — bidirectional ping, SSH, lct0 carrier=1, rx_dropped=0, IRQ-92 delta 0,
+no panic/BUG/Oops/Call-Trace.
+
+DELIBERATELY NOT IN THIS PATCH (bisect over theorize — one change per validated image): the oracle's
+tail order is ofsq -> ofsc -> LSARNG -> ofsq while fsqm_llt_init does ofsq -> ofsc -> LSARNG, and the
+oracle zeroes IRNEN before irnicr where we do the reverse (two independent mask-off writes, so the
+order between them is immaterial). Neither can affect the ACCMEM window, which is bounded entirely
+by the IRNEN arm.
+--- a/src/drv_onu_ll_fsqm.c
++++ b/src/drv_onu_ll_fsqm.c
+@@ -201,6 +201,57 @@
+ 	fsqm_w32_mask(0, 0x1, io_buf_rd);
+ 	fsqm_w32_mask(0, 0x0, io_buf_wr);
+ 
++	/* #132/patch 780 — ARM THE FSQM ERROR INTERRUPTS **LAST**, exactly where the oracle does.
++	   🔴 THE CAUSAL CLAIM THIS PATCH ORIGINALLY MADE WAS **FALSIFIED**. It shipped as r63 and
++	   the `FSQM Error (0x00001000): ACCMEM` pair is UNCHANGED, IRQ 147 still 2. 780 is kept
++	   as a **FIDELITY** fix only — our arming order really was wrong versus the oracle — but
++	   it is NOT the cause and #132 stays OPEN. The r64 probe later placed the violation
++	   ~204 ms AFTER the second fsqm_init arm, i.e. downstream of init entirely, coinciding
++	   with the first allocation (OFSQ head 0x20 -> 0x24). The ORDER described below is an
++	   accurate reading of the oracle; only the "this is why the error happens" part is
++	   retracted. See AUDIT_FIX_LOG §RESUME HERE.
++
++	   ACCMEM (bit 12, drv_onu_reg_fsqm.h:393) = "RAM Access Violation - a memory access was
++	   done either with an ADDRESS OR DATA outside the allowed address range [MINLSA...MAXLSA]",
++	   edge-sensitive. fsqm_llt_init() writes `wdata = i + 1` into ram[i] for the whole free
++	   list; those DATA values are LSAs, and they are range-checked against LSARNG. LSARNG is
++	   only programmed at the END of fsqm_llt_init (drv_onu_ll_fsqm.c, `fsqm_w32(wdata, lsarng)`),
++	   so during the population loop it still holds its reset value and every entry looks
++	   out-of-range. With IRNEN armed beforehand the very first such write latched ACCMEM =>
++	   one logged error per boot, plus one duplicate ISR entry that found IRNCR already acked
++	   (hence the 0x00000000 line).
++
++	   ⭐ The oracle does the SAME loop with the SAME un-programmed LSARNG and logs NOTHING,
++	   because it runs the whole thing with IRNEN = 0 and arms only at the very end. Order,
++	   decoded instruction by instruction from oracle fsqm_init (@0x53588, 840 B):
++	     IRNEN = 0            @0x536c8/0x536d0   (in the "disable all interrupts" phase)
++	     irnicr = 0           @0x536e0
++	     ofsc, fsqt0..4       @0x536f0 .. 0x53740
++	     LLT population loop  @0x53760 .. 0x5379c  (`bnez $2, 0x53760`)
++	     ofsq  = +0x24        @0x537f4
++	     ofsc  = +0x2c        @0x53808
++	     LSARNG= +0x180       @0x5382c
++	     ofsq  = +0x24        @0x53838
++	     io_buf_rd/+0x8, io_buf_wr/+0xc  @0x5383c .. 0x53888
++	     IRNEN = 0x1111000    @0x53890-0x5389c  <=== LAST WRITE, then epilogue @0x538a0
++	   Our IRNEN VALUE was already oracle-exact (bits 12/16/20/24 = ACCMEM/FRMEM/FROVLO/ALLNIL),
++	   so this was never a masking difference: stock arms the same four bits and still logs zero
++	   purely because its exposure window is zero-length.
++
++	   ⚠ Benign before the fix, MEASURED on r62 rather than assumed: ctrl=0x1 so ALLOC_FRZ
++	   (bit 1) was CLEAR, and the datasheet only stops allocation on a violation when that bit
++	   is set. Pool was healthy (ofsc=0x47c7 = 18375 free of an 18400 range, lsarng=0x47ff0020
++	   => MINLSA=32/MAXLSA=18431, ofsq=0x427b427f both pointers in range, irncr=irnicr=0).
++	   The reason to fix it anyway: an armed error interrupt across a knowingly-inconsistent
++	   window is a false-alarm generator, and these are the bits that must mean something once
++	   fiber brings real segment churn.
++
++	   ⬜ NOT FIXED HERE, tracked separately: the oracle's tail order is ofsq -> ofsc -> LSARNG
++	   -> ofsq, while fsqm_llt_init() does ofsq -> ofsc -> LSARNG. Deliberately left alone so
++	   this image tests ONE change (bisect over theorize); it cannot affect the ACCMEM window,
++	   which is bounded by the IRNEN arm. */
++	fsqm_w32(0x1111000, irnen);
++
+ 	/*fsqm_w32_mask(0, FSQM_CTRL_ACT_EN, ctrl);*/
+ 
+ 	fsqm_init_done = true;
+@@ -236,10 +287,19 @@
+ 	/* Disable all interrupts */
+ 	fsqm_w32(0, irncr);
+ 	fsqm_w32(0, irnicr);
+-	/* #FAITHFUL-AUDIT B-fsqm-irnen: oracle fsqm_init@0x5388c writes 0x1111000 (bits
+-	   12,16,20,24) to fsqm IRNEN, arming the 4 FSQM IRQ sources. We wrote 0, which left
+-	   patch 360's fsqm(83)/fsqm_err(147) ISRs cosmetic (never fire). Restore the oracle value. */
+-	fsqm_w32(0x1111000, irnen);
++	/* #132/patch 780: this MUST be 0 here, and the 0x1111000 arm belongs at the END of
++	   fsqm_init() — see the block comment there. The earlier note claimed "the oracle writes
++	   0x1111000 to IRNEN [here]; we wrote 0 ... restore the oracle value", which was HALF
++	   right and produced the boot-time `FSQM Error (0x00001000): ACCMEM`: the oracle writes
++	   IRNEN **TWICE**, and this early one is a ZERO.
++	   Disassembled, both writes: @0x536c8 `move $5, $zero` then `jal reg_w32` with
++	   $4 = fsqm+0x18 (delay slot @0x536d0) => IRNEN = 0 here, matching this function's own
++	   "- all interrupts disabled" contract above. The ARM is @0x53890-0x5389c
++	   (`lui $5, 0x111; addiu $5, $5, 0x1000` => 0x1111000, $4 = fsqm+0x18), which is the LAST
++	   register write in the oracle's fsqm_init before its epilogue at 0x538a0.
++	   ⛔ Do NOT "restore the oracle value" here again — arming before fsqm_llt_init() populates
++	   the LLT is exactly the defect. */
++	fsqm_w32(0, irnen);
+ 
+ 	fsqm_w32(0, ofsc);
+ 	fsqm_w32(0, fsqt0);

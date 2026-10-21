@@ -1,0 +1,489 @@
+Fix the MPD ioctl payload to the 7.5.1 wire ABI (unblocks the optic FSM)
+
+The stock 7.5.1 userland sends a 100-byte struct optic_mpd_config; we declared
+the 4.5.0 78-byte shape. Reading the stock payload through it made
+cal_current[2] alias the HIGH BYTE of scalefactor_mod[0] (always 2048 = 0x0800,
+so always 8), which failed the {OFF,OPEN,100UA,1MA} guard and returned
+OPTIC_STATUS_POOR (-4001) deterministically on every unit and every boot. That
+single guard is why config_read[MPD] was never set and why the optic state
+machine never left INIT (task #106 gate 1 / #107).
+
+Layout evidence -- five independent sources, all agreeing:
+  1. Oracle disassembly, BOTH directions: mpd_cfg_set @0xc824 and mpd_cfg_get
+     @0xa510. mpd_cfg_get memsets 0x64 = 100 bytes @0xa534; both loop exactly
+     3 times over the gain banks (@0xc84c $13=3, @0xa550 $10=3).
+  2. The oracle's own "mpdcs"/"mpdcg" CLI help text, which enumerates all 16
+     fields with their C types in wire order.
+  3. The unit's own factory calibration (fw_printenv goi_config -> a gzipped tar
+     containing etc/config/goi_config): config goi 'monitor' carries exactly
+     THREE TiaGain_PL* / MPD_Calibration_PL* values and, crucially, MPDxt_PL0..2
+     and Imodref_PL0..2 -- the two trailing int16[3] arrays. It carries no
+     cid_mask / cid_size / ratio_coarse_fine at all.
+  4. The stock ocal binary's uci namespace: monitor.PowerSave,
+     monitor.rogue_onu_interburst, monitor.ImodScalCorr_PL%d, monitor.MPDxt_PL%d,
+     monitor.Imodref_PL%d -- and NO rogue_onu_intraburst, which is exactly why
+     the oracle's mpd_cfg_set force-zeroes that field (sw $zero,0x6f4 @0xc938)
+     while mpd_cfg_get returns it (@0xa60c).
+  5. `optic mpdcg` on a working stock unit:
+       errorcode=0 tia_gain_selector="1 1 3" cal_current="3 3 2"
+       scalefactor_mod="2048 2048 2048" ... powersave=1 rogue_interburst=0
+       rogue_intraburst=0 old_cal_dualloop_reg=0 old_cal_offset_subst=0
+       old_gain_correction=0 old_cal_fcsi_bfd_reg=0
+       mpd_xt="644 776 2677" imodref="6558 3465 1711"
+
+7.5.1 vs 4.5.0, on the wire:
+  - head arrays are [3] not [4]: 4.5.0's OPTIC_GAINBANK_GLOBAL is not on the
+    7.5.1 wire, so cal_current starts at +0x03 rather than +0x04 and every later
+    field shifts.
+  - REMOVED: ratio_coarse_fine, cid_size_p0/p1, cid_match_all_p0/p1,
+    cid_mask_p0/p1.
+  - ADDED: old_cal_dualloop_reg, old_cal_offset_subst, old_gain_correction,
+    old_cal_fcsi_bfd_reg (backwards-compatibility flags ocal derives from the
+    OCAL version that produced the calibration), plus mpd_xt[3] and imodref[3].
+  - rogue_interburst/intraburst widened from bool to uint32_t.
+  Net 78 -> 100 bytes. A compile-time assert pins the size so this cannot drift
+  silently and re-create the bug in an unflagged form.
+
+The CLI sscanf and sprintf format strings are taken VERBATIM from the oracle's
+.rodata, so the stock `optic` binary keeps working against them.
+
+⚠ NOT fixed here, deliberately -- optic_ll_mpd_init is still 4.5.0-shaped and
+now has no wire source for the fields it reads. Mitigated by seeding the two
+values the oracle's DUAL_LOOP register constants actually decode to (MIN_BITS 8,
+MATCH_ALL clear); cid_mask_p0/p1 stay 0 because the oracle's optic_ll_mpd_init
+never writes the comparepattern register at all, so there is no measured value
+to seed. The remaining optic_ll_mpd_init deltas (two hard DUAL_LOOP presets
+selected by old_cal_dualloop_reg, TRACEREG_EN clear, and the fact that the
+oracle's version does NOT write comparepattern / threshold_ctrl /
+threshold_sumctrl / threshold_sum_persistency and does not call
+optic_ll_mpd_path_cfg_set) touch laser-protection registers and are tracked with
+the laser wave. All constants are recorded in
+port_scoping/OPTIC_MPD_CONFIG_ORACLE_SPEC.md so that is transcription, not
+rediscovery.
+
+--- a/src/include/drv_optic_mpd_interface.h	2026-07-29 23:29:34.467373701 +0100
++++ b/src/include/drv_optic_mpd_interface.h	2026-07-29 23:35:24.248244680 +0100
+@@ -45,64 +45,112 @@
+    @{
+ */
+ 
++/** Number of gain banks ON THE 7.5.1 WIRE.
++
++    ⚠ This is deliberately NOT OPTIC_GAINBANK_MAX. 4.5.0's enum optic_gainbank
++    has a 4th entry (OPTIC_GAINBANK_GLOBAL) and OPTIC_GAINBANK_MAX == 4, which
++    also sizes internal driver state (drv_optic_common.h dac_offset_tia_*).
++    The 7.5.1 ioctl payload carries only THREE (one per power level); shrinking
++    OPTIC_GAINBANK_MAX instead would silently resize unrelated internal arrays.
++    See port_scoping/OPTIC_MPD_CONFIG_ORACLE_SPEC.md. */
++#define OPTIC_MPD_WIRE_GAINBANKS	3
++/** Number of transmit power levels on the wire (== OPTIC_POWERLEVEL_MAX). */
++#define OPTIC_MPD_WIRE_POWERLEVELS	3
++
+ /** MPD configuration parameters. Used by \ref FIO_MPD_CFG_SET and
+-   \ref FIO_MPD_CFG_GET. */
++   \ref FIO_MPD_CFG_GET.
++
++   ⚠ 7.5.1 WIRE LAYOUT — 100 bytes exactly. Do not reorder, do not widen.
++   Every offset below was read out of BOTH directions of the 7.5.1 oracle
++   (mpd_cfg_set @0xc824, mpd_cfg_get @0xa510 -- they agree), the field NAMES
++   come from the oracle's own "mpdcs"/"mpdcg" CLI help text, and the whole
++   thing was then confirmed on the wire against a working stock unit:
++
++     optic mpdcg -> tia_gain_selector="1 1 3" cal_current="3 3 2"
++                    scalefactor_mod="2048 2048 2048" powersave=1
++                    rogue_interburst=0 rogue_intraburst=0
++                    old_cal_dualloop_reg=0 old_cal_offset_subst=0
++                    old_gain_correction=0 old_cal_fcsi_bfd_reg=0
++                    mpd_xt="644 776 2677" imodref="6558 3465 1711"
++
++   The 4.5.0 shape was 78 bytes with a DIFFERENT tail (ratio_coarse_fine,
++   cid_size_p*, cid_match_all_p*, cid_mask_p*) and [4]-wide head arrays. Reading
++   a stock 100-byte payload through it made cal_current[2] alias the high byte of
++   scalefactor_mod[0] (2048 = 0x0800 => 8), which failed the {OFF,OPEN,100UA,1MA}
++   guard and returned OPTIC_STATUS_POOR (-4001) on every unit, every boot. That
++   was the sole reason config_read[MPD] never got set and the optic state machine
++   never left INIT. */
+ struct optic_mpd_config {
+-	/** TIA gain configuration, four gain bank selections are provided:
++	/** TIA gain configuration, one per transmit power level:
+ 	   - 0: Power level 0 (0 dB).
+ 	   - 1: Power level 1 (-3 dB).
+ 	   - 2: Power level 2 (-6 dB).
+-	   - 3: Global setting (used for coarse/fine ratio calibration). */
+-	uint8_t tia_gain_selector[4];
++	   goi_config supplies exactly TiaGain_PL0..PL2 -- there is no 4th value. */
++	uint8_t tia_gain_selector[OPTIC_MPD_WIRE_GAINBANKS];
+ 	/** Calibration current definition, per gain bank selection
+-	    (100uA or 1mA), according to the tia_gain_selector settings. */
+-	uint8_t cal_current[4];
++	    (100uA or 1mA), according to the tia_gain_selector settings.
++	    goi_config: MPD_Calibration_PL0..PL2. */
++	uint8_t cal_current[OPTIC_MPD_WIRE_GAINBANKS];
+ 
+ 	/** Scaling factor for the translation between Imod and Dmod per transmit
+-	    power level, ~1	<<OPTIC_FLOAT2INTSHIFT_CORRFACTOR */
+-	uint16_t scalefactor_mod[3];
++	    power level, ~1	<<OPTIC_FLOAT2INTSHIFT_CORRFACTOR
++	    (ocal: monitor.ImodScalCorr_PL%d; defaults to 2048 = 1<<11) */
++	uint16_t scalefactor_mod[OPTIC_MPD_WIRE_POWERLEVELS];
+ 
+ 	/** DcalrefP0 at Tref, individual values per transmit power level. */
+-	int32_t dcal_ref_p0[3];
++	int32_t dcal_ref_p0[OPTIC_MPD_WIRE_POWERLEVELS];
+ 	/** DcalrefP1 at Tref, individual values per transmit power level. */
+-	int32_t dcal_ref_p1[3];
++	int32_t dcal_ref_p1[OPTIC_MPD_WIRE_POWERLEVELS];
+ 	/** DrefP0, individual values per transmit power level. */
+-	int32_t dref_p0[3];
++	int32_t dref_p0[OPTIC_MPD_WIRE_POWERLEVELS];
+ 	/** DrefP1, individual values per transmit power level. */
+-	int32_t dref_p1[3];
++	int32_t dref_p1[OPTIC_MPD_WIRE_POWERLEVELS];
+ 
+-	/** Coarse/fine DAC ratio for
+-	    P0/P1 << OPTIC_FLOAT2INTSHIFT_COARSEFINERATIO */
+-	uint16_t ratio_coarse_fine;
+-	/** Power-save mode */
++	/** Power-save mode (ocal: monitor.PowerSave) */
+ 	enum optic_activation powersave;
+-
+-	/** Number of CID bits for P0 detection */
+-	uint8_t cid_size_p0;
+-	/** Number of CID bits for P1 detection */
+-	uint8_t cid_size_p1;
+-	/** Select, if any (false) or all (true) bits of p0 CID mask
+-	    have to be set.
+-	    - false: any bit of p0 CID mask has to be set.
+-	    - true: all bits of p0 CID mask have to be set. */
+-	bool cid_match_all_p0;
+-	/** Select, if any (false) or all (true) bits of p1 CID mask
+-	    have to be set.
+-	    - false: any bit of p1 CID mask has to be set.
+-	    - true: all bits of p1 CID mask have to be set. */
+-	bool cid_match_all_p1;
+-	/** CID mask for P0 detection */
+-	uint16_t cid_mask_p0;
+-	/** CID mask for P1 detection */
+-	uint16_t cid_mask_p1;
+-	/* Select rogue interburst alarms.
+-	   - false: disable interburst alarms 
+-  	   - true: enable interburst alarms */
+-	bool rogue_interburst;
+-	/* Select rogue intraburst alarms.
+-	   - false: disable intraburst alarms 
+-  	   - true: enable intraburst alarms */
+-	bool rogue_intraburst;
++	/** Rogue-ONU interburst alarm enable (ocal: monitor.rogue_onu_interburst).
++	    Widened from 4.5.0's bool to uint32_t by 7.5.1. */
++	uint32_t rogue_interburst;
++	/** Rogue-ONU intraburst alarm enable.
++	    ⚠ There is no monitor.rogue_onu_intraburst in ocal's uci namespace and
++	    the oracle's mpd_cfg_set FORCES this to 0 (sw $zero,0x6f4 @0xc938) while
++	    mpd_cfg_get returns it (@0xa60c). Kept on the wire, ignored on SET. */
++	uint32_t rogue_intraburst;
++
++	/** Backwards-compatibility flags. ocal derives these from the OCAL version
++	    recorded in the calibration ("calibration was done with OCAL V %d.%d.%d"
++	    -> "no backwards compatibility mode used"); a current 7.5.1 calibration
++	    leaves all four OFF, which is what a stock unit reports.
++
++	    old_cal_dualloop_reg selects which DUAL_LOOP register preset
++	    optic_ll_mpd_init programs (oracle @0x16588):
++	      ON  (1) -> 0x001E31DA  (MIN_AZ 15, MIN_DET_BITS 1, CAPTURE_WIDTH 7,
++	                              AZ_DELAY 1) == 4.5.0's DEFAULT_DUAL_LOOP_*
++	      OFF (0) -> 0x000270DE  (MIN_AZ  1, MIN_DET_BITS 3, CAPTURE_WIDTH 3,
++	                              AZ_DELAY 3)
++	    In both presets MIN_BITS is 8, MATCH_ALL is clear and TRACEREG_EN is
++	    CLEAR -- i.e. 7.5.1 dropped cid_size_p0/p1 and cid_match_all_p0/p1 from
++	    the wire and hard-coded them.
++	    ⚠ DO NOT write "p*" followed by a slash anywhere in a C comment: the
++	    resulting "*" + "/" closes the comment early. That exact typo broke this
++	    file's first build. */
++	enum optic_activation old_cal_dualloop_reg;
++	/** Use the old offset-substitution calibration behaviour.
++	    The oracle stores the INVERSE at ctrl+0x5c8 (ctrl+0x5c8 = (wire != 1)),
++	    which gates optic_mpd_mpd_calibration / optic_mpd_p_calibration /
++	    cal_mpd_trimming_*. */
++	enum optic_activation old_cal_offset_subst;
++	/** Use the old gain-correction behaviour (read by optic_mpd_p_calibration). */
++	enum optic_activation old_gain_correction;
++	/** Use the old FCSI/BFD register behaviour (read by optic_bosa_init). */
++	enum optic_activation old_cal_fcsi_bfd_reg;
++
++	/** MPD crosstalk compensation per transmit power level.
++	    7.5.1-only; goi_config: MPDxt_PL0..PL2 (ocal: monitor.MPDxt_PL%d). */
++	int16_t mpd_xt[OPTIC_MPD_WIRE_POWERLEVELS];
++	/** Imod reference per transmit power level.
++	    7.5.1-only; goi_config: Imodref_PL0..PL2 (ocal: monitor.Imodref_PL%d). */
++	int16_t imodref[OPTIC_MPD_WIRE_POWERLEVELS];
+ } __PACKED__;
+ 
+ /** MPD trace buffer contents. Used by \ref FIO_MPD_TRACE_GET. */
+--- a/src/drv_optic_mpd.c	2026-07-29 23:29:34.469294328 +0100
++++ b/src/drv_optic_mpd.c	2026-07-29 23:35:33.901133221 +0100
+@@ -31,6 +31,13 @@
+ #include "drv_optic_ll_dcdc_apd.h"
+ #include "drv_optic_ll_int.h"
+ 
++/** The 7.5.1 FIO_MPD_CFG_SET/GET payload is EXACTLY 100 bytes. The stock uClibc
++    userland (ocal, optic) is byte-compiled against that; a silent size change
++    here re-creates the -4001 bug in a form nothing would flag. mpd_cfg_get in the
++    oracle memsets 0x64 bytes @0xa534, which is where the 100 comes from. */
++typedef char optic_mpd_config_is_100_bytes[
++	(sizeof(struct optic_mpd_config) == 100) ? 1 : -1];
++
+ /** Chip dependend settings of max bias current */
+ #define DEFAULT_A12_BIASMAX 78
+ #define DEFAULT_A21_BIASMAX DEFAULT_A12_BIASMAX
+@@ -50,17 +57,19 @@
+ 	if (param == NULL)
+ 		return OPTIC_STATUS_ERR;
+ 
+-	/* monitor */
+-	for (gb=0; gb<OPTIC_GAINBANK_MAX; gb++) {
++	/* monitor -- THREE gain banks on the 7.5.1 wire, not OPTIC_GAINBANK_MAX(4) */
++	for (gb=0; gb<OPTIC_MPD_WIRE_GAINBANKS; gb++) {
+ 		if (param->tia_gain_selector[gb] > 3)
+ 			return OPTIC_STATUS_POOR;
+ 
+ 		monitor->tia_gain_selector[gb] = param->tia_gain_selector[gb];
+ 		monitor->tia_gain_selector_quality[gb]  = OPTIC_QUALITY_CONFIG;
+ 
+-		if ((param->cal_current[gb] != OPTIC_CAL_OFF) &&
+-		    (param->cal_current[gb] != OPTIC_CAL_OPEN) &&
+-		    (param->cal_current[gb] != OPTIC_CAL_100UA) &&
++		/* The 7.5.1 oracle accepts ONLY 100uA/1mA here: @0xc888 it does
++		   `addiu -2` then `sltiu 2`, i.e. (cal_current - 2) < 2. 4.5.0 also
++		   allowed OFF/OPEN. Stock sends "3 3 2" so both would pass -- this is
++		   tightened for faithfulness, it is NOT what caused -4001. */
++		if ((param->cal_current[gb] != OPTIC_CAL_100UA) &&
+ 		    (param->cal_current[gb] != OPTIC_CAL_1MA))
+ 			return OPTIC_STATUS_POOR;
+ 
+@@ -76,20 +85,43 @@
+ 		monitor->dref_p0[pl]          = param->dref_p0[pl];
+ 		monitor->dref_p1[pl]          = param->dref_p1[pl];
+ 		monitor->dref_quality[pl]     = OPTIC_QUALITY_CONFIG;
++
++		monitor->mpd_xt[pl]           = param->mpd_xt[pl];
++		monitor->imodref[pl]          = param->imodref[pl];
+ 	}
+ 
+-	monitor->ratio_coarse_fine = param->ratio_coarse_fine;
+ 	monitor->powersave         = param->powersave;
+ 
+-	monitor->cid_size_p0       = param->cid_size_p0;
+-	monitor->cid_size_p1       = param->cid_size_p1;
+-	monitor->cid_match_all_p0  = param->cid_match_all_p0;
+-	monitor->cid_match_all_p1  = param->cid_match_all_p1;
+-	monitor->cid_mask_p0       = param->cid_mask_p0;
+-	monitor->cid_mask_p1       = param->cid_mask_p1;
+ 	monitor->rogue_interburst = param->rogue_interburst;
++	/* oracle @0xc938: `sw $zero, 0x6f4($16)` -- SET always forces 0, GET returns
++	   whatever is stored. ocal has no monitor.rogue_onu_intraburst to send. */
+ 	monitor->rogue_intraburst = 0;
+ 
++	monitor->old_cal_dualloop_reg = param->old_cal_dualloop_reg;
++	monitor->old_cal_offset_subst = param->old_cal_offset_subst;
++	monitor->old_gain_correction  = param->old_gain_correction;
++	monitor->old_cal_fcsi_bfd_reg = param->old_cal_fcsi_bfd_reg;
++
++	/* 7.5.1 removed cid_size_p0/p1 and cid_match_all_p0/p1 from the wire and
++	   hard-coded them inside optic_ll_mpd_init. Both of the oracle's DUAL_LOOP presets
++	   (0x001E31DA / 0x000270DE) decode to MIN_BITS == 8 and MATCH_ALL clear, so
++	   seed the internal fields with exactly those measured values rather than
++	   leaving them at 0 -- which is what 4.5.0's register computation would
++	   otherwise silently use now that nothing writes them.
++	   ⚠ cid_mask_p0/p1 stay 0: the oracle's optic_ll_mpd_init never writes the
++	   comparepattern register (pma+0x1c4) at all, so there is NO measured value
++	   to seed. Tracked with the rest of the optic_ll_mpd_init faithfulness work
++	   (see OPTIC_MPD_CONFIG_ORACLE_SPEC.md "still divergent"). */
++	monitor->cid_size_p0       = 8;
++	monitor->cid_size_p1       = 8;
++	monitor->cid_match_all_p0  = false;
++	monitor->cid_match_all_p1  = false;
++	/* ratio_coarse_fine is no longer configured: 7.5.1 MEASURES the coarse/fine
++	   ratio (ctrl+0x77c, zeroed by optic_ctrl_reset, produced by
++	   optic_ll_mpd_cfratio_{mpd,p}_find and reported as coarse_fine_ratio_mpd by
++	   cal_mpd_offset_find). Leaving it 0 = "not calibrated yet", the faithful
++	   initial state. */
++
+ 	/* ready to read tables & read configs */
+ 	p_ctrl->state.config_read[OPTIC_CONFIGTYPE_MPD] = true;
+ 	optic_state_set ( p_ctrl, OPTIC_STATE_CONFIG );
+@@ -112,8 +144,8 @@
+ 
+ 	memset ( param, 0, sizeof(struct optic_mpd_config) );
+ 
+-	/* monitor */
+-	for (gb=0; gb<OPTIC_GAINBANK_MAX; gb++) {
++	/* monitor -- THREE gain banks on the 7.5.1 wire, not OPTIC_GAINBANK_MAX(4) */
++	for (gb=0; gb<OPTIC_MPD_WIRE_GAINBANKS; gb++) {
+ 		param->tia_gain_selector[gb] = monitor->tia_gain_selector[gb];
+ 		param->cal_current[gb]       = monitor->cal_current[gb];
+ 	}
+@@ -125,20 +157,21 @@
+ 		param->dcal_ref_p1[pl]      = monitor->dcal_ref_p1[pl];
+ 		param->dref_p0[pl]          = monitor->dref_p0[pl];
+ 		param->dref_p1[pl]          = monitor->dref_p1[pl];
++
++		param->mpd_xt[pl]           = monitor->mpd_xt[pl];
++		param->imodref[pl]          = monitor->imodref[pl];
+ 	}
+ 
+-	param->ratio_coarse_fine = monitor->ratio_coarse_fine;
+ 	param->powersave         = monitor->powersave;
+ 
+-	param->cid_size_p0       = monitor->cid_size_p0;
+-	param->cid_size_p1       = monitor->cid_size_p1;
+-	param->cid_match_all_p0  = monitor->cid_match_all_p0;
+-	param->cid_match_all_p1  = monitor->cid_match_all_p1;
+-	param->cid_mask_p0       = monitor->cid_mask_p0;
+-	param->cid_mask_p1       = monitor->cid_mask_p1;
+ 	param->rogue_interburst  = monitor->rogue_interburst;
+ 	param->rogue_intraburst  = monitor->rogue_intraburst;
+ 
++	param->old_cal_dualloop_reg = monitor->old_cal_dualloop_reg;
++	param->old_cal_offset_subst = monitor->old_cal_offset_subst;
++	param->old_gain_correction  = monitor->old_gain_correction;
++	param->old_cal_fcsi_bfd_reg = monitor->old_cal_fcsi_bfd_reg;
++
+ 	return OPTIC_STATUS_OK;
+ }
+ 
+--- a/src/drv_optic_common.h	2026-07-29 23:29:34.471201270 +0100
++++ b/src/drv_optic_common.h	2026-07-29 23:31:26.395973924 +0100
+@@ -687,12 +687,31 @@
+ 	/** Data quality flag dref settings */
+ 	enum optic_tableval_quality dref_quality[OPTIC_POWERLEVEL_MAX];
+ 
+-	/** coarse/fine ratio for P0/P1 << OPTIC_FLOAT2INTSHIFT_COARSEFINERATIO */
++	/** MPD crosstalk compensation per transmit power level (7.5.1 wire field,
++	    goi_config MPDxt_PL0..2) */
++	int16_t mpd_xt[OPTIC_POWERLEVEL_MAX];
++	/** Imod reference per transmit power level (7.5.1 wire field,
++	    goi_config Imodref_PL0..2) */
++	int16_t imodref[OPTIC_POWERLEVEL_MAX];
++
++	/** 7.5.1 backwards-compatibility flags, sent by ocal according to the OCAL
++	    version that produced the calibration. A current (7.5.1) calibration
++	    leaves all four OFF; a stock unit reports 0 0 0 0. */
++	enum optic_activation old_cal_dualloop_reg;
++	enum optic_activation old_cal_offset_subst;
++	enum optic_activation old_gain_correction;
++	enum optic_activation old_cal_fcsi_bfd_reg;
++
++	/** coarse/fine ratio for P0/P1 << OPTIC_FLOAT2INTSHIFT_COARSEFINERATIO.
++	    ⚠ 7.5.1 dropped this from the wire and MEASURES it instead (oracle
++	    ctrl+0x77c). Stays 0 until the calibration path fills it in. */
+ 	uint16_t ratio_coarse_fine;
+ 	/** power-save mode */
+ 	enum optic_activation powersave;
+ 
+-	/** number of CID bits for P0 detection */
++	/** number of CID bits for P0 detection.
++	    ⚠ Not on the 7.5.1 wire any more -- seeded from the oracle's DUAL_LOOP
++	    register constants (MIN_BITS == 8) in mpd_cfg_set. */
+ 	uint8_t cid_size_p0;
+ 	/** number of CID bits for P1 detection */
+ 	uint8_t cid_size_p1;
+--- a/src/drv_optic_cli.c	2026-07-29 23:29:34.472933874 +0100
++++ b/src/drv_optic_cli.c	2026-07-29 23:33:15.317728602 +0100
+@@ -1956,23 +1956,22 @@
+ 		"Short Form: mpdcs" OPTIC_CRLF
+ 		OPTIC_CRLF
+ 		"Input Parameter" OPTIC_CRLF
+-		"- uint8_t tia_gain_selector[4]" OPTIC_CRLF
+-		"- uint8_t cal_current[4]" OPTIC_CRLF
++		"- uint8_t tia_gain_selector[3]" OPTIC_CRLF
++		"- uint8_t cal_current[3]" OPTIC_CRLF
+ 		"- uint16_t scalefactor_mod[3]" OPTIC_CRLF
+ 		"- int32_t dcal_ref_p0[3]" OPTIC_CRLF
+ 		"- int32_t dcal_ref_p1[3]" OPTIC_CRLF
+ 		"- int32_t dref_p0[3]" OPTIC_CRLF
+ 		"- int32_t dref_p1[3]" OPTIC_CRLF
+-		"- uint16_t ratio_coarse_fine" OPTIC_CRLF
+ 		"- enum optic_activation powersave" OPTIC_CRLF
+-		"- uint8_t cid_size_p0" OPTIC_CRLF
+-		"- uint8_t cid_size_p1" OPTIC_CRLF
+-		"- bool cid_match_all_p0 \n   false = 0\n   true = 1" OPTIC_CRLF
+-		"- bool cid_match_all_p1 \n   false = 0\n   true = 1" OPTIC_CRLF
+-		"- uint16_t cid_mask_p0" OPTIC_CRLF
+-		"- uint16_t cid_mask_p1" OPTIC_CRLF
+-		"- bool rogue_interburst \n   false = 0\n   true = 1" OPTIC_CRLF
+-		"- bool rogue_intraburst \n   false = 0\n   true = 1" OPTIC_CRLF
++		"- uint32_t rogue_interburst" OPTIC_CRLF
++		"- uint32_t rogue_intraburst" OPTIC_CRLF
++		"- enum optic_activation old_cal_dualloop_reg" OPTIC_CRLF
++		"- enum optic_activation old_cal_offset_subst" OPTIC_CRLF
++		"- enum optic_activation old_gain_correction" OPTIC_CRLF
++		"- enum optic_activation old_cal_fcsi_bfd_reg" OPTIC_CRLF
++		"- int16_t mpd_xt[3]" OPTIC_CRLF
++		"- int16_t imodref[3]" OPTIC_CRLF
+ 		OPTIC_CRLF
+ 		"Output Parameter" OPTIC_CRLF
+ 		"- enum optic_errorcode errorcode" OPTIC_CRLF
+@@ -1985,8 +1984,11 @@
+ 	if ((ret = optic_cli_check_help(p_cmd, usage, bufsize_max, p_out)) >= 0) {
+ 		return ret;
+ 	}
+-	ret = optic_cli_sscanf(p_cmd, "%bu[4] %bu[4] %hu[3] %d[3] %d[3] %d[3] %d[3] %hu %u %bu %bu %bu %bu %hu %hu %bu %bu", &param.tia_gain_selector[0], &param.cal_current[0], &param.scalefactor_mod[0], &param.dcal_ref_p0[0], &param.dcal_ref_p1[0], &param.dref_p0[0], &param.dref_p1[0], &param.ratio_coarse_fine, &param.powersave, &param.cid_size_p0, &param.cid_size_p1, &param.cid_match_all_p0, &param.cid_match_all_p1, &param.cid_mask_p0, &param.cid_mask_p1, &param.rogue_interburst, &param.rogue_intraburst);
+-	if (ret != 33) {
++	/* Format string taken VERBATIM from the 7.5.1 oracle's .rodata -- the stock
++	   `optic` userland binary composes the argument list against it, so this must
++	   match character for character. 16 conversions, 34 scanned items. */
++	ret = optic_cli_sscanf(p_cmd, "%bu[3] %bu[3] %hu[3] %d[3] %d[3] %d[3] %d[3] %u %u %u %u %u %u %u %hd[3] %hd[3]", &param.tia_gain_selector[0], &param.cal_current[0], &param.scalefactor_mod[0], &param.dcal_ref_p0[0], &param.dcal_ref_p1[0], &param.dref_p0[0], &param.dref_p1[0], &param.powersave, &param.rogue_interburst, &param.rogue_intraburst, &param.old_cal_dualloop_reg, &param.old_cal_offset_subst, &param.old_gain_correction, &param.old_cal_fcsi_bfd_reg, &param.mpd_xt[0], &param.imodref[0]);
++	if (ret != 34) {
+ 		return optic_cli_check_help("-h", usage, bufsize_max, p_out);
+ 	}
+ 	fct_ret = mpd_cfg_set(p_dev, &param);
+@@ -2016,23 +2018,22 @@
+ 		OPTIC_CRLF
+ 		"Output Parameter" OPTIC_CRLF
+ 		"- enum optic_errorcode errorcode" OPTIC_CRLF
+-		"- uint8_t tia_gain_selector[4]" OPTIC_CRLF
+-		"- uint8_t cal_current[4]" OPTIC_CRLF
++		"- uint8_t tia_gain_selector[3]" OPTIC_CRLF
++		"- uint8_t cal_current[3]" OPTIC_CRLF
+ 		"- uint16_t scalefactor_mod[3]" OPTIC_CRLF
+ 		"- int32_t dcal_ref_p0[3]" OPTIC_CRLF
+ 		"- int32_t dcal_ref_p1[3]" OPTIC_CRLF
+ 		"- int32_t dref_p0[3]" OPTIC_CRLF
+ 		"- int32_t dref_p1[3]" OPTIC_CRLF
+-		"- uint16_t ratio_coarse_fine" OPTIC_CRLF
+ 		"- enum optic_activation powersave" OPTIC_CRLF
+-		"- uint8_t cid_size_p0" OPTIC_CRLF
+-		"- uint8_t cid_size_p1" OPTIC_CRLF
+-		"- bool cid_match_all_p0 \n   false = 0\n   true = 1" OPTIC_CRLF
+-		"- bool cid_match_all_p1 \n   false = 0\n   true = 1" OPTIC_CRLF
+-		"- uint16_t cid_mask_p0" OPTIC_CRLF
+-		"- uint16_t cid_mask_p1" OPTIC_CRLF
+-		"- bool rogue_interburst \n   false = 0\n   true = 1" OPTIC_CRLF
+-		"- bool rogue_intraburst \n   false = 0\n   true = 1" OPTIC_CRLF
++		"- uint32_t rogue_interburst" OPTIC_CRLF
++		"- uint32_t rogue_intraburst" OPTIC_CRLF
++		"- enum optic_activation old_cal_dualloop_reg" OPTIC_CRLF
++		"- enum optic_activation old_cal_offset_subst" OPTIC_CRLF
++		"- enum optic_activation old_gain_correction" OPTIC_CRLF
++		"- enum optic_activation old_cal_fcsi_bfd_reg" OPTIC_CRLF
++		"- int16_t mpd_xt[3]" OPTIC_CRLF
++		"- int16_t imodref[3]" OPTIC_CRLF
+ 		OPTIC_CRLF;
+ #else
+ #undef usage
+@@ -2043,7 +2044,14 @@
+ 		return ret;
+ 	}
+ 	fct_ret = mpd_cfg_get(p_dev, &param);
+-	return sprintf(p_out, "errorcode=%d tia_gain_selector=\"%u %u %u %u\" cal_current=\"%u %u %u %u\" scalefactor_mod=\"%hu %hu %hu\" dcal_ref_p0=\"%d %d %d\" dcal_ref_p1=\"%d %d %d\" dref_p0=\"%d %d %d\" dref_p1=\"%d %d %d\" ratio_coarse_fine=%hu powersave=%u cid_size_p0=%u cid_size_p1=%u cid_match_all_p0=%u cid_match_all_p1=%u cid_mask_p0=%hu cid_mask_p1=%hu rogue_interburst=%u rogue_intraburst=%u " OPTIC_CRLF, (int)fct_ret, param.tia_gain_selector[0], param.tia_gain_selector[1], param.tia_gain_selector[2], param.tia_gain_selector[3], param.cal_current[0], param.cal_current[1], param.cal_current[2], param.cal_current[3], param.scalefactor_mod[0], param.scalefactor_mod[1], param.scalefactor_mod[2], param.dcal_ref_p0[0], param.dcal_ref_p0[1], param.dcal_ref_p0[2], param.dcal_ref_p1[0], param.dcal_ref_p1[1], param.dcal_ref_p1[2], param.dref_p0[0], param.dref_p0[1], param.dref_p0[2], param.dref_p1[0], param.dref_p1[1], param.dref_p1[2], param.ratio_coarse_fine, param.powersave, param.cid_size_p0, param.cid_size_p1, param.cid_match_all_p0, param.cid_match_all_p1, param.cid_mask_p0, param.cid_mask_p1, param.rogue_interburst, param.rogue_intraburst);
++	/* Output format taken VERBATIM from the 7.5.1 oracle's .rodata. Verified
++	   against a working stock unit:
++	     errorcode=0 tia_gain_selector="1 1 3" cal_current="3 3 2"
++	     scalefactor_mod="2048 2048 2048" ... old_cal_fcsi_bfd_reg=0
++	     mpd_xt="644 776 2677" imodref="6558 3465 1711"
++	   (the oracle emits the trailing OPTIC_CRLF via a %s argument; concatenating
++	    it here produces byte-identical output) */
++	return sprintf(p_out, "errorcode=%d tia_gain_selector=\"%u %u %u\" cal_current=\"%u %u %u\" scalefactor_mod=\"%hu %hu %hu\" dcal_ref_p0=\"%d %d %d\" dcal_ref_p1=\"%d %d %d\" dref_p0=\"%d %d %d\" dref_p1=\"%d %d %d\" powersave=%u rogue_interburst=%u rogue_intraburst=%u old_cal_dualloop_reg=%u old_cal_offset_subst=%u old_gain_correction=%u old_cal_fcsi_bfd_reg=%u mpd_xt=\"%hd %hd %hd\" imodref=\"%hd %hd %hd\" " OPTIC_CRLF, (int)fct_ret, param.tia_gain_selector[0], param.tia_gain_selector[1], param.tia_gain_selector[2], param.cal_current[0], param.cal_current[1], param.cal_current[2], param.scalefactor_mod[0], param.scalefactor_mod[1], param.scalefactor_mod[2], param.dcal_ref_p0[0], param.dcal_ref_p0[1], param.dcal_ref_p0[2], param.dcal_ref_p1[0], param.dcal_ref_p1[1], param.dcal_ref_p1[2], param.dref_p0[0], param.dref_p0[1], param.dref_p0[2], param.dref_p1[0], param.dref_p1[1], param.dref_p1[2], param.powersave, param.rogue_interburst, param.rogue_intraburst, param.old_cal_dualloop_reg, param.old_cal_offset_subst, param.old_gain_correction, param.old_cal_fcsi_bfd_reg, param.mpd_xt[0], param.mpd_xt[1], param.mpd_xt[2], param.imodref[0], param.imodref[1], param.imodref[2]);
+ }
+ 
+ /** Handle command

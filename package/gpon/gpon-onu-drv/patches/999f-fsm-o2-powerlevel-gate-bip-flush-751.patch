@@ -1,0 +1,141 @@
+# #152 BUNDLE A / A2 -- fsm_o2's four remaining divergences. All read in the .ko myself, and the
+# plan-of-record entry for A2 was checked rather than trusted (A1's had been wrong three ways).
+#
+# ⭐⭐ THE FIRST THING THE DIFF SHOWED WAS THAT THE HEADLINE NUMBER WAS MISLEADING, AND WHY.
+# The plan said "ours 380 B vs the oracle's 964 -- REAL divergence, not inlining", and a naive
+# callee count agrees alarmingly: the oracle's fsm_o2 reaches 21 distinct callees, ours reaches 3.
+# But ours DISPATCHES to named handlers (fsm_o2_us_oh_handle, 716 B) where the oracle INLINES the
+# same bodies. Compared TRANSITIVELY -- the rule CLAUDE.md already carries from patch 1000, "when
+# the two sides wrap differently, compare callee sets transitively" -- the real gap is FOUR:
+#      ORACLE-ONLY: gtc_bip_interval_set · gtc_bip_value_reset · gtc_ploam_flush · gtc_tx_control
+#      OURS-ONLY:   gtc_tx_enable · gtc_ploam_request_only_enable
+# and the OURS-ONLY pair is CORRECT, not a defect: the oracle's gtc_tx_control calls
+# gtc_ploam_request_only_enable ITSELF (verified -- it is in gtc_tx_control's own relocation set
+# @0x56E3C), while our gtc_tx_enable does not, so our direct call is the compensating path. That
+# is exactly the mistake patch 1000 made in the other direction and had to retract.
+#
+# 1. optic_powerlevel_set IS GATED ON POWER LEVEL 1 OR 2, and ours called it unconditionally.
+#    ORACLE @0x6B03C-@0x6B060 -- the branch structure is the whole content:
+#        6b048  bne  $4, 3, 0x6b058
+#        6b04c  sb   $4, 0x6fd($16)      <<< DELAY SLOT: powerlevel = pl, UNCONDITIONAL
+#        6b050  j    0x6b068             ; pl == 3 -> skip the call
+#        6b054  sb   $zero, 0x6fd($16)   ; pl == 3 -> powerlevel = 0, overwriting the delay slot
+#        6b058  beqz $4, 0x6b068         ; pl == 0 -> skip the call
+#    ⚠ CONSEQUENCE, and it is laser-adjacent: mode 0 "normal" is the COMMON case, so we wrote
+#    power level 0 to the optic on essentially every activation where stock writes nothing.
+#    ⭐ Our existing switch already produces the oracle's value mapping (0->0, 1->1, 2->2,
+#    reserved 3->0), so `powerlevel != 0` is equivalent to the oracle's test of the raw field in
+#    all four cases. No new state, one `if`.
+#
+# 2. sn_request_count = 0, NOT fine_ranged_delay = 0xffffffff. ORACLE @0x6AFEC
+#    `sw $zero, 0x72c($16)`, in the DELAY SLOT of `jal onu_random_get` @0x6AFE8 ⇒ unconditional.
+#    The oracle never touches fine_ranged_delay anywhere in O2. Dropping our store is safe as well
+#    as faithful: NOTHING in our tree reads that field -- the only surviving mention is a comment
+#    at drv_onu_ploam.c:802 about a running average kept elsewhere. Re-entering O2 restarts the
+#    activation, so the serial-number request count is the thing that must be reset.
+#
+# 3. gtc_bip_interval_set(0) @0x6B09C and gtc_bip_value_reset() @0x6B0A4, between gtc_tcont_set
+#    @0x6B08C and gtc_tx_control @0x6B0B0. Without them a BIP count accumulated during the
+#    PREVIOUS activation survives into this one and the first BER report after ranging is wrong.
+#    ⭐ Both are callable only because patch 999e ported gtc_bip_value_reset for
+#    ploam_fsm_cleanup -- the same pair appears in both functions, which is corroboration that
+#    999e's decode was right.
+#
+# 4. gtc_ploam_flush() @0x6B13C, immediately after gtc_delay_adjust @0x6B134. The burst timing has
+#    just been rewritten, so anything still queued in the upstream PLOAM FIFO would be transmitted
+#    at the wrong moment.
+#
+# ✅ NOT A GAP, checked: the oracle's two 16-bit zero stores at ctx+0x6E6 @0x6B098 and ctx+0x6E8
+# @0x6B0A0 (the second in gtc_bip_interval_set's delay slot) are the two offset shadows our
+# `offset_curr = 0; offset_corr = 0;` lines already clear.
+# ⬜ DEFERRED, unchanged: gtc_tx_control (192 B, absent from our tree) belongs with #151.
+#
+# ⛔ NO IN-BAND TEST. fsm_o2 runs only during PON activation. Acceptance is gate 2an plus the
+# oracle reads above.
+#
+# ⚠ FILENAME `999f-`: OpenWrt applies patches in LEXICAL order. See the 999a header.
+#
+diff -ru a/src/drv_onu_ploam.c b/src/drv_onu_ploam.c
+--- a/src/drv_onu_ploam.c
++++ b/src/drv_onu_ploam.c
+@@ -278,7 +278,16 @@
+ 	gtc_random_delay_set(ploam_ctx->rand_delay);
+ 	gtc_preassigned_delay_set(ploam_ctx->padelay);
+ 	optic_ll_tx_laserdelay_set( 0 );
+-	ploam_ctx->fine_ranged_delay = 0xffffffff;
++	/* #FAITHFUL-PORT (#152 A2, patch 999f): the oracle zeroes the SERIAL-NUMBER REQUEST
++	   COUNT here, and never touches fine_ranged_delay anywhere in O2.
++	   ORACLE @0x6AFEC `sw $zero, 0x72c($16)` — and it is in the DELAY SLOT of
++	   `jal onu_random_get` @0x6AFE8, so it is UNCONDITIONAL, not part of any branch.
++	   ctx+0x72C is sn_request_count (patch 750 established that offset).
++	   ⚠ Dropping the fine_ranged_delay store is safe AND faithful: nothing in our tree
++	   reads that field — the only surviving mention is a comment at drv_onu_ploam.c:802
++	   describing a running average that lives elsewhere. Re-entering O2 restarts the
++	   activation, so the SN-request count is what must be reset. */
++	ploam_ctx->sn_request_count = 0;
+ 	ONU_DEBUG_MSG("FSM O2 using random delay = 0x%x",
+ 		      ploam_ctx->rand_delay);
+ 	ONU_DEBUG_MSG("FSM O2 using pre-assigned delay = 0x%x",
+@@ -303,7 +312,25 @@
+ 		ONU_DEBUG_WRN("FSM O2 - using reserved power level mode");
+ 		break;
+ 	}
+-	optic_powerlevel_set( ploam_ctx->powerlevel );
++	/* #FAITHFUL-PORT (#152 A2, patch 999f): CALL ONLY FOR POWER LEVEL 1 OR 2.
++	   ORACLE @0x6B03C-@0x6B060, and the branch structure matters:
++	       6b03c  lbu  $4, 0x9($17)        ; pl = msg byte 9
++	       6b044  andi $4, $4, 0x3
++	       6b048  bne  $4, 3, 0x6b058
++	       6b04c  sb   $4, 0x6fd($16)      ; <<< DELAY SLOT: powerlevel = pl, UNCONDITIONAL
++	       6b050  j    0x6b068             ; pl == 3 -> skip the call entirely
++	       6b054  sb   $zero, 0x6fd($16)   ; pl == 3 -> powerlevel = 0 (overwrites the above)
++	       6b058  beqz $4, 0x6b068         ; pl == 0 -> skip the call
++	       6b060  jal  optic_powerlevel_set
++	   ⇒ the call happens for pl in {1,2} only. Our switch above ALREADY produces the
++	   oracle's value mapping (0->0, 1->1, 2->2, reserved 3->0), so testing the stored
++	   powerlevel is equivalent to the oracle's test of the raw field in all four cases —
++	   pl==3 and pl==0 both leave it 0, and both skip.
++	   ⚠ WHY THIS MATTERS: mode 0 (normal) is the COMMON case, so the unconditional call
++	   wrote laser power level 0 to the optic on essentially every activation where stock
++	   writes nothing at all. That is a laser-adjacent write with no fiber-less symptom. */
++	if (ploam_ctx->powerlevel != 0)
++		optic_powerlevel_set( ploam_ctx->powerlevel );
+ 
+ 	gtc_threshold_set(ploam_ctx->sf_threshold, ploam_ctx->sd_threshold);
+ 
+@@ -312,6 +339,22 @@
+ 	octrlg_tcont_set(OMCI_TCIX, 0xFE);
+ 	gtc_tcont_set(OMCI_TCIX, 0xFE);
+ 
++	/* #FAITHFUL-PORT (#152 A2, patch 999f): stop BER measurement and zero the BIP counter
++	   on re-entry to O2. ORACLE @0x6B09C `gtc_bip_interval_set` with `move $4,$zero`
++	   @0x6B094 (a0 = 0), then @0x6B0A4 `gtc_bip_value_reset` with no arguments. Both sit
++	   between gtc_tcont_set @0x6B08C and gtc_tx_control @0x6B0B0, which is where they are
++	   placed here. Without them a BIP count accumulated during the PREVIOUS activation
++	   survives into this one, so the first BER report after ranging is wrong.
++	   ⭐ Both callees exist only because patch 999e ported gtc_bip_value_reset (oracle
++	   @0x56EFC, 20 B) for ploam_fsm_cleanup — the same pair appears in both functions.
++	   ⚠ gtc_bip_interval_set(0) returns -2 and clamps to GTC_BERRINTV_MIN in BOTH
++	   implementations; the oracle ignores that return here and so do we. */
++	(void)gtc_bip_interval_set(0);
++	gtc_bip_value_reset();
++
++	/* ORACLE @0x6B098 / @0x6B0A0: two 16-bit zero stores to ctx+0x6E6 and ctx+0x6E8,
++	   the second in gtc_bip_interval_set's DELAY SLOT. Those are the two offset shadows
++	   our next two lines already clear. */
+ 	ploam_ctx->offset_curr = 0;
+ 	ploam_ctx->offset_corr = 0;
+ 
+@@ -338,6 +381,12 @@
+ 	/* ORACLE @0x6B134: pre-ranging state, so ranged_delay is 0 here. */
+ 	gtc_delay_adjust(false, 0, (uint32_t)ploam_ctx->offset_curr << 3);
+ 
++	/* #FAITHFUL-PORT (#152 A2, patch 999f): ORACLE @0x6B13C, immediately after
++	   gtc_delay_adjust @0x6B134. Discards anything still queued in the upstream PLOAM
++	   FIFO before the serial number goes out — the burst timing has just been rewritten,
++	   so a message queued under the OLD offset would be transmitted at the wrong moment. */
++	gtc_ploam_flush();
++
+ 	gtc_ploam_request_only_enable(true);
+ 	gtc_tx_enable(true);
+ 

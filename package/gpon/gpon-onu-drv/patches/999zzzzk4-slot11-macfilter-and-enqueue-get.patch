@@ -1,0 +1,169 @@
+Lock CALL-GRAPH parity 5/8: ALL SIX slot-11 (+0x108) sites, plus the two slot-12 sites in gpe_enqueue_enable_get (task #348)
+
+Slot 11 had NO object on our side, so none of its six sites existed.  999zzzzk0 adds
+`mac_filter_lock'; this patch writes the sites:
+  mac_filter_use (oracle anon@0x33afc)  get @0x33b38  rel @0x33c28  a3 "mac_filter_use"
+  gpe_mac_filter_delete                 get @0x3ad80  rel @0x3ae64  a3 "mac_filter_unuse"  <-- inlined helper's name
+  gpe_mac_filter_set                    get @0x3ce50  rel @0x3cee8  a3 "mac_filter_set"
+  gpe_enqueue_enable_get (slot 12)      get @0x3b324  rel @0x3b35c  a3 "gpe_enqueue_enable_get"
+Two of the three slot-11 a3 literals are NOT our enclosing symbol, so they are passed explicitly.
+
+ORACLE, and it is the same fact behind every patch in this series (W238 §2.1, re-read here against
+port_scoping/oracle_751/ko/mod_onu.ko): onu_spin_lock_get @0x4cc7c takes (lock, MODE, flags) and at
+MODE 1 the `beq $5,$2,0x4cca8' @0x4cc8c jumps STRAIGHT PAST `jal local_bh_disable' to `mfc0 $3,$9'
++ `sw $3,0x8($16)' + return 0.  It acquires nothing, disables nothing and calls nothing.  199 of
+the oracle's 201 spin sites are mode 1; the two that are not are cop_message (mode 4), which we
+already have.  Since 999zzzzi0 our primitive dispatches on the same mode and 999zzzzi9 made the
+object the oracle's 24-byte profiler slot, so an oracle lock call is now transcribable VERBATIM.
+
+HAZARD REVIEW (every added site): mode = ONU_LOCK_MODE_NONE at every one, zero at ONU_LOCK_MODE_BH.
+No exclusion is created, so no lock-order and no sleep-under-lock question arises; `lock_audit'
+cannot change verdict because there is no critical section to walk.  The one region with a real
+history (gpe_egress_queue_cfg_set, #69) is handled in its own later patch, with its own note.
+
+GATE / BLAST RADIUS: as 999zzzzk2.  string_diff gains the oracle literals "mac_filter_use",
+"mac_filter_unuse", "mac_filter_set" (all three currently ORACLE-ONLY), retiring three rows.
+
+diff -urN a/src/drv_onu_gpe.c b/src/drv_onu_gpe.c
+--- a/src/drv_onu_gpe.c	2026-09-08 21:08:17.630028007 +0100
++++ b/src/drv_onu_gpe.c	2026-09-08 21:08:17.639372969 +0100
+@@ -159,6 +159,10 @@
+    ⛔ Do NOT reintroduce it as "extra safety": two objects for one lock is how two
+    callers end up excluding each other on different things. */
+ extern onu_lock_t mc_engine_lock;		/* oracle (ctrl+0x2d94)+0xe93c, $LC16 */
++/* #FAITHFUL-999zzzzk4 (task #348): the oracle's slot 11 (global_onu_locks+0x108), 6 sites, all in the
++   MAC-filter trio.  Object defined in drv_onu_linux.c by 999zzzzk0, uninitialised like every
++   other global slot (the oracle names none of them -- W238 §1).  Mode 1 = no exclusion. */
++extern onu_lock_t mac_filter_lock;		/* oracle global_onu_locks+0x108 */
+ 
+ int gem_port_remove(const uint16_t gem_port_id)
+ {
+@@ -2194,14 +2198,21 @@
+ 	uint32_t *o = (uint32_t *)out;
+ 	uint32_t en = 0;
+ 	enum onu_errorcode ret;
++	unsigned long flags = 0;
+ 
+ 	if (qid >= 0x100) {			/* oracle @0x3b2d8: qid < 256 */
+ 		ONU_DEBUG_ERR("gpe_enqueue_enable_get: invalid queue %u", qid);
+ 		return ONU751_VALUE_RANGE_ERR;
+ 	}
++	/* #FAITHFUL-999zzzzk4 (task #348): ORACLE get @0x3b324 / release @0x3b35c on slot 12
++	   (global_onu_locks+0x120, the enqueue slot we already have as enqueue_lock),
++	   a3 "gpe_enqueue_enable_get" (.rodata+0x1ab2c).  Two of the five slot-12 sites we lacked. */
++	onu_spin_lock_get(&enqueue_lock, ONU_LOCK_MODE_NONE, &flags);
+ 	ret = gpe_enqueue_row_read(p_dev, qid, NULL, &en);
+ 	o[0] = qid;				/* out[0] = qid echo */
+ 	o[1] = en;				/* out[1] = enable bool */
++	(onu_spin_lock_release)(&enqueue_lock, ONU_LOCK_MODE_NONE, flags,
++				"gpe_enqueue_enable_get");
+ 	return ret;
+ }
+ 
+@@ -2273,7 +2284,13 @@
+ 	struct gpe_table_entry entry;
+ 	enum onu_errorcode ret;
+ 	uint32_t index;
++	unsigned long flags = 0;
+ 
++	/* #FAITHFUL-999zzzzk4 (task #348): ORACLE's shared MAC-filter add worker anon@0x33afc takes
++	   global_onu_locks+0x108 at @0x33b38 and releases at @0x33c28 with a3 "mac_filter_use"
++	   (.rodata+0x1a5b0).  Slot 11 had no object on our side at all, so all six of its sites
++	   were unrepresented; 999zzzzk0 adds mac_filter_lock.  Mode 1 excludes nothing. */
++	onu_spin_lock_get(&mac_filter_lock, ONU_LOCK_MODE_NONE, &flags);
+ 	mac_filter_pack(&entry, (idx_or_auto == 0xffffffff) ? 0 : idx_or_auto, mac);
+ 	/* #FAITHFUL-PORT(999zzzzb1): SIGNAL "INDEX UNKNOWN" SO THE COP ALLOCATES A ROW.
+ 	   We mapped the auto-assign sentinel 0xffffffff to index 0 and left `nil` at the 0 the
+@@ -2300,14 +2317,22 @@
+ 	   into a hardware forwarding row, the same class as the four sanctioned bound deviations. */
+ 	entry.nil = (idx_or_auto == 0xffffffff) ? 1u : 0u;
+ 	ret = gpe_table_entry_intcmd(p_dev->ctrl, &entry, ONU_GPE_COP_ADD);
+-	if (ret != ONU_STATUS_OK && ret != GPE_STATUS_COP_ENTRY_EXISTS)	/* -0xfa4 = success-like */
++	if (ret != ONU_STATUS_OK && ret != GPE_STATUS_COP_ENTRY_EXISTS) {	/* -0xfa4 = success-like */
++		(onu_spin_lock_release)(&mac_filter_lock, ONU_LOCK_MODE_NONE, flags,
++					"mac_filter_use");
+ 		return ret;
++	}
+ 	index = entry.index;				/* HW-assigned, read back */
+-	if (index >= 256)
++	if (index >= 256) {
++		(onu_spin_lock_release)(&mac_filter_lock, ONU_LOCK_MODE_NONE, flags,
++					"mac_filter_use");
+ 		return GPE_STATUS_COP_OUT_OF_MEMORY;	/* -0xfa3 */
++	}
+ 	if (out_index)
+ 		*out_index = index;
+ 	mac_filter_cnt[index]++;
++	(onu_spin_lock_release)(&mac_filter_lock, ONU_LOCK_MODE_NONE, flags,
++				"mac_filter_use");
+ 	return ONU_STATUS_OK;
+ }
+ 
+@@ -2330,10 +2355,18 @@
+ 	uint32_t *o = (uint32_t *)out;
+ 	struct gpe_table_entry entry;
+ 	uint32_t found;
++	unsigned long flags = 0;
+ 
++	/* #FAITHFUL-999zzzzk4 (task #348): ORACLE gpe_mac_filter_delete takes global_onu_locks+0x108 at
++	   @0x3ad80 and releases at @0x3ae64 -- and its a3 there is "mac_filter_unuse"
++	   (.rodata+0x1a59c), not the enclosing symbol, because 7.5.1 inlined the unuse helper into
++	   it.  We pass the oracle's literal explicitly for that reason. */
++	onu_spin_lock_get(&mac_filter_lock, ONU_LOCK_MODE_NONE, &flags);
+ 	mac_filter_pack(&entry, i[0], (const uint8_t *)in + 4);
+ 	if (gpe_table_entry_intresp(p_dev->ctrl, &entry, ONU_GPE_COP_GET) != ONU_STATUS_OK) {
+ 		o[0] = 0; o[1] = 0;			/* not found */
++		(onu_spin_lock_release)(&mac_filter_lock, ONU_LOCK_MODE_NONE, flags,
++					"mac_filter_unuse");
+ 		return ONU_STATUS_OK;			/* oracle always returns 0 */
+ 	}
+ 	found = entry.index;
+@@ -2342,10 +2375,14 @@
+ 	entry.index = i[0];				/* restore before DELETE */
+ 	if (gpe_table_entry_intcmd(p_dev->ctrl, &entry, ONU_GPE_COP_DELETE) != ONU_STATUS_OK) {
+ 		o[0] = 0; o[1] = 0;
++		(onu_spin_lock_release)(&mac_filter_lock, ONU_LOCK_MODE_NONE, flags,
++					"mac_filter_unuse");
+ 		return ONU_STATUS_OK;
+ 	}
+ 	o[0] = (entry.index == found) ? i[0] : entry.index;	/* common branch */
+ 	o[1] = found;
++	(onu_spin_lock_release)(&mac_filter_lock, ONU_LOCK_MODE_NONE, flags,
++				"mac_filter_unuse");
+ 	return ONU_STATUS_OK;
+ }
+ 
+@@ -2355,20 +2392,31 @@
+ 	const uint8_t *mac = (const uint8_t *)buf + 4;
+ 	struct gpe_table_entry entry;
+ 	enum onu_errorcode ret;
++	unsigned long flags = 0;
+ 
++	/* #FAITHFUL-999zzzzk4 (task #348): ORACLE mac_filter_set get @0x3ce50 / release @0x3cee8,
++	   a3 "mac_filter_set" (.rodata+0x1a5c0) -- the oracle's own name for this body, which our
++	   symbol spells gpe_mac_filter_set, so the literal is passed explicitly. */
++	onu_spin_lock_get(&mac_filter_lock, ONU_LOCK_MODE_NONE, &flags);
+ 	memset(&entry, 0, sizeof(entry));
+ 	entry.id = 0x13;
+ 	entry.instance = ONU_GPE_ALL_PE_MASK;
+ 	entry.index = i[0];
+ 	ret = gpe_table_entry_intresp(p_dev->ctrl, &entry, ONU_GPE_COP_READ);	/* precheck (cmd3) */
+-	if (ret != ONU_STATUS_OK)
++	if (ret != ONU_STATUS_OK) {
++		(onu_spin_lock_release)(&mac_filter_lock, ONU_LOCK_MODE_NONE, flags,
++					"mac_filter_set");
+ 		return ret;
++	}
+ 	/* overwrite MAC only: data[0] full, data[1] low16 (preserve read hi16, oracle only sh's low16) */
+ 	entry.data.message.data[0] = ((uint32_t)mac[2] << 24) | ((uint32_t)mac[3] << 16) |
+ 				     ((uint32_t)mac[4] << 8) | mac[5];
+ 	entry.data.message.data[1] = (entry.data.message.data[1] & 0xffff0000u) |
+ 				     ((uint32_t)mac[0] << 8) | mac[1];
+-	return gpe_table_entry_intcmd(p_dev->ctrl, &entry, ONU_GPE_COP_WRITE);	/* cmd4 */
++	ret = gpe_table_entry_intcmd(p_dev->ctrl, &entry, ONU_GPE_COP_WRITE);	/* cmd4 */
++	(onu_spin_lock_release)(&mac_filter_lock, ONU_LOCK_MODE_NONE, flags,
++				"mac_filter_set");
++	return ret;
+ }
+ 
+ /* =============================================================================

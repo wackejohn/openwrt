@@ -128,6 +128,20 @@ define U-Boot/rk3399/Default
   ATF:=rk3399_bl31.elf
 endef
 
+define U-Boot/firefly-rk3399
+  $(U-Boot/rk3399/Default)
+  NAME:=Firefly RK3399
+  BUILD_DEVICES:= \
+    firefly_rk3399
+endef
+
+define U-Boot/tvi3315a-rk3399
+  $(U-Boot/rk3399/Default)
+  NAME:=Techvision TVI3315A
+  BUILD_DEVICES:= \
+    techvision_tvi3315a
+endef
+
 define U-Boot/nanopc-t4-rk3399
   $(U-Boot/rk3399/Default)
   NAME:=NanoPC T4
@@ -439,6 +453,8 @@ define U-Boot/rock-5c-rk3588s
 endef
 
 UBOOT_TARGETS := \
+  tvi3315a-rk3399 \
+  firefly-rk3399 \
   nanopc-t4-rk3399 \
   nanopi-r4s-rk3399 \
   rock-4c-plus-rk3399 \
@@ -473,6 +489,7 @@ UBOOT_TARGETS := \
   radxa-e25-rk3568 \
   rock-3a-rk3568 \
   rock-3b-rk3568 \
+  generic-rk3576 \
   nanopi-m5-rk3576 \
   nanopi-r76s-rk3576 \
   rock-4d-rk3576 \

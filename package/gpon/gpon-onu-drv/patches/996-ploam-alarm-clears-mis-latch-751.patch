@@ -1,0 +1,184 @@
+# #152 BUNDLE A -- FINISHING THE PLOAM ALARM MECHANISM. Patches 991/993/994 built the alarm word,
+# the MEM check, seven SET latches and the SUF state-entry policy, and left the thing HALF BUILT:
+# an alarm could latch and never clear. This closes it. Five stores, every one .ko-verified by me.
+#
+#   1. O5 PST handler -- the MIS set/clear PAIR      oracle @0x69378-0x693a0   (the last alarm bit
+#      to get ANY writer at all: ploam_mis could neither assert nor clear in our tree)
+#   2. fsm_o7  -- CLEAR DIS on an OLT re-enable      oracle @0x6a15c-0x6a16c
+#   3. fsm_o2  -- CLEAR DACT on the O2 -> O3 path    oracle @0x6b17c-0x6b18c
+#   4. fsm_o2  -- SET DIS, guarded msg[2]==0xFF      oracle @0x6b1dc-0x6b1e8
+#   5. fsm_o3  -- SET DIS, guarded msg[2]==0xFF      oracle @0x6ae1c-0x6ae28
+#
+# ⭐⭐ THE MIS POLARITY WAS THE ONE THING WORTH GETTING RIGHT, and the mechanism is a trap.
+# The oracle compares `0x12($sp)` against `msg[2]`. `0x12($sp)` is byte 2 of the 12-byte UPSTREAM
+# PST the handler has just assembled -- and the handler NEVER WRITES IT. I read all twelve of its
+# stores: 0x10 (onu_id), 0x11 (msg_id 7), 0x13 (k1), 0x14 (k2, in the jal's DELAY SLOT). Byte 2
+# keeps the zero from `sw $zero,0x10($sp)` @0x69358. So the comparison is `0 == msg[2]`, and the
+# reload after the call is a GCC artefact -- the buffer address escaped into ploam_msg_send, so the
+# compiler cannot prove it unchanged.
+# ⭐ AND THE VENDOR HEADER NAMES IT: msg[2] of a downstream PST is `line_num`, documented "0 or 1".
+# So this is not an opaque byte comparison at all -- the ONU echoes the OLT's PST carrying its own
+# line number, and raises the G.984.3 LINK-MISMATCH alarm when the OLT names a line it is not on.
+# Two independent sources agreeing is what makes the polarity safe to commit:
+#   msg->pst.line_num == 0  ->  MIS CLEARED       msg->pst.line_num != 0  ->  MIS SET
+# Inverted, we would report a permanent link mismatch on a correctly provisioned line, and nothing
+# fiber-less could tell the two apart. The 0 is a named constant (PLOAM_PST_OWN_LINE_NUM) precisely
+# because it appears on BOTH sides of the oracle's comparison and must move as one.
+#
+# ⚠⚠ ORDERING IS LOAD-BEARING IN TWO OF THESE. The oracle re-reads the alarm word AFTER the nested
+# `ploam_fsm_state_set()` in both fsm_o7 (-> O2) and fsm_o2's US_OH tail (-> O3). Those transitions
+# run an ENTRY ACTION that SETS SUF (patch 994). Computing `alarm & ~BIT` before the transition and
+# storing it after would silently clobber the freshly-set SUF bit. Both clears are therefore placed
+# BELOW the state_set call, exactly as the oracle has them.
+#
+# ⚠ BOTH DIS LATCHES ARE GUARDED, and by a SECOND, INDEPENDENT test performed AFTER the transition
+# to O7 (oracle @0x6b1cc-0x6b1d4 and @0x6ae0c-0x6ae14). A DISABLE_ALL (0xF0) therefore reaches O7
+# WITHOUT raising ploam_dis; only DISABLE_ONE (0xFF) latches it. Verified 5-of-5 across
+# O2/O3/O4/O5/O6, with the mirror-image enable semantics in O7 (0x00 needs an SN match, 0x0F does
+# not). ⚠ Read the 0x200 in `ori $2,$2,0x200` @0x6ae20 off the raw bytes `34 42 02 00` -- 0x200,
+# not 0x2000.
+#
+# ⬜ DELIBERATELY NOT IN THIS PATCH: `gtc_tx_control_optic(1)` @0x6a148, which the oracle calls in
+# fsm_o7 immediately BEFORE the transition. It is a 52-byte wrapper on `optic_tx_enable(1)` -- the
+# LASER -- and the binding project rule sequences laser work LAST (#147/#106). Consequence while it
+# is absent, stated so it is not forgotten: on an OLT re-enable the ONU returns to O2 with its
+# transmitter still off.
+#
+# ⚠ PROCESS NOTE: the anchor for the PST edit appears TWICE in the file (two handlers share the
+# same trailing comment + send + return). Applying the near-clone rule, that edit is made by
+# SLICING onu_fsm_o5_psthandle's body rather than by a whole-file replace.
+#
+diff -ru a/src/drv_onu_ploam_api.h b/src/drv_onu_ploam_api.h
+--- a/src/drv_onu_ploam_api.h	2026-08-05 22:51:16.575080771 +0100
++++ b/src/drv_onu_ploam_api.h	2026-08-05 22:51:16.586099003 +0100
+@@ -87,6 +87,16 @@
+ #define PLOAM_ALARM_DIS                     0x0200	/* oracle bit 9  */
+ #define PLOAM_ALARM_MIS                     0x0400	/* oracle bit 10 */
+ 
++/** The line number this ONU reports in the upstream PST echo.
++    ⭐ The oracle NEVER writes byte 2 of that 12-byte upstream buffer — it is
++    left at the 0 from `sw $zero,0x10($sp)` @0x69358 — and then compares it
++    against the downstream msg[2] (`line_num`) to decide the MIS alarm. So the
++    constant below IS the oracle's own value, and the comparison in
++    onu_fsm_o5_psthandle() is literally "does the OLT's PST name our line?".
++    ⚠ A single-line ONU. If this ever becomes non-zero it must change in BOTH
++    places at once, which is why it is a named constant rather than a 0. */
++#define PLOAM_PST_OWN_LINE_NUM              0
++
+ /**
+    ONU-ID value, assignable.
+    Assigned by OLT at ONU activation. Used to identify the sender
+diff -ru a/src/drv_onu_ploam.c b/src/drv_onu_ploam.c
+--- a/src/drv_onu_ploam.c	2026-08-05 22:51:16.573938210 +0100
++++ b/src/drv_onu_ploam.c	2026-08-05 22:52:05.261195690 +0100
+@@ -318,6 +318,16 @@
+ 	onu_timer_start(ONU_TIMER_TO1, ploam_ctx->ploam_timeout_1);
+ 	ploam_fsm_state_set(ploam_ctx, PLOAM_STATE_O3);
+ 
++	/* #FAITHFUL-PORT (#152 BUNDLE A, patch 996): CLEAR the DACT alarm.
++	   ORACLE @0x6b17c `lw $3,0x734($16)` / `addiu $2,$zero,-0x101` (= ~0x100)
++	   / `and` / @0x6b18c `sw` in the delay slot of `j 0x6b228`. Reached only
++	   after gtc_upstream_header_create() returned 0, i.e. on the successful
++	   O2 -> O3 path: rebuilding the upstream overhead and moving on to ranging
++	   is what retires a previous Deactivate_ONU-ID. With patch 993's three
++	   DACT latches and no clearer, ploam_dact was sticky until reboot.
++	   ⚠ AFTER the transition — same ordering reason as fsm_o7's DIS clear. */
++	ploam_ctx->alarm &= ~PLOAM_ALARM_DACT;
++
+ 	return 0;
+ }
+ 
+@@ -339,6 +349,14 @@
+ 
+ 		ploam_fsm_state_set(ploam_ctx, PLOAM_STATE_O7);
+ 
++		/* #FAITHFUL-PORT (#152 BUNDLE A, patch 996): the O2 DIS latch.
++		   ORACLE @0x6b1dc `lw $2,0x734($16)` / `ori 0x200` / @0x6b1e8 `sw`
++		   in the `j` delay slot. ⚠ GUARDED by a SECOND, independent
++		   `msg[2] == 0xFF` test @0x6b1cc-0x6b1d4 performed AFTER the
++		   transition to O7 — so a DISABLE_ALL (0xF0) reaches O7 WITHOUT
++		   raising ploam_dis. Verified 5-of-5 across O2/O3/O4/O5/O6. */
++		if (msg->disable_sn.ctrl == PLOAM_DSN_DISABLE_ONE)
++			ploam_ctx->alarm |= PLOAM_ALARM_DIS;
+ 	}
+ 
+ 	return 0;
+@@ -437,6 +455,13 @@
+ 		onu_timer_stop(ONU_TIMER_TO1);
+ 		ploam_fsm_state_set(ploam_ctx, PLOAM_STATE_O7);
+ 
++		/* #FAITHFUL-PORT (#152 BUNDLE A, patch 996): the O3 DIS latch.
++		   ORACLE @0x6ae1c `lw $2,0x734($16)` / @0x6ae20 `ori 0x200` — raw
++		   bytes `34 42 02 00`, read the encoding: 0x200, not 0x2000 —
++		   / @0x6ae28 `sw` in the `j` delay slot; guarded by the second
++		   `msg[2] == 0xFF` test @0x6ae0c-0x6ae14, after the transition. */
++		if (msg->disable_sn.ctrl == PLOAM_DSN_DISABLE_ONE)
++			ploam_ctx->alarm |= PLOAM_ALARM_DIS;
+ 	}
+ 
+ 	return 0;
+@@ -1281,6 +1306,36 @@
+ 	   serialises the PLOAM TX FIFO. See patch 740. */
+ 	ploam_msg_send(ploam_ctx, &msg_up, 1);
+ 
++	/* #FAITHFUL-PORT (#152 BUNDLE A, patch 996): the LINK-MISMATCH (MIS)
++	   alarm — the LAST of the five software PLOAM alarms to get a writer, and
++	   the ONLY one whose CLEAR also exists in the oracle.
++	     0x69378 lbu $3,0x12($sp)   ; byte 2 of the UPSTREAM buffer just built
++	     0x6937c lbu $2,0x2($17)    ; msg[2]
++	     0x69380 beq $3,$2,0x69398  ; equal -> CLEAR, else -> SET
++	     0x69384 addiu $2,$zero,-0x401   (delay slot, = ~0x400)
++	     0x69388/0x6938c/0x69394    alarm |= 0x400        (SET arm)
++	     0x69398/0x6939c/0x693a0    alarm &= ~0x400       (CLEAR arm)
++	   ⚠⚠ THE COMPARISON IS AGAINST A CONSTANT ZERO, and seeing that is the
++	   whole job. `0x12($sp)` is byte 2 of the 12-byte upstream PST this handler
++	   just assembled. I read all twelve of the handler's stores: it writes
++	   0x10, 0x11, 0x13 and 0x14 only — byte 2 keeps the 0 put there by
++	   `sw $zero,0x10($sp)` @0x69358. The reload after the `jal` is a GCC
++	   artefact (the buffer address escaped into ploam_msg_send, so the compiler
++	   cannot prove it unchanged); nothing in that callee tree writes the
++	   caller's buffer. ⇒ the test is `0 == msg->pst.line_num`, and our
++	   memset+field-store form states that instead of reproducing the reload.
++	   ⭐ THE VENDOR HEADER CONFIRMS THE SEMANTICS INDEPENDENTLY: msg[2] is
++	   `line_num`, documented "0 or 1". The ONU echoes the OLT's PST carrying
++	   its own line number and raises G.984.3 link-mismatch when the OLT names
++	   a line it is not on.
++	   ⚠ POLARITY: equal -> CLEAR, differing -> SET. Backwards would report a
++	   permanent mismatch on a correctly provisioned line, and nothing
++	   fiber-less can tell the two apart. */
++	if (msg->pst.line_num != PLOAM_PST_OWN_LINE_NUM)
++		ploam_ctx->alarm |= PLOAM_ALARM_MIS;
++	else
++		ploam_ctx->alarm &= ~PLOAM_ALARM_MIS;
++
+ 	return 0;
+ }
+ 
+@@ -1480,6 +1535,27 @@
+ 				      msg->disable_sn.serial_number) == true)
+ 	    || (msg->disable_sn.ctrl == PLOAM_DSN_ENABLE_ALL)) {
+ 		ploam_fsm_state_set(ploam_ctx, PLOAM_STATE_O2);
++
++		/* #FAITHFUL-PORT (#152 BUNDLE A, patch 996): CLEAR the DIS alarm.
++		   ORACLE @0x6a15c `lw $3,0x734($16)` / @0x6a160
++		   `addiu $2,$zero,-0x201` (= ~0x200) / @0x6a164 `and` / @0x6a16c
++		   `sw $2,0x734($16)` in the delay slot of `j 0x6a180`.
++		   Counterpart of the DIS latches patch 993 added: an OLT re-enable
++		   is the only thing that retires ploam_dis, so without this the
++		   alarm stuck until reboot.
++		   ⚠⚠ ORDER IS LOAD-BEARING: the oracle re-reads the alarm word
++		   AFTER the nested ploam_fsm_state_set(ctx, O2) above, whose O2
++		   entry action SETS SUF. Computing `alarm & ~DIS` before that call
++		   and storing it after would clobber the freshly-set SUF bit. Keep
++		   this read-modify-write below the transition.
++		   ⬜ NOT PORTED HERE, deliberately: the oracle also calls
++		   `gtc_tx_control_optic(1)` @0x6a148 immediately BEFORE the
++		   transition — a 52-byte wrapper on `optic_tx_enable(1)`. That is
++		   the laser, and the binding rule sequences laser work LAST
++		   (#147/#106). Consequence meanwhile: on an OLT re-enable the ONU
++		   returns to O2 with its transmitter still off. Full note in
++		   port_scoping/PLOAM_FSM_DECODE_2026-08-05.md §3a. */
++		ploam_ctx->alarm &= ~PLOAM_ALARM_DIS;
+ 		return 0;
+ 	}
+ 

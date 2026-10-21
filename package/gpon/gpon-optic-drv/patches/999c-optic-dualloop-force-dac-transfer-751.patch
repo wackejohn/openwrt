@@ -1,0 +1,172 @@
+# 999c-optic-dualloop-force-dac-transfer-751
+#
+# ⛔ BOOTS ALONE, AND IT BOOTS IMMEDIATELY. This is the laser bias/modulation servo, an in-band
+# probe exists (bias_current must stop being pinned), and the bench can exercise it — all three
+# of the boot-cadence triggers.
+#
+# ⭐⭐ #200's SECOND BLOCKER, AND IT IS A MISSING CALLEE — NOT AN ARITHMETIC BUG THIS TIME.
+# 999b fixed the head of the chain (the temperature_ext offset sign) and the r154 boot confirmed
+# it: the OOB extcorr line vanished at 347 K where r153 had it at 349 K. But bias/mod stayed
+# byte-identical at 2263/7137, which the r154 pre-registration had called out in advance as
+# "a real finding, not a failure — the servo has a SECOND blocker." This is that blocker.
+#
+# ══════════════════════════════════════════════════════════════════════════════════════════════
+# THE DEFECT: WE WRITE THE DAC INIT VALUE AND NEVER TRIGGER THE TRANSFER.
+#
+#   optic_mpd_biasmod_update()  ->  optic_mpd_bias_set()  writes the INIT_BIAS field
+#     (PMA dual_loop_bias_init, mask 0x000007FF at offset 0 — matches the oracle's `andi 0x7ff`).
+#   THE HARDWARE ONLY LATCHES IT ON A DAC-TRANSFER TRIGGER: a deliberate 0->1 edge on
+#     CONTROL_TYPE, which is exactly what optic_ll_mpd_force_dac_transfer() emits.
+#   optic_ll_mpd_bias_check() then reports `update == true` IFF the INIT field has returned to
+#     ZERO — i.e. iff the transfer happened.
+#
+#   ⇒ With no force: the field still holds the value we just wrote, BOTH checks return false,
+#     `first_entry` never clears, and dualloop `return`s on every tick without ever reaching its
+#     regulation loop. The servo is not slow or mistuned — IT NEVER STARTS.
+#
+# ⭐ AND IT IS SELF-SUSTAINING, which is why it presented as a dead servo rather than a stall:
+# every tick rewrites the same LUT value, so the field is non-zero again and the next check fails
+# identically. bias/mod are therefore programmed ONCE from the LUT and never regulated — precisely
+# the measured symptom across r150-r154 (2263/7137, byte-identical over a 25 K spread).
+#
+# ══════════════════════════════════════════════════════════════════════════════════════════════
+# ORACLE EVIDENCE — bosa_dualloop_ctrl @0xfe58, our dualloop's counterpart
+# (ours runs inline in optic_thread_measure; the oracle dispatches its version from
+#  optic_thread_worker on event id 3 — that architectural divergence is why ko_audit could not
+#  see this by name, and is tracked separately as the bosa_* restructure.)
+#
+#     0xfef4  optic_mpd_biasmod_update(ctrl, 0)
+#     0xfefc  optic_ll_mpd_force_dac_transfer(0)      <- a0=0 in the DELAY SLOT
+#     0xff08  optic_mpd_biasmod_update(ctrl, 1)
+#     0xff10  optic_ll_mpd_force_dac_transfer(1)      <- a0=1 in the DELAY SLOT
+#     0xff18  optic_ll_mpd_bias_check(&L20)
+#     0xff20  optic_ll_mpd_mod_check (&L24)
+#
+# INTERLEAVED PER CHANNEL. Putting the call INSIDE our existing 2-iteration loop reproduces that
+# order exactly, because OPTIC_BIAS==0, OPTIC_MOD==1, and the channel argument is 0=bias /
+# non-0=mod. Appending both forces AFTER the loop would not be faithful.
+#
+# ⚠ THE CALLER COUNTS ARE THE PROOF, measured on BOTH sides rather than assumed:
+#     oracle  bosa_dualloop_ctrl 2x [jal] + bosa_singleloop_ctrl 1x [jal]   (./re_callees.py --callers)
+#     ours    ZERO call sites — the only relocation naming it was an R_MIPS_32 in __ksymtab,
+#             i.e. the symbol was EXPORTED and never called.
+# 🔴 A raw `readelf -rW | grep -c` reads 1 for force_dac_transfer and 2 for bias_check, and taking
+#   those for call counts is WRONG — one of each is the ksymtab entry. Only an R_MIPS_26 in an
+#   executable section is a call. My first probe made exactly that mistake and the negative control
+#   (bias_check, known-called) is what exposed it. Gate 2du filters on relocation TYPE for that
+#   reason.
+#
+# ⚠ THE POLARITY WAS NEVER THE PROBLEM, and it was checked before assuming so. Oracle
+# optic_ll_mpd_bias_check @0x16c9c:
+#     lw $3,0x194($3) ; andi $3,$3,0x7ff ; sltiu $3,$3,0x1 ; jr $ra ; sw $3,0x0($4)
+# `sltiu $3,$3,1` is `field == 0`, and the store sits in the `jr $ra` DELAY SLOT so it is
+# unconditional. Our implementation matches it exactly. Had the polarity been inverted, the fix
+# would have been in the check and this patch would have been wrong.
+#
+# ⚠ THE RETURN IS DISCARDED ON PURPOSE — the oracle checks nothing between the force and the next
+# call, and our own ORACLE_FAITHFUL implementation is documented as always returning 0 (`move
+# $2,$zero` on both arms). Adding an error check would be a divergence, not a hardening.
+#
+# ⬜ NOT FIXED HERE, so that this boot attributes to ONE change:
+#   (a) the third oracle call site, in bosa_singleloop_ctrl — our inline singleloop path needs it
+#       too; it belongs with the bosa_* dispatch restructure (queue line 4).
+#   (b) `++cnt_first_entry > 1`, which has NO oracle counterpart: the oracle clears its restart
+#       latch as soon as both checks pass. It cannot BLOCK, only delay by one 60 ms tick, so it is
+#       provably not this defect and must not ride along with the fix.
+#   (c) the oracle's ctrl+0x918 one-shot restart latch and its ctrl+0x8f4 bit-22 early return.
+#
+# ⚠ PRE-REGISTERED, and the failure branch matters as much as the success one: if bias/mod STILL
+# do not move after this, the remaining suspect is (b)/(c) or the calling cadence — our dualloop
+# runs every measure tick where the oracle's runs on an event. Do NOT "fix" this by forcing
+# `first_entry = false`: the latch exists to avoid resetting bias/mod before the hardware has
+# settled, and defeating it would program the servo from an unsettled state.
+diff -urN a/src/drv_optic_common.c b/src/drv_optic_common.c
+--- a/src/drv_optic_common.c	2026-08-12 17:08:30.218902584 +0100
++++ b/src/drv_optic_common.c	2026-08-12 17:08:30.219282186 +0100
+@@ -1761,6 +1761,86 @@
+ 			/* Abias/Amod <-> LUT
+ 			(update -> Ibias/Imod) */
+ 			ret = optic_mpd_biasmod_update ( p_ctrl, type );
++
++			/* 🔴🔴 FORCE THE DAC TRANSFER, PER CHANNEL, RIGHT HERE.
++			   #200, patch 999c. This call was ABSENT and it is the
++			   reason the bias/mod servo never started.
++
++			   THE MECHANISM, end to end:
++			     1. optic_mpd_biasmod_update() -> optic_mpd_bias_set()
++			        WRITES the INIT_BIAS field (PMA dual_loop_bias_init,
++			        mask 0x7FF at offset 0).
++			     2. THE HARDWARE ONLY CONSUMES THAT VALUE ON A DAC-TRANSFER
++			        TRIGGER, which is a deliberate 0->1 EDGE on CONTROL_TYPE
++			        emitted by optic_ll_mpd_force_dac_transfer().
++			     3. optic_ll_mpd_bias_check() reports update==true IFF the
++			        INIT field has gone back to ZERO, i.e. iff the transfer
++			        happened. Oracle @0x16c9c, verified:
++			          lw $3,0x194($3) ; andi $3,$3,0x7ff
++			          sltiu $3,$3,0x1 ; sw $3,0x0($4)   <- delay slot
++			        i.e. *update = (field == 0). OUR POLARITY ALREADY
++			        MATCHED; the missing piece was never the check.
++			     4. So with no force: the field keeps the value we just
++			        wrote, both checks return false, `first_entry` NEVER
++			        clears, and dualloop returns every tick WITHOUT
++			        reaching its regulation loop below.
++
++			   ⭐ IT IS SELF-SUSTAINING, which is why it looked like a
++			     dead servo rather than a stall: each tick rewrites the
++			     same LUT value, so the field is non-zero again and the
++			     next check fails identically. bias/mod are therefore
++			     programmed ONCE from the LUT and never regulated -
++			     exactly the measured symptom (2263/7137 byte-identical
++			     across a 25 K spread, r150-r154).
++
++			   ORACLE EVIDENCE (bosa_dualloop_ctrl @0xfe58, the oracle's
++			   counterpart of this function - ours runs inline in
++			   optic_thread_measure, theirs is dispatched from
++			   optic_thread_worker on event id 3):
++			     0xfef4 optic_mpd_biasmod_update(ctrl, 0)
++			     0xfefc optic_ll_mpd_force_dac_transfer(0)   <- a0=0 in DELAY
++			     0xff08 optic_mpd_biasmod_update(ctrl, 1)
++			     0xff10 optic_ll_mpd_force_dac_transfer(1)   <- a0=1 in DELAY
++			     0xff18 optic_ll_mpd_bias_check(&L20)
++			     0xff20 optic_ll_mpd_mod_check (&L24)
++			   INTERLEAVED PER CHANNEL - update(0),force(0),update(1),
++			   force(1) - which is what putting the call INSIDE this loop
++			   reproduces, since OPTIC_BIAS==0 and OPTIC_MOD==1 and the
++			   channel argument is 0=bias / non-0=mod. Appending both
++			   forces after the loop would NOT be faithful.
++
++			   ⚠ THE CALLER COUNTS ARE THE PROOF, and they were measured
++			     on both sides rather than assumed:
++			       oracle: bosa_dualloop_ctrl 2x [jal] + bosa_singleloop_ctrl
++			               1x [jal]  (./re_callees.py --callers)
++			       ours:   ZERO call sites. The only relocation naming it
++			               was an R_MIPS_32 in __ksymtab - i.e. the symbol
++			               was EXPORTED and never called.
++			     🔴 A raw `readelf -rW | grep -c` returns 1 for it and 2 for
++			       bias_check, and reading those as call counts is wrong:
++			       one of each is the ksymtab entry. Only R_MIPS_26 in an
++			       executable section is a call. Gate 2du filters on that.
++
++			   ⚠ THE RETURN IS DISCARDED ON PURPOSE. The oracle checks
++			     nothing between the force and the next call, and our own
++			     ORACLE_FAITHFUL implementation is documented as always
++			     returning 0 (`move $2,$zero` on both arms). Adding an
++			     error check here would be a divergence, not a hardening.
++
++			   ⬜ NOT FIXED HERE, deliberately, so this boot stays
++			     attributable to ONE change:
++			     (a) the third oracle call site, in bosa_singleloop_ctrl -
++			         our inline singleloop path needs it too, and that
++			         belongs with the bosa_* dispatch restructure;
++			     (b) `++cnt_first_entry > 1`, which has NO oracle
++			         counterpart (the oracle clears its restart latch as
++			         soon as both checks pass). It cannot BLOCK - it only
++			         delays by one 60 ms tick - so it is not this defect
++			         and it must not ride along with the fix;
++			     (c) the oracle's ctrl+0x918 one-shot restart latch and its
++			         ctrl+0x8f4 bit-22 early return, both part of the same
++			         restructure. */
++			(void) optic_ll_mpd_force_dac_transfer ( i );
+ 		}
+ 
+ 		/* bias/mod is set after few time: this loop is for avoiding

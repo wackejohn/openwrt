@@ -1,0 +1,222 @@
+Subject: [999zzzzo1] The ctrl+0x12FAC VINAX tag word IS read (D11 refuted), + the two NULL/0 SSB callers (#365)
+
+ORACLE:
+  · gpe_sce_pe_init @0x3c978 `sw $2,0x2fac($3)` with $2 = 0x8100000a (lui 0x8100 @0x3c968
+    + addiu 0xa @0x3c970) and $3 = onu_control + 0x10000 (lui $3,0x1 @0x3c96c + addu
+    @0x3c974) — i.e. ctrl+0x12FAC = 0x8100000a, written just BEFORE the CONSTANTS idx-18
+    SET that carries the same value.
+  · gpe_sce_constants_set @0x3c4fc writes the same word from `param->vinax_tag`.
+  · 🔴 net_pdu_write @0x67d8c `lw $9,0x2fac($3)` READS IT, and the value becomes the frame's
+    802.1Q tag on lct0-3 whenever the LCT VLAN is disabled and ctrl+0x12FA8+uni is set.
+  · gpe_omci_send passes hdr = NULL (`sw $zero,0x14($sp)` @0x249ac) and tag = 0
+    (`sw $zero,0x18($sp)` @0x249b4, the jal's delay slot) to ssb_equeue_write @0x249b0.
+  · gpe_iqueue_write_debug passes hdr = NULL @0x28f40 and tag = 0 @0x28f48 to
+    ssb_iqueue_write @0x28f44.
+
+OURS: `AUDIT_DIVERGENCES.md` D11 (2026-07-21) resolved ctrl+0x12FAC as "a write-only cache
+with no HW effect beyond the idx-18 table write — our onu_control layout differs so that
+shadow is intentionally omitted", and drv_onu_gpe_tables.c repeated it in both places, with
+an explicit escape clause: *"If a future oracle RE pass finds some OTHER function reads
+ctrl_sub+0x12fac, add a file-static `uint32_t vinax_tag_shadow` here and in gpe_sce_pe_init,
+and thread it into any such reader — do not add a fake onu_control offset."* That condition
+has occurred. This patch does exactly what the clause prescribes.
+
+🔴 WHY D11 WAS WRONG, AND IT IS THE REUSABLE HALF: the 2026-07-21 verification was sound but
+its SCOPE was two functions ("there is no consuming reader in either of the two functions
+this task covers"), and the LEDGER generalised that to the module. An absence claim is only
+as wide as the span it was measured over. The reader is in a third file. Same shape for
+`gpe_vinax_tag_shadow`, whose own comment says "write-only here" — true of task #70's two
+functions, false of the module (net_pdu_write @0x67d7c).
+
+WHY FAITHFUL: binding rule 2 — the oracle stores it, the oracle reads it, and the read is
+wire-visible. Both stores keep the oracle's ORDER (soft store before the table SET, oracle
+0x3c968-0x3c978 then 0x3c98c) and its VALUE.
+
+LINKAGE, stated because it is a deliberate exception to #B9-STATIC(999zzzzf1): three objects
+(`lan_lct_vlan_cfg`, `gpe_vinax_tag_shadow`, `gpe_vinax_tag_word`) stop being file-static
+because their producer and their consumer are in different translation units. In 7.5.1 all
+three are onu_control fields and need no linkage at all. The alternative — an accessor
+function — would add an ours-only callee that a two-binary callee-set gate must then
+whitelist forever. `onu_lport2pport` already set this precedent for exactly this reason; the
+difference here is that the struct and both externs live in drv_onu_gpe_api.h, so there is
+ONE definition rather than a re-typed one at the use site.
+
+GATE CLAUSE (two-binary where it can be):
+  (a) source clause, rebuild_gate marker: `gpe_vinax_tag_word` must be ASSIGNED at exactly
+      TWO sites in build_dir (gpe_sce_pe_init and gpe_sce_constants_set) and READ at exactly
+      ONE (net_pdu_write, once the last patch of this series lands) — the oracle's own 2-writer/1-reader shape for
+      ctrl+0x12FAC (writers gpe_sce_pe_init @0x3c978 + gpe_sce_constants_set @0x3c4fc,
+      reader net_pdu_write @0x67d8c; method: grep the displacement `0x2fac` over the FULL
+      oracle disassembly with no name filter and resolve each hit's containing FUNC).
+  (b) arg_diff.py --module onu: gpe_omci_send and gpe_iqueue_write_debug keep their own
+      arity; their CALL to ssb_{e,i}queue_write must show 7 outgoing arguments.
+  (c) a value clause: the constant `0x8100000a` must appear in gpe_sce_pe_init's emitted
+      code TWICE after this patch (the CONSTANTS idx-18 row and the word) — it appeared once
+      before. State the count before running the ratchet.
+  ⚠ Do NOT gate on `static` disappearing: static_audit keys on names, and three objects
+    changing binding is the expected, pre-registered movement, not a finding.
+
+BLAST RADIUS:
+  · static_audit / sym_map / ko_audit binding axes: 3 objects LOCAL -> GLOBAL, 1 new object.
+    Pre-register 4 rows. No FUNCTION changes binding.
+  · reg_effect (6t): unchanged — gpe_vinax_tag_word is module memory, not MMIO, and the
+    idx-18 gpe_sce_constant_set write is untouched (same index, same value, same order).
+  · caller_diff (6af): no new EDGE. Two existing call sites gain two constant arguments.
+  · PUNT_RX_DELIVERY_SPEC.md: no change to the RX chain. On TX this only makes the tag
+    SOURCE available; nothing is inserted until the last patch of this series wires the reader.
+  · Depends on 999zzzzo0 (the 7-argument prototypes). Land the whole series together.
+
+diff -urN a/src/drv_onu_gpe_api.h b/src/drv_onu_gpe_api.h
+--- a/src/drv_onu_gpe_api.h	2026-09-09 13:12:05.315828353 +0100
++++ b/src/drv_onu_gpe_api.h	2026-09-09 13:12:05.316696736 +0100
+@@ -608,5 +608,32 @@
+ void onu_rssi_los_handle(const uint32_t los);
+ int gpe_dbg_channel_activate(struct onu_control *ctrl);
+ int gpe_dbg_channel_deactivate(struct onu_control *ctrl);
++
++/* #FAITHFUL-999zzzzo1 (#365): the three pieces of state `net_pdu_write` reads to build
++   the 802.1Q tag. In 7.5.1 all three are onu_control fields and need no linkage at all:
++     · ctrl+0xFF11+uni*292 (u8 enable) and ctrl+0xFF12+uni*292 (u16 TCI) — the LCT VLAN,
++       written by lan_port_lct_vlan_cfg_set @0x460dc (sb @0x4615c, sh @0x46194) and read
++       by net_pdu_write @0x67d5c/0x67d68 and onu_gpe_egress_cpu_port_handle @0x68488.
++     · ctrl+0x12FA8+uni (u8) — the per-instance VINAX-tag enable, written by
++       gpe_vinax_tag_cfg_set @0x34248, read by net_pdu_write @0x67d7c.
++     · ctrl+0x12FAC (u32, NOT indexed) — the VINAX tag word itself, written by
++       gpe_sce_pe_init @0x3c978 (0x8100000a) and gpe_sce_constants_set @0x3c4fc, read by
++       net_pdu_write @0x67d8c.
++   Our onu_control does not carry the ctrl+0x1xxxx region, so these live as module state
++   (the project's established pattern). They cross a translation-unit boundary here —
++   producers in drv_onu_gpe.c / drv_onu_gpe_tables.c, consumer in drv_onu_lan.c — so they
++   are declared rather than kept file-static, exactly as `onu_lport2pport` already is.
++   ⚠ That is a deliberate exception to #B9-STATIC(999zzzzf1): there is no way to share an
++   OBJECT across TUs without external linkage, and an accessor function would add an
++   ours-only callee to a two-binary callee-set gate. Declaring them here (rather than
++   re-typing an `extern` at the use site, which is what onu_lport2pport does) keeps ONE
++   definition of the struct. */
++struct onu_lct_vlan_cfg {
++	uint8_t  enable;	/* oracle ctrl+0xFF11+lport*292 */
++	uint16_t vlan;		/* oracle ctrl+0xFF12+lport*292, full 16 bits */
++};
++extern struct onu_lct_vlan_cfg lan_lct_vlan_cfg[4];
++extern uint8_t  gpe_vinax_tag_shadow[4];	/* oracle ctrl+0x12FA8+instance */
++extern uint32_t gpe_vinax_tag_word;		/* oracle ctrl+0x12FAC */
+ EXTERN_C_END
+ #endif
+diff -urN a/src/drv_onu_gpe.c b/src/drv_onu_gpe.c
+--- a/src/drv_onu_gpe.c	2026-09-09 13:12:05.315958067 +0100
++++ b/src/drv_onu_gpe.c	2026-09-09 13:12:05.323270347 +0100
+@@ -1634,7 +1634,12 @@
+    no named onu_control home -> file-static, single-instance-faithful; write-only here).
+    Range error -> oracle literal -5. Header-trap: entry base = tbl start, 4-word oracle
+    header, so the sp+0x28/0x30 word = (off - id_off - 0x10)/4 = data[2]. */
+-static uint8_t gpe_vinax_tag_shadow[4];		/* oracle ctrl+0x12fa8+instance */
++/* #FAITHFUL-999zzzzo1 (#365): NO LONGER `static`, and no longer write-only. The comment
++   above says the shadow is "write-only here" — that was true of the two functions task #70
++   covered, and it is FALSE of the module: net_pdu_write READS ctrl+0x12FA8+uni at
++   0x67d7c (lbu $2,0x2fa8($2), $2 = onu_control + 0x10000 + uni) to decide whether the
++   VINAX tag applies to a frame. Declared in drv_onu_gpe_api.h. */
++uint8_t gpe_vinax_tag_shadow[4];		/* oracle ctrl+0x12fa8+instance */
+ 
+ enum onu_errorcode gpe_vinax_tag_cfg_get(struct onu_device *p_dev, const void *in, void *out)
+ {
+@@ -1746,7 +1751,11 @@
+    vlan BE)}. ctrl+0x1xxxx doesn't map to our onu_control -> file-static per-lport store. get out =
+    {u32 lport, u32 enable(zero-ext byte), u8 vlanHi@+8, u8 vlanLo@+9}; set: enable=(in[1]!=0)
+    booleanized (oracle @0x46158 sltu), vlan=(in8[8]<<8|in8[9]) (oracle @0x46170). */
+-static struct { uint8_t enable; uint16_t vlan; } lan_lct_vlan_cfg[4];
++/* #FAITHFUL-999zzzzo1 (#365): NO LONGER `static` and NO LONGER an anonymous struct —
++   net_pdu_write (drv_onu_lan.c) reads both fields to build the LCT VLAN tag
++   (oracle 0x67d5c lbu ctrl+0xFF11+uni*292 / 0x67d68 lhu ctrl+0xFF12+uni*292). The type
++   and the extern now live in drv_onu_gpe_api.h so there is exactly one definition. */
++struct onu_lct_vlan_cfg lan_lct_vlan_cfg[4];
+ 
+ enum onu_errorcode lan_port_lct_vlan_cfg_get(struct onu_device *p_dev, const void *in, void *out)
+ {
+@@ -14878,9 +14887,14 @@
+ 		return ONU_STATUS_ERR;
+ 	}
+ 
++	/* #FAITHFUL-999zzzzo1 (#365): ORACLE gpe_omci_send passes hdr = NULL
++	   (sw $zero,0x14($sp) @0x249ac) and tag = 0 (sw $zero,0x18($sp) @0x249b4, the
++	   jal's DELAY SLOT so unconditional) alongside a0=0xFE, a1=0xFF, a2=3.
++	   ⇒ the §2.7-1 length/insertion hazard is NOT reachable from the OMCI path.
++	   (This resolves the second open point of W274 §3, which had it UNVERIFIED.) */
+ 	ret = ssb_equeue_write(ONU_GPE_QUEUE_INDEX_OMCI_HI_US, OMCI_GPIX,
+ 			       GPE_PDU_TYPE_OMCI, param->length,
+-			       &param->message[0]);
++			       &param->message[0], NULL, 0);
+ 
+ 	IFXOS_MutexRelease(&ctrl->omci_lock);
+ 
+@@ -17748,7 +17762,8 @@
+ 	   param + 12 exactly as the oracle computes it. */
+ 	return (enum onu_errorcode)ssb_iqueue_write(param->qid, 0xFF,
+ 						    param->pdu_type,
+-						    plen, param->data);
++						    plen, param->data,
++						    NULL, 0);
+ }
+ 
+ enum onu_errorcode
+diff -urN a/src/drv_onu_gpe_tables.c b/src/drv_onu_gpe_tables.c
+--- a/src/drv_onu_gpe_tables.c	2026-09-09 13:12:05.316350695 +0100
++++ b/src/drv_onu_gpe_tables.c	2026-09-09 13:12:05.325850644 +0100
+@@ -4605,6 +4605,10 @@
+ }
+ 
+ 
++/* #FAITHFUL-999zzzzo1 (#365): the ORACLE's ctrl+0x12FAC word, promoted from "write-only,
++   intentionally omitted" to real state — see the two REWRITTEN comments below. */
++uint32_t gpe_vinax_tag_word;		/* oracle ctrl+0x12FAC */
++
+ enum onu_errorcode gpe_sce_pe_init(struct onu_device *p_dev)
+ {
+ 	/* #FAITHFUL-PORT (task #71): oracle gpe_sce_pe_init@0x3c718 takes the raw onu_device
+@@ -4694,9 +4698,19 @@
+ 	 * omitted these CONSTANTS-table writes. .ko-verified (the oracle issues 19 intcmd SETs
+ 	 * total): indices 12/23/24/33 = 0, 18 = 0x8100000a, 19/20/22 = 0, and a ramp
+ 	 * 39..46 = 7,6,5,4,3,2,1,0 (matches the live stock-device dump). Index 22 is a
+-	 * placeholder re-set to the meter-block base id below. (The oracle also keeps a
+-	 * write-only shadow at ctrl_sub+0x12fac = 0x8100000a; our onu_control layout differs so
+-	 * that shadow is intentionally omitted — the idx-18 table write is the HW effect.) */
++	 * placeholder re-set to the meter-block base id below.
++	 *
++	 * 🔴 #FAITHFUL-999zzzzo1 (#365) — THE PARENTHESIS THAT USED TO END THIS COMMENT WAS
++	 * WRONG AND IS DELETED. It read: "(The oracle also keeps a write-only shadow at
++	 * ctrl_sub+0x12fac = 0x8100000a; our onu_control layout differs so that shadow is
++	 * intentionally omitted — the idx-18 table write is the HW effect.)" The shadow is
++	 * NOT write-only: net_pdu_write reads it at 0x67d8c (lw $9,0x2fac($3), $3 =
++	 * onu_control + 0x10000) and uses it AS THE 802.1Q TAG for lct0-3 whenever the LCT
++	 * VLAN is disabled and ctrl+0x12FA8+uni is set. Omitting it therefore silently drops
++	 * the VINAX tag from every such frame. Oracle store: 0x3c968 lui $2,0x8100 /
++	 * 0x3c970 addiu $2,$2,0xa / 0x3c978 sw $2,0x2fac($3) — i.e. 0x8100000a, the same
++	 * value as CONSTANTS idx 18, written just before the idx-18 SET. */
++	gpe_vinax_tag_word = 0x8100000aU;
+ 	{
+ 		static const struct { uint32_t idx, val; } extra_const[] = {
+ 			{12, 0}, {33, 0}, {23, 0}, {24, 0},
+@@ -5041,13 +5055,18 @@
+ 	 * gpe_sce_constants_get never reads back ctrl_sub+0x12fac (no load
+ 	 * from that address anywhere in the GET disassembly) — there is no
+ 	 * consuming reader in either of the two functions this task covers.
+-	 * Per that established precedent AND this independent confirmation,
+-	 * I OMIT the shadow write here too, for consistency with D11's
+-	 * resolution. If a future oracle RE pass finds some OTHER function
+-	 * reads ctrl_sub+0x12fac, add a file-static `uint32_t vinax_tag_shadow`
+-	 * here and in gpe_sce_pe_init, and thread it into any such reader —
+-	 * do not add a fake onu_control offset.
++	 * 🔴 #FAITHFUL-999zzzzo1 (#365): THAT CONDITION HAS NOW OCCURRED, so the
++	 * paragraph above is HISTORY and the shadow is written. The reader is
++	 * `net_pdu_write` @0x67d8c (lw $9,0x2fac($3), $3 = onu_control + 0x10000),
++	 * which uses ctrl+0x12FAC AS THE 802.1Q TAG on lct0-3 when the LCT VLAN is
++	 * off and ctrl+0x12FA8+uni is set. The independent confirmation quoted above
++	 * was correct as far as it went — gpe_sce_constants_get really does not read
++	 * it back — but "no reader in the two functions this task covers" is not
++	 * "no reader in the module", and the ledger entry generalised it. The store
++	 * is a module-level object (gpe_vinax_tag_word), NOT a fake onu_control
++	 * offset, exactly as that paragraph prescribed.
+ 	 * oracle @0x3c4d0-0x3c4fc (soft store) + 0x3c5b0 (PE18 store, same $2) */
++	gpe_vinax_tag_word = param->vinax_tag;
+ 	pe[18] = param->vinax_tag;
+ 
+ 	/* PE idx 19: REPLACE = l4_disable[0] | l3_disable[1]<<1 |

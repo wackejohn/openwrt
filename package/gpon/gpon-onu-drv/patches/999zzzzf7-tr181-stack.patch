@@ -1,0 +1,161 @@
+Fix the last oversized stack frame: cli_gpe_tr181_counter_get, 2104 B -> locals only
+
+The third and final -Wframe-larger-than site. `struct gpe_tr181_counters_cfg in` +
+`struct gpe_tr181_counters out` sat on the stack and WERE the whole frame (2104 B reported, 2192 B
+of prologue) -- ~26% of an 8 KB MIPS kernel stack in a userland-reachable CLI handler.
+
+They now live in p_dev->io_buf, which is what the ioctl path already hands this same handler. One
+holder struct keeps both members naturally aligned instead of hand-computing an offset into a
+uint8_t array, with the bound pinned at compile time in the idiom this file already uses (:1524,
+:1535, :11747 do the same for its cli_* in/out structs).
+
+PRECONDITIONS, EACH MEASURED:
+  * io_buf is PER-FILE-DESCRIPTOR -- onu_open() does IFXOS_MemAlloc(sizeof(struct onu_device)) per
+    open into filp->private_data, and io_buf[ONU_IO_BUF_SIZE] (4096*2 = 8192) is a member of it.
+  * The CLI sources reference io_buf nowhere else, so nothing is clobbered.
+  * ALL EIGHT of this function's return statements are UNTOUCHED, because there is nothing to free.
+    A kmalloc would have needed a kfree on each of the eight paths AND would have added an OOM
+    return the oracle does not have -- this driver contains exactly ONE kmalloc in its whole source
+    (its allocator is IFXOS_MemAlloc).
+
+⚠ FOUR ANCHORING TRAPS, ALL CAUGHT BY THE TOOLS RATHER THAN BY ME, and the shape repeats: a text
+anchor is only as good as its uniqueness, and an assertion is only as good as its model of the edit.
+  1. The holder's members were first named `in` and `out` -- textually IDENTICAL to the two
+     declarations being replaced -- so inserting the holder first made the declaration anchor match
+     TWICE. patch_gen refused: "found 2 ... you would be editing a site you have not read."
+     ⇒ They are now tr181_in / tr181_out, so no future anchor can be ambiguous.
+  2. `memset(&in, 0, sizeof(in));` occurs TWICE in this file, so per-line anchors cannot address
+     this function at all.
+  ⇒ 1 and 2 are both solved by ONE anchor spanning the WHOLE function, unique because it contains
+    the function's own name.
+  3. My own uniqueness pre-check ran against the PRISTINE text while patch_gen checks the
+     PROGRESSIVELY EDITED text. patch_gen is right; mine was the weaker check -- the same hazard
+     this project already records as "cut() tested uniqueness against pristine while edit() applied
+     to the edited copy".
+  4. My brace assertion said the holder changes the {/} DELTA by one. It does not -- the holder adds
+     a BALANCED pair -- so a CORRECT patch failed its own check. Fixed to assert both that the delta
+     is unchanged and that each count rose by exactly one.
+⚠ AND THE COUNT WAS NOT WHAT ESTABLISHED CORRECTNESS: my assertion said 17 rewritten lines and the
+truth was 18 (2 declarations + 16 uses). All 16 use-line transformations were PRINTED and read
+before this patch was written. A count cannot distinguish a right rewrite from a wrong one.
+
+WITH THIS, ALL THREE FRAMES ARE FIXED RATHER THAN SUPPRESSED, so
+KCFLAGS="-Wno-error=frame-larger-than=" comes out of the Makefile in the same change.
+
+diff -urN a/src/drv_onu_cli_misc.c b/src/drv_onu_cli_misc.c
+--- a/src/drv_onu_cli_misc.c	2026-09-04 20:22:11.852777597 +0100
++++ b/src/drv_onu_cli_misc.c	2026-09-04 20:22:11.853004724 +0100
+@@ -1082,6 +1082,26 @@
+    \param[in] p_cmd     Input commands
+    \param[in] p_out     Output FD
+ */
++/* #STACK-FIX(999zzzzf7): `gpe_tr181_counters_cfg in` + `gpe_tr181_counters out` sat on the stack
++   and WERE the whole 2104-byte frame (2192 B of prologue) -- ~26% of an 8 KB MIPS kernel stack in
++   a userland-reachable CLI handler. They now live in p_dev->io_buf, which is what the ioctl path
++   already hands this same handler: all three dispatchers call
++   `table->p_entry2(p_dev, p_dev->io_buf, ...)`.
++   One holder struct keeps both members naturally aligned instead of hand-computing an offset into
++   a uint8_t array, and the bound is pinned at compile time in the idiom this file already uses.
++   ⚠ SAFE BECAUSE io_buf IS PER-FILE-DESCRIPTOR: onu_open() does
++   IFXOS_MemAlloc(sizeof(struct onu_device)) per open into filp->private_data, and
++   io_buf[ONU_IO_BUF_SIZE] (4096*2) is a member. The CLI sources touch io_buf nowhere else.
++   ⚠ AND NOTHING NEEDS FREEING, which is why all EIGHT of this function's return statements are
++   untouched. A kmalloc here would have needed a kfree on each of the eight paths AND would have
++   added an OOM return the oracle does not have -- this driver has exactly one kmalloc in its
++   entire source. */
++struct cli_tr181_iobuf {
++	struct gpe_tr181_counters_cfg tr181_in;
++	struct gpe_tr181_counters tr181_out;
++};
++typedef char cli_tr181_iobuf_fits[(sizeof(struct cli_tr181_iobuf) <= ONU_IO_BUF_SIZE) ? 1 : -1];
++
+ static int cli_gpe_tr181_counter_get(
+ 	struct onu_device *p_dev,
+ 	const char *p_cmd,
+@@ -1090,8 +1110,9 @@
+ {
+ 	int ret = 0;
+ 	enum onu_errorcode fct_ret = ONU_STATUS_OK;
+-	struct gpe_tr181_counters_cfg in;
+-	struct gpe_tr181_counters out;
++	struct cli_tr181_iobuf *iob = (struct cli_tr181_iobuf *)p_dev->io_buf;
++	struct gpe_tr181_counters_cfg *in = &iob->tr181_in;
++	struct gpe_tr181_counters *out = &iob->tr181_out;
+ 	char *tok, *str;
+ 	uint8_t i;
+ 
+@@ -1125,8 +1146,8 @@
+ 	if ((ret = onu_cli_check_help(p_cmd, usage, bufsize_max, p_out)) >= 0)
+ 		return ret;
+ 
+-	memset(&in, 0, sizeof(in));
+-	memset(&out, 0, sizeof(out));
++	memset(in, 0, sizeof(*in));
++	memset(out, 0, sizeof(*out));
+ 
+ 	strncpy(p_out, p_cmd, bufsize_max);
+ 	str = p_out;
+@@ -1135,49 +1156,49 @@
+ 	if (!tok)
+ 		return onu_cli_check_help("-h", usage, bufsize_max, p_out);
+ 
+-	in.us_egress_queue_num = (uint8_t)onu_strtoul(tok, NULL, 10);
++	in->us_egress_queue_num = (uint8_t)onu_strtoul(tok, NULL, 10);
+ 
+-	if (in.us_egress_queue_num >= ARRAY_SIZE(in.us_egress_queue_list))
++	if (in->us_egress_queue_num >= ARRAY_SIZE(in->us_egress_queue_list))
+ 		return onu_cli_check_help("-h", usage, bufsize_max, p_out);
+ 
+-	for (i = 0; i < in.us_egress_queue_num; i++) {
++	for (i = 0; i < in->us_egress_queue_num; i++) {
+ 		tok = onu_strsep(&str, " ");
+ 		if (!tok)
+ 			return onu_cli_check_help("-h", usage,
+ 						  bufsize_max, p_out);
+ 
+-		in.us_egress_queue_list[i] = (uint8_t)onu_strtoul(tok,NULL,10);
++		in->us_egress_queue_list[i] = (uint8_t)onu_strtoul(tok,NULL,10);
+ 	}
+ 
+ 	tok = onu_strsep(&str, " ");
+ 	if (!tok)
+ 		return onu_cli_check_help("-h", usage, bufsize_max, p_out);
+ 
+-	in.ds_egress_queue_num = (uint8_t)onu_strtoul(tok, NULL, 10);
++	in->ds_egress_queue_num = (uint8_t)onu_strtoul(tok, NULL, 10);
+ 
+-	if (in.ds_egress_queue_num >= ARRAY_SIZE(in.ds_egress_queue_list))
++	if (in->ds_egress_queue_num >= ARRAY_SIZE(in->ds_egress_queue_list))
+ 		return onu_cli_check_help("-h", usage, bufsize_max, p_out);
+ 
+-	for (i = 0; i < in.ds_egress_queue_num; i++) {
++	for (i = 0; i < in->ds_egress_queue_num; i++) {
+ 		tok = onu_strsep(&str, " ");
+ 		if (!tok)
+ 			return onu_cli_check_help("-h", usage,
+ 						  bufsize_max, p_out);
+ 
+-		in.ds_egress_queue_list[i] = (uint8_t)onu_strtoul(tok,NULL,10);
++		in->ds_egress_queue_list[i] = (uint8_t)onu_strtoul(tok,NULL,10);
+ 	}
+ 
+-	fct_ret = gpe_tr181_counter_get(p_dev, &in, &out);
++	fct_ret = gpe_tr181_counter_get(p_dev, in, out);
+ 	return sprintf(p_out, "errorcode=%d bytes_sent=%llu "
+ 			      "bytes_received=%llu packets_sent=%llu "
+ 			      "packets_received=%llu errors_sent=%u "
+ 			      "errors_received=%u discard_packets_sent=%u "
+ 			      "discard_packets_received=%u" ONU_CRLF,
+-				(int)fct_ret, out.bytes_sent,
+-				out.bytes_received, out.packets_sent,
+-				out.packets_received, out.errors_sent,
+-				out.errors_received, out.discard_packets_sent,
+-				out.discard_packets_received);
++				(int)fct_ret, out->bytes_sent,
++				out->bytes_received, out->packets_sent,
++				out->packets_received, out->errors_sent,
++				out->errors_received, out->discard_packets_sent,
++				out->discard_packets_received);
+ }
+ 
+ /** Handle command

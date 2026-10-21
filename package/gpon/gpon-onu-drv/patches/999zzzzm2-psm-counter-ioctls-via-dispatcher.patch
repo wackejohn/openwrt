@@ -1,0 +1,180 @@
+Route the two PSM counter ioctls through onu_interval_counter_update, arm 32 (#352, W268 item 13)
+
+WHAT THE ORACLE DOES.  `psm_counter_get` @0x3fbb0 and `psm_counter_reset` @0x3fb60 do NOT call
+`psm_counter_update`.  Each builds a nine-slot call and jumps to the shared dispatcher:
+  a1 = 0 (idx, NOT 0xFFFF) · a2 = 32 (the selector) · a3 = the u64 alignment pad, never read ·
+  arg5/arg6 = rst_mask hi/lo = {0, param_in[0]} · arg7 = (param_in[1] != 0) · arg8 = 0 ·
+  arg9 = param_out+8, or NULL for _reset.
+`onu_interval_counter_update` @0x20750 then takes `ctrl->cnt_lock` itself (`_onu_lock_get`
+@0x207ac), bounds the selector with `sltiu $2,$18,0x21` @0x207bc, and dispatches through a
+33-entry jump table at .rodata+0x18510 whose arm [32] @0x20984 falls into the shared
+`jal psm_counter_update` @0x20994.  `psm_counter_update` therefore has EXACTLY ONE caller in
+7.5.1 (W172 R42, `re_callees --callers`).  ⭐ arm [32] and the `idx == 0xFFFF` fall-through
+(`j 0x20988` @0x208a8) supply IDENTICAL arguments, which is why one `jal` serves both.
+
+WHAT OURS DID.  `psm_counter_get`/`_reset` took `ctrl->cnt_lock` themselves and called
+`psm_counter_update` directly.  The arithmetic was right — the values ours passes are the ones
+the oracle's slots resolve to — but the CALL GRAPH was not, and it had two measurable
+consequences on `port_scoping/snapshots/mod_onu.r492.ko`:
+  (1) `onu_interval_counter_update` is MISSING from both ioctls' callee sets (ko_audit files it
+      as MISSING-CALLEE on `psm_counter_get`/`psm_counter_reset`, currently suppressed by a
+      `_PSM_CLUSTER_ROWS` LEDGER entry whose text — "coverage_ledger declines the PSM FSM as ONE
+      unit … do not port a single member" — went STALE when r319 ported the whole cluster);
+  (2) our selector switch stops at BRIDGE_PORT_COUNTER, so GCC emits `sltiu $2,$16,0x11`
+      @0x18880 — a SEVENTEEN-entry table — against the oracle's `sltiu $2,$18,0x21` and 33.
+      Index 32 is out of range in ours today and the arm cannot be reached at all.
+⚠ W263 §2.11 says item 13 "is blocked behind that table's width".  Half REFUTED: the PERIODIC
+producer was already fixed by 999zzzzc2 (the 0xFFFF fall-through, which never uses the table),
+so the PSM interval accumulators DO advance today.  What was still missing is the IOCTL half —
+and it was missing as an EDGE, not as behaviour, because our ioctls bypassed the dispatcher.
+
+WHY THIS IS FAITHFUL.  The arm's own body is two instructions and its argument set is the
+fall-through's, so re-adding it changes no value.  What it restores is the oracle's topology:
+one producer function, two entry paths, one lock acquisition, one selector width.
+
+⛔ THE LOCK MOVES, IT IS NOT DUPLICATED.  `ctrl->cnt_lock` is a SLEEPING semaphore (#124).
+`onu_interval_counter_update` acquires it; keeping the ioctls' own `_onu_lock_get` would
+self-deadlock on the first FIO_PSM_COUNTER_GET.  Both acquires are therefore deleted, which is
+also what makes the two functions match the oracle's callee sets exactly.
+
+GATE CLAUSE PROPOSED (property on the EMITTED code, TWO-BINARY).  Assert that the selector
+bound in `onu_interval_counter_update` is 0x21 on BOTH binaries: find the `sltiu` whose rt is
+the register last loaded from the `sel` argument and require the immediate to be 0x21 in ours
+and in the oracle — and, independently, that the jump table it indexes carries 33 relocated
+words on both sides.  Assert the BOUND and the TABLE WIDTH, never the arm addresses (ours are
+different code) and never a case count (GCC decides the shape).  Second clause: the callee sets
+of `psm_counter_get` and `psm_counter_reset` must both contain `onu_interval_counter_update`
+and must NOT contain `psm_counter_update` — which is the oracle's exact split.
+
+BLAST RADIUS.  ko_audit: MISSING-CALLEE clears on `psm_counter_get` and `psm_counter_reset`
+(their `_PSM_CLUSTER_ROWS` LEDGER entries become stale rows and should be RETIRED, not left to
+suppress a now-clean signature); OURS-EXTRA-CALLEE `_onu_lock_get`/`onu_lock_release` clears on
+the same two.  caller_diff (6af): the `onu_interval_counter_update` edge moves out of MISSING.
+`onu_interval_counter_update` grows by one arm and its jump table by 16 words (~64 B .rodata).
+reg_effect: unchanged — the whole PSM counter chain performs zero register accesses (W172, a
+100% relocation census over all six spans).  ret_set: unchanged ({0} on both ioctls either way).
+⚠ The switch is shared with five other subsystems; adding a case cannot change their arms, but
+it DOES move every arm's table index, so any gate keyed to a literal table offset must be
+re-aimed rather than widened.
+
+#FAITHFUL-999zzzzm2
+diff -urN a/src/drv_onu_api.h b/src/drv_onu_api.h
+--- a/src/drv_onu_api.h	2026-09-09 08:00:32.983877639 +0100
++++ b/src/drv_onu_api.h	2026-09-09 08:00:32.985403088 +0100
+@@ -1099,6 +1099,13 @@
+ #define BRIDGE_COUNTER		0x00000004UL
+ #define GTC_COUNTER		0x00000008UL
+ #define BRIDGE_PORT_COUNTER	0x00000010UL
++/* #FAITHFUL-999zzzzm2: the SIXTH one-hot selector.  The oracle's two PSM counter ioctls pass
++   `a2 = 32` (`addiu $6,$zero,0x20` @0x3fbf0 in psm_counter_get, @0x3fb7c in psm_counter_reset)
++   and its dispatcher bounds the selector with `sltiu $2,$18,0x21` @0x207bc — a 33-entry jump
++   table at .rodata+0x18510 whose only non-epilogue arms are 1,2,4,8,16,32 (W172 §2.3, bounded
++   by a 33-relocation census).  Ours stopped at 16, so GCC emitted `sltiu $2,$16,0x11` and
++   index 32 could not be reached at all. */
++#define PSM_COUNTER		0x00000020UL
+ 
+ /* #151 ORACLE onu_interval_counter_update @0x20750, frame 0x48. The 8th
+    parameter `fec_tick` was MISSING from our port. Incoming-argument map, read
+@@ -1117,8 +1124,11 @@
+ 					       const bool fec_tick,
+ 					       void *data);
+ 
+-/* 999zzzzc2 / W172 GAP 5 — the PSM interval counters' updater. Driven from
+-   `onu_interval_counter_update`'s 0xFFFF arm (the periodic path) and from the two PSM ioctls. */
++/* 999zzzzc2 / W172 GAP 5 — the PSM interval counters' updater.  Driven ONLY from
++   `onu_interval_counter_update` — its 0xFFFF arm (the periodic path, an unconditional
++   `j 0x20988` @0x208a8) and its selector arm 32 (@0x20984, the two PSM ioctls).  That is the
++   oracle's own topology: `re_callees --callers psm_counter_update` on 7.5.1 returns EXACTLY ONE
++   caller (W172 R42).  #FAITHFUL-999zzzzm2 removed the two direct ioctl calls we had. */
+ void psm_counter_update(struct onu_control *ctrl, uint32_t word0, bool fresh, void *outptr);
+ 
+ int onu_counter_value_update(uint64_t *const dest, const uint64_t threshold,
+diff -urN a/src/drv_onu_common.c b/src/drv_onu_common.c
+--- a/src/drv_onu_common.c	2026-09-09 08:00:32.983981895 +0100
++++ b/src/drv_onu_common.c	2026-09-09 08:00:32.985856898 +0100
+@@ -1769,6 +1769,18 @@
+ 		case BRIDGE_PORT_COUNTER:
+ 			gpe_bridge_port_cnt_update(ctrl, index, rst_mask, curr, data);
+ 			break;
++		/* #FAITHFUL-999zzzzm2: ORACLE jump-table arm [32] @0x20984 -> the shared
++		   `jal psm_counter_update` @0x20994.  The arm's own two instructions are
++		   `sw $21,0x10($sp)` (arg7 curr -> psm arg5) and nothing else; the argument
++		   set is IDENTICAL to the 0xFFFF fall-through's, which is why the oracle
++		   shares one `jal` between them.  `a1` is not set in this arm and
++		   `psm_counter_update` never reads it, so `index` is genuinely unused here.
++		   ⚠ This is the arm the two PSM ioctls take (a2 = 32); the PERIODIC path does
++		   NOT come through here — it is the unconditional fall-through in the 0xFFFF
++		   branch above.  Two producers, one callee: do not merge them. */
++		case PSM_COUNTER:
++			psm_counter_update(ctrl, (uint32_t)rst_mask, curr, data);
++			break;
+ 		default:
+ 			break;
+ 		}
+diff -urN a/src/drv_onu_gpe.c b/src/drv_onu_gpe.c
+--- a/src/drv_onu_gpe.c	2026-09-09 08:00:32.984062906 +0100
++++ b/src/drv_onu_gpe.c	2026-09-09 08:00:32.990486029 +0100
+@@ -10941,33 +10941,48 @@
+ extern enum onu_errorcode psm_fsm_time_get(struct onu_device *p_dev, void *buf);
+ extern enum onu_errorcode psm_total_counter_get(struct onu_device *p_dev, void *buf);
+ 
+-/* psm_counter_get@0x3fbb0 (ABI, _IOWR 32B): word0=in[0], F1=(in[1]!=0). The oracle routes through
+-   onu_interval_counter_update(id=0x20) = lock -> psm_counter_update -> unlock, then memmove(out,in,8);
+-   we call psm_counter_update directly under the same coarse lock (behaviorally identical for id=0x20). */
++/* psm_counter_get@0x3fbb0 (ABI, _IOWR 32B, 124 B, no branches): word0=in[0], F1=(in[1]!=0).
++   #FAITHFUL-999zzzzm2: THE ORACLE GOES THROUGH THE DISPATCHER AND SO DO WE NOW.  The old body
++   called psm_counter_update directly under our own cnt_lock and justified it as "behaviorally
++   identical for id=0x20" — true of the arithmetic, false of the call graph: it left
++   `onu_interval_counter_update` MISSING from this function's callee set on both PSM ioctls and
++   left our selector switch two entries short of the oracle's 33.
++   Oracle argument set, read off the prologue (W172 §2.2, re-derived):
++     3fbc8  lw    $4,0x2d94($4)      ; a0 = *(void**)(dev+0x2d94) = onu_control
++     3fbdc  addiu $5,$6,0x8          ; arg9 = param_out + 8   (the 24-byte counter block)
++     3fbf0  addiu $6,$zero,0x20      ; a2  = 32 = PSM_COUNTER
++     3fbfc  jal   onu_interval_counter_update
++     3fc00  move  $5,$zero           ; DELAY SLOT: a1 = idx = 0  (NOT 0xFFFF)
++     3fc0c  jal   memmove            ; 3fc10 a2 = 8 — echo the 8-byte header, AFTER the update
++   `a3` is never set because it is the u64 alignment pad of `rst_mask`; arg5/arg6 are that u64's
++   high/low words, so `rst_mask = param_in[0]`, `curr = (param_in[1] != 0)`, `fec_tick = 0`.
++   ⛔ THE LOCK MUST NOT STAY HERE.  `onu_interval_counter_update` takes `ctrl->cnt_lock` itself
++   (`_onu_lock_get` @0x207ac), and that lock is a SLEEPING semaphore — keeping our acquire would
++   be a self-deadlock on the first ioctl, not a redundant hold. */
+ enum onu_errorcode psm_counter_get(struct onu_device *p_dev, const void *in, void *out)
+ {
+ 	const uint32_t *w = (const uint32_t *)in;
+ 	struct onu_control *ctrl = p_dev->ctrl;
+ 
+-	/* #124: THE counter lock, so this now actually serialises against the interval poll */
+-	_onu_lock_get(&ctrl->cnt_lock, "&ctrl->cnt_lock");
+-	psm_counter_update(ctrl, w[0], w[1] != 0, (uint8_t *)out + 8);
+-	onu_lock_release(&ctrl->cnt_lock);
+-	memmove(out, in, 8);
+-	return ONU_STATUS_OK;
++	(void)onu_interval_counter_update(ctrl, 0, PSM_COUNTER, w[0], w[1] != 0,
++					  false, (uint8_t *)out + 8);
++	memmove(out, in, 8);			/* oracle @0x3fc0c, AFTER the update */
++	return ONU_STATUS_OK;			/* oracle literal 0 @0x3fc20 */
+ }
+ 
+-/* psm_counter_reset@0x3fb60 (ABI, _IOW 8B): word0=in[0], F1=(in[1]!=0), no output pointer. */
++/* psm_counter_reset@0x3fb60 (ABI, _IOW 8B, 80 B, no branches): word0=in[0], F1=(in[1]!=0),
++   no output pointer.  #FAITHFUL-999zzzzm2: same routing change as psm_counter_get above, and
++   the same reason the lock leaves with it.  Oracle: `addiu $6,$zero,0x20` @0x3fb7c (a2 = 32),
++   `sw $zero,0x20($sp)` @0x3fb94 (arg9 = NULL), `jal onu_interval_counter_update` @0x3fb98 with
++   `move $5,$zero` @0x3fb9c in the delay slot (a1 = idx = 0), `move $2,$zero` @0x3fba4. */
+ enum onu_errorcode psm_counter_reset(struct onu_device *p_dev, void *buf)
+ {
+ 	const uint32_t *w = (const uint32_t *)buf;
+ 	struct onu_control *ctrl = p_dev->ctrl;
+ 
+-	/* #124: THE counter lock (was the private duplicate) */
+-	_onu_lock_get(&ctrl->cnt_lock, "&ctrl->cnt_lock");
+-	psm_counter_update(ctrl, w[0], w[1] != 0, NULL);
+-	onu_lock_release(&ctrl->cnt_lock);
+-	return ONU_STATUS_OK;
++	(void)onu_interval_counter_update(ctrl, 0, PSM_COUNTER, w[0], w[1] != 0,
++					  false, NULL);
++	return ONU_STATUS_OK;			/* oracle literal 0 @0x3fba4 */
+ }
+ 
+ /* psm_fsm_time_get@0x414bc (ABI, _IOR 44B): copy the 11-word FSM timing snapshot to buf. */

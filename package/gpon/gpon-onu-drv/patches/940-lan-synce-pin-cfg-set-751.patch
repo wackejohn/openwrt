@@ -1,0 +1,266 @@
+#68: PORT lan_synce_pin_cfg_set — the function that OPENS the SyncE capability gate.
+LANDMINE COUNT: 2 -> 1.  Full oracle decode: port_scoping/SYNCE_CFG_SET_ORACLE_SPEC.md §ADDENDUM.
+
+LANDED (4 functions, one module):
+  lan_synce_pin_cfg_set   oracle @0x45d84  352 B   <- was a stub_p1 LANDMINE
+  onu_gpio_fx700_ts_cfg   oracle @0x4ca0c   96 B   NEW
+  onu_gpio_fx700_ld_cfg   oracle @0x4ca6c   96 B   NEW
+  onu_gpio_release        oracle @0x4c990    8 B   NEW  (bare `j gpio_free`)
+plus onu_control field ctrl+0x13524, and the REMOVAL of patch 930's temporary `volatile`.
+⛔ BODY FIRST, VERB SECOND — no CLI wrapper wired.
+
+=== WHY THIS ONE MATTERS MORE THAN ITS SIZE ===
+It is the ONLY writer of the SyncE capability gate ctrl+0x13530, setting it to 1 at @0x45eb0 on
+exactly one path (both pins non-negative AND both gpio_request calls succeeding). So patch 930's
+lan_synce_cfg_set body — which has been taking its early return on every call since r80 — becomes
+reachable with this patch. That also means 930's `volatile` workaround is no longer needed: this
+function is the writer the compiler was missing, so synce_capability reverts to a plain byte exactly
+as 930's own comment promised.
+
+=== ⚠⚠ ONE LEG DELIBERATELY OMITTED, AND IT IS PROVABLY UNOBSERVABLE ===
+The oracle calls optic_register_los_pin_update twice — onu_rssi_los_handle on the invalid-pin path
+(@0x45e48), onu_rssi_synce_los_handle on success (@0x45eb4). We do neither, on the reasoning task
+#108 established and I RE-CONFIRMED today after briefly claiming the opposite:
+  · optic_register_los_pin_update (@0x12dac in mod_optic, 12 B) is ONE store: optic_ctrl+0x904 = a0.
+  · `./ctx_access.py --optic 0x904` finds exactly TWO accessors — that write, and one READ inside
+    optic_check_rx_alarm (@0x13650, 492 B). Our mod_optic has ZERO of that function, and it reaches
+    optic_alarm + optic_gpio_set = the BOSA alarm family, laser-adjacent, deferred by the binding
+    "non-laser FIRST, laser LAST" rule.
+  ⇒ Registering the callback would store a function pointer NOTHING CAN EVER READ. That is #96's
+    shape. It would also drag in a web that grew on inspection to 11+ functions across BOTH modules:
+    onu_rssi_los_handle(100 B) · onu_rssi_synce_los_handle(112 B) · onu_los_pin_update(48 B) ·
+    onu_gpio_val_set(40 B) · an unnamed static @0x1eed8 · lan_synce_fail_handle(@0x4a4ec, 152 B),
+    plus onu_control fields 0x2fb4 and 0x1364d.
+⇒ Closed in the laser wave together with optic_check_rx_alarm — at which point the callbacks have a
+  consumer and this omission becomes a REAL defect rather than an unobservable one. Tracked on #68.
+⚠ Do NOT "fix" it by registering a stub: a registration that reports success while wiring nothing is
+  the hollow-wrapper defect that gated RX for weeks (patch 570).
+
+⚠ HONEST NOTE ON SCOPE DISCIPLINE: the dependency closure for this function grew FIVE times while I
+decoded it (3 helpers -> 6 -> 8 -> 10 -> 11+). Bounding the patch at the callback-registration
+boundary is what made it a 4-function, one-module change instead of a two-module sprawl. The spec's
+own instruction — "re-run the closure before writing code, the pattern says it may grow again" —
+earned its place.
+
+=== SEMANTICS REPRODUCED (details + oracle offsets in the code comments) ===
+* The memcmp early-out (@0x45db8) is load-bearing: UNCHANGED pins => total no-op, no gpio churn, no
+  gate change, no store.
+* The gate is CLEARED first (@0x45dfc) and only re-set at the very end, so any partial failure leaves
+  SyncE correctly disabled.
+* On a per-pin gpio_request failure the oracle writes -1 back into that pin's slot (@0x45e68 TS /
+  @0x45e94 LD) and returns the helper's error. Reproduced.
+* ⚠ PIN INDEX MAPPING, confirmed by FOUR independent oracle call sites: synce_pin_store[0]
+  (ctrl+0x1351a) = LD (onu_irq_fx700_lol_set, onu_gpio_fx700_ld_cfg); synce_pin_store[1]
+  (ctrl+0x1351e) = TS (onu_gpio_fx700_ts_cfg, onu_gpio_dir_input_set). Swapping them is silent.
+* Both 8-byte stores are read UNALIGNED (lwl/lwr) because the wire struct is packed; the port uses
+  the same synce_u32() 4-byte-memcpy helper patch 930 added (static inline, so GCC emits lwl/lwr).
+
+=== 🔴 FINDING ABOUT PATCH 930, DISCOVERED BY MEASURING THIS BUILD: #134's TRAP, INVERTED ===
+While checking that this patch's new field survived, I found it had NOT — and neither had four of
+930's. MEASURED with readelf on the fresh module: `synce_w13524` (this patch) and 930's
+`synce_b13508` / `synce_w1350c` / `synce_b13510` / `synce_b13511` are ALL ABSENT from the symbol
+table. Only `synce_lol_irq_shadow` survived, because onu_irq_fx700_lol_set READS it.
+CAUSE: they are WRITE-ONLY file-statics. #134 taught that a never-WRITTEN static is a
+compiler-visible constant; the mirror image is just as real — a never-READ static is a
+compiler-visible no-op, so GCC drops the variable AND the stores to it.
+⇒ So patch 930's "cleared by mode 0" stores do not exist in the binary, and gate 2s did not catch it
+  because 2s asserts CALLEES, not STORES.
+⇒ SEVERITY: not a behavioural defect today — nothing in our tree reads those fields either, so
+  dropping the stores is semantically equivalent. It IS an unfaithfulness, and it becomes a real
+  defect the moment a reader is ported (the oracle's other SyncE functions do read them).
+⇒ NOT FORCED HERE. Making the stores materialise would need `volatile` on five more fields, which is
+  worse than the honest statement: they will reappear when their readers land, exactly like the TOD
+  sync shadow (920) and the capability gate (930). Recorded on #68 and on task #137, whose
+  .rodata-placement detector should be GENERALISED to catch write-only statics too — it would have
+  flagged all five.
+
+=== ACCEPTANCE ===
+Build gate 2t: lan_synce_pin_cfg_set must be de-fanged (no onu_abi751_stub_p1), must reach
+gpio_request x2 + gpio_free + memcmp + optic_ntr_enable, must contain NO relocation against
+optic_register_los_pin_update (the documented omission, asserted so it cannot creep back in
+un-reviewed), and synce_capability must now live in .bss WITHOUT being volatile.
+⚠ Gate 2s (930) keeps asserting lan_synce_cfg_set's emitted leaves — with the volatile gone, that
+gate is now the ONLY thing standing between a mis-edit and a silently folded 930 body, so it matters
+more after this patch, not less.
+diff -ur a/src/drv_onu_abi751_stubs.c b/src/drv_onu_abi751_stubs.c
+--- a/src/drv_onu_abi751_stubs.c	2026-08-04 13:19:55.477533696 +0100
++++ b/src/drv_onu_abi751_stubs.c	2026-08-04 13:21:47.064705742 +0100
+@@ -185,8 +185,22 @@
+  * callee multiset so folding is caught by measurement, not just by this comment.
+  * Full oracle decode incl. the 7 easy-to-get-wrong points: port_scoping/SYNCE_CFG_SET_ORACLE_SPEC.md */
+ /* lan_synce_pin_cfg_get: FAITHFUL-PORT in drv_onu_gpe.c (task #68/#66) — stub removed. */
+-enum onu_errorcode lan_synce_pin_cfg_set(struct onu_device *p_dev, void *buf)
+-{ return onu_abi751_stub_p1(p_dev, buf); }
++/* lan_synce_pin_cfg_set: FAITHFUL-PORT in drv_onu_gpe.c (task #68, patch 940) — stub removed.
++ * LANDMINE COUNT: 2 -> 1 (only gpe_tod_pin_cfg_set remains, blocked on #136 lqasc_tty_block_tx).
++ * ⭐ THIS IS THE FUNCTION THAT OPENS THE SYNCE CAPABILITY GATE (ctrl+0x13530 = 1, oracle @0x45eb0,
++ * on exactly one path), so patch 930's lan_synce_cfg_set body stops being inert with this patch —
++ * and synce_capability's temporary `volatile` is removed, as 930 said it would be.
++ * Landed with it: onu_gpio_release (8 B), onu_gpio_fx700_ts_cfg / _ld_cfg (96 B each).
++ * ⚠⚠ ONE LEG IS DELIBERATELY OMITTED AND IT IS PROVABLY UNOBSERVABLE: the oracle's two
++ * optic_register_los_pin_update calls. That function is a single store to optic_ctrl+0x904, and
++ * `ctx_access.py --optic 0x904` shows the ONLY reader is optic_check_rx_alarm — absent from our
++ * mod_optic and laser-adjacent (it reaches optic_alarm + optic_gpio_set), hence deferred by the
++ * binding non-laser-first rule. Registering the callback would store a pointer nothing can read
++ * (#96's shape) and would drag in a web that grew on inspection to 11+ functions across BOTH
++ * modules. Closed in the laser wave alongside optic_check_rx_alarm, at which point the omission
++ * becomes a real defect instead of an unobservable one. ⚠ Do NOT register a stub instead — a
++ * registration that reports success while wiring nothing is patch 570's hollow-wrapper defect.
++ * Full decode: port_scoping/SYNCE_CFG_SET_ORACLE_SPEC.md §ADDENDUM. */
+ /* lan_synce_status_get: FAITHFUL-PORT in drv_onu_gpe.c (task #68/#66) — stub removed. */
+ /* onu_asc0_pin_cfg_get: FAITHFUL-PORT in drv_onu_gpe.c (task #70) — stub removed. */
+ /* onu_asc0_pin_cfg_set: FAITHFUL-PORT in drv_onu_gpe.c (task #70) — stub removed. */
+diff -ur a/src/drv_onu_gpe.c b/src/drv_onu_gpe.c
+--- a/src/drv_onu_gpe.c	2026-08-04 13:19:55.476717690 +0100
++++ b/src/drv_onu_gpe.c	2026-08-04 13:21:47.063992740 +0100
+@@ -4273,10 +4273,12 @@
+     COMPILER-VISIBLE CONSTANT ZERO, and GCC would be entitled to fold the gate below and
+     dead-code-eliminate the entire faithful body — which is EXACTLY how patch 880 compiled a correct
+     handler down to 24 bytes (#134). `volatile` forbids that reasoning.
+-    ⇒ REVERT THIS TO A PLAIN uint8_t in the same patch that ports lan_synce_pin_cfg_set.
+-    ⇒ build_verify gate 2s asserts the emitted callee multiset, so folding is caught by measurement
+-       and not only by this comment. */
+-static volatile uint8_t synce_capability;	/* oracle ctrl+0x13530 */
++    ✅ RESOLVED BY PATCH 940: `lan_synce_pin_cfg_set` below is now ported and IS the writer, so the
++    compiler can no longer prove this constant and the `volatile` has been removed as planned.
++    Kept as a plain byte, exactly like the oracle's. build_verify gate 2s still asserts the emitted
++    callee multiset of lan_synce_cfg_set, which is the real protection against folding. */
++static uint8_t synce_capability;		/* oracle ctrl+0x13530 */
++static uint32_t synce_w13524 = 0xFFFFFFFFu;	/* oracle ctrl+0x13524 — set to -1 by the pin setter */
+ 
+ /** Read an UNALIGNED little-of-the-wire u32 out of one of the packed 8-byte SyncE stores.
+ 
+@@ -4521,6 +4523,133 @@
+ 	return ONU_STATUS_OK;				/* @0x4a49c move $2,$17 with $17 == 0 */
+ }
+ 
++/* ===== #FAITHFUL-PORT (task #68, patch 940): the SyncE PIN setter and its two gpio claim helpers.
++   Oracle decode: port_scoping/SYNCE_CFG_SET_ORACLE_SPEC.md §ADDENDUM B. =====
++
++   ⚠ PIN INDEX MAPPING, confirmed by FOUR independent oracle call sites — get this wrong and it is
++   silent: synce_pin_store[0] (oracle ctrl+0x1351a) = the **LD** pin, used by onu_irq_fx700_lol_set
++   and onu_gpio_fx700_ld_cfg; synce_pin_store[1] (ctrl+0x1351e) = the **TS** pin, used by
++   onu_gpio_fx700_ts_cfg and onu_gpio_dir_input_set. */
++
++/** Release a previously claimed GPIO.
++    #FAITHFUL-PORT: oracle gpio_release@0x4c990 — EIGHT BYTES, a bare `j gpio_free` with a `nop`
++    delay slot, i.e. no masking (unlike onu_gpio_dir_input_set, which masks in its delay slot). */
++static inline void onu_gpio_release(const uint32_t gpio)
++{
++	gpio_free(gpio);
++}
++
++/** Claim the SyncE TS pin. #FAITHFUL-PORT: oracle onu_gpio_fx700_ts_cfg@0x4ca0c (96 B).
++    Reads the pin from synce_pin_store[1] UNALIGNED (@0x4ca20 lwl/lwr), calls gpio_request with a
++    label string, and on failure prints the pin number and returns -1 (@0x4ca54 addiu $3,$zero,-1);
++    on success returns 0 (@0x4ca38 move $3,$zero). Note the oracle takes `ctrl` and derives the pin
++    itself, so ours takes no argument — the state is our file-static equivalent. */
++static int32_t onu_gpio_fx700_ts_cfg(void)
++{
++	uint32_t pin = synce_u32(&synce_pin_store[4]);
++
++	if (gpio_request(pin, "fx700-ts")) {		/* oracle @0x4ca2c */
++		ONU_DEBUG_ERR("onu_gpio_fx700_ts_cfg: gpio_request(%u) failed", pin);	/* @0x4ca4c */
++		return -1;				/* @0x4ca54 */
++	}
++	return 0;
++}
++
++/** Claim the SyncE LD pin. #FAITHFUL-PORT: oracle onu_gpio_fx700_ld_cfg@0x4ca6c (96 B).
++    Byte-for-byte the same shape as _ts_cfg but reads synce_pin_store[0] (@0x4ca80) and uses a
++    different label string ($LC73 vs $LC71). */
++static int32_t onu_gpio_fx700_ld_cfg(void)
++{
++	uint32_t pin = synce_u32(&synce_pin_store[0]);
++
++	if (gpio_request(pin, "fx700-ld")) {		/* oracle @0x4ca8c */
++		ONU_DEBUG_ERR("onu_gpio_fx700_ld_cfg: gpio_request(%u) failed", pin);	/* @0x4caac */
++		return -1;
++	}
++	return 0;
++}
++
++/** Configure the SyncE recovered-clock GPIO pins.
++
++    #FAITHFUL-PORT: oracle lan_synce_pin_cfg_set@0x45d84 (352 B). Was the last-but-one ABI landmine
++    (it funnelled into onu_abi751_stub_p1, an 8192-byte memset into its argument — patch 580's
++    panic). ⛔ BODY FIRST, VERB SECOND. LANDMINE COUNT: 2 -> 1.
++
++    ⭐ THIS IS THE FUNCTION THAT OPENS THE SYNCE CAPABILITY GATE, and therefore the reason patch
++    930's lan_synce_cfg_set body was inert until now. The gate is set on EXACTLY ONE path
++    (@0x45eb0): both pins non-negative AND both gpio_request calls succeeding.
++
++    ⚠⚠ ONE LEG OF THE ORACLE IS DELIBERATELY OMITTED, AND IT IS PROVABLY UNOBSERVABLE.
++    The oracle calls optic_register_los_pin_update twice — with onu_rssi_los_handle (@0x45e48, the
++    invalid-pin path) or onu_rssi_synce_los_handle (@0x45eb4, the success path). We do neither, on
++    exactly the reasoning task #108 used and re-confirmed on 2026-08-04:
++      · optic_register_los_pin_update (@0x12dac in mod_optic, 12 B) is ONE store: optic_ctrl+0x904.
++      · `./ctx_access.py --optic 0x904` finds exactly TWO accessors — that write, and one READ inside
++        optic_check_rx_alarm (@0x13650, 492 B), which our mod_optic does NOT have and which reaches
++        optic_alarm + optic_gpio_set, i.e. the BOSA alarm family = laser-adjacent, deferred by the
++        binding "non-laser FIRST, laser LAST" rule.
++      ⇒ Registering the callback would store a function pointer that NOTHING can ever read. That is
++        #96's shape, and it would additionally drag in a web that grew on inspection to 11+ functions
++        across both modules: onu_rssi_los_handle(100 B) / onu_rssi_synce_los_handle(112 B) /
++        onu_los_pin_update(48 B) / onu_gpio_val_set(40 B) / an unnamed static @0x1eed8 /
++        lan_synce_fail_handle(@0x4a4ec, 152 B), plus onu_control fields 0x2fb4 and 0x1364d.
++    ⇒ OMITTED AS A DOCUMENTED DIVERGENCE, to be closed in the laser wave together with
++      optic_check_rx_alarm — at which point the callbacks have a consumer and the omission becomes a
++      real defect rather than an unobservable one. Everything else in this function is faithful.
++    ⚠ Do NOT "fix" this by registering a stub: a registration that reports success while wiring
++      nothing is the hollow-wrapper defect that gated RX for weeks (patch 570).
++
++    ⚠ The memcmp early-out is load-bearing (@0x45db8): if the pins are UNCHANGED the oracle does
++    nothing at all — no gpio churn, no gate change, no store. Reproduced.
++    ⚠ The gate is CLEARED first (@0x45dfc) and only re-set at the very end, so a partial failure
++    leaves SyncE correctly disabled.
++    ⚠ On a per-pin gpio_request failure the oracle INVALIDATES that pin (writes -1 back into the
++    store, @0x45e68 / @0x45e94) and returns the helper's error. Reproduced. */
++enum onu_errorcode lan_synce_pin_cfg_set(struct onu_device *p_dev, void *buf)
++{
++	const uint8_t *in = (const uint8_t *)buf;
++	int32_t ret;
++	uint32_t neg1 = 0xFFFFFFFFu;
++
++	(void)p_dev;
++
++	if (memcmp(synce_pin_store, in, sizeof(synce_pin_store)) == 0)	/* oracle @0x45db8 */
++		return ONU_STATUS_OK;					/* unchanged -> total no-op */
++
++	if (synce_capability != 0) {			/* @0x45dcc/@0x45dd0 */
++		onu_gpio_release(synce_u32(&synce_pin_store[4]));	/* TS, @0x45dd8 */
++		onu_gpio_release(synce_u32(&synce_pin_store[0]));	/* LD, @0x45de4 */
++	}
++
++	synce_capability = 0;				/* @0x45dfc — clear the gate FIRST */
++	synce_w13524 = neg1;				/* @0x45e00 */
++	memcpy(synce_pin_store, in, sizeof(synce_pin_store));	/* @0x45e14-0x45e20 */
++
++	/* @0x45e2c bltz TS / @0x45e3c bgez LD — EITHER pin negative means "no SyncE pins".
++	   The oracle registers onu_rssi_los_handle here; omitted, see the banner above. */
++	if ((int32_t)synce_u32(&synce_pin_store[4]) < 0 ||
++	    (int32_t)synce_u32(&synce_pin_store[0]) < 0)
++		return ONU_STATUS_OK;			/* @0x45e54: returns 0, gate stays 0 */
++
++	ret = onu_gpio_fx700_ts_cfg();			/* @0x45e58 */
++	if (ret != 0) {
++		memcpy(&synce_pin_store[4], &neg1, 4);	/* @0x45e68: invalidate the TS pin */
++		return (enum onu_errorcode)ret;
++	}
++	(void)onu_gpio_dir_input_set(synce_u32(&synce_pin_store[4]));	/* @0x45e7c, masked in-callee */
++
++	ret = onu_gpio_fx700_ld_cfg();			/* @0x45e84 */
++	if (ret != 0) {
++		memcpy(&synce_pin_store[0], &neg1, 4);	/* @0x45e94: invalidate the LD pin */
++		return (enum onu_errorcode)ret;
++	}
++
++	(void)optic_ntr_enable(0);			/* @0x45ea0, a0 = 0 */
++	synce_capability = 1;				/* @0x45eb0 — ⭐ THE GATE OPENS */
++	/* @0x45eb4 optic_register_los_pin_update(onu_rssi_synce_los_handle) — OMITTED, see banner. */
++	return ONU_STATUS_OK;				/* @0x45ebc */
++}
++
+ enum onu_errorcode lan_synce_pin_cfg_get(struct onu_device *p_dev, void *buf)
+ {
+ 	(void)p_dev;

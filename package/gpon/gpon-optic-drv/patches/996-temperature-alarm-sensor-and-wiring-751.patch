@@ -1,0 +1,138 @@
+# 996-temperature-alarm-sensor-and-wiring-751
+# 
+# 🔴🔴 TWO DEFECTS ON THE LASER SAFETY PATH, AND EITHER FIX ALONE IS WRONG.
+# 
+# (1) WRONG SENSOR. `optic_check_temperature_alarm` compared `calibrate.temperature_int` — the DIE
+#     temperature — against thresholds that belong to the LASER. The oracle's counterpart
+#     (`optic_temperature_alarm_check`) reads `optic_control+0x578`.
+# (2) NEVER CALLED. That function is COMPILED IN (420 B, present in the .ko) with ZERO CALLERS: its
+#     only call site sits behind `#if (OPTIC_TEMPERATURE_ALARM == ACTIVE)` and the macro was
+#     INACTIVE. The oracle calls its counterpart unconditionally on the measure path.
+# 
+# HOW THE SENSOR IDENTITY WAS ESTABLISHED — SYMMETRICALLY, BY ABI VERB NAME, WITH NO CROSS-TREE
+# OFFSET MAPPING. That matters: our `optic_control` layout diverges wholly from the oracle's, so
+# comparing raw offsets between the modules would be invalid. Each side was grouped on its own:
+#     ORACLE ctx_access 0x578 -> mm_laser_temperature_get, mm_laser_temperature_set,
+#                                optic_mm_temp_ext_get x2, optic_temperature_store,
+#                                **optic_temperature_alarm_check**
+#     ORACLE ctx_access 0x574 -> mm_die_temperature_get, optic_mm_temp_int_get,
+#                                optic_temperature_store
+#     OURS  mm_laser_temperature_get -> calibrate.temperature_ext
+#           mm_die_temperature_get   -> calibrate.temperature_int
+# `mm_laser_*` and `mm_die_*` are ABI verb names, so this is `name_source = abi_string`, not
+# inference. ⇒ The laser over-temperature alarm was watching the die. A hot laser over a cool die
+# is precisely the case the alarm exists for, and it would not have fired.
+# 
+# ⚠⚠ r140's RESTORED THRESHOLDS WERE NEVER COMPARED AGAINST ANYTHING. CLAUDE.md records that
+# temp_alarm_yellow/red_set/clear went from 0/0/1/0 to the stock 358/353/468/463 and concluded the
+# safety loop "now has real limits to compare against". It had the limits; it had no comparison.
+# On this axis the loop was not merely unproven — it was NOT WIRED.
+# 
+# ⭐ THE OUTCOME IS PREDICTED, NOT DISCOVERED. The alarms are EDGE-TRIGGERED by construction
+# (`if (flag == false && temp >= set)` sets the flag; the next pass sees it true and does not
+# re-fire), so an alarm STORM is structurally impossible — unlike the -4008/-4009 floods this
+# cannot repeat per tick. r150 measured the laser sensor at **355 K** (`optic mmltg`) against a
+# yellow set point of **358 K**, so the expected result is NO alarm with ~3 K margin. A yellow at
+# boot would be a genuine finding about the sensor or the thresholds, and is pre-registered as such.
+# 
+# ⚠ THE TWO HALVES SHIP TOGETHER, NEVER SEPARATELY. Fixing the sensor alone changes nothing (the
+# function has no caller); enabling the call alone would wire a comparator to the wrong input,
+# which is worse than leaving it dead.
+# 
+# ⬜ NOT COVERED HERE: our alarm coalesces up to four transitions into one `optic_alarm` call, so a
+# yellow event can be dropped when yellow and red cross in the same tick. Real, separate, filed.
+#
+diff -urN a/src/drv_optic_calc.c b/src/drv_optic_calc.c
+--- a/src/drv_optic_calc.c	2026-08-12 02:10:38.268729465 +0100
++++ b/src/drv_optic_calc.c	2026-08-12 02:10:38.273250315 +0100
+@@ -1833,8 +1833,23 @@
+ 						     *p_ctrl )
+ {
+ 	struct optic_interrupts *irq = &(p_ctrl->state.interrupts);
+-	uint16_t temp_int = optic_shift_temp_back (p_ctrl->calibrate.
+-					           temperature_int);
++	/* 🔴🔴 996 — THIS COMPARED THE WRONG SENSOR. It read `temperature_int` (the DIE
++	   temperature) against thresholds that are the LASER's. The oracle's
++	   optic_temperature_alarm_check reads `optic_control+0x578` @0x134f8, and 0x578 is the
++	   EXTERNAL/LASER sensor — established from ABI VERB NAMES on the oracle side alone, with no
++	   cross-tree offset mapping (our optic_control layout diverges wholly from the oracle's, so
++	   raw-offset comparison between the modules would be invalid):
++	       ctx_access 0x578 -> mm_laser_temperature_get, mm_laser_temperature_set,
++	                           optic_mm_temp_ext_get x2, optic_temperature_store,
++	                           optic_temperature_alarm_check      <-- THIS function
++	       ctx_access 0x574 -> mm_die_temperature_get, optic_mm_temp_int_get,
++	                           optic_temperature_store
++	   Our side maps the same way by the same ABI names: mm_laser_temperature_get reads
++	   calibrate.temperature_ext, mm_die_temperature_get reads calibrate.temperature_int.
++	   ⇒ The laser over-temperature alarm was watching the die. A hot laser over a cool die is
++	   exactly the case the alarm exists for, and it would not have fired. */
++	uint16_t temp_laser = optic_shift_temp_back (p_ctrl->calibrate.
++					             temperature_ext);
+ 	enum optic_irq alarm = OPTIC_IRQ_NONE;
+ 	/* 7.5.1 alarm id + edge flag; see optic_alarm() and
+ 	   port_scoping/OPTIC_ALARM_ABI_FINDING_2026-08-09.md.
+@@ -1848,14 +1863,14 @@
+ 
+ 
+ 	if ((irq->temp_alarm_yellow == false) &&
+-	    (temp_int >= p_ctrl->config.temp_alarm_yellow_set)) {
++	    (temp_laser >= p_ctrl->config.temp_alarm_yellow_set)) {
+ 	    	irq->temp_alarm_yellow = true;
+ 
+ 		alarm = OPTIC_IRQ_TEMPALARM_YELLOW_SET;
+ 		acode = OPTIC_ALARM_TEMP_YELLOW;  aval = 1;
+ 	}
+ 	if ((irq->temp_alarm_yellow == true) &&
+-	    (temp_int <= p_ctrl->config.temp_alarm_yellow_clear)) {
++	    (temp_laser <= p_ctrl->config.temp_alarm_yellow_clear)) {
+ 	    	irq->temp_alarm_yellow = false;
+ 
+ 		alarm = OPTIC_IRQ_TEMPALARM_YELLOW_CLEAR;
+@@ -1863,7 +1878,7 @@
+ 	}
+ 
+ 	if ((irq->temp_alarm_red == false) &&
+-	    (temp_int >= p_ctrl->config.temp_alarm_red_set)) {
++	    (temp_laser >= p_ctrl->config.temp_alarm_red_set)) {
+ 	    	irq->temp_alarm_red = true;
+ 
+ 		alarm = OPTIC_IRQ_TEMPALARM_RED_SET;
+@@ -1871,7 +1886,7 @@
+ 	}
+ 
+ 	if ((irq->temp_alarm_red == true) &&
+-	    (temp_int <= p_ctrl->config.temp_alarm_red_clear)) {
++	    (temp_laser <= p_ctrl->config.temp_alarm_red_clear)) {
+ 	    	irq->temp_alarm_red = false;
+ 
+ 		alarm = OPTIC_IRQ_TEMPALARM_RED_CLEAR;
+diff -urN a/src/drv_optic_common.h b/src/drv_optic_common.h
+--- a/src/drv_optic_common.h	2026-08-12 02:10:38.268871370 +0100
++++ b/src/drv_optic_common.h	2026-08-12 02:10:38.273763731 +0100
+@@ -171,7 +171,25 @@
+ #define OPTIC_MM_GAIN_CORRECTION              ACTIVE
+ #define OPTIC_AVERAGE_NOM_TEMP_INT            ACTIVE
+ #define OPTIC_AVERAGE_NOM_TEMP_EXT            ACTIVE
+-#define OPTIC_TEMPERATURE_ALARM               INACTIVE
++/* 🔴🔴 996 — WAS `INACTIVE`, SO THE WHOLE CHECK WAS DEAD CODE.
++   optic_check_temperature_alarm is COMPILED IN (420 B, present in the .ko) but had ZERO CALLERS:
++   its single call site in optic_thread_measure sits behind `#if (OPTIC_TEMPERATURE_ALARM ==
++   ACTIVE)`. The oracle calls its counterpart UNCONDITIONALLY on that path.
++   ⚠ SO r140's RESTORED THRESHOLDS WERE NEVER COMPARED AGAINST ANYTHING. CLAUDE.md records that
++     temp_alarm_yellow/red_set/clear went from 0/0/1/0 to the stock 358/353/468/463 and concluded
++     the safety loop now "has real limits to compare against". It had the limits; it had no
++     comparison. On this axis the loop was not merely unproven, it was NOT WIRED.
++   ⚠ ENABLING IT IS SAFE TO PREDICT, and the prediction is pre-registered rather than discovered:
++     the alarms are EDGE-TRIGGERED by construction (`if (flag == false && temp >= set)` sets the
++     flag; the next pass sees it true and does not re-fire), so an alarm STORM is structurally
++     impossible — unlike the -4008/-4009 floods, this cannot repeat per tick.
++     r150 measured the laser sensor at 355 K (`optic mmltg`) against a yellow set point of 358 K,
++     so the expected outcome is NO alarm with ~3 K of margin. A yellow at boot would therefore be
++     a real finding about the sensor or the thresholds, not a surprise.
++   ⚠ It must land WITH the sensor fix in drv_optic_calc.c, never alone: enabling the call while
++     the body still read the DIE temperature would wire a comparator to the wrong input, which is
++     worse than leaving it dead. */
++#define OPTIC_TEMPERATURE_ALARM               ACTIVE
+ #define OPTIC_INT_TEMP_REACTION               ACTIVE
+ #define OPTIC_EXT_TEMP_REACTION               ACTIVE
+ #define OPTIC_DCDC_APD_UPDATE                 ACTIVE

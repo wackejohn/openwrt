@@ -1,0 +1,450 @@
+Re-array calibrate.ratio_p0/ratio_p1 by power level (#206 part 1)
+
+The oracle has ctrl+0x51a and ctrl+0x520 as uint16_t[3] indexed by power level, stride 2, seeded by a
+3-iteration loop.  Ours were DE-ARRAYED scalars — a knowing deferral first recorded by 999h.  This
+gives them their real shape and indexes all 38 references explicitly.  Same change 999w made to the
+adjacent pair 0x526/0x52c.
+
+⭐ IT IS A PURE REFACTOR AND CANNOT REGRESS: `calibrate.powerlevel` is set to OPTIC_POWERLEVEL_0 by
+optic_ctrl_reset and is 0 on our bench, so the old scalar WAS slot [0] in every path that runs.  The
+wire-ABI half is deliberately NOT here — see 999y below.
+
+🔴🔴 THE THING THAT MADE THIS WORTH MEASURING RATHER THAN SED-ING: **TWO DIFFERENT POWER LEVELS INDEX
+THIS ARRAY.**  36 of the 38 sites use the ACTIVE level (ctrl+0x558 = `calibrate.powerlevel`, named by
+BOTH optic_powerlevel_get and bosa_powerlevel_get — `./ctx_access.py 0x558 --optic`).  But
+`cal_cfratio_set`/`cal_cfratio_get` (ours: cal_mpd_cfratio_set/get) take it FROM THE WIRE:
+    108e8: lwl $2, 0x0($5)     \ an unaligned 32-bit load of wire bytes 0..3
+    108f4: lwr $2, 0x3($5)     /
+    10900: sll $3, $2, 0x1
+    10904: addu $3, $4, $3     ; $3 = ctrl + 2*WIRE_pl
+    10908: sh  $6, 0x514($3)   ; 10920: sh $4, 0x51a($3)   ; 10938: sh $4, 0x520($3)
+⇒ An accessor macro folding in `calibrate.powerlevel` — which is what I was about to write — would
+have been correct at 36 sites and SILENTLY WRONG at the two ABI-visible ones.  There is therefore NO
+macro here on purpose: every site spells out which index it uses.  Two commands settled it.
+
+⚠ AND THE FACT WAS PARTLY ALREADY IN OUR OWN TREE.  drv_optic_common.h:1447 already said
+*"cal_cfratio_set / cal_cfratio_get index 0x514/0x51a/0x520 by power level with NO bounds check"* —
+right, but silent on WHICH power level and on the operational consequence.  Rewritten here with the
+instruction evidence.  (Grep our own source before deriving from the binary — recurring lesson.)
+
+TWO REAL DEFECTS FIXED IN PASSING:
+ 1. `cal_mpd_cfratio_set` had NO NULL GUARD and dereferenced `param` immediately.  The oracle opens
+    with `beqz $5, 0x1093c` and returns -1 (@0x10940).  Third instance of this family in two patches.
+ 2. Only slot [0] of each ratio was ever seeded.  The oracle seeds all three, and
+    drv_optic_mpd.c:726 DIVIDES by ratio_p1 — so a powerlevel change would have driven an
+    uninitialised 0 into a divisor.  That is #198's failure mode one array along.  Folded into the
+    loop that already seeds the _mpd sibling, so the oracle's three stores are now literal.
+
+⬜ NOT DONE — 999y, and it must be ONE patch: our wire payload `struct optic_cfratio` has no
+powerlevel field and we write only TWO of the oracle's THREE arrays (never coarse_fine_ratio_mpd).
+Fixing that means the payload, the third store, the rename to `cal_cfratio_set/get`, AND
+drv_optic_cli.c:5312/5313/5326/5357/5358/5369 together — widening a payload without the wrapper's
+sscanf/sprintf and its hardcoded conversion count is #207's exact failure, and every gate stayed
+green the last time it happened (999o).  Until then both verbs use the ACTIVE level, commented as a
+stated divergence at each site.
+
+RULE 3 rewrites, not appends — four comments became false and are replaced, not annotated:
+drv_optic_common.h's "OURS IS THE ONLY ONE OF THE THREE THAT IS A REAL ARRAY" (all three now are),
+its ⬜#206 note on the declarations, drv_optic_common.c:2907's "DE-ARRAYED to scalars, so one
+assignment each is the faithful equivalent", and 999r's own ⬜#206 note in drv_optic_ll_mpd.c.
+
+Verified: **35 CODE sites** re-indexed under per-file, per-field occurrence assertions (mpd 6+16,
+cal 3+3, ll_mpd 1, calc 1+1, linux 1+1) plus common.c's 2 rewritten explicitly.  The transform reuses
+the `p_ctrl` already dereferenced at each site, so it cannot introduce a scope error.
+`patch -p1 --dry-run` clean.
+⚠ THE COUNT WAS 38 IN AN EARLIER DRAFT OF THIS HEADER AND THAT OVERSTATED THE CODE SITES.  38 is the
+total textual occurrences; **3 of them are PROSE** — common.c:2923 (rewritten deliberately) and
+drv_optic_bosa.c x2, which are the 999i/#198 comment QUOTING the two assignments that patch deleted.
+The first draft re-indexed those two, making the comment misquote code that never had an index.
+bosa.c is now excluded and has ZERO live references.
+🔴 HOW THE MISS HAPPENED, because the shape recurs: my comment filter tested the LINE PREFIX (`*`,
+`/*`, `//`), which cannot see CONTINUATION lines inside a block comment — and those two start with
+plain whitespace.  Recounted with patch_gen's own `_strip_c_comments` scanner: 37 occurrences in the
+post-patch tree, 35 code, 2 prose.  ⇒ For "is this occurrence real code?", use a comment SCANNER, not
+a line-prefix regex.  patch_gen already had one; §the .orig trap and §guard 0 are the same lesson.
+⚠ `param->ratio_p0` / `param.ratio_p0` are the WIRE struct and the CLI wrapper — a different object,
+deliberately untouched.
+
+Task: #206 part 1 (part 2 = 999y) · unblocks #209 slots 54/55
+diff -urN a/src/drv_optic_cal.c b/src/drv_optic_cal.c
+--- a/src/drv_optic_cal.c	2026-08-13 15:41:35.019105873 +0100
++++ b/src/drv_optic_cal.c	2026-08-13 15:41:35.022192834 +0100
+@@ -1585,8 +1585,8 @@
+ 	struct optic_control *p_ctrl = p_dev->p_ctrl;
+ 	enum optic_errorcode ret = OPTIC_STATUS_OK;
+ 	bool calibrate[2], offset_cancellation;
+-	uint16_t *p_ratio[2] = { &(p_ctrl->calibrate.ratio_p0),
+-	                         &(p_ctrl->calibrate.ratio_p1) };
++	uint16_t *p_ratio[2] = { &(p_ctrl->calibrate.ratio_p0[p_ctrl->calibrate.powerlevel]),
++	                         &(p_ctrl->calibrate.ratio_p1[p_ctrl->calibrate.powerlevel]) };
+ 	int16_t dac_coarse[2] = { 0, 0 } , dac_fine[2] = { 0, 0 };
+ 	int16_t *p_level[2] = { &(param_out->level_p0),
+ 				&(param_out->level_p1) };
+@@ -1666,8 +1666,28 @@
+ {
+ 	struct optic_control *p_ctrl = p_dev->p_ctrl;
+ 
+-	p_ctrl->calibrate.ratio_p0 = param->ratio_p0;
+-	p_ctrl->calibrate.ratio_p1 = param->ratio_p1;
++	/* 999x — THE ORACLE GUARDS THIS AND WE DID NOT.  cal_cfratio_set @0x108e0 opens with
++	   `beqz $5, 0x1093c` and returns -1 (`addiu $2,$zero,-0x1` @0x10940).  We dereferenced
++	   `param` immediately below, so a NULL payload was a kernel NULL deref rather than an
++	   error return.  Third instance of this family in two patches (cal_mpd_dbg_offset_set's
++	   sibling and cal_mpd_level_get's double-`param_in` were the other two). */
++	if (param == NULL)
++		return OPTIC_STATUS_ERR;
++
++	/* ⬜ #206 part 2 / 999y — THE ORACLE INDEXES BY THE *WIRE* POWER LEVEL, NOT THIS ONE.
++	   cal_cfratio_set reads wire bytes 0..3 as a u32 power level (@0x108e8 `lwl $2,0x0($5)`
++	   + @0x108f4 `lwr $2,0x3($5)`), then `sll $3,$2,1` / `addu $3,$4,$3` and stores to
++	   0x514($3), 0x51a($3) AND 0x520($3) — three arrays, indexed by the caller's choice.
++	   OUR payload (struct optic_cfratio) has no powerlevel field and we write only two of
++	   the three arrays, so we use the ACTIVE level here.
++	   ⇒ IDENTICAL BEHAVIOUR TODAY (calibrate.powerlevel is 0 on our bench) and a STATED
++	     divergence, not an oversight.  999y adds the field, the third store, and the rename
++	     to the oracle's `cal_cfratio_set`.
++	   ⚠ 999y MUST also fix drv_optic_cli.c:5312/5313/5326/5357/5358/5369 in the SAME patch —
++	     widening this payload without the wrapper's sscanf/sprintf and its hardcoded
++	     conversion count is #207's exact failure, and every gate stayed green last time. */
++	p_ctrl->calibrate.ratio_p0[p_ctrl->calibrate.powerlevel] = param->ratio_p0;
++	p_ctrl->calibrate.ratio_p1[p_ctrl->calibrate.powerlevel] = param->ratio_p1;
+ 
+ 	return OPTIC_STATUS_OK;
+ }
+@@ -1689,8 +1709,12 @@
+ 
+ 	memset ( param, 0, sizeof(struct optic_cfratio) );
+ 
+-	param->ratio_p0 = p_ctrl->calibrate.ratio_p0;
+-	param->ratio_p1 = p_ctrl->calibrate.ratio_p1;
++	/* ⬜ #206 part 2 / 999y — same wire-vs-active power level split as the setter: the
++	   oracle's cal_cfratio_get @0x11338 loads the level from wire bytes 0..3
++	   (`lwl $4,0x0($5)` / `lwr $4,0x3($5)`) and returns 0x514/0x51a/0x520 at THAT index,
++	   six bytes out.  We return two of the three at the ACTIVE index. */
++	param->ratio_p0 = p_ctrl->calibrate.ratio_p0[p_ctrl->calibrate.powerlevel];
++	param->ratio_p1 = p_ctrl->calibrate.ratio_p1[p_ctrl->calibrate.powerlevel];
+ 
+ 	return OPTIC_STATUS_OK;
+ }
+diff -urN a/src/drv_optic_calc.c b/src/drv_optic_calc.c
+--- a/src/drv_optic_calc.c	2026-08-13 15:41:35.019256475 +0100
++++ b/src/drv_optic_calc.c	2026-08-13 15:41:35.023122849 +0100
+@@ -1930,9 +1930,9 @@
+ 		return OPTIC_STATUS_ERR;
+ 
+ 	if (p0 == true)
+-		temp = p_ctrl->calibrate.ratio_p0 * ( 1 << shift);
++		temp = p_ctrl->calibrate.ratio_p0[p_ctrl->calibrate.powerlevel] * ( 1 << shift);
+ 	else
+-		temp = p_ctrl->calibrate.ratio_p1 * ( 1 << shift);
++		temp = p_ctrl->calibrate.ratio_p1[p_ctrl->calibrate.powerlevel] * ( 1 << shift);
+ 
+ 	if (p_ctrl->config.debug_mode == true) {
+ 		if (p0 == true)
+diff -urN a/src/drv_optic_common.c b/src/drv_optic_common.c
+--- a/src/drv_optic_common.c	2026-08-13 15:41:35.018942666 +0100
++++ b/src/drv_optic_common.c	2026-08-13 15:41:35.021158714 +0100
+@@ -2904,8 +2904,10 @@
+ 		     should not have to re-derive that it was deliberate.
+ 		   ⭐ ALL THREE ARRAYS ARE SEEDED, which is what the oracle does: the loop
+ 		     stores the SAME 10240 to 0x514[i], 0x51a[i] AND 0x520[i].  0x51a/0x520 are
+-		     calibrate.ratio_p0 / ratio_p1 on our side, DE-ARRAYED to scalars, so one
+-		     assignment each is the faithful equivalent of the oracle's 3 stores.
++		     calibrate.ratio_p0 / ratio_p1 on our side, and since 999x they are REAL
++		     uint16_t[OPTIC_POWERLEVEL_MAX] arrays seeded by the same loop -- so all three
++		     of the oracle's 3 stores are now reproduced literally, not approximated by one
++		     assignment each.
+ 		     0x526/0x52c (seeded to 0x800 = 1.0) are a different pair -- the
+ 		     gain-correction factors (cal_gain_correction_get, optic_target_level_find).
+ 		     999w gave them their real shape: calibrate.gain_correct_p0/p1 are now
+@@ -2920,7 +2922,7 @@
+ 		   🔴 #198, patch 999h.  THIS SEED PREVENTS A LIVE DIVIDE-BY-ZERO, and the two
+ 		     "live writers" that were previously the reason to skip it are exactly why
+ 		     it is needed:
+-		       · drv_optic_mpd.c:725 does `found_codeword / p_ctrl->calibrate.ratio_p1`.
++		       · drv_optic_mpd.c:726 divides by `calibrate.ratio_p1[powerlevel]` (999x re-arrayed it).
+ 		         With ratio_p1 == 0 every multiply above it yields 0, so that line
+ 		         computes 0/0 -- a MIPS kernel divide error, not a wrong number.
+ 		       · It is NOT compiled out: OPTIC_MPD_P1_DELTA_OFFSET is ACTIVE
+@@ -2939,13 +2941,18 @@
+ 		ratio_seed = optic_shift_u32 ( 0x14, 9, &ret );
+ 		if (ret != OPTIC_STATUS_OK)
+ 			return ret;
+-		for (i=OPTIC_POWERLEVEL_0; i<OPTIC_POWERLEVEL_MAX; i++)
++		/* 999x — ONE loop over all three arrays, which is what the oracle emits: the
++		   same computed seed to 0x514[i], 0x51a[i] and 0x520[i] (`sh $2,0x51a($3)`
++		   @0x1fec, `sh $2,0x520($3)` @0x1ff0).  ratio_p0/ratio_p1 used to be scalars, so
++		   only slot [0] was ever seeded and a powerlevel change would have read an
++		   uninitialised 0 straight into a DIVISOR (drv_optic_mpd.c:726 divides by it) —
++		   the #198 failure mode exactly, one array along. */
++		for (i=OPTIC_POWERLEVEL_0; i<OPTIC_POWERLEVEL_MAX; i++) {
+ 			p_ctrl->coarse_fine_ratio_mpd[i] =
+ 						(uint16_t) ratio_seed;
+-		/* oracle 0x51a / 0x520, `sh $2,0x51a($3)` @0x1fec and `sh $2,0x520($3)`
+-		   @0x1ff0 -- same seed, same loop, de-arrayed here. */
+-		p_ctrl->calibrate.ratio_p0 = (uint16_t) ratio_seed;
+-		p_ctrl->calibrate.ratio_p1 = (uint16_t) ratio_seed;
++			p_ctrl->calibrate.ratio_p0[i] = (uint16_t) ratio_seed;
++			p_ctrl->calibrate.ratio_p1[i] = (uint16_t) ratio_seed;
++		}
+ 
+ 		/** pre init */
+ 
+diff -urN a/src/drv_optic_common.h b/src/drv_optic_common.h
+--- a/src/drv_optic_common.h	2026-08-13 15:41:35.018822721 +0100
++++ b/src/drv_optic_common.h	2026-08-13 15:41:35.020469972 +0100
+@@ -566,14 +566,29 @@
+ 	      or via the argument-aliasing form ctx_access is documented as blind to), revisit
+ 	      §10 of OPTIC_LL_MPD_LEVEL_FIND_ORACLE_SPEC_2026-08-13.md with it. */
+ 	uint8_t mpd_settle;
+-	/** coarse/fine ratio for P0 << OPTIC_FLOAT2INTSHIFT_COARSEFINERATIO
+-	    ⬜ #206: the oracle has this as an int16_t[3] indexed by POWERLEVEL (ctrl+0x51a,
+-	    stride 2, a 3-iteration seeding loop).  Ours is DE-ARRAYED to a scalar — a knowing
+-	    deferral first recorded by 999h.  Benign today because calibrate.powerlevel is 0 on
+-	    our bench, so the scalar IS slot [0] in every path that runs. */
+-	uint16_t ratio_p0;
+-	/** coarse/fine ratio for P1 << OPTIC_FLOAT2INTSHIFT_COARSEFINERATIO */
+-	uint16_t ratio_p1;
++	/** coarse/fine ratio for P0 << OPTIC_FLOAT2INTSHIFT_COARSEFINERATIO, ONE PER POWER
++	    LEVEL.  7.5.1 ctrl+0x51a + 2*powerlevel, stride 2, seeded by a 3-iteration loop.
++	    ⚠⚠ TWO DIFFERENT POWERLEVELS INDEX THIS ARRAY AND THEY ARE NOT INTERCHANGEABLE.
++	      There are 35 CODE references (measured with a comment SCANNER, not a line-prefix
++	      regex — see the note in 999x's header):
++	      · 31 of them correctly use the ACTIVE power level, ctrl+0x558
++	        (`calibrate.powerlevel`) — named by optic_powerlevel_get AND bosa_powerlevel_get,
++	        see ./ctx_access.py 0x558 --optic.
++	      · the remaining 4 — both fields in each of `cal_cfratio_set`/`cal_cfratio_get`
++	        (ours: cal_mpd_cfratio_set/get) — SHOULD take the power level FROM THE WIRE:
++	        oracle @0x108e8 `lwl $2,0x0($5)` / @0x108f4 `lwr $2,0x3($5)`, an unaligned 32-bit
++	        load of wire bytes 0..3, then `sll $3,$2,1` / `addu $3,$4,$3`.  NO bounds check on
++	        it, on either side.  They use the ACTIVE level today — 999y, commented at each site.
++	    🔴 THAT SPLIT IS WHY THERE IS DELIBERATELY NO ACCESSOR MACRO HERE.  A
++	      `OPTIC_RATIO_P0(ctrl)` that folded in `calibrate.powerlevel` would be correct at 36
++	      sites and SILENTLY WRONG at the two ABI-visible ones — the hardest kind of wrong to
++	      notice.  Every site spells out which index it uses, on purpose.
++	    ⬜ #206 part 2 (999y): our wire payload has no powerlevel field at all, so those two
++	      verbs still use the ACTIVE level.  Behaviour is identical while powerlevel == 0. */
++	uint16_t ratio_p0[OPTIC_POWERLEVEL_MAX];
++	/** coarse/fine ratio for P1 << OPTIC_FLOAT2INTSHIFT_COARSEFINERATIO, per power level.
++	    7.5.1 ctrl+0x520 + 2*powerlevel. */
++	uint16_t ratio_p1[OPTIC_POWERLEVEL_MAX];
+ 
+ 	/** Bias/Modulation integration coefficient (current value) */
+ 	uint8_t intcoeff[2];
+@@ -1444,15 +1459,20 @@
+ 	      (all the same computed seed) plus 0x526, 0x52c (both 0x800). That is five
+ 	      uint16_t[3] arrays laid out consecutively, which is also why 0x51a and 0x520 are
+ 	      the _p0/_p1 siblings.
+-	    🔴 OURS IS THE ONLY ONE OF THE THREE THAT IS A REAL ARRAY, AND THAT ASYMMETRY IS
+-	      DELIBERATE. calibrate.ratio_p0 / ratio_p1 are our de-arrayed SCALAR counterparts
+-	      of 0x51a/0x520; they are live (written by drv_optic_mpd.c:894/896 and
+-	      drv_optic_bosa.c:856, read at drv_optic_mpd.c:1308) and must NOT be repurposed
+-	      or folded into this array. optic_init_mpdcf writes ONLY the _mpd family, which
+-	      is precisely the one we did not have.
+-	    ⚠ cal_cfratio_set / cal_cfratio_get index 0x514/0x51a/0x520 by power level with
+-	      NO bounds check in the oracle. When the cal 34-67 table rebuild lands, that is
+-	      where the bound belongs -- not here, or the two will disagree. */
++	    ✅ ALL THREE ARE REAL ARRAYS SINCE 999x.  calibrate.ratio_p0 / ratio_p1 are the
++	      0x51a/0x520 siblings and are now uint16_t[OPTIC_POWERLEVEL_MAX] like this one, so
++	      the asymmetry this note used to describe is gone.  They are still SEPARATE state and
++	      must NOT be folded into this array: optic_init_mpdcf writes ONLY the _mpd family.
++	    ⚠ cal_cfratio_set / cal_cfratio_get index 0x514/0x51a/0x520 by power level with NO
++	      bounds check in the oracle -- and MEASURED 2026-08-13, that power level comes FROM
++	      THE WIRE, not from ctrl+0x558: @0x108e8 `lwl $2,0x0($5)` + @0x108f4 `lwr $2,0x3($5)`
++	      is an unaligned 32-bit load of wire bytes 0..3, then `sll $3,$2,1`/`addu $3,$4,$3`.
++	      So the oracle's payload is { u32 powerlevel; u16 cfratio_mpd; u16 ratio_p0;
++	      u16 ratio_p1 } = 10 bytes in, 6 out, each u16 assembled from two `lbu`+`sll 8`+`or`.
++	      🔴 OURS CARRIES NO POWERLEVEL FIELD AND WRITES ONLY TWO OF THE THREE ARRAYS -- it
++	        never touches coarse_fine_ratio_mpd.  That is a LIVE payload divergence, filed as
++	        #206 part 2 / 999y, and the bound belongs there with the cal 34-67 rebuild -- not
++	        here, or the two will disagree. */
+ 	uint16_t coarse_fine_ratio_mpd[OPTIC_POWERLEVEL_MAX];
+ 	/** 7.5.1 ctrl+0x930 -- the MODULATION-SATURATION SHADOW: the mod limit most
+ 	    recently programmed via optic_mpd_saturation_set.  Its ONLY writers in the
+diff -urN a/src/drv_optic_linux.c b/src/drv_optic_linux.c
+--- a/src/drv_optic_linux.c	2026-08-13 15:41:35.019339170 +0100
++++ b/src/drv_optic_linux.c	2026-08-13 15:41:35.023381545 +0100
+@@ -1329,10 +1329,10 @@
+ 		     precisely BECAUSE the column count differs -- a line that looks like stock's
+ 		     but carries one value instead of four would make a future diff harder to
+ 		     read, not easier.  Only the NUMBER is made comparable here. */
+-		optic_float2int ( p_ctrl->calibrate.ratio_p0, 9,
++		optic_float2int ( p_ctrl->calibrate.ratio_p0[p_ctrl->calibrate.powerlevel], 9,
+ 		                  100, &(ratio_high[0]), &(ratio_low[0]) );
+ 
+-		optic_float2int ( p_ctrl->calibrate.ratio_p1, 9,
++		optic_float2int ( p_ctrl->calibrate.ratio_p1[p_ctrl->calibrate.powerlevel], 9,
+ 		                  100, &(ratio_high[1]), &(ratio_low[1]) );
+ 
+ 		seq_printf(s, " P0 gain c/f-ratio:                                                   %2d.%02d " OPTIC_CRLF,
+diff -urN a/src/drv_optic_ll_mpd.c b/src/drv_optic_ll_mpd.c
+--- a/src/drv_optic_ll_mpd.c	2026-08-13 15:41:35.019170915 +0100
++++ b/src/drv_optic_ll_mpd.c	2026-08-13 15:41:35.022453153 +0100
+@@ -2293,11 +2293,12 @@
+ 	enum optic_errorcode ret;
+ 
+ 	/* ctrl+0x77c selects the DEBUG cfratio override over the per-powerlevel table.
+-	   ⬜ #206: the oracle's table is ratio_p0[powerlevel] at ctrl+0x51a; ours is a scalar. */
++	   ✅ 999x: ratio_p0 is now the powerlevel-indexed array the oracle has at ctrl+0x51a, so
++	      this reads slot [powerlevel] rather than a scalar standing in for slot [0]. */
+ 	if (p_ctrl->config.debug_mode == true)
+ 		cfr = p_ctrl->calibrate.dbg_ratio_p0;
+ 	else
+-		cfr = p_ctrl->calibrate.ratio_p0;
++		cfr = p_ctrl->calibrate.ratio_p0[p_ctrl->calibrate.powerlevel];
+ 
+ #define OPTIC_CFR_MPD_MEASURE(coarse, fine, out)                                     \
+ 	do {                                                                         \
+diff -urN a/src/drv_optic_mpd.c b/src/drv_optic_mpd.c
+--- a/src/drv_optic_mpd.c	2026-08-13 15:41:35.019028818 +0100
++++ b/src/drv_optic_mpd.c	2026-08-13 15:41:35.021925363 +0100
+@@ -713,18 +713,18 @@
+ 						dac_offset_delta_p1_fine;
+ 		}
+ 		/* add the old offset codeword */
+-		offset_codeword = dac_offset_delta_p1_c * p_ctrl->calibrate.ratio_p1;
++		offset_codeword = dac_offset_delta_p1_c * p_ctrl->calibrate.ratio_p1[p_ctrl->calibrate.powerlevel];
+ 		offset_codeword += (dac_offset_delta_p1_f << OPTIC_FLOAT2INTSHIFT_COARSEFINERATIO);
+-		found_codeword = dac_c[OPTIC_DAC_P1_LEVEL] * p_ctrl->calibrate.ratio_p1;
++		found_codeword = dac_c[OPTIC_DAC_P1_LEVEL] * p_ctrl->calibrate.ratio_p1[p_ctrl->calibrate.powerlevel];
+ 		found_codeword += dac_f[OPTIC_DAC_P1_LEVEL] << OPTIC_FLOAT2INTSHIFT_COARSEFINERATIO;
+ 		found_codeword += offset_codeword;
+ 		/* subtract the new offset codeword */
+-		offset_codeword = dac_offset_delta_p1_coarse * p_ctrl->calibrate.ratio_p1;
++		offset_codeword = dac_offset_delta_p1_coarse * p_ctrl->calibrate.ratio_p1[p_ctrl->calibrate.powerlevel];
+ 		offset_codeword += (dac_offset_delta_p1_fine << OPTIC_FLOAT2INTSHIFT_COARSEFINERATIO);
+ 		found_codeword -= offset_codeword;
+ 		/* recalculate coarse and fine dac */
+-		dac_c[OPTIC_DAC_P1_LEVEL] = (int16_t) ((found_codeword) / p_ctrl->calibrate.ratio_p1);
+-		dac_f[OPTIC_DAC_P1_LEVEL] = (int16_t) (((found_codeword) - (dac_c[OPTIC_DAC_P1_LEVEL] * p_ctrl->calibrate.ratio_p1))
++		dac_c[OPTIC_DAC_P1_LEVEL] = (int16_t) ((found_codeword) / p_ctrl->calibrate.ratio_p1[p_ctrl->calibrate.powerlevel]);
++		dac_f[OPTIC_DAC_P1_LEVEL] = (int16_t) (((found_codeword) - (dac_c[OPTIC_DAC_P1_LEVEL] * p_ctrl->calibrate.ratio_p1[p_ctrl->calibrate.powerlevel]))
+ 				      >> OPTIC_FLOAT2INTSHIFT_COARSEFINERATIO);
+ 
+ #else
+@@ -921,9 +921,9 @@
+ 		}
+ 		z = z_all>>RATIO_MEAN_CNT;
+ 		if (p==0)
+-			p_ctrl->calibrate.ratio_p0 = (uint16_t) z;
++			p_ctrl->calibrate.ratio_p0[p_ctrl->calibrate.powerlevel] = (uint16_t) z;
+ 		else
+-			p_ctrl->calibrate.ratio_p1 = (uint16_t) z;
++			p_ctrl->calibrate.ratio_p1[p_ctrl->calibrate.powerlevel] = (uint16_t) z;
+ 	}
+ 
+ 	END_MPD_RATIO_MEASURE:
+@@ -1175,12 +1175,12 @@
+ 		}
+ 
+ 		offset_codeword = dac_offset_delta_p1_c *
+-						p_ctrl->calibrate.ratio_p1;
++						p_ctrl->calibrate.ratio_p1[p_ctrl->calibrate.powerlevel];
+ 
+ 		offset_codeword += (dac_offset_delta_p1_f <<
+ 					OPTIC_FLOAT2INTSHIFT_COARSEFINERATIO);
+ 
+-		found_codeword = (*dac_coarse) * p_ctrl->calibrate.ratio_p1;
++		found_codeword = (*dac_coarse) * p_ctrl->calibrate.ratio_p1[p_ctrl->calibrate.powerlevel];
+ 
+ 		found_codeword += (*dac_fine) <<
+ 					OPTIC_FLOAT2INTSHIFT_COARSEFINERATIO;
+@@ -1188,11 +1188,11 @@
+ 		digit_codeword = found_codeword - offset_codeword;
+ 
+ 		*dac_coarse = (int16_t) ((digit_codeword) /
+-						p_ctrl->calibrate.ratio_p1);
++						p_ctrl->calibrate.ratio_p1[p_ctrl->calibrate.powerlevel]);
+ 
+ 		*dac_fine = (int16_t) (
+ 			((digit_codeword) -
+-				((*dac_coarse) * p_ctrl->calibrate.ratio_p1))
++				((*dac_coarse) * p_ctrl->calibrate.ratio_p1[p_ctrl->calibrate.powerlevel]))
+ 				      >> OPTIC_FLOAT2INTSHIFT_COARSEFINERATIO);
+ 
+ 	}
+@@ -1451,8 +1451,8 @@
+ 		cfr_p0 = p_ctrl->calibrate.dbg_ratio_p0;
+ 		cfr_p1 = p_ctrl->calibrate.dbg_ratio_p1;
+ 	} else {
+-		cfr_p0 = p_ctrl->calibrate.ratio_p0;
+-		cfr_p1 = p_ctrl->calibrate.ratio_p1;
++		cfr_p0 = p_ctrl->calibrate.ratio_p0[p_ctrl->calibrate.powerlevel];
++		cfr_p1 = p_ctrl->calibrate.ratio_p1[p_ctrl->calibrate.powerlevel];
+ 	}
+ 
+ 	/* B3..B6 — snapshot both level DACs BEFORE anything perturbs them.
+@@ -1746,8 +1746,8 @@
+ 		r_p1  = p_ctrl->calibrate.dbg_ratio_p1;
+ 		r_mpd = p_ctrl->dbg_coarse_fine_ratio_mpd;
+ 	} else {
+-		r_p0  = p_ctrl->calibrate.ratio_p0;          /* ⬜ #206: [pl] on the oracle */
+-		r_p1  = p_ctrl->calibrate.ratio_p1;          /* ⬜ #206 */
++		r_p0  = p_ctrl->calibrate.ratio_p0[p_ctrl->calibrate.powerlevel];          /* ⬜ #206: [pl] on the oracle */
++		r_p1  = p_ctrl->calibrate.ratio_p1[p_ctrl->calibrate.powerlevel];          /* ⬜ #206 */
+ 		r_mpd = p_ctrl->coarse_fine_ratio_mpd[pl];
+ 	}
+ 
+@@ -1760,7 +1760,7 @@
+ 	else if (p_ctrl->config.debug_mode == 1)
+ 		p_ctrl->calibrate.dbg_ratio_p0 = r_p0;
+ 	else
+-		p_ctrl->calibrate.ratio_p0 = r_p0;           /* ⬜ #206 */
++		p_ctrl->calibrate.ratio_p0[p_ctrl->calibrate.powerlevel] = r_p0;           /* ⬜ #206 */
+ 
+ 	ret = optic_ll_mpd_cfratio_p_find ( p_ctrl, offs_canc, OPTIC_LL_LEVEL_FIND_CH_P1,
+ 	                                    &r_p1, &scratch_c, &scratch_d, 0 );
+@@ -1770,7 +1770,7 @@
+ 	else if (p_ctrl->config.debug_mode == 1)
+ 		p_ctrl->calibrate.dbg_ratio_p1 = r_p1;
+ 	else
+-		p_ctrl->calibrate.ratio_p1 = r_p1;           /* ⬜ #206 */
++		p_ctrl->calibrate.ratio_p1[p_ctrl->calibrate.powerlevel] = r_p1;           /* ⬜ #206 */
+ 
+ 	ret = optic_ll_mpd_cfratio_mpd_find ( p_ctrl, offs_canc, &r_mpd );
+ 	if (ret != OPTIC_STATUS_OK)
+@@ -1838,7 +1838,7 @@
+ 	if (p_ctrl->config.debug_mode == 1)
+ 		p_ctrl->calibrate.dbg_ratio_p0 = r_p0;
+ 	else
+-		p_ctrl->calibrate.ratio_p0 = r_p0;           /* ⬜ #206 */
++		p_ctrl->calibrate.ratio_p0[p_ctrl->calibrate.powerlevel] = r_p0;           /* ⬜ #206 */
+ 
+ 	r_p1 = (uint16_t) optic_div_round_i32 ( sum1, OPTIC_CFR_CAL_SAMPLES, &ret );
+ 	if (ret != OPTIC_STATUS_OK)
+@@ -1846,7 +1846,7 @@
+ 	if (p_ctrl->config.debug_mode == 1)
+ 		p_ctrl->calibrate.dbg_ratio_p1 = r_p1;
+ 	else
+-		p_ctrl->calibrate.ratio_p1 = r_p1;           /* ⬜ #206 */
++		p_ctrl->calibrate.ratio_p1[p_ctrl->calibrate.powerlevel] = r_p1;           /* ⬜ #206 */
+ 
+ mpd_only:
+ 	/* ---- S6: FOUR MPD finds.  ⚠ 32-BIT accumulator here, NO masking. ---- */
+@@ -1902,7 +1902,7 @@
+ 	if (p0 == true) {
+ 		type_c = OPTIC_SEARCH_P0_COARSE;
+ 		type_f = OPTIC_SEARCH_P0_FINE;
+-		ratio = p_ctrl->calibrate.ratio_p0;
++		ratio = p_ctrl->calibrate.ratio_p0[p_ctrl->calibrate.powerlevel];
+ 
+ 		/* 🔴 999o / #204 — WAS `offset_codeword = 0`, i.e. THE P0 CODEWORD GOT NO DELTA
+ 		   CORRECTION AT ALL while the P1 branch below applied its own.  The oracle's two
+@@ -1933,7 +1933,7 @@
+ 	} else {
+ 		type_c = OPTIC_SEARCH_P1_COARSE;
+ 		type_f = OPTIC_SEARCH_P1_FINE;
+-		ratio = p_ctrl->calibrate.ratio_p1;
++		ratio = p_ctrl->calibrate.ratio_p1[p_ctrl->calibrate.powerlevel];
+ 
+ 		/* !! P1 offset !! */
+ 		if (p_ctrl->config.debug_mode == true) {
+@@ -1959,7 +1959,7 @@
+ 
+ 
+ 		offset_codeword = dac_offset_delta_coarse *
+-				  p_ctrl->calibrate.ratio_p1;
++				  p_ctrl->calibrate.ratio_p1[p_ctrl->calibrate.powerlevel];
+ 		offset_codeword += (dac_offset_delta_fine <<
+ 				    OPTIC_FLOAT2INTSHIFT_COARSEFINERATIO);
+ 

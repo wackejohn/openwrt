@@ -1,0 +1,242 @@
+#110: the DS-PLOAM DRAIN LOOP and the O5 overflow-recovery arm we never implemented
+====================================================================================
+ORACLE `onu_gtc_ds_ploam_handle` @0x1fc70 (540 B), decoded end to end and re-verified against
+the instruction stream before writing. Spec: port_scoping/DS_PLOAM_DRAIN_LOOP_ORACLE_SPEC_
+2026-08-06.md. Ours is the COMBINED collect+FSM handler, so this function's body lives inside
+`onu_gtc_ds_handle` (drv_onu_common.c) and that is what this patch changes.
+
+X1. 🔴🔴 A PLOAM OVERFLOW IN O5 FORCES THE ONU BACK TO O1 WITH UPSTREAM CUT. WE DID NOTHING.
+    ORACLE @0x1fd5c-0x1fe04, in this order:
+        gtc_ploam_rd_flush()                        @0x1fd5c
+        onu_register_write(gtc+0x70, 1)             @0x1fd6c   ACK RXDAT
+        ds_ring_cons = 0; ds_ring_prod = 0          @0x1fd80 / @0x1fd84
+        if (curr_state == O5) {                     @0x1fd8c
+            ONU_DEBUG_ERR($LC25)
+            gtc_tx_control(0, 1)                    @0x1fda4
+            ploam_fsm_state_set(&ctrl->ploam_ctx, O1)   @0x1fdd4  (TAIL CALL)
+        } else ONU_DEBUG_ERR($LC26)                 @0x1fe00  (TAIL CALL)
+    We had ONLY the flush. On fiber that left us sitting in O5 still transmitting against a
+    PLOAM stream we had lost sync with — precisely what an OLT rogue-detects. This is the most
+    PON-consequential item left in #110.
+    ⭐ The ring reset is half of it and is separately real: without it the post-overflow ring
+    still holds stale entries the consumer reads as fresh.
+
+X2. THE DRAIN LOOP. Ours read AT MOST ONE MESSAGE PER HANDLER INVOCATION.
+    The oracle is a ROTATED do-while. Established not by shape-matching but by enumerating
+    every branch target in 0x1fc70..0x1fe8c and finding **exactly one back-edge**, @0x1fe30 ->
+    @0x1fccc. The test @0x1fe18 re-reads dsstat_1 and re-enters while RXDAT is still set.
+    ⇒ A PLOAM burst left the remainder in the hardware FIFO until the next interrupt, and our
+    -3 arm then FLUSHED it — the backlog was discarded rather than delivered.
+
+X3. A NON-ZERO, NON-(-3) RETURN KEEPS DRAINING (@0x1fd54 `bne $19,$2`, $2 = -3). Ours stopped
+    on any non-zero.
+
+X4. 🔴 AND A DUPLICATE THAT FELL OUT OF WRITING THE LOOP, not out of an audit.
+    Our success path called `onu_ploam_log(ONU_EVENT_PLOAM_DS, ...)`. The oracle has exactly
+    TWO onu_ploam_log call sites in the entire module — `ploam_fsm+0x74` @0x69b5c (DS) and
+    `ploam_msg_send+0x28` @0x69d58 (US) — and **we already implement both at the matching
+    sites** (drv_onu_ploam.c:2998 with size 0xc, and :113/:148). So every downstream message
+    was logged TWICE. Deleted here.
+    ⚠ It is worse WITH a drain loop than without one: a burst of N messages would push 2N
+    events into the per-FD event FIFO that #157 sizes from the event mask, i.e. we could
+    overflow the very FIFO stock dimensions for the single-log rate. The bug was latent
+    precisely because we only ever read one message per interrupt.
+    ⇒ This is the callee-set diff done in the OTHER direction — not "what does the oracle call
+    that we don't", but "how many times does the oracle call this, anywhere". Two sites, two
+    sites, and ours had three.
+
+⚠⚠ ONE PLACE WE ARE DELIBERATELY **NOT** FAITHFUL, AND THE EVIDENCE FOR IT
+The oracle's ring-full arm (@0x1fd1c-@0x1fd2c) sets `$2 = -3` in a branch delay slot and never
+touches `$19`, while the compare that follows @0x1fd54 is `bne $19, $2`. `$19` has EXACTLY TWO
+writers in the whole 540-byte function — @0x1fe0c `addiu $19,$zero,-0x1` (once, at drain entry)
+and @0x1fd44 `move $19,$2` (gtc_ploam_rd's return, itself in a delay slot). So on the ring-full
+path `$19` is stale, `bne $19,-3` is TRUE, control returns to the loop test, dsstat still has
+RXDAT (nothing was consumed) and the body re-runs on a still-full ring. **The oracle's
+ring-full arm spins.**
+It is latent, not active: 128 slots and the consumer runs immediately after, so filling it is
+implausible in practice — presumably why stock has shipped for years with it. And our existing
+code already does what the arm evidently INTENDED: set -3 and fall into the recovery path. The
+`-3` in that delay slot is the value the author meant to return; it simply landed in the wrong
+register for the comparison that follows.
+⇒ We `break` to the recovery arm instead. Recorded as a deliberate, evidenced divergence rather
+than applied silently. CLAUDE.md's lock_audit rationale is the precedent: a verbatim
+transcription can inherit a hazard stock tolerates but we cannot.
+
+⚠ OURS-EXTRA, ALSO DELIBERATE: a defensive iteration bound (ONU_PLOAM_DS_DRAIN_MAX = 2x the
+ring size). Two of the three loop exits are naturally bounded — a successful read advances prod,
+so after at most PLOAM_DS_RING_SIZE-1 of them the ring-full arm breaks out — but a gtc_ploam_rd
+returning a non-zero, non-(-3) code WITHOUT consuming a FIFO entry would spin forever with RXDAT
+stuck set. This runs in interrupt context on a board whose only hard recovery is a physical
+re-seat. A bound that never fires costs nothing.
+
+DIVERGENCE WE ARE **NOT** "FIXING" (spec item 6): the oracle's entry gate reads dsistat_1 and
+dsstat_1 itself; ours tests the two values the outer handler already read. Equivalent in effect,
+different in register traffic — and changing it would break the `onu_register_read` 2·2 match
+that 999w established. The loop test's re-read is a genuine third read and is required: without
+it the loop cannot terminate.
+
+WHAT THIS IS NOT
+⛔ NOT bench-observable. The overflow arm needs a DS-PLOAM burst deep enough to fill a 128-slot
+ring, which needs downstream light; the drain loop needs more than one queued message. Both are
+fiber-only. Gate 2bm is the only verification this patch gets, and saying so is the honest
+accounting — it rides in the PON bundle exactly as CLAUDE.md's boot-cadence rule prescribes.
+The ONE thing a boot does prove is the negative: that a loop added to the DS interrupt path does
+not hang or regress the UNI half.
+
+--- a/src/drv_onu_common.c
++++ b/src/drv_onu_common.c
+@@ -457,6 +457,19 @@
+    1000 ms ONU_TIMER_SYNC_VALUE the O1 leg uses. */
+ #define ONU_TIMER_O6_RESYNC_VALUE	(10)
+ 
++/* #FAITHFUL-PORT (#110, patch 999x): the DS-PLOAM overflow arm forces the ONU out of O5.
++   Declared here rather than pulled from a header because the onu tree exposes no prototype for
++   it — drv_onu_gtc.c:31 does exactly the same thing, and 999v used the same pattern for
++   optic_rx_pma_rx_data_reset(). Defined in drv_onu_ploam.c:36. */
++extern void ploam_fsm_state_set(struct ploam_context *ploam_ctx,
++				enum ploam_state new_state);
++
++/* Iteration bound for the DS-PLOAM drain loop. OURS-EXTRA and deliberately so — see the
++   rationale at the loop itself. 2x the ring size: the ring-full arm already caps a run of
++   SUCCESSFUL reads at PLOAM_DS_RING_SIZE-1, so this can only be reached by a gtc_ploam_rd that
++   returns a non-zero, non-(-3) code without consuming a FIFO entry. */
++#define ONU_PLOAM_DS_DRAIN_MAX		(2 * PLOAM_DS_RING_SIZE)
++
+ enum onu_errorcode onu_gtc_ds_handle(struct onu_control *ctrl,
+ 				     uint32_t timer_no)
+ {
+@@ -600,6 +613,8 @@
+ 	/* PLOAMd received (ploamd fifo is not empty) */
+ 	if ((downstr_gtc_dsistat_1 & GTC_DSISTAT_1_RXDAT)
+ 	    || (downstr_gtc_dsstat_1 & GTC_DSSTAT_1_RXDAT)) {
++		unsigned int drain_guard = 0;
++
+ 		/* #FAITHFUL-PORT (#149): the oracle's onu_gtc_ds_ploam_handle passes the
+ 		   `ignore_ploam_rx_loss_enable` test-mode flag as gtc_ploam_rd's 4th argument,
+ 		   loading it in the DELAY SLOT of its own `jal` (`lbu $7,0x565e($8)` @0x1fd3c),
+@@ -630,13 +645,32 @@
+ 		   producer index would collide with the consumer the oracle
+ 		   logs and returns -3 WITHOUT calling gtc_ploam_rd, so the
+ 		   hardware FIFO is left for the flush below to drain. */
+-		oldprod = ploam_ctx->ds_ring_prod;
+-		newprod = (uint8_t)((oldprod + 1) & PLOAM_DS_RING_MASK);
++		/* #FAITHFUL-PORT (#110, patch 999x): THE ORACLE DRAINS THE FIFO IN A LOOP.
++		   `onu_gtc_ds_ploam_handle` @0x1fc70 is a ROTATED do-while — established by
++		   enumerating every branch target in 0x1fc70..0x1fe8c and finding exactly ONE
++		   back-edge, @0x1fe30 -> @0x1fccc. The loop test @0x1fe18 re-reads dsstat_1
++		   (`onu_register_read(gtc+0x00)`) and re-enters while RXDAT is still set.
++		   ⇒ Ours read AT MOST ONE MESSAGE PER HANDLER INVOCATION. On fiber a PLOAM
++		   burst left the remainder sitting in the hardware FIFO until the next
++		   interrupt — and our -3 arm then FLUSHED them, i.e. the backlog was
++		   discarded rather than delivered.
++		   ⚠ A NON-ZERO, NON-(-3) RETURN KEEPS DRAINING (@0x1fd54 `bne $19,$2` with
++		   $2 = -3). Only -3 leaves the loop. Ours stopped on any non-zero.
++		   ⚠ The success path jumps STRAIGHT to the loop test (@0x1fd48 `j 0x1fe18`
++		   with `sb $17,-0xfa6($16)` in the delay slot), so the producer advances and
++		   the next iteration begins with no further work in between. */
++		do {
++			oldprod = ploam_ctx->ds_ring_prod;
++			newprod = (uint8_t)((oldprod + 1) & PLOAM_DS_RING_MASK);
++
++			if (ploam_ctx->ds_ring_cons == newprod) {
++				/* ORACLE $LC24 @.rodata.str1.4+0xaebc, printed at
++				   level 2 = ONU_DBG_ERR (@0x1fd1c/@0x1fd20). */
++				ONU_DEBUG_ERR("PLOAM Rx - fifo overflow");
++				read_msg = -3;
++				break;
++			}
+ 
+-		if (ploam_ctx->ds_ring_cons == newprod) {
+-			ONU_DEBUG_ERR("PLOAM ds ring full, message dropped");
+-			read_msg = -3;
+-		} else {
+ 			ploam_ctx->ds_ring_repeat[newprod] =
+ 					ploam_ctx->ds_ring_repeat[oldprod];
+ 
+@@ -646,15 +680,80 @@
+ 					 &ploam_ctx->ds_ring_repeat[newprod],
+ 					 tm_ignore_ploam_rx_loss_enable);
+ 
+-			if (read_msg == 0) {
++			/* 🔴 DELETED HERE by 999x: an `onu_ploam_log(ONU_EVENT_PLOAM_DS, ...)`
++			   on this success path. It was a genuine DUPLICATE, not a
++			   decomposition artefact. The oracle has exactly TWO onu_ploam_log
++			   call sites in the whole module — `ploam_fsm+0x74` @0x69b5c (DS) and
++			   `ploam_msg_send+0x28` @0x69d58 (US) — and we already implement BOTH
++			   at the matching sites (drv_onu_ploam.c:2998 with size 0xc, and
++			   :113/:148). So every downstream message was logged TWICE: once when
++			   it entered the ring, once when the FSM consumed it.
++			   ⚠ It matters more with the drain loop than it did without one: a
++			   burst of N messages would have pushed 2N events into the per-FD event
++			   FIFO that #157 sizes from the event mask, i.e. we could overflow the
++			   very FIFO stock dimensions for the single-log rate. */
++			if (read_msg == 0)
+ 				ploam_ctx->ds_ring_prod = newprod;
+-				onu_ploam_log(ONU_EVENT_PLOAM_DS,
+-						&ploam_ctx->ds_ring[newprod],
+-						sizeof(struct ploam_msg));
++			else if (read_msg == -3)
++				break;
++		} while ((gtc_r32(downstr_gtc_dsstat_1) & GTC_DSSTAT_1_RXDAT)
++			 && ++drain_guard < ONU_PLOAM_DS_DRAIN_MAX);
++
++		/* DEFENSIVE BOUND — ours-extra, deliberately. The oracle's loop is bounded
++		   only by the hardware FIFO emptying. Two of our own exits are naturally
++		   bounded (a successful read advances prod, so after at most
++		   PLOAM_DS_RING_SIZE-1 of them the ring-full arm breaks out), but a
++		   gtc_ploam_rd that keeps returning a non-zero, non-(-3) code WITHOUT
++		   consuming a FIFO entry would spin forever with RXDAT stuck set. This runs
++		   in interrupt context on a board whose only hard recovery is a physical
++		   re-seat, so the bound costs nothing and the alternative is unrecoverable.
++		   Same precedent as lock_audit's rationale: a verbatim transcription can
++		   inherit a hazard stock tolerates but we cannot. */
++		if (drain_guard >= ONU_PLOAM_DS_DRAIN_MAX)
++			ONU_DEBUG_ERR("PLOAM ds drain loop hit the %u-iteration bound",
++				      (unsigned int)ONU_PLOAM_DS_DRAIN_MAX);
++
++		if (read_msg == -3) {
++			/* #FAITHFUL-PORT (#110, patch 999x): THE OVERFLOW RECOVERY ARM.
++			   ORACLE @0x1fd5c-0x1fe04, and WE IMPLEMENTED NONE OF IT beyond the
++			   flush. This is the most PON-consequential gap left in #110: on
++			   fiber, an overflow used to leave us sitting in O5 still
++			   transmitting against a PLOAM stream we have lost sync with —
++			   exactly what an OLT rogue-detects.
++			   ⚠ Order is the oracle's: flush, then ACK, then reset the ring. */
++			gtc_ploam_rd_flush();				/* @0x1fd5c */
++			gtc_w32(GTC_DSISTAT_1_RXDAT,
++				downstr_gtc_dsistat_1);			/* @0x1fd6c */
++			/* RING RESET (@0x1fd80 `sb $zero,-0xfa5($2)` = cons,
++			   @0x1fd84 `sb $zero,-0xfa6($2)` = prod). Ours left the indices
++			   where they were, so the post-overflow ring still held stale
++			   entries the consumer would read as fresh. */
++			ploam_ctx->ds_ring_cons = 0;
++			ploam_ctx->ds_ring_prod = 0;
++			if (ploam_ctx->curr_state == PLOAM_STATE_O5) {	/* @0x1fd8c */
++				/* ORACLE $LC25 @.rodata.str1.4+0xaed8. */
++				ONU_DEBUG_ERR("PLOAM loss detected, it could cause "
++					      "unencrypted GEM ports, forcing OLT "
++					      "reconfig");
++				/* CUT UPSTREAM, then force O1. `gtc_tx_control(0,1)`
++				   @0x1fda4 is the 2-arg form landed by 999n (#158) —
++				   a0 = enable 0, a1 = ploam_request_only 1.
++				   `ploam_fsm_state_set(&ctrl->ploam_ctx, O1)` @0x1fdd4 is
++				   a TAIL CALL (`j`, $ra already restored), so in the
++				   oracle the PLOAM handler RETURNS here; its caller (the
++				   gtc_ds PRIMARY handler @0x4abac) then returns
++				   IRQ_WAKE_THREAD and the threaded half runs ploam_fsm
++				   immediately. Ours is the COMBINED handler, so falling
++				   through to this function's own ploam_fsm() call IS that
++				   composition — not an extra step. */
++				gtc_tx_control(0, 1);			/* @0x1fda4 */
++				ploam_fsm_state_set(ploam_ctx,
++						    PLOAM_STATE_O1);	/* @0x1fdd4 */
++			} else {
++				/* ORACLE $LC26 @.rodata.str1.4+0xaf28, tail call @0x1fe00. */
++				ONU_DEBUG_ERR("PLOAM loss detected, but not in O5");
+ 			}
+ 		}
+-		if (read_msg == -3)
+-			gtc_ploam_rd_flush();
+ 	}
+ 	/* BER interval expired */
+ 	if ((downstr_gtc_dsistat_1 & ploam_ctx->

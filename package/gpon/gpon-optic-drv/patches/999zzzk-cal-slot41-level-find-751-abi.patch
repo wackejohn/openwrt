@@ -1,0 +1,326 @@
+Faithful 7.5.1: cal ioctl slot 41 (cal_mpd_level_find) — a DIFFERENT function, 3 B -> 12 B
+
+Task #211's last open row. The oracle table row, read from .rodata+0x137c with its
+relocations, is
+
+    id 0xc00cd029 | name | size_in 0x0c | size_out 0x04 | handler cal_mpd_level_find
+
+so slot 41 takes THREE 32-bit words in, not three bools. We carried the 4.5.0 form
+{bool offset_cancellation, bool calibrate_p0, bool calibrate_p1} = 3 bytes, and the
+oracle's callee set and ours have an EMPTY intersection: it is a different function,
+not a narrower one.
+
+⚠ WHY THIS WAS WORSE THAN A SIZE MISMATCH. On big-endian, our three bools read the
+HIGH bytes of the single 32-bit offset_cancellation, so a stock {1, 0, 2} call arrived
+as {0, 0, 0} — a plausible no-op with no error anywhere.
+
+What the oracle's handler actually does, decoded and re-verified from the .ko:
+  · reads the six correction values (debug shadows or powerlevel-indexed) BEFORE the
+    mode gate (0x11e38-0x11ea0)
+  · MODE GATE: `lw $3,0x5fc($16)` != 2 -> return the literal -1 (0x11ea4-0x11eb0). We
+    had no gate at all.
+  · latches all three inputs, then clears the 4-byte output (0x11eb4-0x11edc)
+  · optionally runs optic_mpd_ota_calibration, PRINTING AND SWALLOWING its error
+  · optic_mpd_actual_levels(ctrl, tia_input, burst, ...) — our function already takes
+    exactly (bfd_current, cal_mode), so the plumbing for the new semantics existed
+  · -4317 only when NEITHER level was found (`movn $3,$zero,$4` @0x11f6c)
+  · per channel, a WRAPPED range test then a 16-bit correction subtract
+
+🔴 THE ALIASING CLAIM IS REFUTED AS A DEFECT AND KEPT AS A CONSTRAINT. optic_ll_copy
+@0x1aad0-0x1aae4 passes p_dev->io_buf as both param_in and param_out, so THE ORACLE
+ITSELF ALIASES; it survives by latching all three inputs before its first output store.
+The faithful port aliases as well. The fix is three scalar locals — never a reorder,
+never a second buffer, and never a change to the dispatcher.
+⛔ The CLI path passes two DISTINCT buffers, so a regression in that latch ordering
+PASSES via `calmlf` and breaks only the ioctl. That asymmetry is why this row survived.
+
+Two further defects the task did not carry, both fixed here:
+  · the missing mode gate above;
+  · we wrote calibrate.dualloop_control while the oracle's handler makes ZERO stores to
+    p_ctrl (census over all 138 instructions: 6 stores to $17, 23 to $sp, none to $16)
+    — and that field drives the live dual-loop servo.
+
+⬜ STATED INCOMPLETENESS: optic_mpd_ota_calibration is absent from our tree (ledgered
+PORT-PENDING, along with optic_mpd_p_calibration). Omitting the CALL changes no return
+code, because the oracle prints and swallows that error — the same staging boundary
+already used at slot 61. The call site is written out in a comment for when it lands.
+
+ABI: sizeof(struct optic_level_find_in) 3 -> 12, so FIO_CAL_MPD_LEVEL_FIND now emits
+the oracle's 0xc00cd029 by itself; the table row already uses sizeof(). This retires
+optic_wire_baseline.txt's DRIFT row for cal_function_table 41 — retire it with
+`./optic_wire_check.py --retire-stale`, never by hand. Slot 47's row must stay.
+
+Nothing is orphaned: optic_mpd_calibrate_level and optic_mpd_codeword_calc each keep
+five other call sites, so neither is deleted — only slot 41 stops calling them.
+
+Evidence: port_scoping/a4_specs/W25_CAL_SLOT41_SEMANTICS.md (475 lines), which also
+records that W20 §4 and CAL_TABLE_34_67_WIRE_LAYOUT_2026-08-13.md were independent
+prior witnesses and that CAL_RENUMBER_PLAN_2026-08-13.md:54 filed the size half on
+2026-08-13 and it was never landed.
+
+diff -urN a/src/drv_optic_cal.c b/src/drv_optic_cal.c
+--- a/src/drv_optic_cal.c	2026-08-20 09:53:47.825450429 +0100
++++ b/src/drv_optic_cal.c	2026-08-20 09:53:47.826598139 +0100
+@@ -1740,72 +1740,118 @@
+ 					  *param_out )
+ {
+ 	struct optic_control *p_ctrl = p_dev->p_ctrl;
+-	enum optic_errorcode ret = OPTIC_STATUS_OK;
+-	bool calibrate[2], offset_cancellation;
+-	uint16_t *p_ratio[2] = { &(p_ctrl->calibrate.ratio_p0[p_ctrl->calibrate.powerlevel]),
+-	                         &(p_ctrl->calibrate.ratio_p1[p_ctrl->calibrate.powerlevel]) };
+-	int16_t dac_coarse[2] = { 0, 0 } , dac_fine[2] = { 0, 0 };
+-	int16_t *p_level[2] = { &(param_out->level_p0),
+-				&(param_out->level_p1) };
+-	int32_t temp;
+-	uint8_t i;
+-
+-
+-/** \todo debug setting in cal_mpd_level_find! */
+-/* debug */
+-	if (param_in->calibrate_p0 && param_in->calibrate_p1)
+-		p_ctrl->calibrate.dualloop_control = 2;
+-	else
+-		p_ctrl->calibrate.dualloop_control = 1;
+-
+-/* /debug */
++	enum optic_errorcode ret;
++	uint32_t offset_cancellation, tia_input, burst;
++	int16_t p0_coarse = 0, p0_fine = 0, p1_coarse = 0, p1_fine = 0;
++	int16_t d_p0_c, d_p0_f, d_p1_c, d_p1_f;
++	uint16_t cfr_p0, cfr_p1, corr;
++	uint8_t pl = p_ctrl->calibrate.powerlevel;
++
++	/* #FAITHFUL 999zzzk — SLOT 41 IS A DIFFERENT FUNCTION IN 7.5.1, not a smaller one.
++	   Table row, read from .rodata+0x137c with its relocations:
++	     id 0xc00cd029 · size_in 0x0c · size_out 0x04 · handler cal_mpd_level_find
++	   IN  = { uint32_t offset_cancellation, uint32_t tia_input, uint32_t burst }
++	   OUT = { int16_t level_p0, int16_t level_p1 }
++	   We carried the 4.5.0 { bool, bool calibrate_p0, bool calibrate_p1 } = 3 bytes, and
++	   the two callee sets have an EMPTY intersection. On BIG-ENDIAN our three bools read
++	   the HIGH bytes of the single 32-bit offset_cancellation, so a stock {1,0,2} call
++	   arrived as {0,0,0} — a plausible no-op, silently.
++
++	   THE CORRECTION TRIPLES ARE READ BEFORE THE MODE GATE, as the oracle does
++	   (@0x11e38-0x11ea0, both arms, ahead of the `lw $3,0x5fc($16)` @0x11ea4). */
++	if (p_ctrl->config.debug_mode == true) {
++		d_p0_c = p_ctrl->calibrate.dbg_dac_offset_delta_p0_c;
++		d_p0_f = p_ctrl->calibrate.dbg_dac_offset_delta_p0_f;
++		cfr_p0 = p_ctrl->calibrate.dbg_ratio_p0;
++		d_p1_c = p_ctrl->calibrate.dbg_dac_offset_delta_p1_c;
++		d_p1_f = p_ctrl->calibrate.dbg_dac_offset_delta_p1_f;
++		cfr_p1 = p_ctrl->calibrate.dbg_ratio_p1;
++	} else {
++		d_p0_c = p_ctrl->calibrate.dac_offset_delta_p0_c[pl];
++		d_p0_f = p_ctrl->calibrate.dac_offset_delta_p0_f[pl];
++		cfr_p0 = p_ctrl->calibrate.ratio_p0[pl];
++		d_p1_c = p_ctrl->calibrate.dac_offset_delta_p1_c[pl];
++		d_p1_f = p_ctrl->calibrate.dac_offset_delta_p1_f[pl];
++		cfr_p1 = p_ctrl->calibrate.ratio_p1[pl];
++	}
+ 
++	/* THE MODE GATE, and it precedes every wire access. Oracle @0x11ea4-0x11eb0:
++	   `lw $3,0x5fc($16)` / `bne $3,$2(=2)` -> 0x11ffc with `addiu $2,$zero,-1` in the
++	   DELAY SLOT, so the return is the literal -1. We had no gate at all. */
++	if (p_ctrl->config.mode != OPTIC_BOSA)
++		return OPTIC_STATUS_ERR;
++
++	/* 🔴 LATCH ALL THREE INPUTS BEFORE THE memset. param_in == param_out on the IOCTL
++	   path — optic_ll_copy @0x1aad0-0x1aae4 passes p_dev->io_buf as BOTH — and the
++	   4-byte clear of the output lands exactly on offset_cancellation. The oracle issues
++	   its three lwl/lwr pairs @0x11eb4-0x11ec8 ahead of its four `sb $zero`
++	   @0x11ecc-0x11edc, i.e. IT ALIASES TOO and survives by latching first.
++	   ⛔ The CLI path passes two DISTINCT buffers, so a regression here PASSES via
++	     `calmlf` and breaks only the ioctl. Do not reorder these three lines, and do NOT
++	     "fix" the dispatcher — the aliasing is the oracle's own contract. */
+ 	offset_cancellation = param_in->offset_cancellation;
+-	calibrate[0] = param_in->calibrate_p0;
+-	calibrate[1] = param_in->calibrate_p1;
++	tia_input           = param_in->tia_input;
++	burst               = param_in->burst;
+ 
+ 	memset ( param_out, 0, sizeof(struct optic_level_find_out) );
+ 
+-	ret = optic_mpd_calibrate_level ( p_ctrl, offset_cancellation,
+-					  calibrate, dac_coarse,
+-					  dac_fine );
+-
++	/* ⬜ THE OFFSET-CANCELLATION PRE-STEP IS NOT PORTED YET. optic_mpd_ota_calibration
++	   (oracle @0xb5b4, 224 B) and its callee optic_mpd_p_calibration (@0xaf44, 1648 B)
++	   are both ABSENT with written PORT-PENDING verdicts in coverage_ledger_optic.txt.
++	   ⭐ Omitting the CALL is a bounded incompleteness and NOT a return-code divergence:
++	   the oracle PRINTS and SWALLOWS its result (@0x11ee8 `beqz`, and the print arm falls
++	   through to 0x11f00), so no caller can observe a difference in `ret`. Same staging
++	   boundary already used at slot 61. When it lands, this becomes:
++	        if (offset_cancellation != 0) {
++	                ret = optic_mpd_ota_calibration ( p_ctrl );
++	                if (ret != OPTIC_STATUS_OK)
++	                        OPTIC_DEBUG_ERR("MPD OTA calibration failed! (%d)", ret);
++	        }
++	   ⛔ NEVER from atomic context: it holds a mutex across cfr_calibration's
++	     minutes-long sweeps. */
++	(void) offset_cancellation;
++
++	ret = optic_mpd_actual_levels ( p_ctrl, tia_input, burst,
++					&p0_coarse, &p0_fine,
++					&(param_out->level_p0),
++					&p1_coarse, &p1_fine,
++					&(param_out->level_p1) );
+ 	if (ret != OPTIC_STATUS_OK)
+ 		return ret;
+ 
+-	/* in case of debug mode (== ocal calibration) calculate
+-	 * cf value and shift the return value for the ocal */
+-	for (i=0; i<2; i++) {
+-		if (calibrate[i] == false) {
+-			*(p_level[i]) = OPTIC_INT16_MIN;
+-			continue;
+-		}
+-
+-		temp = dac_coarse[i] * (*(p_ratio[i]));
+-		temp += (dac_fine[i] *
+-				(1 << OPTIC_FLOAT2INTSHIFT_COARSEFINERATIO));
+-		if (temp < 0)
+-			temp -= (1 << (OPTIC_FLOAT2INTSHIFT_COARSEFINERATIO-1));
+-		else
+-			temp += (1 << (OPTIC_FLOAT2INTSHIFT_COARSEFINERATIO-1));
+-
+-		*(p_level[i]) = (int16_t) (temp /
+-				(1 << OPTIC_FLOAT2INTSHIFT_COARSEFINERATIO));
+-
+-		if (p_ctrl->config.debug_mode == true) {
+-			if (i==0)
+-				p_ctrl->config.debug.dref_p0=*(p_level[0])<<OPTIC_FLOAT2INTSHIFT_DREF;
+-			else
+-				p_ctrl->config.debug.dref_p1=*(p_level[1])<<OPTIC_FLOAT2INTSHIFT_DREF;
+-		}
+-
++	/* SENTINEL PAIR TEST — -4317 only when NEITHER level was found. Oracle
++	   @0x11f40-0x11f6c, where `addiu $3,$zero,-0x10dd` seeds -4317 and `movn $3,$zero,$4`
++	   clears it as soon as either channel is valid. */
++	ret = OPTIC_STATUS_OK;
++	if (!OPTIC_LEVEL_IS_VALID(param_out->level_p0) &&
++	    !OPTIC_LEVEL_IS_VALID(param_out->level_p1))
++		ret = OPTIC_STATUS_MPD_LEVEL_NOT_FOUND;
++
++	/* RANGE TEST + CORRECTION, per channel. See OPTIC_LEVEL_IN_CORRECTION_RANGE.
++	   ⚠ The `ret` bookkeeping below LOOKS like it can lose -4317 and cannot: -4317
++	   requires BOTH levels to be sentinels, and a sentinel always FAILS the range test,
++	   so neither correction block runs on that path. That is the oracle's own reasoning
++	   for letting cf_to_level's 0 overwrite $3 @0x11f98/@0x11fb8. */
++	if (OPTIC_LEVEL_IN_CORRECTION_RANGE(param_out->level_p0)) {
++		enum optic_errorcode c;
++		int16_t lvl = 0;
++		c = optic_ll_mpd_cf_to_level ( d_p0_c, d_p0_f, cfr_p0, &lvl );
++		if (c != OPTIC_STATUS_OK)
++			return c;
++		corr = (uint16_t) lvl;
++		param_out->level_p0 =
++			(int16_t)((uint16_t)param_out->level_p0 - corr);
++	}
++	if (OPTIC_LEVEL_IN_CORRECTION_RANGE(param_out->level_p1)) {
++		enum optic_errorcode c;
++		int16_t lvl = 0;
++		c = optic_ll_mpd_cf_to_level ( d_p1_c, d_p1_f, cfr_p1, &lvl );
++		if (c != OPTIC_STATUS_OK)
++			return c;
++		corr = (uint16_t) lvl;
++		param_out->level_p1 =
++			(int16_t)((uint16_t)param_out->level_p1 - corr);
+ 	}
+-	/*OPTIC_DEBUG_ERR("cal_mpd_level_find(): *(p_level[0])=%d *(p_level[1])=%d",*(p_level[0]),*(p_level[1]));*/
+-
+-	ret = optic_mpd_codeword_calc ( p_ctrl, calibrate, offset_cancellation,
+-					dac_coarse, dac_fine );
+-	if (ret != OPTIC_STATUS_OK)
+-		return ret;
+ 
+ 	return ret;
+ }
+diff -urN a/src/drv_optic_cli.c b/src/drv_optic_cli.c
+--- a/src/drv_optic_cli.c	2026-08-20 09:53:47.825842707 +0100
++++ b/src/drv_optic_cli.c	2026-08-20 09:53:47.828439094 +0100
+@@ -5295,9 +5295,14 @@
+ 		"Short Form: calmlf" OPTIC_CRLF
+ 		OPTIC_CRLF
+ 		"Input Parameter" OPTIC_CRLF
+-		"- bool offset_cancellation \n   false = 0\n   true = 1" OPTIC_CRLF
+-		"- bool calibrate_p0 \n   false = 0\n   true = 1" OPTIC_CRLF
+-		"- bool calibrate_p1 \n   false = 0\n   true = 1" OPTIC_CRLF
++		"- uint32_t offset_cancellation" OPTIC_CRLF
++		"- enum optic_tia_input tia_input" OPTIC_CRLF
++		"   OPTIC_TIA_MPD = 0" OPTIC_CRLF
++		"   OPTIC_TIA_OPEN = 1" OPTIC_CRLF
++		"   OPTIC_TIA_100UA = 2" OPTIC_CRLF
++		"   OPTIC_TIA_1MA = 3" OPTIC_CRLF
++		"   OPTIC_TIA_CONFIG = 0xFF" OPTIC_CRLF
++		"- enum optic_burst burst" OPTIC_CRLF
+ 		OPTIC_CRLF
+ 		"Output Parameter" OPTIC_CRLF
+ 		"- enum optic_errorcode errorcode" OPTIC_CRLF
+@@ -5312,7 +5317,7 @@
+ 	if ((ret = optic_cli_check_help(p_cmd, usage, bufsize_max, p_out)) >= 0) {
+ 		return ret;
+ 	}
+-	ret = optic_cli_sscanf(p_cmd, "%bu %bu %bu", &param_in.offset_cancellation, &param_in.calibrate_p0, &param_in.calibrate_p1);
++	ret = optic_cli_sscanf(p_cmd, "%u %u %u", &param_in.offset_cancellation, &param_in.tia_input, &param_in.burst);
+ 	if (ret != 3) {
+ 		return optic_cli_check_help("-h", usage, bufsize_max, p_out);
+ 	}
+diff -urN a/src/drv_optic_common.h b/src/drv_optic_common.h
+--- a/src/drv_optic_common.h	2026-08-20 09:53:47.825746146 +0100
++++ b/src/drv_optic_common.h	2026-08-20 09:53:47.826963287 +0100
+@@ -286,6 +286,15 @@
+       predicate is `(uint16_t)(v + 0x7fff) < 0xfffe` (`ori $3,$zero,0xfffe` @0x12514,
+       `addiu …,0x7fff` @0x1251c/@0x12538, `movn $4,$zero,$2` @0x12544), which rejects
+       EXACTLY {-32768, +32767} and accepts every other int16. */
++/** 7.5.1 cal_mpd_level_find's CORRECTION-RANGE predicate, @0x11f70-0x11f7c and
++    @0x11fbc-0x11fc8: `addiu $2,$2,0x7fbb` / `andi 0xffff` / `ori $4,$zero,0xff77` /
++    `sltu`. Accepts v in [-32699, +32699] and rejects all four "not found" sentinels
++    (±32700, +32767, -32768). Boundaries walked: 32699 -> 65398 < 65399 accept ·
++    32700 -> 65399 reject · -32699 -> 0 accept · -32700 -> 65535 reject.
++    ⛔ A SIGNED |v| <= 32699 IS NOT THE SAME FUNCTION at the wrap points. */
++#define OPTIC_LEVEL_IN_CORRECTION_RANGE(v) \
++	((uint16_t)((uint16_t)(v) + 0x7fbb) < 0xff77)
++
+ #define OPTIC_LEVEL_IS_VALID(v) \
+ 	((uint16_t)((uint16_t)(v) + 0x7fff) < 0xfffe)
+ 
+diff -urN a/src/include/drv_optic_cal_interface.h b/src/include/drv_optic_cal_interface.h
+--- a/src/include/drv_optic_cal_interface.h	2026-08-20 09:53:47.825636038 +0100
++++ b/src/include/drv_optic_cal_interface.h	2026-08-20 09:53:47.826189300 +0100
+@@ -711,18 +711,22 @@
+ /** MPD level finding with or without offset cancelation.
+     Used by \ref FIO_CAL_MPD_LEVEL_FIND */
+ struct optic_level_find_in {
+-	/** Enable offset calibration.
+-		- false: Disabled.
+-		- true: Enabled. */
+-	bool offset_cancellation;
+-	/** Enable P0 level calibration.
+-		- false: Disabled.
+-		- true: Enabled. */
+-	bool calibrate_p0;
+-	/** Enable P1 level calibration.
+-		- false: Disabled.
+-		- true: Enabled. */
+-	bool calibrate_p1;
++	/** Run optic_mpd_ota_calibration() first.  BOOLEAN, but FOUR BYTES on the wire
++	    (7.5.1 `lwl $2,0x0($5)` / `lwr $2,0x3($5)` @0x11eb4/0x11ec0, tested with
++	    `beqz $2,0x11ed8`). */
++	uint32_t offset_cancellation;
++	/** TIA input select, forwarded to optic_mpd_actual_levels' arg2.  7.5.1 names the
++	    values in its own usage[] text: OPTIC_TIA_MPD = 0, OPTIC_TIA_OPEN = 1,
++	    OPTIC_TIA_100UA = 2, OPTIC_TIA_1MA = 3, OPTIC_TIA_CONFIG = 0xFF.
++	    ⚠ 0xFF IS DOCUMENTED BUT NOT IMPLEMENTED on this path — it is truncated to the
++	      2-bit hardware mux by optic_ll_mpd_bfd_calibration_set (`sll 3` + `andi 0x18`).
++	      Do NOT add a 0xFF case; that would be a divergence, not a completion. */
++	uint32_t tia_input;
++	/** Burst/loop mode, forwarded to optic_mpd_actual_levels' arg3 and validated THERE
++	    by optic_ll_set_calibration_mode: {0,1,2} accepted, anything else -> -4001.
++	    ⚠ 7.5.1 declares an enum here but enumerates NO value names anywhere in its
++	      .rodata — do not invent them. */
++	uint32_t burst;
+ } __PACKED__;
+ 
+ /** MPD level finding with or without offset cancelation.

@@ -1,0 +1,94 @@
+A2-F5 / #246 — drop 4.5.0's once-per-second GTC-state RX-DSM re-pulse (oracle-exact)
+
+FOUND BY the A2 register-effect diff, in the batch of ours-only accesses that became claimable once
+reg_effect's ABSENT/SAFE split stopped being empty by construction (#241 D2/D4). This is the ONE row
+of that batch that lands in a block BOTH modules map, is reachable at runtime, and is not CLI-only.
+
+WHAT THE ORACLE DOES — mod_optic.ko optic_ll_rx_dsm_reset, exactly 6 MMIO accesses:
+    read  pma+0xe8 (0xbdd000e8)                        .text+0x15d58
+    read  pma+0xa4 (0xbdd000a4)                        .text+0x15d80
+    read  pma+0xa0 (0xbdd000a0)                        .text+0x15db8
+    write pma+0xa0 = R[pma+0xa0] and #-0x2             .text+0x15dc4   <- clear DSM_CTRL_EN
+    read  pma+0xa0 (0xbdd000a0)                        .text+0x15dc8
+    write pma+0xa0 = R[pma+0xa0]+1                     .text+0x15dd0   <- set   DSM_CTRL_EN
+ONE clear/set pair, straight-line, no counter, no GTC access.
+
+⭐ THE DECISIVE MEASUREMENT: the ORACLE'S WHOLE mod_optic NEVER READS gtc+0x0 (0xBDC00000)
+ANYWHERE. Not in this function, not in any other — a whole-module scan of every access returns
+nothing at that address. So this is not a restructuring; the mechanism is absent from 7.5.1.
+
+WHAT WE DID — ours made 11 accesses: the same first three plus the clear/set pair, then
+    read  gtc+0x0 (0xbdc00000)                         .text+0x15910
+    two MORE clear/set pairs on pma+0xa0
+gated by a static counter, i.e. 4.5.0's `if (cnt-- == 0)` block:
+    #define OPTIC_RX_ASYN_CNT 20 /* check GTC status in 20*50ms = 1000ms raster */
+so once per second, read GTC dsstat_1 and — if the GTC state field is not 3 (synchronous) — pulse
+DSM_CTRL_EN a SECOND time.
+
+⚠ THE DELAY SLOT MATTERS IN THIS DECODE. At .text+0x15910 the `jal optic_register_read` is followed
+by `sw $2, 0x30($3)` at 0x15914, which is its DELAY SLOT — so it stores 0x14 (=20, loaded at
+0x1590c), NOT the read's return value. Read in address order this looks like "store the GTC state
+into the counter", which is the opposite of what runs. The state test is the `andi $2,$2,0x180` /
+`beq $2,0x180` pair at 0x15918-0x15920 on the RETURNED word: bits [8:7] both set == state 3, which
+is exactly the C's `(reg & GTC_DSSTAT_1_STATE_MASK) >> OFFSET != 3`. C and disassembly agree.
+
+WHY REMOVING IT IS THE FAITHFUL ACTION, not a bench hack:
+  · it only ever ADDS pulses, so deleting it cannot lose a pulse the oracle makes — the
+    threshold-driven clear/set pair above it is untouched and remains;
+  · mod_optic reaching into the ONU driver's GTC block is a layering violation that 4.5.0's OWN
+    comment flags as `\todo use an official function to access ONU driver function` — the same
+    cross-module shape as #108's octrlg case;
+  · this runs from optic_thread_measure, i.e. the PERIODIC measurement thread, so fiber-less (GTC
+    state != 3) the extra RX digital-front-end reset fires about once per second, forever, and
+    stock never does it once.
+
+⚠ NOT CLAIMED: that this causes any specific symptom. It is a fidelity divergence with a live
+execution path; I have not attributed any observed behaviour to it, and #208's late-boot transient
+is NOT being pinned on it here.
+
+VERIFY AFTER BUILD (both must hold):
+    ./reg_effect.py --ko <ours mod_optic> --fn optic_ll_rx_dsm_reset   -> 6 accesses, no gtc+0x0
+    ./reg_effect.py --ko <ours mod_optic> | grep 0xbdc00000            -> empty, as in the oracle
+
+diff -urN a/src/drv_optic_ll_rx.c b/src/drv_optic_ll_rx.c
+--- a/src/drv_optic_ll_rx.c	2026-08-18 10:33:42.843181838 +0100
++++ b/src/drv_optic_ll_rx.c	2026-08-18 10:33:42.844071839 +0100
+@@ -1025,7 +1025,6 @@
+ {
+ 	uint32_t reg;
+ 	int32_t temp, low_tresh, high_tresh;
+-	static uint32_t cnt = OPTIC_RX_ASYN_CNT;
+ 	enum optic_activation mode;
+ 	enum optic_errorcode ret;
+ 
+@@ -1066,22 +1065,14 @@
+ 				     gpon_rx_slice_pdi_cdr3dsm);
+ 		}
+ 
+-		/* check GTC asynchronous behavior,
+-		 * \todo use an official function to access ONU driver function */
+-		if (cnt-- == 0) {
+-			cnt = OPTIC_RX_ASYN_CNT;
+-			reg = (gtc_r32(downstr_gtc_dsstat_1) &
+-					GTC_DSSTAT_1_STATE_MASK)
+-					>> GTC_DSSTAT_1_STATE_OFFSET;
+-
+-			/* GTC not in synchronous state */
+-			if (reg != 3) {
+-				pma_w32_mask(PMA_CDR3DSM_DSM_CTRL_EN, 0x0,
+-						gpon_rx_slice_pdi_cdr3dsm);
+-				pma_w32_mask(0x0, PMA_CDR3DSM_DSM_CTRL_EN,
+-						gpon_rx_slice_pdi_cdr3dsm);
+-			}
+-		}
++		/* 7.5.1 has no GTC-asynchronous re-pulse here. The 4.5.0 block that
++		 * stood at this point read the ONU driver's GTC dsstat_1 once per
++		 * second and, whenever the GTC state was not 3 (synchronous), pulsed
++		 * DSM_CTRL_EN a SECOND time. The oracle's optic_ll_rx_dsm_reset makes
++		 * exactly 6 register accesses -- read pma+0xe8, read pma+0xa4, and ONE
++		 * clear/set pair on pma+0xa0 -- and the oracle's whole mod_optic never
++		 * reads gtc+0x0 (0xBDC00000) anywhere. 4.5.0's own comment called the
++		 * cross-module reach a \todo. Removed; see #246 / A2-F5. */
+ 	}
+ 
+ 	return OPTIC_STATUS_OK;

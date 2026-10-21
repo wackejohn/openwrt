@@ -1,0 +1,720 @@
+Restore 7.5.1's three-servo BOSA loop dispatch: bosa_{openloop,singleloop,dualloop}_ctrl
+
+WHAT WAS WRONG, and it is a shape problem rather than a set of leaf bugs.  7.5.1 runs the BOSA
+servo on the WORKER thread: `optic_thread_measure` posts fifo id 3 unconditionally, and
+`optic_thread_worker`'s id-3 arm reads `config.bosa.loop_mode` (oracle `ctrl+0x730`) and calls one
+of three servos.  Ours ran the OPENLOOP arm INLINE ON THE MEASURE THREAD, gated the post with
+`if (loop_mode != DUALLOOP) continue;`, and carried the "mode just changed" bit out of band by
+posting a SECOND fifo id.  Consequences, all measured against the oracle, none visible to any gate:
+
+  · COMBILOOP reached NO servo at all.  `bosa_singleloop_ctrl` (500 B) had no counterpart in our
+    tree in any form, so setting that mode produced a silently dead loop.
+  · NOLOOP and OPENLOOP never reached the worker.
+  · The openloop arm called `optic_mpd_biasmod_update` on EVERY measure tick.  The oracle calls it
+    only when `calibrate.temperature_int` moved since the last commit (`.bss+0x978`).
+  · The RX-power hysteresis was open-coded as two INDEPENDENT tests with no in-band arm and no
+    equality guard, in one servo only.  The oracle has ONE shared 144-byte helper called by all
+    three.
+  · `optic_ctrl_reset` ran a full servo pass where the oracle only PRIMES the servo and returns.
+
+WHAT LANDS (W67's disposition table, oracle addresses verified individually here):
+
+  A2  `optic_control.loop_restart` — the ctrl+0x918 read-and-clear one-shot latch.
+  B1-B4  the four private .bss statics, one per servo (0x970/0x974/0x978/0x97c).  Four, not one.
+  E1  `optic_bosa_powerlevel_hysteresis` — anon@0xfdc8, the shared helper.
+  E2  `bosa_openloop_ctrl` @0x10120 (136 B).
+  E4  `optic_mpd_integration` @0xdad8 (176 B) — EXTRACTED from dualloop()'s inline copy, because
+      7.5.1 calls the one function from both the dualloop and the singleloop servo.
+  E5  `bosa_singleloop_ctrl` @0x101a8 (500 B) — new behaviour, previously unreachable.
+  E6  `bosa_dualloop_ctrl` @0xfe58 — the missing PRELUDE; the body already existed as dualloop(),
+      whose `reset_states` argument is exactly the oracle's .bss+0x97c.
+  F1-F5  delete the inline openloop arm, the mode gate, the uncompiled OPTIC_LIBRARY fork,
+      `loop_mode_old`, and the two-way post; post id 3 unconditionally.
+  F6  the worker's two id arms become the oracle's mode switch, ABOVE the p_dev_head gate.
+  F9  `bosa_loopmode_set` arms the latch (@0xf264, in a delay slot ⇒ unconditional).
+  F10 `optic_ctrl_reset` primes the servo via the latch instead of running it (@0x1e88).
+
+⛔ THE ONE DELETION THAT NEEDED ITS OWN MEASUREMENT, because deleting live hardware-write code on
+an absence argument is how phantom regressions are made: the GPONSW-998 "ocalodi left the
+integrator wrong" block inside the old openloop arm.  It hand-inlined `optic_mpd_cint_set` with
+the **A1x shift base (7)** on an A2x part — our own `optic_mpd_cint_set` selects **10** for A2x,
+and so does the oracle's shared body @0xa7ac, unconditionally, with no chip predicate.  The
+oracle's openloop is 136 B with three callees and none of them is cint.  7.5.1 establishes the
+coefficients at MODE-CHANGE time in `optic_mpd_loopmode` (three cint call sites — ours matches
+exactly), reached from `bosa_loopmode_set`.  So the PRODUCER survives the deletion and only the
+wrong-base duplicate goes: no consumer is left computing from a world that no longer exists.
+
+⚠ `optic_ll_mpd_cint_set` IS NOT DEAD IN THE ORACLE, contrary to a CLAUDE.md line that lists it
+beside `optic_ll_mpd_exit`.  `re_callees --callers` finds one call site, in unnamed .text @0xa7f8,
+which is the shared BODY of the named 32-byte stub `optic_mpd_cint_set` @0xccf4; that body has
+SEVEN callers (optic_target_level_search 2x, optic_mpd_loopmode 3x, optic_mpd_integration 1x, and
+the stub).  Positive control on the same probe: `optic_ll_mpd_dac_set` reports its known 11.
+
+⬜ RESIDUALS, stated not hidden: our dualloop() body still diverges from the oracle's 712 B in
+both directions and clears .bss+0x97c earlier than @0xff3c does (W67 §6.4) · the ctrl+0x91c..0x933
+memset both latch writers perform has no member to clear in our tree (W67 §4.4) · optic_ctrl_reset
+still gates on `mode_old` where the oracle gates on `config.mode == 2` · our
+`optic_bosa_powerlevel_set` guards equality internally where the oracle does not.
+
+diff -urN a/src/drv_optic_bosa.c b/src/drv_optic_bosa.c
+--- a/src/drv_optic_bosa.c	2026-08-23 10:12:04.249864866 +0100
++++ b/src/drv_optic_bosa.c	2026-08-23 10:12:04.253771499 +0100
+@@ -350,6 +350,16 @@
+ 		return ret;
+ 
+ 	bosa->loop_mode = param->loop_mode;
++
++	/* #FAITHFUL-W67 F9 — oracle @0xf264 `sw $3,0x918($16)', in the DELAY SLOT of
++	   `bnez $2,0xf274', so it is UNCONDITIONAL once the mode change is accepted.  Without it
++	   a mode change never forces the servo's next tick to re-transfer the bias/mod DACs, which
++	   is the whole purpose of the latch.
++	   ⬜ The oracle also memsets ctrl+0x91c..0x933 here (@0xf248-0xf254); in our tree those
++	      24 bytes are optic_mpd_regulation_get's file-statics, so there is no member to clear.
++	      Filed under W67 §4.4, not fixed. */
++	p_ctrl->loop_restart = 1;
++
+ 	if (p_ctrl->config.monitor.rogue_interburst ||
+ 	    p_ctrl->config.monitor.rogue_intraburst)
+ 		optic_ll_mpd_rogue_int_set (0, 0);
+diff -urN a/src/drv_optic_bosa.h b/src/drv_optic_bosa.h
+--- a/src/drv_optic_bosa.h	2026-08-23 10:12:04.249821885 +0100
++++ b/src/drv_optic_bosa.h	2026-08-23 10:12:04.253609239 +0100
+@@ -37,6 +37,13 @@
+     already have as the ioctl-facing verb). 7.5.1 keeps BOTH symbols, so this is not a
+     duplicate we are inventing — it is the ctrl-taking twin the event path calls. */
+ enum optic_errorcode optic_bosa_tx_disable ( struct optic_control *p_ctrl );
++/** #FAITHFUL-PORT the three loop-mode servos — 7.5.1 `bosa_openloop_ctrl` @0x10120 (136 B),
++    `bosa_singleloop_ctrl` @0x101a8 (500 B), `bosa_dualloop_ctrl` @0xfe58 (712 B).  Dispatched
++    from optic_thread_worker's fifo-id-3 arm on config.bosa.loop_mode (oracle ctrl+0x730).
++    ⚠ All three return void in the oracle (every caller discards $2) and none takes a lock. */
++void bosa_openloop_ctrl ( struct optic_control *p_ctrl );
++void bosa_singleloop_ctrl ( struct optic_control *p_ctrl );
++void bosa_dualloop_ctrl ( struct optic_control *p_ctrl );
+ /** #FAITHFUL-PORT 7.5.1 optic_event_tx_disable @0x14c0 (24 B) — the OPTIC_FIFO_TX_DISABLE
+     event handler.  Routes on the sampled PIN LEVEL: non-zero disables TX, zero enables it. */
+ enum optic_errorcode optic_event_tx_disable ( struct optic_control *p_ctrl,
+diff -urN a/src/drv_optic_common.c b/src/drv_optic_common.c
+--- a/src/drv_optic_common.c	2026-08-23 10:12:04.249737016 +0100
++++ b/src/drv_optic_common.c	2026-08-23 10:12:04.253494491 +0100
+@@ -1317,8 +1317,6 @@
+ 	static uint8_t cnt_temp = 0;
+ 	uint8_t i;
+ 	uint16_t check_time = p_ctrl->config.temperature_check_time;
+-	uint16_t saturation;
+-	static uint16_t loop_mode_old = OPTIC_BOSA_OPENLOOP;
+ 	struct optic_calibrate *cal = &(p_ctrl->calibrate);
+ 	struct optic_measurement *meas = &(cal->measurement);
+ 
+@@ -1630,91 +1628,304 @@
+ 			if (p_ctrl->config.mode == OPTIC_BOSA)
+ 				(void) bosa_avg_current_limit ( p_ctrl );
+ 
+-			if (p_ctrl->config.bosa.loop_mode ==
+-			    OPTIC_BOSA_OPENLOOP) {
++			/* #FAITHFUL-W67 F1-F5.  What stood here was, in order:
++			     F1  the OPENLOOP servo, INLINE, on the MEASURE thread — the one
++			         genuine two-thread exposure, since the dualloop servo runs on
++			         the worker.  It is now bosa_openloop_ctrl(), dispatched by the
++			         worker, which is where 7.5.1 runs it.
++			     F2  `if (loop_mode != DUALLOOP) continue;' — which meant COMBILOOP
++			         reached NO servo at all and NOLOOP/OPENLOOP never reached the
++			         worker.  The oracle posts id 3 UNCONDITIONALLY and lets the
++			         worker select on ctrl+0x730.
++			     F3  an `#ifdef OPTIC_LIBRARY' fork calling dualloop() directly from
++			         this thread.  NOT COMPILED here, and almost certainly the origin
++			         of the filed "the servo runs from two threads" claim.
++			     F4  `loop_mode_old', the file-static that signalled a mode change.
++			     F5  a TWO-WAY post that used a second fifo id (6) to carry the
++			         restart bit.  That bit is now the ctrl+0x918 latch (A2), so one
++			         id suffices and id 6 has no writer left.
++			   ⚠ The GPONSW-998 "ocalodi left the integrator wrong" block inside F1 is
++			     deleted too, and that is oracle-sourced rather than tidying: it
++			     hand-inlined optic_mpd_cint_set with the A1x shift base (7) on an A2x
++			     part — our own optic_mpd_cint_set selects 10 — and the ORACLE's
++			     openloop is 136 B with three callees, none of them cint.  7.5.1 sets
++			     the coefficients at MODE-CHANGE time in optic_mpd_loopmode (3 call
++			     sites, which ours matches exactly), reached from bosa_loopmode_set.
++			     So the producer survives; only the wrong-base duplicate goes. */
++			(void) optic_fifo_write ( &(p_ctrl->event_worker),
++						  &(p_ctrl->fifo_worker),
++						  OPTIC_FIFO_BOSA_DUALLOOP,
++						  NULL, 0 );
++		}
++	}
++#ifdef OPTIC_LIBRARY
++	while (0);
++#endif
++	return 0;
++}
+ 
+-				/* GPONSW-998: automatic smooth power scaling */
+-				if(p_ctrl->config.measurement.RSSI_autolevel == true) {
+-		
+-					if( p_ctrl->calibrate.meas_power_1490_rssi <
+-					     p_ctrl->config.measurement.RSSI_1490threshold_low ) {
+-						/* switch from powerlevel P1 to P0 */
+-						optic_bosa_powerlevel_set(p_ctrl,
+-								OPTIC_POWERLEVEL_0);
+-					}
+-		
+-					if(p_ctrl->calibrate.meas_power_1490_rssi >
+-					     p_ctrl->config.measurement.RSSI_1490threshold_high ) {
+-						/* switch from powerlevel P0 to P1 */
+-						optic_bosa_powerlevel_set(p_ctrl,
+-								OPTIC_POWERLEVEL_1);
+-					}
+-				}
+-				/* work around in case that a dual loop was active and
+-				 * optic ocalodi is issued. In the integrator hardware,
+-				 * the c_int is not handled in a correct way
+-				 */
+-				if ((p_ctrl->calibrate.intcoeff[0] != 0)||
+-						(p_ctrl->calibrate.intcoeff[1] != 0)){
+-					saturation = 1 << (7 - p_ctrl->calibrate.intcoeff[0]);
+-					if (saturation > 32)
+-						saturation = 32;
+-					ret = optic_ll_mpd_cint_set ( OPTIC_BIAS,
+-							p_ctrl->calibrate.intcoeff[0], saturation );
+-					saturation = 1 << (7 - p_ctrl->calibrate.intcoeff[1]);
+-					if (saturation > 32)
+-						saturation = 32;
+-					ret = optic_ll_mpd_cint_set ( OPTIC_MOD,
+-							p_ctrl->calibrate.intcoeff[1], saturation );
+-				}
++/* ===================== #FAITHFUL-PORT: the three loop-mode servos =====================
++   7.5.1 runs the BOSA servo on the WORKER thread, selected from `config.bosa.loop_mode`
++   (`ctrl+0x730`) inside `optic_thread_worker`'s fifo-id-3 arm.  Ours ran the OPENLOOP arm
++   INLINE ON THE MEASURE THREAD and dropped COMBILOOP entirely.  Restoring the oracle's shape
++   is what this block does; see the patch header for the full disposition table.
++
++   B1-B4 — the oracle's four PRIVATE `.bss` statics, one per servo.
++   ⛔ FOUR SEPARATE STATICS, NOT ONE SHARED.  Dispatch spec §0.1 measured every access to each
++   offset as lying inside exactly one function; folding them together would couple the modes.
++   ⭐ And dualloop deliberately has NO last-temperature static — it runs its regulation on every
++   invocation.  Do not add a fifth by symmetry. */
++static uint16_t s_openloop_last;	/* oracle .bss+0x978, u16 (`lhu`/`sh`) */
++static uint16_t s_singleloop_last;	/* oracle .bss+0x970, u16 (`lhu`/`sh`) */
++static uint32_t s_singleloop_restart;	/* oracle .bss+0x974, u32 (`lw`/`sw`)  */
++static uint32_t s_dualloop_restart;	/* oracle .bss+0x97c, u32 (`lw`/`sw`)  */
+ 
+-				for (i=OPTIC_BIAS; i<=OPTIC_MOD; i++) {
+-				 	/* TRY to update (if update threshold
+-				 	   exceeded)
+-				 	   Abias/Amod <-> LUT
+-				 	   (update -> Ibias/Imod) */
+-					ret = optic_mpd_biasmod_update
+-								( p_ctrl, i );
+-				}
+-				loop_mode_old = OPTIC_BOSA_OPENLOOP;
+-				continue;
+-			}
++/**
++	The shared RX-power hysteresis check.
+ 
+-			if (p_ctrl->config.bosa.loop_mode !=
+-			    OPTIC_BOSA_DUALLOOP)
+-			    	continue;
++	#FAITHFUL-PORT 7.5.1 `anon@0xfdc8` (144 B, no FUNC symbol — llvm-objdump mis-annotates it
++	as `optic_powerlevel_set+0x24`, but that function is only 36 B and ends exactly at 0xfdc8).
++	All three servos call it as `if (ctrl->[0x67c]) helper(ctrl);` — openloop @0x10160,
++	singleloop @0x101fc, dualloop @0xfee0, all three with `$4` still holding `ctrl`.
++
++	FIELD MAP, each confirmed by a CONSISTENT BIAS rather than by one reading (W65: never
++	compute `ours = oracle + K` from a single row):
++	  rssi        ctrl+0x584 -> calibrate.meas_power_1490_rssi
++	  autolevel   ctrl+0x67c -> config.measurement.RSSI_autolevel        (ours 0x8a0)
++	  low  TH     ctrl+0x680 -> config.measurement.RSSI_1490threshold_low  (ours 0x8a4)
++	  high TH     ctrl+0x684 -> config.measurement.RSSI_1490threshold_high (ours 0x8a8)
++	  powerlevel  ctrl+0x558 -> calibrate.powerlevel                     (ours 0x748)
++	The middle three land on one bias (0x224) across three adjacent u32 members — three
++	witnesses, which is what makes the mapping DATA and not an inference.
++
++	⚠ FOUR WAYS OUR OLD INLINE VERSION DIVERGED, all fixed here:
++	1. IF / ELSE-IF, not two independent tests.  With a sane `low <= high` the two agree; with
++	   `low > high` (a wire value nothing validates) ours called set(P0) and THEN set(P1).
++	2. THE IN-BAND ARM IS THE HYSTERESIS and returns having touched nothing.  Ours fell through
++	   both tests, which happened to do nothing — the same outcome by accident, not by design.
++	3. The equality guard on the CURRENT powerlevel, which ours had no counterpart for.
++	4. The MSG-level print, reproduced verbatim from the oracle's own `.rodata` so a later audit
++	   does not read its absence as a defect.  Silent at the default level (ERR).
++
++	⬜ RESIDUAL, filed not fixed: the oracle's `optic_bosa_powerlevel_set` writes `ctrl+0x558`
++	UNCONDITIONALLY (@0xfca8, in a delay slot) and has NO internal equality guard, so a
++	same-value set from the IOCTL path redoes the whole gainbank/calibration sequence in stock
++	and is skipped in ours.  That is a divergence in THAT function, not here; on this path the
++	two are equivalent because the oracle guards at this level instead.
++	⚠ Width note: our `meas_power_1490_rssi` is a `uint16_t` where the oracle's is 32-bit (a
++	known, separately filed row — `drv_optic_interface.h` records it).  The cast below makes
++	the comparison arithmetic identical for every value our field can hold.
++*/
++static void optic_bosa_powerlevel_hysteresis ( struct optic_control *p_ctrl )
++{
++	uint32_t rssi = (uint32_t) p_ctrl->calibrate.meas_power_1490_rssi;
++	uint32_t low  = p_ctrl->config.measurement.RSSI_1490threshold_low;
++	uint32_t high = p_ctrl->config.measurement.RSSI_1490threshold_high;
++	enum optic_powerlevel newlevel;
++
++	if (rssi < low)
++		newlevel = (high < rssi) ? OPTIC_POWERLEVEL_1 : OPTIC_POWERLEVEL_0;
++	else if (high < rssi)
++		newlevel = OPTIC_POWERLEVEL_1;
++	else
++		return;				/* in band — this IS the hysteresis */
+ 
+-#ifdef OPTIC_LIBRARY
+-			if ((p_ctrl->config.bosa.loop_mode == OPTIC_BOSA_DUALLOOP) &&
+-					(loop_mode_old == OPTIC_BOSA_OPENLOOP))
+-				dualloop ( p_ctrl, true );
+-			else
+-				dualloop ( p_ctrl, false );
+-#else
+-			if ((p_ctrl->config.bosa.loop_mode == OPTIC_BOSA_DUALLOOP) &&
+-					(loop_mode_old == OPTIC_BOSA_OPENLOOP))
+-			{
+-				ret = optic_fifo_write ( &(p_ctrl->event_worker),
+-						 &(p_ctrl->fifo_worker),
+-						 OPTIC_FIFO_BOSA_DUALLOOP_TRUE,
+-						 NULL, 0 );
+-			} else {
+-				ret = optic_fifo_write ( &(p_ctrl->event_worker),
+-					 &(p_ctrl->fifo_worker),
+-					 OPTIC_FIFO_BOSA_DUALLOOP,
+-					 NULL, 0 );
+-			}
+-#endif
+-			loop_mode_old = OPTIC_BOSA_DUALLOOP;
++	if (p_ctrl->calibrate.powerlevel == newlevel)
++		return;
+ 
+-			if (ret != OPTIC_STATUS_OK)
+-				continue;
++	OPTIC_DEBUG_MSG("auto %d, RSSI: %d, low TH: %d, high TH: %d",
++			p_ctrl->config.measurement.RSSI_autolevel, rssi, low, high);
++
++	(void) optic_bosa_powerlevel_set ( p_ctrl, newlevel );
++}
++
++/**
++	Open-loop servo.
++
++	#FAITHFUL-PORT 7.5.1 `bosa_openloop_ctrl` @0x10120 (136 B), decoded instruction by
++	instruction.  Return value is never set on any path and its only caller discards `$2`, so
++	`void`.
++
++	🔴 THE CHANGE-DETECT GUARD IS NEW AND IS A REAL FIX, not tidying.  Our inline version called
++	`optic_mpd_biasmod_update` on EVERY measure tick; the oracle calls it only when
++	`calibrate.temperature_int` (`ctrl+0x574`) has moved since the last commit (@0x10168-0x10170
++	against `.bss+0x978`).
++	⚠ The oracle RE-READS `ctrl+0x574` after the two updates (@0x1018c) rather than storing the
++	value it compared, so a `biasmod_update` that moved the temperature is not missed.  The read
++	below is a fresh one for the same reason — do not hoist it into a local above the calls.
++	⚠ The oracle tests `ctrl+0x77c == 1`, not `!= 0`; our field is a `_Bool` so the distinction
++	is unobservable, and it is written as the oracle's equality anyway.
++*/
++void bosa_openloop_ctrl ( struct optic_control *p_ctrl )
++{
++	enum optic_current_type i;
++
++	if (p_ctrl->loop_restart) {		/* path A — read and clear */
++		p_ctrl->loop_restart = 0;
++		return;
++	}
++	if (p_ctrl->config.debug_mode == true)	/* path B */
++		return;
++	if (p_ctrl->config.measurement.RSSI_autolevel)
++		optic_bosa_powerlevel_hysteresis ( p_ctrl );
++
++	if (p_ctrl->calibrate.temperature_int == s_openloop_last)
++		return;				/* path D — nothing moved */
++
++	for (i = OPTIC_BIAS; i <= OPTIC_MOD; i++)
++		(void) optic_mpd_biasmod_update ( p_ctrl, i );
++
++	s_openloop_last = p_ctrl->calibrate.temperature_int;
++}
++
++/**
++	Single-loop (COMBILOOP) servo.
++
++	#FAITHFUL-PORT 7.5.1 `bosa_singleloop_ctrl` @0x101a8 (500 B), decoded instruction by
++	instruction.  ⭐ Nothing in our tree ran this mode AT ALL before now: the measure thread
++	dropped it with `if (loop_mode != OPTIC_BOSA_DUALLOOP) continue;`, so there is no
++	double-drive hazard to resolve here — only absent behaviour.
++
++	⛔ `0x10d0` AND `0x10d2` ARE PROGRESS CODES, NOT ERRORS.  @0x102ac-0x102b8 the oracle ANDs
++	the return with `~2` and compares against `0x10d0`, which accepts BOTH — they are
++	OPTIC_STATUS_MPD_AVERAGE_NOT_COMPLETE and OPTIC_STATUS_MPD_NOUPDATE_TIMEOUT.  A port that
++	writes `if (ret) return;` here ABORTS THE SERVO on a normal in-progress return.
++	⚠ `0x10d1` (UPDATE_THRES_NOT_REACHED) is deliberately NOT accepted: clearing bit 1 of
++	0x10d2 gives 0x10d0, clearing it from 0x10d1 leaves 0x10d1.
++
++	⚠ THE DRIFT THRESHOLD IS A BYTE LOAD.  @0x10250 `lbu $4,0x5d2($16)` then `sll $4,$4,4`.
++	Our `config.temperature_thres_mpdcorr` is wider, so it is masked at the use site rather than
++	narrowed in the header — the member sits inside our largest sub-struct and narrowing it
++	would move every following field (the 820/830 class of defect).  The shift is the existing
++	`OPTIC_FLOAT2INTSHIFT_TEMPERATURE` (== 4), which is what `dualloop()` already uses for the
++	same field, so this is one constant with one meaning.
++
++	⚠ ARITY: the oracle's `optic_mpd_regulation_get` takes FOUR arguments — its frame is 0x30
++	and it never reads `sp+0x40`, where an incoming 5th would live.  Ours has an extra 4.5.0
++	`bool *reset_bias_low` (GPONSW-593) that it dereferences unconditionally, so it CANNOT be
++	passed NULL.  A fresh `false` local per call is the closest available match to a function
++	that does not have the parameter: the GPONSW-593 latch never arms on this path, which is
++	exactly the oracle's behaviour.  ⛔ Do not make it `static` "for symmetry with dualloop" —
++	that would invent state 7.5.1 does not have.
++*/
++void bosa_singleloop_ctrl ( struct optic_control *p_ctrl )
++{
++	enum optic_errorcode ret;
++	bool update = false, reset = false, learn[2] = { false, false };
++	bool reset_bias_low = false;
++	uint16_t average = 0;
++	int32_t drift, thresh;
++
++	if (p_ctrl->loop_restart) {
++		s_singleloop_restart = 1;
++		p_ctrl->loop_restart = 0;
++		return;
++	}
++	if (p_ctrl->config.measurement.RSSI_autolevel)
++		optic_bosa_powerlevel_hysteresis ( p_ctrl );
++
++	if (p_ctrl->calibrate.temperature_int == s_singleloop_last)
++		return;
++
++	if (s_singleloop_restart) {
++		/* @0x10220-0x10248: re-transfer the MOD DAC and only clear the restart once the
++		   hardware confirms the transfer took.  ⚠ The `return' here reaches 0x10388, which
++		   SKIPS the `.bss+0x970' update — so a failed re-transfer leaves the servo
++		   re-entering on the next tick rather than latching the temperature. */
++		(void) optic_mpd_biasmod_update ( p_ctrl, OPTIC_MOD );
++		(void) optic_ll_mpd_force_dac_transfer ( 1 );
++		(void) optic_ll_mpd_mod_check ( &update );
++		if (update == false)
++			return;
++		s_singleloop_restart = 0;
++	}
++
++	drift  = (int32_t) p_ctrl->calibrate.temperature_int
++		 - (int32_t) p_ctrl->calibrate.temperature_int_ota;
++	if (drift < 0)
++		drift = -drift;
++	thresh = (int32_t) ((p_ctrl->config.temperature_thres_mpdcorr & 0xFF)
++			    << OPTIC_FLOAT2INTSHIFT_TEMPERATURE);
++	if (drift >= thresh) {
++		(void) optic_mpd_ota_calibration ( p_ctrl );
++		return;				/* also skips the 0x970 update */
++	}
++
++	(void) optic_mpd_biasmod_update ( p_ctrl, OPTIC_BIAS );
++
++	if (p_ctrl->calibrate.temperature_ext == 0)
++		return;
++
++	ret = optic_mpd_regulation_get ( p_ctrl, OPTIC_MOD, &update, &average,
++					 &reset_bias_low );
++	if (((ret & ~2) != OPTIC_STATUS_MPD_AVERAGE_NOT_COMPLETE) &&
++	    (ret != OPTIC_STATUS_OK)) {
++		OPTIC_DEBUG_ERR("%s/optic_mpd_regulation_get()=%d",
++				"bosa_singleloop_ctrl", ret);
++		return;
++	}
++	if (update == true) {
++		ret = optic_mpd_stable_get ( p_ctrl, OPTIC_MOD, average, &reset );
++		if (ret != OPTIC_STATUS_OK) {
++			OPTIC_DEBUG_ERR("%s/optic_mpd_stable_get()=%d",
++					"bosa_singleloop_ctrl", ret);
++			return;
+ 		}
+ 	}
+-#ifdef OPTIC_LIBRARY
+-	while (0);
+-#endif
+-	return 0;
++	if ((update == true) && (reset == false)) {
++		ret = optic_mpd_integration ( p_ctrl, OPTIC_MOD,
++					      &learn[OPTIC_MOD] );
++		if (ret != OPTIC_STATUS_OK) {
++			OPTIC_DEBUG_ERR("%s/optic_mpd_integration()=%d",
++					"bosa_singleloop_ctrl", ret);
++			return;
++		}
++	}
++
++	s_singleloop_last = p_ctrl->calibrate.temperature_int;
++}
++
++/**
++	Dual-loop servo.
++
++	#FAITHFUL-PORT 7.5.1 `bosa_dualloop_ctrl` @0xfe58 (712 B) — the PRELUDE, decoded
++	instruction by instruction (@0xfe84-0xfeec), plus a delegation.
++	⭐ THE SERVO BODY ALREADY EXISTED here as `dualloop()`, and our `reset_states` argument is
++	exactly the oracle's `.bss+0x97c`: the worker used to choose between two fifo ids to carry
++	that one bit, where 7.5.1 posts ONE id and latches `ctrl+0x918`.  So this is the oracle's
++	missing front half, not a rewrite of the back half.
++
++	⚠ THE bit-22 GATE IS UNIQUE TO THIS SERVO — neither of the other two has it
++	(@0xfec4-0xfecc, `lw 0x8f4` / `ext $2,$2,0x16,0x1`).  Ours is
++	`state.interrupts.tx_p0_interburst_alarm`, which our own header already documents as oracle
++	bit 22 of `ctrl+0x8f4`, and which `dualloop()` also tests (GPONSW-663).  Testing it in both
++	places is harmless and keeps each function correct on its own; what matters is that it is
++	tested BEFORE the hysteresis, which is the oracle's order and was not reachable at all
++	while the gate lived only inside the body.
++
++	⬜ RESIDUAL, stated rather than hidden (W67 §6.4): our `dualloop()` body diverges from the
++	oracle's 712 B in BOTH directions, and the oracle clears `.bss+0x97c` only AFTER its
++	bias/mod re-transfer verifies (@0xff3c), where we clear it before delegating.  Converging
++	the body is separate, larger work and is filed, not done here.
++*/
++void bosa_dualloop_ctrl ( struct optic_control *p_ctrl )
++{
++	bool restart;
++
++	if (p_ctrl->loop_restart) {
++		s_dualloop_restart = 1;
++		p_ctrl->loop_restart = 0;
++		return;
++	}
++	if (p_ctrl->state.interrupts.tx_p0_interburst_alarm)
++		return;				/* the gate the other two lack */
++	if (p_ctrl->config.measurement.RSSI_autolevel)
++		optic_bosa_powerlevel_hysteresis ( p_ctrl );
++
++	restart = (s_dualloop_restart != 0);
++	s_dualloop_restart = 0;
++
++	dualloop ( p_ctrl, restart );
+ }
+ 
+ static void dualloop ( struct optic_control *p_ctrl, const bool reset_states )
+@@ -1994,34 +2205,12 @@
+ 		/** GPONSW-593 end */
+ 
+ 		if ((update[i] == true) && (reset[i] == false)) {
+-			if (p_ctrl->calibrate.stable[i] == true) {
+-				/* integration coefficient increasable ? */
+-				if (p_ctrl->calibrate.intcoeff[i] <
+-				    p_ctrl->config.range.intcoeff_max[i]) {
+-					ret = optic_mpd_cint_set ( p_ctrl, type,
+-					      p_ctrl->calibrate.intcoeff[i]+1 );
+-					if (ret != OPTIC_STATUS_OK)
+-						continue;
+-				} else {
+-					/* Abias/Amod <-> LUT  (learn -> LUT)
+-					   TRY to learn (if learn thresholds
+-					   exceeded) */
+-					ret = optic_mpd_biasmod_learn ( p_ctrl,
+-							type, &learn[i] );
+-					if (ret != OPTIC_STATUS_OK)
+-						continue;
+-				}
+-			} else {
+-				/* integration coefficient increasable ? */
+-				if (p_ctrl->calibrate.intcoeff[i] >
+-				    bosa->intcoeff_init[i]) {
+-
+-					ret = optic_mpd_cint_set ( p_ctrl, type,
+-					      p_ctrl->calibrate.intcoeff[i]-1 );
+-					if (ret != OPTIC_STATUS_OK)
+-						continue;
+-				}
+-			}
++			/* #FAITHFUL-W67 E4: this block WAS the body of the oracle's
++			   optic_mpd_integration, inline.  Extracted so bosa_singleloop_ctrl can
++			   reach it too — 7.5.1 calls the one function from both servos. */
++			ret = optic_mpd_integration ( p_ctrl, type, &learn[i] );
++			if (ret != OPTIC_STATUS_OK)
++				continue;
+ 		}
+ 	} /* end for (i=OPTIC_BIAS; i<=OPTIC_MOD; i++) */
+ 	/* both (bias & mod) are stable -> learning criteria .. */
+@@ -2086,12 +2275,30 @@
+ 		    (p_ctrl->worker_run == false))
+ 		    	return 0;
+ 
+-		/* special handling for OPTIC_FIFO_BOSA_DUALLOOP: BOSA/dualloop */
++		/* #FAITHFUL-W67 F6 — the oracle's fifo-id-3 arm reads ctrl+0x730 and runs ONE
++		   of three servos; mode 0 (NOLOOP) runs none.
++		   ⛔ IT MUST STAY ABOVE THE `p_dev_head == NULL' GATE below: the oracle's three
++		      BOSA arms jump past both that check and the whole per-context fan-out.
++		   ⚠ The oracle emits an if-chain testing 2, then 3, then 1.  A switch is the same
++		     behaviour because the cases are disjoint — assert the property, not the
++		     emission (METHOD 9).
++		   ⚠ OPTIC_BOSA_COMBILOOP *IS* the oracle's "singleloop": same value 3, different
++		     name.  The mapping belongs here and nowhere else; do NOT add a SINGLELOOP
++		     enumerator, which would renumber nothing but would imply a fifth mode. */
+ 		if (p_src->header.id == OPTIC_FIFO_BOSA_DUALLOOP) {
+-			dualloop ( p_ctrl, false );
+-		}
+-		if (p_src->header.id == OPTIC_FIFO_BOSA_DUALLOOP_TRUE) {
+-			dualloop ( p_ctrl, true );
++			switch (p_ctrl->config.bosa.loop_mode) {
++			case OPTIC_BOSA_OPENLOOP:
++				bosa_openloop_ctrl ( p_ctrl );
++				break;
++			case OPTIC_BOSA_DUALLOOP:
++				bosa_dualloop_ctrl ( p_ctrl );
++				break;
++			case OPTIC_BOSA_COMBILOOP:
++				bosa_singleloop_ctrl ( p_ctrl );
++				break;
++			default:
++				break;		/* incl. OPTIC_BOSA_NOLOOP */
++			}
+ 		}
+ 		/* special handling for OPTIC_FIFO_STATE_CHANGE: HotPlug/LED */
+ 		if (p_src->header.id == OPTIC_FIFO_STATE_CHANGE) {
+@@ -2759,8 +2966,22 @@
+ 	 		OPTIC_DEBUG_ERR("optic_dcdc_apd_set: %d", ret);
+ 		}
+ 
+-		/* reset dual loop regulation -> MPD calibration */
+-		dualloop ( p_ctrl, true );
++		/* #FAITHFUL-W67 F10 — oracle optic_ctrl_reset @0x1e88-0x1e94: it sets the
++		   ctrl+0x918 latch and then calls bosa_dualloop_ctrl, which therefore takes
++		   PATH A — arm .bss+0x97c, clear the latch, RETURN.  It PRIMES the servo; it
++		   does not run it.  Ours called dualloop(p_ctrl, true) directly, which executes
++		   a full reset-and-return of the servo statics from inside a control reset.
++		   ⚠ The oracle also clears ctrl+0x576 here (@0x1e8c).  That is
++		     calibrate.temperature_int_ota — proven by a THREE-ROW consistent bias:
++		     0x574/0x576/0x578 map to our 0x758/0x75a/0x75c, all at +0x1e4.  It is
++		     deliberately not repeated below because optic_ctrl_reset clears the same
++		     field again 24 instructions later (@0x1eec) on every path, so the extra
++		     store is dead unless bosa_dualloop_ctrl reads it — and on path A it does not.
++		   ⬜ The gate itself still differs and is NOT touched here: the oracle tests
++		     `config.mode == 2' (current mode, BOSA only) where ours tests `mode_old' for
++		     BOSA or BOSA_2.  Filed, not fixed. */
++		p_ctrl->loop_restart = 1;
++		bosa_dualloop_ctrl ( p_ctrl );
+ 	}
+ 
+ 	/* #FAITHFUL (W45): NONE, not INIT. The state_set(RESET) arm above is not sufficient on its
+diff -urN a/src/drv_optic_common.h b/src/drv_optic_common.h
+--- a/src/drv_optic_common.h	2026-08-23 10:12:04.249609255 +0100
++++ b/src/drv_optic_common.h	2026-08-23 10:12:04.250360333 +0100
+@@ -1611,6 +1611,20 @@
+ 	      does not corrupt the laser -- it only makes us reprogram once more or once
+ 	      less than stock -- but seeding it from imod_max is what stock does. */
+ 	uint16_t mod_sat_limit;
++	/** #FAITHFUL-PORT W67 A2 — the one-shot "loop reconfigured, restart the servo" latch.
++	    Oracle `ctrl+0x918`, u32, READ-AND-CLEAR.  All three `bosa_*_ctrl` open with the same
++	    4-instruction test (`lw 0x918` / `beqz` / `j` / `sw $zero,0x918` IN THE DELAY SLOT of the
++	    `j`, so the clear happens only on the taken path), and taking it SKIPS the whole servo
++	    body for that tick.  Verified in all three: openloop @0x10130-0x10140,
++	    singleloop @0x101bc-0x101ec, dualloop @0xfe84-0xfec0.
++	    WRITERS: `bosa_loopmode_set` @0xf264 and `optic_ctrl_reset` @0x1e88 — both unconditional
++	    on their path.
++	    ⭐ IT REPLACES our file-static `loop_mode_old`, which signalled the same thing OUT OF BAND
++	    by posting a DIFFERENT fifo id (6 instead of 3).  7.5.1 posts one id and latches here.
++	    ⬜ RESIDUAL, filed not fixed (W67 §4.4): both oracle writers also `memset(ctrl+0x91c, 0,
++	    0x18)` — 24 bytes that in OUR tree are `optic_mpd_regulation_get`'s file-statics, not
++	    struct members, so the clear has no single site to port to. */
++	uint32_t loop_restart;
+ 	/** 7.5.1 ctrl+0x53e -- the DEBUG shadow of coarse_fine_ratio_mpd. A SCALAR, not an
+ 	    array: the debug path uses config.debug.tia_gain_selector and ignores the power
+ 	    level entirely (optic_init_mpdcf @0x22e4-0x22ec).
+diff -urN a/src/drv_optic_mpd.c b/src/drv_optic_mpd.c
+--- a/src/drv_optic_mpd.c	2026-08-23 10:12:04.249967668 +0100
++++ b/src/drv_optic_mpd.c	2026-08-23 10:12:04.252988654 +0100
+@@ -3976,6 +3976,69 @@
+ 	return OPTIC_STATUS_OK;
+ }
+ 
++/**
++	One integration step for one current channel.
++
++	#FAITHFUL-PORT 7.5.1 `optic_mpd_integration` @0xdad8 (176 B).  ⭐ EXTRACTED, NOT WRITTEN:
++	the identical logic was already inline in `dualloop()`, and the extraction is what lets
++	`bosa_singleloop_ctrl` reach it — 7.5.1 calls this function from BOTH servos
++	(`re_callees --callers`: bosa_dualloop_ctrl 1x, bosa_singleloop_ctrl 1x).
++
++	FIELD MAP, each confirmed by the array STRIDE the oracle indexes with, not by name:
++	  ctrl+0x598 + 4*type -> calibrate.stable[type]      (4-byte stride, `lw`)
++	  ctrl+0x550 +   type -> calibrate.intcoeff[type]    (1-byte stride, `lbu`)
++	  ctrl+0x628 +   type -> config.range.intcoeff_max[type]   (1-byte, `lbu`)
++	  ctrl+0x75c +   type -> config.bosa.intcoeff_init[type]   (1-byte, `lbu`)
++	The 0x598 pair is corroborated independently: `optic_ctrl_reset` zeroes 0x598 AND 0x59c,
++	which is exactly our `calibrate.stable[0]`/`[1]`.
++
++	⬜ TWO KNOWN DIVERGENCES, both pre-existing and deliberately left as they are:
++	· The oracle re-checks `(uint8_t)(coeff +/- 1) < 11` BEFORE calling cint_set and returns 0
++	  (success) when it fails.  Ours lets `optic_mpd_cint_set` reject it, returning POOR.  Both
++	  callers treat a non-OK return as "skip the rest of this channel", so the observable
++	  difference is confined to the returned code.
++	· The oracle collapses ANY `optic_mpd_biasmod_learn` failure to the single code 0x10dc
++	  (`movz $16,$zero,$2` @0xdb40).  Ours propagates the callee's own code, which is strictly
++	  more informative and reaches the same callers' `!= OK` tests.
++	⚠ `calibrate.stable[]` is a `bool[2]` in our header against the oracle's 4-byte-strided
++	array — a WIDTH row that belongs to that member, not to this function.  Reading it as a
++	truth value, as here, is correct either way.
++*/
++enum optic_errorcode optic_mpd_integration ( struct optic_control *p_ctrl,
++					     const enum optic_current_type type,
++					     bool *learn )
++{
++	enum optic_errorcode ret;
++
++	if (p_ctrl->calibrate.stable[type] == true) {
++		/* integration coefficient increasable ? */
++		if (p_ctrl->calibrate.intcoeff[type] <
++		    p_ctrl->config.range.intcoeff_max[type]) {
++			ret = optic_mpd_cint_set ( p_ctrl, type,
++					p_ctrl->calibrate.intcoeff[type] + 1 );
++			if (ret != OPTIC_STATUS_OK)
++				return ret;
++		} else {
++			/* Abias/Amod <-> LUT (learn -> LUT): TRY to learn, if the
++			   learn thresholds are exceeded */
++			ret = optic_mpd_biasmod_learn ( p_ctrl, type, learn );
++			if (ret != OPTIC_STATUS_OK)
++				return ret;
++		}
++	} else {
++		/* integration coefficient decreasable ? */
++		if (p_ctrl->calibrate.intcoeff[type] >
++		    p_ctrl->config.bosa.intcoeff_init[type]) {
++			ret = optic_mpd_cint_set ( p_ctrl, type,
++					p_ctrl->calibrate.intcoeff[type] - 1 );
++			if (ret != OPTIC_STATUS_OK)
++				return ret;
++		}
++	}
++
++	return OPTIC_STATUS_OK;
++}
++
+ enum optic_errorcode optic_mpd_loopmode ( struct optic_control *p_ctrl )
+ {
+ 	enum optic_errorcode ret = OPTIC_STATUS_OK;
+diff -urN a/src/drv_optic_mpd.h b/src/drv_optic_mpd.h
+--- a/src/drv_optic_mpd.h	2026-08-23 10:12:04.249923455 +0100
++++ b/src/drv_optic_mpd.h	2026-08-23 10:12:04.253589789 +0100
+@@ -107,6 +107,11 @@
+     bracket holds an IFXOS mutex across FOUR multi-minute calibrations, and W60 proves this
+     path is also reachable from a 1000 ms timer softirq.  The lock must be sleepable. */
+ enum optic_errorcode optic_mpd_ota_calibration ( struct optic_control *p_ctrl );
++/** #FAITHFUL-PORT 7.5.1 optic_mpd_integration @0xdad8 — one integration step for one channel,
++    called by BOTH bosa_dualloop_ctrl and bosa_singleloop_ctrl. */
++enum optic_errorcode optic_mpd_integration ( struct optic_control *p_ctrl,
++					     const enum optic_current_type type,
++					     bool *learn );
+ 
+ /** The current-measurement callback handed to optic_target_level_search.
+     ⚠ THREE parameters, not the oracle's two: ours carry the 4.5.0 `init' flag (#182), which
+diff -urN a/src/include/drv_optic_event_interface.h b/src/include/drv_optic_event_interface.h
+--- a/src/include/drv_optic_event_interface.h	2026-08-23 10:12:04.250070400 +0100
++++ b/src/include/drv_optic_event_interface.h	2026-08-23 10:12:04.253827745 +0100
+@@ -53,6 +53,12 @@
+ #define OPTIC_FIFO_BOSA_DUALLOOP        3
+ #define OPTIC_FIFO_ALARM                4
+ #define OPTIC_FIFO_TIMESTAMP            5
++/** ⛔ OURS-ONLY, AND NO LONGER POSTED BY ANYTHING (W67 F5).  It existed to carry one bit — "the
++    loop mode just changed, restart the servo" — out of band, by choosing a second event id.
++    7.5.1 posts only id 3 and carries that bit in `optic_control.loop_restart` (oracle
++    ctrl+0x918) instead.  Kept as a `#define` because removing it renumbers nothing and the
++    oracle's own meaning for id 6, if it has one, is not yet known: ids 5, 7 and 8 are
++    verified, 6 is not.  ⚠ Do not wire a new producer to it. */
+ #define OPTIC_FIFO_BOSA_DUALLOOP_TRUE   6
+ /** TX_DISABLE pin-level notification (7.5.1; `name_source = inferred`).
+     ⚠ THE ID IS VERIFIED, THE NAME IS NOT. Sole writer is optic_isr_tx_disable @0x1a670

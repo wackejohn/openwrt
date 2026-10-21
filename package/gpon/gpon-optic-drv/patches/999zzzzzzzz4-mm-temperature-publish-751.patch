@@ -1,0 +1,153 @@
+mod_optic: the temperature verbs published 0xFFFF where stock publishes 0
+
+mm_die_temperature_get / mm_laser_temperature_get. Two changes, one user-visible:
+
+1. 🔴 ON BOTH RANGE-FAIL ARMS WE WROTE 0xFFFF INTO THE REPLY; THE ORACLE LEAVES IT ZERO.
+   `sb $zero,0x0($16)` / `sb $zero,0x1($16)` at 0x890c/0x8910 (underrun, -4006 @0x8918) and
+   0x892c/0x8930 (overflow, -4007 @0x8938), and the same shape for the laser getter. Our
+   0xFFFF came from the 4.5.0 header's own "set to 0xFFFF if invalid" convention, which 7.5.1
+   does not implement — so userland saw 65535 where stock shows 0. The memset already leaves
+   the field 0. THIS IS THE HALF THAT REACHES USERLAND.
+
+2. The divide goes through the CHECKED helper in 32 bits, masking afterwards, as the oracle
+   does (`optic_div_round_u32(raw, 16, &err)` @0x88e4 with `&err` in the DELAY SLOT, error
+   propagated @0x88f4, `andi 0xffff` @0x88f8). ⚠ The ROUNDING was never wrong — `+8 then >>4`
+   and the helper agree over 32 bits. The WIDTH was: `uint16_t temp = raw + 8` wraps, emitted
+   as `ext $2,$2,0x4,0xc`, so raw in [0xFFF8,0xFFFF] gave 0 instead of 4096 and reported
+   -4006 where stock reports -4007. Eight raw values — but the old form also dropped the
+   helper's -4701/-4703 reporting.
+
+⚠ A brief claim REFUTED en route, recorded so nobody re-files it: "for raw >= 0xFFF8 ours
+returns -4006 where stock returns 0 with a valid reading" is wrong in both halves. Stock
+returns -4007 (4096 is ~473 K, above the bound), and the window is 8 raw values, not half the
+domain. Acting on the original framing would have mis-sized this by 4096x.
+
+⛔ THE goi_init temperature_ext SEED IS UNTOUCHED AND THE BRICK SIGNATURE IS PRESERVED. With
+temperature_ext == 0: before, ((uint16_t)8)>>4 = 0 -> -4006; after,
+optic_div_round_u32(0,16) returns 0 with *err = 0 (the oracle's own a==0 early-out) -> -4006.
+Byte-identical. ⚠ But the PUBLISHED value changes: the recorded brick symptom `mmltg
+-4006/65535` now reads `-4006/0`. Those are comments in CLAUDE.md and build_verify.sh, not
+clauses — verified no gate keys on 65535 or 0xFFFF for these verbs — and they are updated
+alongside this patch so a future session does not read `-4006/0` as a new failure mode.
+
+diff -urN a/src/drv_optic_mm.c b/src/drv_optic_mm.c
+--- a/src/drv_optic_mm.c	2026-09-01 21:36:03.292647307 +0100
++++ b/src/drv_optic_mm.c	2026-09-01 21:36:03.307082778 +0100
+@@ -241,9 +241,17 @@
+    					      *param )
+ {
+ 	struct optic_control *p_ctrl = p_dev->p_ctrl;
+-	uint16_t temp = (p_ctrl->calibrate.temperature_int) +
+-			(1<<(OPTIC_FLOAT2INTSHIFT_TEMPERATURE-1));
+-	temp = temp >> OPTIC_FLOAT2INTSHIFT_TEMPERATURE;
++	/* #FAITHFUL-PORT(999zzzzzzzz4): the oracle divides through the CHECKED helper in 32 BITS
++	   and masks AFTERWARDS; the computation MOVES below the memset, which is the oracle's
++	   order. What was here was `uint16_t temp = raw + 8; temp >>= 4;`.
++	   ⛔ Do NOT collapse it back. The rounding is NOT what differs — `+8 then >>4` and
++	   `optic_div_round_u32(raw,16)` agree over 32 bits. The WIDTH differs: `uint16_t temp =
++	   raw + 8` WRAPS, and GCC emitted the wrap as `ext $2,$2,0x4,0xc`, so a raw value in
++	   [0xFFF8,0xFFFF] produced 0 instead of 4096 — reporting -4006 where stock reports -4007.
++	   Eight raw values, but the substitution ALSO deletes the -4701/-4703 reporting the
++	   oracle's helper carries. */
++	enum optic_errorcode sret = OPTIC_STATUS_OK;
++	uint32_t temp;
+ 
+ 	if (param == NULL)
+ 		return OPTIC_STATUS_ERR;
+@@ -284,17 +292,27 @@
+ 
+ 	memset(param, 0x00, sizeof(struct optic_temperature));
+ 
+-	if (temp < p_ctrl->config.range.tabletemp_intcorr_min) {
+-		param->temperature = 0xFFFF;
+-            	return OPTIC_STATUS_INTTEMP_UNDERRUN;
+-	}
+-	if (temp > p_ctrl->config.range.tabletemp_intcorr_max) {
+-		param->temperature = 0xFFFF;
+-            	return OPTIC_STATUS_INTTEMP_OVERFLOW;
+-	}
++	/* oracle @0x88dc `lhu` raw (zero-extended), @0x88e0 divisor 16 as a LITERAL, @0x88e4 the checked
++	   call with `&err` in the DELAY SLOT @0x88e8, @0x88f4 propagate, @0x88f8 mask AFTER the divide. */
++	temp = optic_div_round_u32 ( p_ctrl->calibrate.temperature_int,
++				     1 << OPTIC_FLOAT2INTSHIFT_TEMPERATURE, &sret );
++	if (sret != OPTIC_STATUS_OK)
++		return sret;				/* oracle @0x88f4 */
++	temp &= 0xFFFF;					/* oracle @0x88f8 */
++
++	/* 🔴 #FAITHFUL-PORT(999zzzzzzzz4): THE ORACLE LEAVES THE OUTPUT ZEROED ON BOTH RANGE-FAIL
++	   ARMS — it NEVER publishes 0xFFFF. `sb $zero,0x0($16)` / `sb $zero,0x1($16)` at 0x890c/0x8910
++	   (underrun, ret -4006 @0x8918) and 0x892c/0x8930 (overflow, ret -4007 @0x8938). The 0xFFFF we used to
++	   write came from the 4.5.0 header's own convention ("set to 0xFFFF if invalid"), which
++	   7.5.1 does not implement — so userland saw 65535 where stock shows 0. The memset above
++	   already leaves the field 0, exactly as the oracle's pre-clear does. */
++	if (temp < p_ctrl->config.range.tabletemp_intcorr_min)
++		return OPTIC_STATUS_INTTEMP_UNDERRUN;	/* -4006, oracle @0x8918 */
++	if (temp > p_ctrl->config.range.tabletemp_intcorr_max)
++		return OPTIC_STATUS_INTTEMP_OVERFLOW;	/* -4007, oracle @0x8938 */
+ 
+-	param->temperature = temp;
+-	return OPTIC_STATUS_OK;
++	param->temperature = (uint16_t) temp;		/* oracle @0x893c */
++	return sret;
+ }
+ 
+ /**
+@@ -306,9 +324,17 @@
+    					        *param )
+ {
+ 	struct optic_control *p_ctrl = p_dev->p_ctrl;
+-	uint16_t temp = (p_ctrl->calibrate.temperature_ext) +
+-			(1<<(OPTIC_FLOAT2INTSHIFT_TEMPERATURE-1));
+-	temp = temp >> OPTIC_FLOAT2INTSHIFT_TEMPERATURE;
++	/* #FAITHFUL-PORT(999zzzzzzzz4): the oracle divides through the CHECKED helper in 32 BITS
++	   and masks AFTERWARDS; the computation MOVES below the memset, which is the oracle's
++	   order. What was here was `uint16_t temp = raw + 8; temp >>= 4;`.
++	   ⛔ Do NOT collapse it back. The rounding is NOT what differs — `+8 then >>4` and
++	   `optic_div_round_u32(raw,16)` agree over 32 bits. The WIDTH differs: `uint16_t temp =
++	   raw + 8` WRAPS, and GCC emitted the wrap as `ext $2,$2,0x4,0xc`, so a raw value in
++	   [0xFFF8,0xFFFF] produced 0 instead of 4096 — reporting -4006 where stock reports -4007.
++	   Eight raw values, but the substitution ALSO deletes the -4701/-4703 reporting the
++	   oracle's helper carries. */
++	enum optic_errorcode sret = OPTIC_STATUS_OK;
++	uint32_t temp;
+ 
+ 	if (param == NULL)
+ 		return OPTIC_STATUS_ERR;
+@@ -322,17 +348,27 @@
+ 
+ 	memset(param, 0x00, sizeof(struct optic_temperature));
+ 
+-	if (temp < p_ctrl->config.range.tabletemp_extcorr_min) {
+-		param->temperature = 0xFFFF;
+-            	return OPTIC_STATUS_INTTEMP_UNDERRUN;
+-	}
+-	if (temp > p_ctrl->config.range.tabletemp_extcorr_max) {
+-		param->temperature = 0xFFFF;
+-            	return OPTIC_STATUS_INTTEMP_OVERFLOW;
+-	}
++	/* oracle @0x899c `lhu` raw (zero-extended), @0x89a0 divisor 16 as a LITERAL, @0x89a4 the checked
++	   call with `&err` in the DELAY SLOT @0x89a8, @0x89b4 propagate, @0x89b8 mask AFTER the divide. */
++	temp = optic_div_round_u32 ( p_ctrl->calibrate.temperature_ext,
++				     1 << OPTIC_FLOAT2INTSHIFT_TEMPERATURE, &sret );
++	if (sret != OPTIC_STATUS_OK)
++		return sret;				/* oracle @0x89b4 */
++	temp &= 0xFFFF;					/* oracle @0x89b8 */
++
++	/* 🔴 #FAITHFUL-PORT(999zzzzzzzz4): THE ORACLE LEAVES THE OUTPUT ZEROED ON BOTH RANGE-FAIL
++	   ARMS — it NEVER publishes 0xFFFF. `sb $zero,0x0($16)` / `sb $zero,0x1($16)` at 0x89cc/0x89d0
++	   (underrun, ret -4006 @0x89d8) and 0x89ec/0x89f0 (overflow, ret -4007 @0x89f8). The 0xFFFF we used to
++	   write came from the 4.5.0 header's own convention ("set to 0xFFFF if invalid"), which
++	   7.5.1 does not implement — so userland saw 65535 where stock shows 0. The memset above
++	   already leaves the field 0, exactly as the oracle's pre-clear does. */
++	if (temp < p_ctrl->config.range.tabletemp_extcorr_min)
++		return OPTIC_STATUS_INTTEMP_UNDERRUN;	/* -4006, oracle @0x89d8 */
++	if (temp > p_ctrl->config.range.tabletemp_extcorr_max)
++		return OPTIC_STATUS_INTTEMP_OVERFLOW;	/* -4007, oracle @0x89f8 */
+ 
+-	param->temperature = temp;
+-	return OPTIC_STATUS_OK;
++	param->temperature = (uint16_t) temp;		/* oracle @0x89fc */
++	return sret;
+ }
+ 
+ enum optic_errorcode mm_1490_optical_voltage_get ( struct optic_device *p_dev,

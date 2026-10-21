@@ -1,0 +1,280 @@
+# 9990-optic-bert-fast-clock-751
+#
+# A MISSING ENUM MEMBER THAT WAS A LIVE ABI DEFECT, its dispatch arm, one measured divergence in
+# the arm next door, and a 12-byte export.
+#
+# ══════════════════════════════════════════════════════════════════════════════════════════════
+# 🔴🔴 `OPTIC_BERT_FAST_CLOCK = 2` WAS ABSENT FROM OUR `enum optic_bert_modi`, WHICH JUMPED 1 → 3.
+# The value is not inferred — the oracle's own CLI help enumerates the enum, field by field:
+#     strings -n 3 mod_optic.ko | grep -A13 'Long Form: bert_mode_set'
+#       OPTIC_BERT_CONST_ZERO = 0 · OPTIC_BERT_CONST_ONE = 1 · OPTIC_BERT_FAST_CLOCK = 2
+#       OPTIC_BERT_CLOCK = 3 · OPTIC_BERT_PRBS7 = 7 · … · OPTIC_BERT_PRBS31 = 31
+# ⚠ THE MISSING NAME WAS THE SMALL HALF. `bert_mode_set` dispatches on `switch (param->mode)`
+# with `default: return OPTIC_STATUS_POOR`, so **stock userland issuing `bert_mode_set 2` got
+# −4001 from us where stock succeeds.** The mode is a 32-bit wire field: the value arrives whether
+# or not we have a name for it, so the enum gap became a rejected ioctl.
+#
+# ⭐ AND IT SITS ON THE INIT PATH. `goi_init_ctrl` @0x839c calls `optic_bert_mode_set(ctrl, 2)` —
+# `addiu $5,$zero,0x2` in the delay slot — and CHECKS the rc (`bnez $2` → the error exit @0x8444).
+# So stock puts the BERT generator into FAST_CLOCK during optic init, and a failure there aborts
+# init. That call edge is still absent from ours and is NOT added here; see the deferral below.
+#
+# ══════════════════════════════════════════════════════════════════════════════════════════════
+# THE ARM. ⭐ THE ARMS ARE NOT IN SOURCE ORDER — the oracle dispatches through `jr $2` on a jump
+# table at `.rodata + 0x970 + 4*mode` (bounded by `sltiu $2,$5,0x20`), so the arm for a given mode
+# has to be resolved FROM THE TABLE. Reading down the disassembly pairs modes with the wrong
+# bodies. Entries: 0→0xe098, 1→0xe0c8, **2→0xe150**, 3→0xe10c, 4/5/6→0xe1e8 (the −4001 reject),
+# 7→0xe198.
+# The arm @0xe150: `pattern_type[i]=2`, `pattern_length[i]=2`, `fixed_pattern[i]=0xAA` for i=0..3
+# (from `addiu $6,$zero,-0x56`, which as a byte is 0xAA), then `clock_period=1`, `clock_high=1`,
+# `prbs_type=0`, and one 4-byte store at `sp+0x6e` that lands PAST THE END of our struct (below).
+# ⭐ 0xAA IS 0b10101010 — a 1-0-1-0 pattern at the BIT rate, which is exactly what separates
+# FAST_CLOCK from CLOCK's `clock_period=4`/`clock_high=2` square wave. The decode agrees with the
+# vendor's own name for the mode, which is the cheapest available sanity check on it.
+#
+# ⭐⭐ THE STACK OFFSETS ARE CONFIRMED ARITHMETICALLY, NOT ASSUMED. `struct optic_bert_cfg` is under
+# `#pragma pack(1)`, so
+# `pattern_mode(1) + pattern_type[4] + pattern_length[4] + fixed_pattern[78] = 87 = 0x57`
+# puts `clock_period` at +87; the frame base is `sp+0x10` and the oracle writes `clock_period` at
+# `sp+0x67`. An exact match on a non-trivial sum. The three bools then land at `sp+0x6a/0x6b/0x6c`,
+# and **our struct ends there — 93 bytes, `0x10..0x6c`.**
+#
+# ⭐⭐ SO THE `swl/swr $2(=1), 0x6e/0x71` STORE IS OUTSIDE OUR STRUCT ENTIRELY, AND THAT IS A
+# FINDING RATHER THAN A PROBLEM. The oracle's frame puts the struct at `0x10..0x75` = **102 bytes**
+# — it is the WIDER version, and 102 vs 93 is exactly the already-known 93→102 wire-struct widening
+# that the BERT reconcile report flagged from payload SIZES. `sp+0x6e-0x71` and `sp+0x72-0x75` are
+# two words inside those extra 9 bytes, and the entry code zeroes the second of them
+# (@0xe06c/@0xe078). ⇒ An INDEPENDENT corroboration of the widening, by frame-offset arithmetic on
+# a function nobody had examined for that purpose. Two unrelated methods, the same 9 bytes.
+# ⛔ WE DO NOT WRITE THEM AND WE DO NOT NAME THEM. Naming a field from one store would be exactly
+# the speculative-field mistake patch 998 had to undo; the widening owns those two words.
+#
+# 🔴 AND THIS CORRECTED TWO SUCCESSIVE WRONG READINGS OF MINE. I first took that store for a
+# BOOLEAN (the CLOCK arm emits the same word and our CLOCK arm sets `datarate_rx_high = true`),
+# then for `word_cnt` — and the second only failed loudly because our struct has no such member, so
+# the compiler caught it. The contaminated measurement behind both was an
+# `awk '/^struct optic_bert_cfg {/,/^};/'` range that NEVER TERMINATED: this struct closes with
+# `} __PACKED__;`, not a bare `};`, so the extraction ran on and reported fields belonging to the
+# NEXT struct as if they were this one's.
+# ⇒ **When an awk range prints a plausible field list, check that it ENDED where you think.** Use
+# `awk '/start/{f=1} f{print} f && /^[}]/{exit}'`. Same family as every other probe on this project
+# that answered a slightly different question and looked fine — and note the honest half: the
+# CONCLUSION about the bools survived both wrong readings intact, because it rests on the entry
+# zeroing at `sp+0x6a..0x6d` plus no arm rewriting them, all inside the 93-byte common prefix.
+#
+# ══════════════════════════════════════════════════════════════════════════════════════════════
+# 🔴 AND THAT EXPOSED A REAL DIVERGENCE IN THE ARM NEXT DOOR, fixed here: our CLOCK arm set
+# `datarate_rx_high = true` where the oracle leaves ALL FOUR BOOLS FALSE on every path.
+# ⚠ NOT COSMETIC: `bert_cfg_set` passes it straight into
+# `optic_ll_bert_speed_set(datarate_tx_high, datarate_rx_high)`, so we were configuring the RX
+# datarate HIGH where stock configures it low.
+# ⭐ FOUR OF THE FIVE ARMS WERE VERIFIED CORRECT IN THE SAME PASS, which is what makes the fifth
+# mean something: CONST_ZERO @0xe098 (type=2, len=1, fixed=0x00), CONST_ONE @0xe0c8 (type=2,
+# len=1, fixed=0xFF via `addiu $3,$zero,-0x1`), CLOCK's own type/len/fixed/period/high, and PRBS
+# @0xe198 (type=1, len=2, fixed=0, prbs_type=mode). Exactly one boolean was wrong.
+# ⚠ It is fixed HERE, in the same patch, deliberately: leaving a known one-line divergence
+# standing three lines below a newly-added arm that does the opposite would force the next reader
+# to adjudicate which of the two is right — the exact failure RULE 3 exists to prevent.
+# ⚠ Neither arm writes the oracle's `sp+0x6e` word, for the reason above — it is in the 9 bytes we
+# do not have. Recorded in both arms' comments so nobody re-derives it as a missing store.
+#
+# ══════════════════════════════════════════════════════════════════════════════════════════════
+# `optic_bert_disable` @0xe3c8 — 12 B, the whole function:
+#     lui   $4, %hi(optic_ctrl)        ; R_MIPS_HI16 optic_ctrl
+#     j     bert_stop                  ; R_MIPS_26 — a TAIL CALL, not a jal
+#     addiu $4, $4, %lo(optic_ctrl)    ; DELAY SLOT: a0 = &optic_ctrl[0]
+# ⇒ ARITY 0: it reaches the control block through the module GLOBAL, which is what makes it
+# callable from outside the ioctl layer and therefore worth exporting.
+# ⚠ `j` not `jal`. Both carry R_MIPS_26 against .text and only `jal` is an ordinary call, so a
+# callee walker filtering on the mnemonic alone misses this edge entirely.
+# ⭐ PURE ABI-SURFACE PARITY, no behavioural effect: the oracle exports it and no stock module
+# imports it (checked across all 53 objects). It is four lines, and it removes a permanent
+# asterisk from the import/export diff — one of the few whole-module invariants we have.
+#
+# ══════════════════════════════════════════════════════════════════════════════════════════════
+# ⛔ DEFERRED, WITH THE REASON: the `goi_init_ctrl → optic_bert_mode_set(FAST_CLOCK)` EDGE.
+# It is NOT a one-line addition, and the BERT reconcile report's "needs one decode" framing
+# understates it. The oracle has a TWO-LAYER split — `bert_mode_set(p_dev, param)` as the ioctl
+# wrapper over `optic_bert_mode_set(ctrl, mode)` as the internal worker — and our port MERGED them
+# into a single device-taking function. `goi_init_ctrl` holds a `p_ctrl`, not a `p_dev`, so the
+# edge cannot be added without first splitting ours back into worker + wrapper. That is a
+# restructure, it is init-order-sensitive (⇒ boot immediately, do not bundle), and it belongs in
+# its own patch. This patch is the DATA-FIRST half: without FAST_CLOCK in the enum and in the
+# switch, adding the call would have made `goi_init_ctrl` abort init on the −4001 default arm.
+#
+# GATE 2ds asserts the PROPERTIES:
+#   C1  the enum member exists with value 2 (source; a bare name would not catch a wrong value).
+#   C2  bert_mode_set's switch has a FAST_CLOCK case (source) — its absence is the −4001 default.
+#   C3  the arm's four constants are emitted: 0x2 twice is not distinctive, so the clause keys on
+#       the distinctive pair — 0xAA (as -0x56 or 0xaa) and the clock_period/clock_high pattern.
+#   C4  `optic_bert_disable` exists as a FUNC symbol and is EXPORTED (__ksymtab).
+#   C5  it reaches bert_stop — and the clause accepts EITHER `jal` or `j`, because ours is a
+#       one-line wrapper GCC may or may not turn into a tail call. Asserting the mnemonic would be
+#       asserting an emission.
+#   C6  no arm of bert_mode_set sets datarate_rx_high true (source): the CLOCK-arm regression.
+diff -urN a/src/drv_optic_bert.c b/src/drv_optic_bert.c
+--- a/src/drv_optic_bert.c	2026-08-12 11:52:18.847366625 +0100
++++ b/src/drv_optic_bert.c	2026-08-12 11:52:18.849676928 +0100
+@@ -490,6 +490,30 @@
+ 	return bert_stop ( p_dev->p_ctrl );
+ }
+ 
++/* #FAITHFUL-PORT 7.5.1 optic_bert_disable @0xe3c8 (12 B) — #192, patch 999.
++   The whole function, all three instructions:
++       lui   $4, %hi(optic_ctrl)          ; R_MIPS_HI16 optic_ctrl
++       j     bert_stop                    ; R_MIPS_26 — a TAIL CALL, not a jal
++       addiu $4, $4, %lo(optic_ctrl)      ; DELAY SLOT: a0 = &optic_ctrl[0]
++   ⇒ ARITY 0. It takes no argument and reaches the control block through the module GLOBAL,
++     which is what makes it callable from outside the ioctl layer — the reason it is exported.
++   ⚠ `j` not `jal`: a tail call. Both carry R_MIPS_26 against .text and only `jal` is an
++     ordinary call, so a walker that filters on the mnemonic alone would miss this callee
++     entirely (§jal vs j).
++   ⭐ WHY THIS IS WORTH THE FOUR LINES DESPITE HAVING NO CONSUMER: it is pure ABI-SURFACE
++     PARITY. The oracle exports it and no stock module imports it (verified across all 53
++     objects in the stack), so landing it changes no behaviour today — but an absent export is
++     indistinguishable from an absent implementation to anything checking the symbol table, and
++     our import/export diff against the oracle is one of the few whole-module invariants we
++     have. Cheap to add, and it removes a permanent asterisk from that diff.
++   ⚠ Instance 0 only, exactly as the oracle does — `optic_ctrl` is an array of
++     OPTIC_INSTANCES_MAX and the oracle takes its base address with no index arithmetic. */
++enum optic_errorcode optic_bert_disable ( void )
++{
++	return bert_stop ( &optic_ctrl[0] );
++}
++EXPORT_SYMBOL(optic_bert_disable);
++
+ /**
+    The bert_synchronize function is used to force synchronisation of the
+    received PRBS pattern to the internal PRBS generator within the GOI module.
+@@ -576,6 +600,66 @@
+ 		bert_cfg.datarate_rx_high = false;
+ 		bert_cfg.loop_enable = false;
+ 		break;
++	/* 7.5.1 optic_bert_mode_set @0xe058 — THE FAST_CLOCK ARM, decoded from the jump table.
++	   #192, patch 999.
++	   ⭐ THE ARMS ARE NOT IN SOURCE ORDER: the oracle dispatches through
++	     `jr $2` on a table at `.rodata + 0x970 + 4*mode` (bounded by `sltiu $2,$5,0x20`), so
++	     the arm for a given mode must be resolved from the TABLE, not by reading down. Its
++	     entries are mode 0 -> 0xe098, 1 -> 0xe0c8, **2 -> 0xe150**, 3 -> 0xe10c,
++	     4/5/6 -> 0xe1e8 (the -4001 reject), 7 -> 0xe198.
++	   THE ARM @0xe150, instruction for instruction:
++	       addiu $3,$zero,0x2   ; addiu $6,$zero,-0x56      <- -0x56 as a BYTE is 0xAA
++	       sb $3,0x0($2)  sb $3,0x4($2)  sb $6,0x8($2)      <- type=2, length=2, fixed=0xAA
++	       (loop 4x over $2 = sp+0x11 .. sp+0x14)
++	       sb $3(=1),0x67($sp)  sb $3(=1),0x68($sp)          <- clock_period=1, clock_high=1
++	       sb $zero,0x69($sp)                                <- prbs_type = 0
++	       swl/swr $2(=1),0x6e/0x71($sp)                     <- a field in the oracle's
++	                                                            9 EXTRA bytes; see below
++	   ⭐ 0xAA IS 0b10101010 — a 1-0-1-0 pattern at the BIT rate, which is exactly what
++	     distinguishes FAST_CLOCK from CLOCK's clock_period=4/clock_high=2 square wave. The
++	     decode is self-consistent with the vendor's own name for the mode.
++	   ⭐⭐ THE STACK OFFSETS ARE CONFIRMED ARITHMETICALLY, not assumed. struct optic_bert_cfg
++	     is under `#pragma pack(1)`, so pattern_mode(1) + pattern_type[4] + pattern_length[4] +
++	     fixed_pattern[78] = 87 = 0x57 puts clock_period at +87; the frame base is sp+0x10 and
++	     the oracle writes clock_period at sp+0x67 — an exact match on a non-trivial sum. The
++	     three bools then land at sp+0x6a/0x6b/0x6c, and OUR STRUCT ENDS THERE (93 B total).
++	   🔴 I FIRST READ sp+0x6e AS A FOURTH BOOL AND THEN AS `word_cnt`, AND BOTH WERE WRONG —
++	     the second one only failed to compile because our struct genuinely has no such member.
++	     The contaminated measurement was an `awk '/^struct optic_bert_cfg {/,/^};/'` range that
++	     NEVER TERMINATED, because this struct closes with `} __PACKED__;` and not a bare `};`,
++	     so the extraction ran on and reported fields belonging to the NEXT struct. ⇒ When an
++	     awk range prints a plausible field list, check that it ENDED where you think: use
++	     `awk '/start/{f=1} f{print} f && /^[}]/{exit}'`. Same shape as every other probe on this
++	     project that answered a slightly different question and looked fine. */
++	case OPTIC_BERT_FAST_CLOCK:
++		for (i=0; i<4; i++) {
++			bert_cfg.pattern_type[i] = 2;
++			bert_cfg.pattern_length[i] = 2;
++			bert_cfg.fixed_pattern[i] = 0xAA;
++		}
++		bert_cfg.clock_period = 1;
++		bert_cfg.clock_high = 1;
++		bert_cfg.prbs_type = 0;
++		/* ALL THREE BOOLS FALSE — measured, not copied from the arm below: @0xe064/0xe068
++		   zero sp+0x6a..0x6d on ENTRY (four bytes, covering our three bools at 0x6a/0x6b/0x6c
++		   plus one byte GCC rounded up to), and NO arm in the oracle's 416 bytes writes any of
++		   them again. */
++		bert_cfg.datarate_tx_high = false;
++		bert_cfg.datarate_rx_high = false;
++		bert_cfg.loop_enable = false;
++		/* ⚠ THE ORACLE ALSO WRITES `swl/swr $2(=1), 0x6e/0x71($sp)` HERE AND WE DELIBERATELY
++		   DO NOT, because that store lands PAST THE END OF OUR STRUCT and we cannot name
++		   the field. Our optic_bert_cfg is 93 bytes (pattern_mode 1 + type 4 + length 4 +
++		   fixed_pattern 78 + clock_period + clock_high + prbs_type + three bools), so from
++		   the frame base sp+0x10 it spans 0x10..0x6c. The oracle's spans 0x10..0x75 — it is
++		   the WIDER 102-byte version, which is the already-known 93->102 wire-struct
++		   widening. sp+0x6e-0x71 and sp+0x72-0x75 are two words inside those extra 9 bytes.
++		   ⭐ This CORROBORATES the 93->102 finding from an independent direction: it was
++		     established from payload SIZES, and this is FRAME-OFFSET ARITHMETIC on a
++		     function nobody had looked at for that purpose. Two methods, same 9 bytes.
++		   ⛔ Naming those two words is the widening's job, not this patch's. Adding a
++		     speculative member here would be the duplicate-abstraction mistake 998 fixed. */
++		break;
+ 	case OPTIC_BERT_CLOCK:
+ 		for (i=0; i<4; i++) {
+ 			bert_cfg.pattern_type[i] = 0;
+@@ -588,8 +672,23 @@
+ 		bert_cfg.clock_high = 2;
+ 		bert_cfg.prbs_type = 0;
+ 		bert_cfg.datarate_tx_high = false;
+-		bert_cfg.datarate_rx_high = true;
++		/* 🔴 WAS `true`, AND THAT WAS A MEASURED DIVERGENCE — fixed by patch 999 while the
++		   oracle's arm @0xe10c was open in front of me. The oracle zeroes the bool block at
++		   ENTRY (@0xe064 `swl $zero,0x6a($sp)` / @0xe068 `swr $zero,0x6d($sp)`) and NO arm
++		   sets any of them, so datarate_rx_high is FALSE on every path including this one.
++		   ⚠ IT IS NOT COSMETIC: bert_cfg_set passes this straight into
++		     `optic_ll_bert_speed_set(datarate_tx_high, datarate_rx_high)`, so we were
++		     configuring the RX datarate high where stock configures it low.
++		   ⚠ Inherited from 4.5.0, like the rest of this switch. The other four arms were
++		     checked against their own oracle arms in the same pass and are CORRECT:
++		     CONST_ZERO @0xe098 (type=2,len=1,fixed=0x00), CONST_ONE @0xe0c8
++		     (type=2,len=1,fixed=0xFF via `addiu $3,$zero,-0x1`), CLOCK's own
++		     type/len/fixed/period/high, and PRBS @0xe198 (type=1,len=2,fixed=0,
++		     prbs_type=mode). Only this one boolean was wrong. */
++		bert_cfg.datarate_rx_high = false;
+ 		bert_cfg.loop_enable = false;
++		/* Same omission as the arm above, same reason: the oracle's CLOCK arm @0xe144/0xe14c
++		   writes the identical `swl/swr $2(=1), 0x6e/0x71($sp)` into its 9 extra bytes. */
+ 		break;
+ 	case OPTIC_BERT_PRBS7:
+ 	case OPTIC_BERT_PRBS11:
+diff -urN a/src/drv_optic_common.h b/src/drv_optic_common.h
+--- a/src/drv_optic_common.h	2026-08-12 11:52:18.847420407 +0100
++++ b/src/drv_optic_common.h	2026-08-12 11:52:18.850307315 +0100
+@@ -1545,6 +1545,8 @@
+     ⚠ `a == 0` SKIPS THE SHIFT ENTIRELY and divides 0 by b (not a no-op: the divide can
+       still report division-by-zero, which the oracle propagates). */
+ int32_t optic_float_init ( const int32_t a, const int32_t b, const int8_t s );
++/** Stop the BERT unit on instance 0, reaching optic_ctrl through the global (patch 999). */
++enum optic_errorcode optic_bert_disable ( void );
+ /** TIA gain code -> coarse/fine ratio, via a 16-entry .rodata lookup (patch 997). */
+ enum optic_errorcode optic_tiagain_to_cfratio ( const uint8_t gain,
+ 						uint16_t *cfratio );
+diff -urN a/src/include/drv_optic_bert_interface.h b/src/include/drv_optic_bert_interface.h
+--- a/src/include/drv_optic_bert_interface.h	2026-08-12 11:52:18.847271546 +0100
++++ b/src/include/drv_optic_bert_interface.h	2026-08-12 11:52:18.847539341 +0100
+@@ -51,6 +51,24 @@
+ 	OPTIC_BERT_CONST_ZERO = 0,
+ 	/** All-ones signal. */
+ 	OPTIC_BERT_CONST_ONE = 1,
++	/** Alternating 1-0-1-0 signal at the FULL bit rate (fixed pattern 0xAA), as opposed
++	    to OPTIC_BERT_CLOCK's slower square wave.
++	    🔴🔴 THIS MEMBER WAS MISSING AND ITS ABSENCE WAS A LIVE ABI DEFECT (#192, patch 999).
++	      The value is not guessed: the ORACLE'S OWN CLI HELP enumerates the enum
++	      field-by-field, and `strings -n 3 mod_optic.ko | grep -A13 'Long Form: bert_mode_set'`
++	      prints `OPTIC_BERT_FAST_CLOCK = 2` between CONST_ONE and CLOCK. Our enum jumped
++	      1 -> 3.
++	    ⚠ IT IS NOT MERELY A MISSING NAME. bert_mode_set dispatches on a `switch (param->mode)`
++	      whose `default:` returns OPTIC_STATUS_POOR (-4001), so stock userland issuing
++	      `bert_mode_set 2` got -4001 from us where stock succeeds — and the mode is a 32-bit
++	      wire field, so the value arrives whether or not we have a name for it.
++	    ⭐ AND IT IS ON THE INIT PATH: the oracle's `goi_init_ctrl` calls
++	      `optic_bert_mode_set(ctrl, 2)` at @0x839c (`addiu $5,$zero,0x2` in the delay slot)
++	      and CHECKS the result (`bnez $2` -> the error exit @0x8444). So stock puts the BERT
++	      generator into FAST_CLOCK during optic init. That call edge is still absent from ours
++	      and needs a two-layer split first (see the note on bert_mode_set); this patch is the
++	      DATA-FIRST half that makes it possible at all. */
++	OPTIC_BERT_FAST_CLOCK = 2,
+ 	/** Alternating 1-0-1-0- signal. */
+ 	OPTIC_BERT_CLOCK = 3,
+ 	/** PRBS signal with a polynomial length of 7 bit. */

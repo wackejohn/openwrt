@@ -1,0 +1,367 @@
+# 999zzzy5-lan-and-mdio-locks-are-semaphores-751
+#
+# ctrl->lan_lock[] and ctrl->mdio_lock were IRQ-disabling spinlocks. In 7.5.1 both are SEMAPHORES,
+# and that is why our MDIO autopoll settle was 1000x too short with its second half missing.
+#
+# THE DECISIVE ORACLE FACT (decode: port_scoping/a4_specs/W152_LAN_LOCK_CLASS.md):
+# mod_onu.ko contains NO non-sleeping mutual-exclusion primitive at all. A mnemonic-column scan of
+# all four executable sections finds ZERO `di`, ZERO `ei`, ZERO `mtc0` (the only CP0 instructions
+# are 25 `mfc0 $x,$9` Count reads), and no spin_lock/irqsave/preempt_disable import.
+#
+#   _onu_lock_get @0x4cdd4   BUGs (break 0xc) if preempt_count & 0x07FFFF00 (= in_interrupt()),
+#                            else an unconditional tail `j` with R_MIPS_26 -> down_interruptible.
+#   onu_lock_release         -> jal up
+#   onu_lock_init            -> sema_init(sem, 1)
+#
+#   onu_spin_lock_get @0x4cc7c is NOT A SPINLOCK. It is a hold-time profiling shim:
+#       type == 1  -> record mfc0 $9 (CP0 Count), acquire NOTHING, return 0
+#       type == 4  -> local_bh_disable()
+#       otherwise  -> return -1 having acquired nothing
+#   89 of its 90 call sites pass type = 1. Exactly ONE passes 4 (cop_message+0x38 @0x4f2c4).
+#
+# WHICH OBJECTS THESE TWO ARE, identified from 7.5.1's OWN .rodata.str1.4 debug names rather than
+# by inference: _onu_lock_get's name argument at the per-UNI sites reads "&ctrl->lan_port[i].lock"
+# (and "&lan_port->lock"), the object is onu_control+0xFDF4, stride 0x124, 4 entries, and
+# onu_device_init's failure print is "can't init lan %u lock". The MDIO one is ctrl+0xF128, taken
+# by phy_mmd_access @0x41b90.
+#
+# WHAT THE ORACLE DOES UNDER THEM: the shared per-port enable body (anon@0x48720, installed at
+# lan_port+0x18 and called by lan_port_enable/lan_port_disable) holds &lan_port[idx].lock across
+# phy_pwr_down_set, 3x phy_mdio_access and the phy_led and phy_lpi calls that reach phy_mmd_access
+# -> a NESTED second semaphore (mdio_lock) plus IFXOS_MSecSleep(20) and IFXOS_MSecSleep(40).
+# Lock ORDER is lan_port[i].lock -> mdio_lock, one direction only; W152 checked all 9 bodies
+# reachable under mdio_lock and found no inversion.
+#
+# => OURS could not sleep there, so the port had silently substituted onu_udelay(20) = 20
+#    MICROseconds for a 20 ms sleep and dropped the 40 ms restore settle entirely. The GPHY was
+#    given 20 us to quiesce where stock gives it 20 ms, so any MDIO/MMD read in that window can
+#    return pre-quiesce data. This patch restores both sleeps and the lock class that permits them.
+#
+# WHY IT IS SAFE, and this is the part an earlier attempt got wrong:
+#   * A PREVIOUS VERSION OF THIS FIX CONVERTED ONLY mdio_lock AND WAS CORRECTLY REJECTED by
+#     build_verify's lock_audit gate: fephy_port_enable and rxmii_port_enable call lan_mdio_access
+#     while holding lan_lock[idx], so converting one lock MOVED the sleep under the other instead
+#     of removing it. Both are converted here, which is also what the oracle does.
+#   * Every caller is PROCESS context. lan_traffic_watchdog reaches this via onu_timer_exec, and
+#     patch #124 already runs each timer's work in a KTHREAD; drv_onu_linux.c records
+#     "onu_timer_exec -> event_add -> IFXOS_MutexGet -> down()", i.e. that path was ALREADY
+#     established to sleep. W152 independently confirms the oracle's own equivalent
+#     (onu_timer_exec_LAN_PORT_POLL) is dispatched from a kthread via
+#     wait_for_completion_interruptible, not from a timer_list callback -- which is why
+#     _onu_lock_get's in_interrupt() BUG never fires in stock either. The rest are ioctl handlers.
+#   * All 8 functions that lose their `unsigned long flags` local used it ONLY for these locks
+#     (checked per function: 0 non-lock uses in every one).
+#
+# NOT CHANGED, DELIBERATELY: our onu_spin_lock_get itself, still spin_lock_irqsave at its other
+# ~80 call sites. The oracle's is a no-op profiler at 89 of 90 sites, so ours is strictly stronger
+# than stock everywhere -- but that is a separate, much larger question (TASKS 0g) and nothing here
+# depends on settling it. This patch converts the TWO objects the oracle's own strings identify as
+# semaphores, and no others.
+#
+# TIMING CONSEQUENCE, stated rather than discovered later: an MMD access on an a2x chip now really
+# does sleep ~60 ms, and lan_phy_led_i_set (two MMD writes) ~120 ms per ioctl. That is stock's own
+# cost, and it is why stock holds semaphores rather than disabling interrupts.
+#
+# NOT claimed: that this fixes an observed symptom. No bench run is cited. It is a faithfulness fix
+# with a mechanism, not a repair of a reproduced failure.
+#
+diff -urN a/src/drv_onu_api.h b/src/drv_onu_api.h
+--- a/src/drv_onu_api.h	2026-08-29 01:30:49.612799132 +0100
++++ b/src/drv_onu_api.h	2026-08-29 01:30:49.613977372 +0100
+@@ -602,7 +602,11 @@
+ 	    walking the built .ko forward from every interrupt entry point (#124). */
+ 	onu_sema_t cnt_lock;
+ 	/** MDIO access lock*/
+-	onu_lock_t mdio_lock;
++	/* #FAITHFUL D-wave8d: also a SEMAPHORE in the oracle (ctrl+0xF128), taken by
++	   phy_mmd_access @0x41b90 via _onu_lock_get and held across both settle sleeps.
++	   Lock ORDER is lan_port[i].lock -> mdio_lock, one direction only; W152 checked
++	   all 9 bodies under mdio_lock for an inversion and found none. */
++	onu_sema_t mdio_lock;
+ 	/** pointer to the current counter arrays */
+ 	uint8_t current_counter;
+ 	/** #151 GTC fec_seconds dedupe shadow: the raw GTC 0x98 (fec_words_corr)
+@@ -666,7 +670,15 @@
+ 	/** GMII lan port CLKO pin status */
+ 	uint8_t lan_gmii_clko_status;
+ 	/** LAN port lock*/
+-	onu_lock_t lan_lock[ONU_GPE_MAX_ETH_UNI];
++	/* #FAITHFUL D-wave8d: the ORACLE holds a SEMAPHORE here, not a spinlock.
++	   W152 located it from 7.5.1's OWN debug strings: _onu_lock_get's name argument
++	   at these sites reads "&ctrl->lan_port[i].lock", the object lives at
++	   onu_control+0xFDF4 with stride 0x124 and 4 entries, and onu_device_init's
++	   failure print is "can't init lan %u lock". _onu_lock_get @0x4cdd4 tail-jumps
++	   to down_interruptible. The oracle holds THIS lock across phy_pwr_down_set,
++	   3x phy_mdio_access and the phy_led and phy_lpi calls that reach
++	   phy_mmd_access -> IFXOS_MSecSleep(20) + IFXOS_MSecSleep(40). */
++	onu_sema_t lan_lock[ONU_GPE_MAX_ETH_UNI];
+ 	lan_port_en_fct_t lan_port_en_fct[ONU_GPE_MAX_ETH_UNI];
+ 	lan_port_status_fct_t lan_port_sts_fct[ONU_GPE_MAX_ETH_UNI];
+ 	/** LAN MDIO addresses */
+diff -urN a/src/drv_onu_lan.c b/src/drv_onu_lan.c
+--- a/src/drv_onu_lan.c	2026-08-29 01:30:49.612979399 +0100
++++ b/src/drv_onu_lan.c	2026-08-29 01:30:49.616762964 +0100
+@@ -754,9 +754,8 @@
+ 		SYS_ETH_ACT_GPHY1 | SYS_ETH_ACT_GMAC1,
+ 		SYS_ETH_ACT_GPHY0 | SYS_ETH_ACT_GMAC2,
+ 		SYS_ETH_ACT_GPHY1 | SYS_ETH_ACT_GMAC3};
+-	unsigned long flags = 0;
+ 
+-	onu_spin_lock_get(&ctrl->lan_lock[idx], &flags);
++	_onu_lock_get(&ctrl->lan_lock[idx], "&ctrl->lan_port[i].lock");
+ 
+ 	if (phy_pwr_down_set(ctrl, phy_addr_get(ctrl, port_num),
+ 			     !enable) != ONU_STATUS_OK){
+@@ -787,7 +786,7 @@
+ 	if (ret == ONU_STATUS_OK)
+ 		ctrl->lan_port_en_status[idx] = enable;
+ 
+-	onu_spin_lock_release(&ctrl->lan_lock[idx], flags);
++	onu_lock_release(&ctrl->lan_lock[idx]);
+ 
+ 	return ret;
+ }
+@@ -827,17 +826,16 @@
+ 	enum onu_errorcode ret = ONU_STATUS_OK;
+ 	struct lan_link_status sts = {
+ 		false, LAN_PHY_MODE_DUPLEX_AUTO, LAN_MODE_SPEED_AUTO};
+-	unsigned long flags = 0;
+ 	uint32_t port_sts_prev;
+ 
+ 	port_sts_prev = ctrl->lan_link_status[port_num].up;
+ 
+-	onu_spin_lock_get(&ctrl->lan_lock[port_num], &flags);
++	_onu_lock_get(&ctrl->lan_lock[port_num], "&ctrl->lan_port[i].lock");
+ 	if (ctrl->lan_port_en_status[port_num]) {
+ 		if (lan_phy_status_get(ctrl, port_num, &sts) != ONU_STATUS_OK)
+ 			ret = ONU_STATUS_ERR;
+ 	}
+-	onu_spin_lock_release(&ctrl->lan_lock[port_num], flags);
++	onu_lock_release(&ctrl->lan_lock[port_num]);
+ 	/* avoid switch off in case of forced link */
+ 	if (!sts.up && ctrl->lan_force_link[port_num]) {
+ 		sts.up = true;
+@@ -873,9 +871,8 @@
+ {
+ 	enum onu_errorcode ret = ONU_STATUS_OK;
+ 	uint8_t idx = port_num & 0x1;
+-	unsigned long flags = 0;
+ 
+-	onu_spin_lock_get(&ctrl->lan_lock[port_num], &flags);
++	_onu_lock_get(&ctrl->lan_lock[port_num], "&ctrl->lan_port[i].lock");
+ 
+ 	if (enable) {
+ 		if (!sys_eth_hw_is_activated (SYS_ETH_ACT_GPHY0 << idx)) {
+@@ -905,7 +902,7 @@
+ 	if (ret == ONU_STATUS_OK)
+ 		ctrl->lan_port_en_status[port_num] = enable;
+ 
+-	onu_spin_lock_release(&ctrl->lan_lock[port_num], flags);
++	onu_lock_release(&ctrl->lan_lock[port_num]);
+ 
+ 	return ret;
+ }
+@@ -954,14 +951,13 @@
+ 	uint32_t clk_mask[] = {
+ 		SYS_ETH_CLKEN_GMAC0, SYS_ETH_CLKEN_GMAC1,
+ 		SYS_ETH_CLKEN_GMAC2, SYS_ETH_CLKEN_GMAC3};
+-	unsigned long flags = 0;
+ 
+-	onu_spin_lock_get(&ctrl->lan_lock[idx], &flags);
++	_onu_lock_get(&ctrl->lan_lock[idx], "&ctrl->lan_port[i].lock");
+ 	if (ctrl->lan_port_en_status[port_num]) {
+ 		if (lan_phy_status_get(ctrl, idx, &sts) != ONU_STATUS_OK)
+ 			ret = ONU_STATUS_ERR;
+ 	}
+-	onu_spin_lock_release(&ctrl->lan_lock[idx], flags);
++	onu_lock_release(&ctrl->lan_lock[idx]);
+ 	/* avoid switch off in case of forced link */
+ 	if (!sts.up && ctrl->lan_force_link[port_num]) {
+ 		sts.up = true;
+@@ -1001,9 +997,8 @@
+ {
+ 	enum onu_errorcode ret = ONU_STATUS_OK;
+ 	uint8_t xmii_idx = port_num & 0x1, idx = port_num & 0x3;
+-	unsigned long flags = 0;
+ 
+-	onu_spin_lock_get(&ctrl->lan_lock[idx], &flags);
++	_onu_lock_get(&ctrl->lan_lock[idx], "&ctrl->lan_port[i].lock");
+ 
+ 	if (phy_pwr_down_set(ctrl, phy_addr_get(ctrl, port_num),
+ 			     !enable) != ONU_STATUS_OK) {
+@@ -1036,7 +1031,7 @@
+ 	if (ret == ONU_STATUS_OK)
+ 		ctrl->lan_port_en_status[idx] = enable;
+ 
+-	onu_spin_lock_release(&ctrl->lan_lock[idx], flags);
++	onu_lock_release(&ctrl->lan_lock[idx]);
+ 
+ 	return ret;
+ }
+@@ -1126,11 +1121,10 @@
+ 	uint32_t act_mask[] = {SYS_ETH_ACT_GMAC0, SYS_ETH_ACT_GMAC1,
+ 			       SYS_ETH_ACT_GMAC2, SYS_ETH_ACT_GMAC3};
+ 	enum eim_gmii_mode mode = EIM_GMII_MODE_AUTO;
+-	unsigned long flags = 0;
+ 
+ 	sys_eth_hw_activate(SYS_ETH_ACT_xMII);
+ 
+-	onu_spin_lock_get(&ctrl->lan_lock[idx], &flags);
++	_onu_lock_get(&ctrl->lan_lock[idx], "&ctrl->lan_port[i].lock");
+ 
+ 	eim_gmii_mode_get(port_num, &mode);
+ 	if (mode == EIM_GMII_MODE_GMII) {
+@@ -1164,7 +1158,7 @@
+ 	if (ret == ONU_STATUS_OK)
+ 		ctrl->lan_port_en_status[idx] = enable;
+ 
+-	onu_spin_lock_release(&ctrl->lan_lock[idx], flags);
++	onu_lock_release(&ctrl->lan_lock[idx]);
+ 
+ 	return ret;
+ }
+@@ -3364,7 +3358,6 @@
+ 				   uint16_t *data)
+ {
+ 	enum onu_errorcode ret = ONU_STATUS_OK;
+-	unsigned long flags = 0;
+ 	uint16_t reg_data = 0;
+ 
+ 	if (a_dev == ONU_LAN_MDIO_ADDR_NULL) {
+@@ -3374,7 +3367,7 @@
+ 	}
+ 
+ 	/* lock mdio access */
+-	onu_spin_lock_get(&ctrl->mdio_lock, &flags);
++	_onu_lock_get(&ctrl->mdio_lock, "&ctrl->mdio_lock");
+ 	while (1) {
+ 		if (mask_clear || mask_set) {
+ 			if (eim_mdio_data_read(a_dev, a_reg, &reg_data) != 0) {
+@@ -3404,7 +3397,7 @@
+ 		break;
+ 	}
+ 	/* unlock mdio access */
+-	onu_spin_lock_release(&ctrl->mdio_lock, flags);
++	onu_lock_release(&ctrl->mdio_lock);
+ 
+ 	return ret;
+ }
+@@ -3419,7 +3412,6 @@
+ 				   uint16_t *data)
+ {
+ 	enum onu_errorcode ret = ONU_STATUS_OK;
+-	unsigned long flags = 0;
+ 	uint16_t reg_data = 0;
+ 	uint16_t mmd_ctrl;
+ 	/* autopoll disabling */
+@@ -3436,7 +3428,7 @@
+ 	}
+ 
+ 	/* lock mdio access */
+-	onu_spin_lock_get(&ctrl->mdio_lock, &flags);
++	_onu_lock_get(&ctrl->mdio_lock, "&ctrl->mdio_lock");
+ #ifdef CONFIG_WITH_FALCON_A2X
+ 	if (is_falcon_chip_a2x()) {
+ 		if (!eim_phy_autopoll_force_current(a_dev,
+@@ -3488,7 +3480,7 @@
+ 	}
+ #endif
+ 	/* unlock mdio access */
+-	onu_spin_lock_release(&ctrl->mdio_lock, flags);
++	onu_lock_release(&ctrl->mdio_lock);
+ 
+ 	return ret;
+ }
+diff -urN a/src/drv_onu_linux.c b/src/drv_onu_linux.c
+--- a/src/drv_onu_linux.c	2026-08-29 01:30:49.612898337 +0100
++++ b/src/drv_onu_linux.c	2026-08-29 01:30:49.617182217 +0100
+@@ -2464,21 +2464,16 @@
+ 
+ 	for (i = 0; i < MAX_ONU_INSTANCES; i++) {
+ 		/* cnt_lock is sema_init()ed above, right after the onu_control memset (#124) */
+-		if (onu_spin_lock_init(	&onu_control[i].mdio_lock,
+-					"mdio") != 0) {
+-			ONU_DEBUG_ERR("can't init mdio_lock spinlock %d", i);
+-			continue;
+-		}
+-
+-		for (j = 0; j < ONU_GPE_MAX_ETH_UNI; j++) {
+-			if (onu_spin_lock_init(	&onu_control[i].lan_lock[j],
+-						"lan") != 0) {
+-				ONU_DEBUG_ERR(
+-					"can't init lan_lock spinlock %d-%d",
+-									i, j);
+-				continue;
+-			}
+-		}
++		/* #FAITHFUL D-wave8d: mdio_lock is an onu_sema_t now -- sema_init like
++		   cnt_lock. sema_init() cannot fail, so the old error/continue arm is gone;
++		   note that `continue` used to SKIP the per-UNI lan_lock init below it. */
++		sema_init(&onu_control[i].mdio_lock, 1);
++
++		/* #FAITHFUL D-wave8d: lan_lock[] is an onu_sema_t array now; the oracle's
++		   own init prints "can't init lan %u lock" on failure, but sema_init()
++		   cannot fail, so there is no error arm to reproduce. */
++		for (j = 0; j < ONU_GPE_MAX_ETH_UNI; j++)
++			sema_init(&onu_control[i].lan_lock[j], 1);
+ 
+ 		if (IFXOS_MutexInit(&onu_control[i].list_lock) != IFX_SUCCESS) {
+ 			ONU_DEBUG_ERR("can't init list_lock mutex %d", i);
+@@ -2623,8 +2618,9 @@
+ 		ploam_context_free(&onu_control[i]);
+ 	}
+ 	for (i = 0; i < MAX_ONU_INSTANCES; i++) {
+-		/* cnt_lock is a semaphore now (#124) — nothing to destroy */
+-		onu_spin_lock_delete(&onu_control[i].mdio_lock);
++		/* cnt_lock is a semaphore now (#124) — nothing to destroy.
++		   #FAITHFUL D-wave8d: mdio_lock and lan_lock[] are semaphores too. */
++		(void)i;
+ 	}
+ 
+ 	ONU_DEBUG_MSG("cleanup successful");
+diff -urN a/src/drv_onu_ll_eim.c b/src/drv_onu_ll_eim.c
+--- a/src/drv_onu_ll_eim.c	2026-08-29 01:30:49.613076009 +0100
++++ b/src/drv_onu_ll_eim.c	2026-08-29 01:30:49.617058496 +0100
+@@ -8,6 +8,7 @@
+ 
+ ******************************************************************************/
+ 
++#include "ifxos_time.h"		/* #FAITHFUL D-wave8d: IFXOS_MSecSleep */
+ #include "drv_onu_api.h"
+ #include "drv_onu_lan_api.h"
+ #include "drv_onu_register.h"
+@@ -15,7 +16,15 @@
+ #include "drv_onu_ll_eim.h"
+ 
+ /* time to wait for disabling phy auto-polling */
++/* #FAITHFUL D-wave8d: MILLISECONDS, and they are SLEEPS, not busy-waits.
++   ORACLE eim_phy_autopoll_force_current calls IFXOS_MSecSleep(0x14) = 20 ms;
++   eim_phy_autopoll_restore_settings sets $4 = 0x28 at 0x5173c and TAIL-JUMPS to
++   IFXOS_MSecSleep = 40 ms. IFXOS_MSecSleep is set_current_state(TASK_INTERRUPTIBLE)
++   + schedule_timeout. Ours had onu_udelay(20) = 20 MICROseconds -- 1000x short --
++   and no restore settle at all, because ctrl->mdio_lock used to be an IRQ-disabling
++   spinlock. Both it and lan_lock[] are semaphores now, matching the oracle. */
+ #define AUTOPOLL_DISABLE_TIME 20
++#define AUTOPOLL_RESTORE_TIME 40
+ 
+ /* The eim_mdio_data_read function provides read access to an external or
+    internal Ethernet PHY.
+@@ -340,7 +349,7 @@
+ 		}
+ 		/* disable auto-polling */
+ 		eim_a2x_w32_mask(EIM_MDC_CFG_0_PEN_0 << id, 0, mdio_pdi.mdc_cfg_0);
+-		onu_udelay(AUTOPOLL_DISABLE_TIME);
++		IFXOS_MSecSleep(AUTOPOLL_DISABLE_TIME);
+ 		return 0;
+ 	}
+ 	return -1;
+@@ -353,6 +362,9 @@
+ 		eim_a2x_w32_mask(0, EIM_MDC_CFG_0_PEN_0 << port_id,
+ 			mdio_pdi.mdc_cfg_0);
+ 		eim_a2x_w32(restore, mdio_pdi.phy_addr[port_id]);
++		/* #FAITHFUL D-wave8d: the oracle TAIL-JUMPS to IFXOS_MSecSleep(0x28)
++		   here ($4 set at 0x5173c) -- a 40 ms settle we omitted entirely. */
++		IFXOS_MSecSleep(AUTOPOLL_RESTORE_TIME);
+ 	}
+ }
+ 

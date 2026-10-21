@@ -1,0 +1,457 @@
+diff -urN a/src/drv_onu_ll_tmu.c b/src/drv_onu_ll_tmu.c
+--- a/src/drv_onu_ll_tmu.c	2026-09-05 03:55:26.615155462 +0100
++++ b/src/drv_onu_ll_tmu.c	2026-09-05 03:55:26.623300092 +0100
+@@ -14,6 +14,63 @@
+ #include "drv_onu_ll_tmu.h"
+ #include "drv_onu_reg_tmu.h"
+ 
++/* 🔴🔴 #FAITHFUL-DEVIATION(tmu poll bound) — 39 SITES, AND THE SEVERITY IS OURS, NOT THE ORACLE'S.
++
++   THE ORACLE (W217, 2026-09-05, from mod_onu.ko): `tmu_qdct_read` @0x624d8 is 236 B with TEN
++   control transfers and EXACTLY ONE BRANCH — and that branch IS the back edge:
++       6252c  lui   $18,0x2000    ; DONE mask = bit 29, loop-invariant
++       62530  lw    $4,0x0($17)   ; <== loop head
++       62538  jal   onu_register_read
++       6253c  addiu $4,$4,0x270   ; delay slot, giving tmu + 0x270
++       62540  and   $2,$2,$18
++       62544  beqz  $2,0x62530    ; spin while bit 29 == 0
++   59/59 instructions censused: 0 slt-family, 0 counter, 0 timeout, 0 delay, and ZERO FORWARD
++   BRANCHES, so there is no validation and no error path either. NO SOFTWARE ESCAPE EXISTS: all 24
++   module-wide accesses to tmu + 0x270 (12 writes, 12 reads, positive- AND negative-controlled)
++   write an index OR-ed with one request bit, in bits 8-14 or bit 21 — NOT ONE can set bit 29.
++   All 20 of the queue and egress-port accessors carry the identical uncapped poll.
++
++   🔴🔴 WHY OURS IS STRICTLY WORSE THAN STOCK'S, which is the whole reason this bound exists:
++   stock wraps these polls in `onu_spin_lock_get(lock, 1, name)` and MODE 1 TAKES NO LOCK AT ALL —
++   it branches past local_bh_disable and does only `mfc0 $9`, `sw $3,0x8($16)`, `return 0`.
++   `global_onu_locks` is a 16-entry, 24-byte-per-entry HOLD-TIME PROFILER; the giveaway is the 4th
++   argument, which is the CALLER'S OWN NAME STRING (.rodata+0x1E0E4 = "tmu_qdct_read"). A lock API
++   does not take the caller's name.
++   => In 7.5.1 a wedged DONE bit spins a KTHREAD with interrupts ON: survivable, observable,
++      killable. In OUR build `onu_lock_t` is `spinlock_t` and `onu_spin_lock_get` is
++      `spin_lock_irqsave` (drv_onu_linux.c), and 35 of these 39 polls sit INSIDE tmu_lock, so the
++      same spin runs with INTERRUPTS DISABLED AND PREEMPTION OFF. That is a hard lockup with no
++      console, no watchdog path, and nothing to attribute it with afterwards.
++   => THE DEVIATION IS THE CAP, NOT THE LOCK. Converting the lock is a far larger change with its
++      own hazards — a lock's class is a property of every path that reaches it, and this project
++      has already had a "faithful" lock conversion refused by the sleep-under-spinlock gate.
++      Bounding the wait is the minimal change that removes the lockup.
++
++   THE BOUND IS 1000, AND IT IS THE ORACLE'S OWN CONSTANT FOR THIS IDIOM. 7.5.1 caps no TMU poll,
++   but `ssb_egress_info_read` @0x5f128 caps two bare-read polls on octrlc + 0x20 at 0x3e8 = 1000
++   (timeout gives -1) and 0xbb9 = 3001 (timeout gives -2). We reuse 1000 rather than invent one.
++
++   ⚠ RESIDUAL, STATED RATHER THAN HIDDEN — a real behavioural difference: these accessors are
++   `void` with no return channel, and gpe_tmu_counter_get returns 0 unconditionally, so a timeout
++   CANNOT reach userland without an ABI change. On timeout the caller's buffer keeps whatever the
++   last read produced, so a wedged TMU yields STALE OR ZERO COUNTERS instead of a hung CPU. That
++   is the trade, deliberately taken.
++   ⛔ THE WAIT IS SILENT ON PURPOSE. A print here would be an ours-only call on a path stock keeps
++   silent AND — being the only cold code in these tiny functions — would outline them into `.part`
++   clones and blind every name-keyed gate clause, which cost five phantom FAILs on 2026-09-05.
++   ⛔ Do NOT remove these caps while onu_spin_lock_get remains spin_lock_irqsave. If the lock is
++   ever made sleeping, RE-DERIVE this entry rather than deleting it — the oracle still has no cap,
++   so the cap is still a deviation. */
++#define TMU_POLL_MAX 1000U
++#define TMU_POLL_WAIT(_cond) \
++	do { \
++		uint32_t _tmu_n = 0; \
++		while (_cond) { \
++			if (++_tmu_n >= TMU_POLL_MAX) \
++				break; \
++		} \
++	} while (0)
++
+ STATIC void tmu_basic_init(void);
+ STATIC void tmu_egress_queue_table_init(void);
+ STATIC void tmu_egress_port_table_init(void);
+@@ -233,8 +290,7 @@
+ 	onu_spin_lock_get(&tmu_lock, &flags);
+ 	tmu_w32(epn, qemt);
+ 	tmu_w32(TMU_QMTC_QEW | qid, qmtc);
+-	while ((tmu_r32(qmtc) & TMU_QMTC_QEV) == 0) {
+-	}
++	TMU_POLL_WAIT((tmu_r32(qmtc) & TMU_QMTC_QEV) == 0);
+ 	onu_spin_lock_release(&tmu_lock, flags);
+ }
+ 
+@@ -244,8 +300,7 @@
+ 
+ 	onu_spin_lock_get(&tmu_lock, &flags);
+ 	tmu_w32(TMU_QMTC_QER | qid, qmtc);
+-	while ((tmu_r32(qmtc) & TMU_QMTC_QEV) == 0) {
+-	}
++	TMU_POLL_WAIT((tmu_r32(qmtc) & TMU_QMTC_QEV) == 0);
+ 	*epn = tmu_r32(qemt);
+ 	onu_spin_lock_release(&tmu_lock, flags);
+ }
+@@ -257,8 +312,7 @@
+ 	onu_spin_lock_get(&tmu_lock, &flags);
+ 	tmu_w32(sbin, qsmt);
+ 	tmu_w32(TMU_QMTC_QSW | qid, qmtc);
+-	while ((tmu_r32(qmtc) & TMU_QMTC_QSV) == 0) {
+-	}
++	TMU_POLL_WAIT((tmu_r32(qmtc) & TMU_QMTC_QSV) == 0);
+ 	onu_spin_lock_release(&tmu_lock, flags);
+ }
+ 
+@@ -268,8 +322,7 @@
+ 
+ 	onu_spin_lock_get(&tmu_lock, &flags);
+ 	tmu_w32(TMU_QMTC_QSR | qid, qmtc);
+-	while ((tmu_r32(qmtc) & TMU_QMTC_QSV) == 0) {
+-	}
++	TMU_POLL_WAIT((tmu_r32(qmtc) & TMU_QMTC_QSV) == 0);
+ 	*sbin = tmu_r32(qsmt);
+ 	onu_spin_lock_release(&tmu_lock, flags);
+ }
+@@ -285,8 +338,7 @@
+ 	tmu_w32(qtht[3], qtht3);
+ 	tmu_w32(qtht[4], qtht4);
+ 	tmu_w32(TMU_QMTC_QTW | qid, qmtc);
+-	while ((tmu_r32(qmtc) & TMU_QMTC_QTV) == 0) {
+-	}
++	TMU_POLL_WAIT((tmu_r32(qmtc) & TMU_QMTC_QTV) == 0);
+ 	onu_spin_lock_release(&tmu_lock, flags);
+ }
+ 
+@@ -296,8 +348,7 @@
+ 
+ 	onu_spin_lock_get(&tmu_lock, &flags);
+ 	tmu_w32(TMU_QMTC_QTR | qid, qmtc);
+-	while ((tmu_r32(qmtc) & TMU_QMTC_QTV) == 0) {
+-	}
++	TMU_POLL_WAIT((tmu_r32(qmtc) & TMU_QMTC_QTV) == 0);
+ 	qtht[0] = tmu_r32(qtht0);
+ 	qtht[1] = tmu_r32(qtht1);
+ 	qtht[2] = tmu_r32(qtht2);
+@@ -321,8 +372,7 @@
+ 	tmu_w32(qavg & TMU_QOCT2_QAVG_MASK, qoct2);
+ 	tmu_w32(TMU_QMTC_QOW | qid, qmtc);
+ 
+-	while ((tmu_r32(qmtc) & TMU_QMTC_QOV) == 0) {
+-	}
++	TMU_POLL_WAIT((tmu_r32(qmtc) & TMU_QMTC_QOV) == 0);
+ 	onu_spin_lock_release(&tmu_lock, flags);
+ }
+ 
+@@ -335,8 +385,7 @@
+ 
+ 	onu_spin_lock_get(&tmu_lock, &flags);
+ 	tmu_w32(TMU_QMTC_QOR | qid, qmtc);
+-	while ((tmu_r32(qmtc) & TMU_QMTC_QOV) == 0) {
+-	}
++	TMU_POLL_WAIT((tmu_r32(qmtc) & TMU_QMTC_QOV) == 0);
+ 
+ 	tmp = tmu_r32(qoct0);
+ 	*wq = (tmp & TMU_QOCT0_WQ_MASK) >> TMU_QOCT0_WQ_OFFSET;
+@@ -356,8 +405,7 @@
+ 	tmu_w32(qdc[2], qdct2);
+ 	tmu_w32(qdc[3], qdct3);
+ 	tmu_w32(TMU_QMTC_QDW | qid, qmtc);
+-	while ((tmu_r32(qmtc) & TMU_QMTC_QDV) == 0) {
+-	}
++	TMU_POLL_WAIT((tmu_r32(qmtc) & TMU_QMTC_QDV) == 0);
+ 	onu_spin_lock_release(&tmu_lock, flags);
+ }
+ 
+@@ -367,8 +415,7 @@
+ 
+ 	onu_spin_lock_get(&tmu_lock, &flags);
+ 	tmu_w32(TMU_QMTC_QDR | qid, qmtc);
+-	while ((tmu_r32(qmtc) & TMU_QMTC_QDV) == 0) {
+-	}
++	TMU_POLL_WAIT((tmu_r32(qmtc) & TMU_QMTC_QDV) == 0);
+ 	qdc[0] = tmu_r32(qdct0);
+ 	qdc[1] = tmu_r32(qdct1);
+ 	qdc[2] = tmu_r32(qdct2);
+@@ -385,8 +432,7 @@
+ 	tmu_w32(qfm[1], qfmt1);
+ 	tmu_w32(qfm[2], qfmt2);
+ 	tmu_w32(TMU_QMTC_QFW | qid, qmtc);
+-	while ((tmu_r32(qmtc) & TMU_QMTC_QFV) == 0) {
+-	}
++	TMU_POLL_WAIT((tmu_r32(qmtc) & TMU_QMTC_QFV) == 0);
+ 	onu_spin_lock_release(&tmu_lock, flags);
+ }
+ 
+@@ -396,8 +442,7 @@
+ 
+ 	onu_spin_lock_get(&tmu_lock, &flags);
+ 	tmu_w32(TMU_QMTC_QFR | qid, qmtc);
+-	while ((tmu_r32(qmtc) & TMU_QMTC_QFV) == 0) {
+-	}
++	TMU_POLL_WAIT((tmu_r32(qmtc) & TMU_QMTC_QFV) == 0);
+ 	qfm[0] = tmu_r32(qfmt0);
+ 	qfm[1] = tmu_r32(qfmt1);
+ 	qfm[2] = tmu_r32(qfmt2);
+@@ -492,8 +537,7 @@
+ 	onu_spin_lock_get(&tmu_lock, &flags);
+ 	tmu_w32(tmp, epmt);
+ 	tmu_w32(TMU_EPMTC_EMW | epn, epmtc);
+-	while ((tmu_r32(epmtc) & TMU_EPMTC_EMV) == 0) {
+-	}
++	TMU_POLL_WAIT((tmu_r32(epmtc) & TMU_EPMTC_EMV) == 0);
+ 	onu_spin_lock_release(&tmu_lock, flags);
+ }
+ 
+@@ -504,8 +548,7 @@
+ 
+ 	onu_spin_lock_get(&tmu_lock, &flags);
+ 	tmu_w32(TMU_EPMTC_EMR | epn, epmtc);
+-	while ((tmu_r32(epmtc) & TMU_EPMTC_EMV) == 0) {
+-	}
++	TMU_POLL_WAIT((tmu_r32(epmtc) & TMU_EPMTC_EMV) == 0);
+ 	tmp = tmu_r32(epmt);
+ 	onu_spin_lock_release(&tmu_lock, flags);
+ 
+@@ -521,8 +564,7 @@
+ 	tmu_w32(epoc[0], epot0);
+ 	tmu_w32(epoc[1], epot1);
+ 	tmu_w32(TMU_EPMTC_EOW | epn, epmtc);
+-	while ((tmu_r32(epmtc) & TMU_EPMTC_EOV) == 0) {
+-	}
++	TMU_POLL_WAIT((tmu_r32(epmtc) & TMU_EPMTC_EOV) == 0);
+ 	onu_spin_lock_release(&tmu_lock, flags);
+ }
+ 
+@@ -532,8 +574,7 @@
+ 
+ 	onu_spin_lock_get(&tmu_lock, &flags);
+ 	tmu_w32(TMU_EPMTC_EOR | epn, epmtc);
+-	while ((tmu_r32(epmtc) & TMU_EPMTC_EOV) == 0) {
+-	}
++	TMU_POLL_WAIT((tmu_r32(epmtc) & TMU_EPMTC_EOV) == 0);
+ 	epoc[0] = tmu_r32(epot0);
+ 	epoc[1] = tmu_r32(epot1);
+ 	onu_spin_lock_release(&tmu_lock, flags);
+@@ -547,8 +588,7 @@
+ 	tmu_w32(ept[0], eptt0);
+ 	tmu_w32(ept[1], eptt1);
+ 	tmu_w32(TMU_EPMTC_ETW | epn, epmtc);
+-	while ((tmu_r32(epmtc) & TMU_EPMTC_ETV) == 0) {
+-	}
++	TMU_POLL_WAIT((tmu_r32(epmtc) & TMU_EPMTC_ETV) == 0);
+ 	onu_spin_lock_release(&tmu_lock, flags);
+ }
+ 
+@@ -558,8 +598,7 @@
+ 
+ 	onu_spin_lock_get(&tmu_lock, &flags);
+ 	tmu_w32(TMU_EPMTC_ETR | epn, epmtc);
+-	while ((tmu_r32(epmtc) & TMU_EPMTC_ETV) == 0) {
+-	}
++	TMU_POLL_WAIT((tmu_r32(epmtc) & TMU_EPMTC_ETV) == 0);
+ 	ept[0] = tmu_r32(eptt0);
+ 	ept[1] = tmu_r32(eptt1);
+ 	onu_spin_lock_release(&tmu_lock, flags);
+@@ -575,8 +614,7 @@
+ 	tmu_w32(epd[2], epdt2);
+ 	tmu_w32(epd[3], epdt3);
+ 	tmu_w32(TMU_EPMTC_EDW | epn, epmtc);
+-	while ((tmu_r32(epmtc) & TMU_EPMTC_EDV) == 0) {
+-	}
++	TMU_POLL_WAIT((tmu_r32(epmtc) & TMU_EPMTC_EDV) == 0);
+ 	onu_spin_lock_release(&tmu_lock, flags);
+ }
+ 
+@@ -586,8 +624,7 @@
+ 
+ 	onu_spin_lock_get(&tmu_lock, &flags);
+ 	tmu_w32(TMU_EPMTC_EDR | epn, epmtc);
+-	while ((tmu_r32(epmtc) & TMU_EPMTC_EDV) == 0) {
+-	}
++	TMU_POLL_WAIT((tmu_r32(epmtc) & TMU_EPMTC_EDV) == 0);
+ 	epd[0] = tmu_r32(epdt0);
+ 	epd[1] = tmu_r32(epdt1);
+ 	epd[2] = tmu_r32(epdt2);
+@@ -671,8 +708,7 @@
+ 		tmu_w32(0, sbitr3);
+ 
+ 		tmu_w32(TMU_SBITC_RW_W | TMU_SBITC_SEL | i, sbitc);
+-		while ((tmu_r32(sbitc) & TMU_SBITC_VAL) == 0) {
+-		}
++		TMU_POLL_WAIT((tmu_r32(sbitc) & TMU_SBITC_VAL) == 0);
+ 	}
+ 	onu_spin_lock_release(&tmu_lock, flags);
+ }
+@@ -701,8 +737,7 @@
+ 		tmu_w32(0xFF, sbotr1);
+ 
+ 		tmu_w32(TMU_SBOTC_RW | TMU_SBOTC_SEL | i, sbotc);
+-		while ((tmu_r32(sbotc) & TMU_SBOTC_VAL) == 0) {
+-		}
++		TMU_POLL_WAIT((tmu_r32(sbotc) & TMU_SBOTC_VAL) == 0);
+ 	}
+ 	onu_spin_lock_release(&tmu_lock, flags);
+ }
+@@ -740,8 +775,7 @@
+ 		tmu_w32(0, tbstr10);
+ 
+ 		tmu_w32(TMU_TBSTC_RW | TMU_TBSTC_SEL | i, tbstc);
+-		while ((tmu_r32(tbstc) & TMU_TBSTC_VAL) == 0) {
+-		}
++		TMU_POLL_WAIT((tmu_r32(tbstc) & TMU_TBSTC_VAL) == 0);
+ 	}
+ 	onu_spin_lock_release(&tmu_lock, flags);
+ }
+@@ -766,8 +800,7 @@
+ 		tmu_w32(0, ppt3);
+ 
+ 		tmu_w32(TMU_PPTC_RW | i, pptc);
+-		while ((tmu_r32(pptc) & TMU_PPTC_VAL) == 0) {
+-		}
++		TMU_POLL_WAIT((tmu_r32(pptc) & TMU_PPTC_VAL) == 0);
+ 	}
+ 	onu_spin_lock_release(&tmu_lock, flags);
+ 
+@@ -1153,8 +1186,7 @@
+ 
+ 	onu_spin_lock_get(&tmu_lock, &flags);
+ 	tmu_w32(cfgcmd, cfgcmd);
+-	while ((tmu_r32(cfgcmd) & TMU_CFGCMD_VAL) == 0) {
+-	}
++	TMU_POLL_WAIT((tmu_r32(cfgcmd) & TMU_CFGCMD_VAL) == 0);
+ 	onu_spin_lock_release(&tmu_lock, flags);
+ }
+ 
+@@ -1175,8 +1207,7 @@
+ 	tmu_w32(sbit[2], sbitr2);
+ 	tmu_w32(sbit[3], sbitr3);
+ 	tmu_w32(TMU_SBITC_RW_W | TMU_SBITC_SEL | sbin, sbitc);
+-	while ((tmu_r32(sbitc) & TMU_SBITC_VAL) == 0) {
+-	}
++	TMU_POLL_WAIT((tmu_r32(sbitc) & TMU_SBITC_VAL) == 0);
+ 	onu_spin_lock_release(&tmu_lock, flags);
+ }
+ 
+@@ -1186,8 +1217,7 @@
+ 
+ 	onu_spin_lock_get(&tmu_lock, &flags);
+ 	tmu_w32(TMU_SBITC_SEL | sbin, sbitc);
+-	while ((tmu_r32(sbitc) & TMU_SBITC_VAL) == 0) {
+-	}
++	TMU_POLL_WAIT((tmu_r32(sbitc) & TMU_SBITC_VAL) == 0);
+ 	sbit[0] = tmu_r32(sbitr0);
+ 	sbit[1] = tmu_r32(sbitr1);
+ 	sbit[2] = tmu_r32(sbitr2);
+@@ -1203,8 +1233,7 @@
+ 	tmu_w32(sbot[0], sbotr0);
+ 	tmu_w32(sbot[1], sbotr1);
+ 	tmu_w32(TMU_SBOTC_RW_W | TMU_SBOTC_SEL | sbid, sbotc);
+-	while ((tmu_r32(sbotc) & TMU_SBOTC_VAL) == 0) {
+-	}
++	TMU_POLL_WAIT((tmu_r32(sbotc) & TMU_SBOTC_VAL) == 0);
+ 	onu_spin_lock_release(&tmu_lock, flags);
+ }
+ 
+@@ -1214,8 +1243,7 @@
+ 
+ 	onu_spin_lock_get(&tmu_lock, &flags);
+ 	tmu_w32(TMU_SBOTC_SEL | sbid, sbotc);
+-	while ((tmu_r32(sbotc) & TMU_SBOTC_VAL) == 0) {
+-	}
++	TMU_POLL_WAIT((tmu_r32(sbotc) & TMU_SBOTC_VAL) == 0);
+ 	sbot[0] = tmu_r32(sbotr0);
+ 	sbot[1] = tmu_r32(sbotr1);
+ 	onu_spin_lock_release(&tmu_lock, flags);
+@@ -1228,8 +1256,7 @@
+ 	onu_spin_lock_get(&tmu_lock, &flags);
+ 	tmu_w32(sbot[0], sbotr0);
+ 	tmu_w32(TMU_SBOTC_RW_W | sbid, sbotc);
+-	while ((tmu_r32(sbotc) & TMU_SBOTC_VAL) == 0) {
+-	}
++	TMU_POLL_WAIT((tmu_r32(sbotc) & TMU_SBOTC_VAL) == 0);
+ 	onu_spin_lock_release(&tmu_lock, flags);
+ }
+ 
+@@ -1239,8 +1266,7 @@
+ 
+ 	onu_spin_lock_get(&tmu_lock, &flags);
+ 	tmu_w32( sbid, sbotc);
+-	while ((tmu_r32(sbotc) & TMU_SBOTC_VAL) == 0) {
+-	}
++	TMU_POLL_WAIT((tmu_r32(sbotc) & TMU_SBOTC_VAL) == 0);
+ 	sbot[0] = tmu_r32(sbotr0);
+ 	onu_spin_lock_release(&tmu_lock, flags);
+ }
+@@ -1262,8 +1288,7 @@
+ 	tmu_w32(tbst[9], tbstr9);
+ 	tmu_w32(tbst[10], tbstr10);
+ 	tmu_w32(TMU_TBSTC_RW_W | TMU_TBSTC_SEL | tbid, tbstc);
+-	while ((tmu_r32(tbstc) & TMU_TBSTC_VAL) == 0) {
+-	}
++	TMU_POLL_WAIT((tmu_r32(tbstc) & TMU_TBSTC_VAL) == 0);
+ 	onu_spin_lock_release(&tmu_lock, flags);
+ }
+ 
+@@ -1273,8 +1298,7 @@
+ 
+ 	onu_spin_lock_get(&tmu_lock, &flags);
+ 	tmu_w32(TMU_TBSTC_SEL | tbid, tbstc);
+-	while ((tmu_r32(tbstc) & TMU_TBSTC_VAL) == 0) {
+-	}
++	TMU_POLL_WAIT((tmu_r32(tbstc) & TMU_TBSTC_VAL) == 0);
+ 	tbst[0] = tmu_r32(tbstr0);
+ 	tbst[1] = tmu_r32(tbstr1);
+ 	tbst[2] = tmu_r32(tbstr2);
+@@ -1300,8 +1324,7 @@
+ 	tmu_w32(tbst[3], tbstr3);
+ 	tmu_w32(tbst[4], tbstr4);
+ 	tmu_w32(TMU_TBSTC_RW_W | tbid, tbstc);
+-	while ((tmu_r32(tbstc) & TMU_TBSTC_VAL) == 0) {
+-	}
++	TMU_POLL_WAIT((tmu_r32(tbstc) & TMU_TBSTC_VAL) == 0);
+ 	onu_spin_lock_release(&tmu_lock, flags);
+ }
+ 
+@@ -1311,8 +1334,7 @@
+ 
+ 	onu_spin_lock_get(&tmu_lock, &flags);
+ 	tmu_w32(tbid, tbstc);
+-	while ((tmu_r32(tbstc) & TMU_TBSTC_VAL) == 0) {
+-	}
++	TMU_POLL_WAIT((tmu_r32(tbstc) & TMU_TBSTC_VAL) == 0);
+ 	tbst[0] = tmu_r32(tbstr0);
+ 	tbst[1] = tmu_r32(tbstr1);
+ 	tbst[2] = tmu_r32(tbstr2);
+@@ -2667,8 +2689,7 @@
+ 		uint32_t tmp[4], k;
+ 
+ 		tmu_w32(TMU_SBITC_SEL | i, sbitc);
+-		while ((tmu_r32(sbitc) & TMU_SBITC_VAL) == 0) {
+-		}
++		TMU_POLL_WAIT((tmu_r32(sbitc) & TMU_SBITC_VAL) == 0);
+ 
+ 		tmp[0] = tmu_r32(sbitr0);
+ 		tmp[1] = tmu_r32(sbitr1);
+@@ -2697,8 +2718,7 @@
+ 		uint32_t tmp[2];
+ 
+ 		tmu_w32(TMU_SBOTC_SEL | i, sbotc);
+-		while ((tmu_r32(sbotc) & TMU_SBOTC_VAL) == 0) {
+-		}
++		TMU_POLL_WAIT((tmu_r32(sbotc) & TMU_SBOTC_VAL) == 0);
+ 
+ 		tmp[0] = tmu_r32(sbotr0);
+ 		tmp[1] = tmu_r32(sbotr1);
+@@ -2725,8 +2745,7 @@
+ 		uint32_t tmp[11];
+ 
+ 		tmu_w32(TMU_TBSTC_SEL | i, tbstc);
+-		while ((tmu_r32(tbstc) & TMU_TBSTC_VAL) == 0) {
+-		}
++		TMU_POLL_WAIT((tmu_r32(tbstc) & TMU_TBSTC_VAL) == 0);
+ 
+ 		tmp[0] = tmu_r32(tbstr0);
+ 		tmp[1] = tmu_r32(tbstr1);
+@@ -2786,8 +2805,7 @@
+ 	}
+ 
+ 	tmu_w32(pos, pptc);
+-	while ((tmu_r32(pptc) & TMU_PPTC_VAL) == 0) {
+-	}
++	TMU_POLL_WAIT((tmu_r32(pptc) & TMU_PPTC_VAL) == 0);
+ 
+ 	ppt[0] = tmu_r32(ppt0);
+ 	ppt[1] = tmu_r32(ppt1);

@@ -1,0 +1,513 @@
+Subject: [999zzzzo0] SSB: the ORACLE's SEVEN-argument write chain — `hdr` prepend + 802.1Q `tag` (#365)
+
+ORACLE (all re-verified personally against port_scoping/oracle_751/ko/mod_onu.ko, md5
+3e31698d7b384c0304063c180625397c = the committed/tarball copy):
+  · ssb_iqueue_write @0x5fef0 (356 B, frame -0x40) takes SEVEN args — src at sp+0x50
+    (0x5ff6c), hdr at sp+0x54 (0x5ff68 -> sw 0x10($sp) @0x5ff70), tag at sp+0x58
+    (0x5ff74 -> sw 0x14($sp) @0x5ff84, a jal delay slot).
+  · ssb_equeue_write @0x5fca8 (312 B, frame -0x48) takes the SAME seven — src sp+0x58
+    (0x5fcc0), hdr sp+0x5c (0x5fcb0/0x5fcd4), tag sp+0x60 (0x5fcb4/0x5fcdc).
+  · ssb_data_write @0x5fa60 (416 B) returns len + (hdr?hdr[0]:0) + (tag?4:0) — four
+    cases at 0x5fab0 / 0x5facc / 0x5fbcc / 0x5fbb8+0x5facc; that TOTAL, not plen, becomes
+    cmd[3]{15:0} (iqueue 0x5ffdc, equeue 0x5fd94), the equeue QOSL+4 (0x5fd5c) and the
+    ceil(/64) free count (0x60018-0x60024). It counts `segments` (1 @0x5faf0, ++ @0x5fb84).
+  · anon@0x5e844 (360 B) writes ONE segment as
+    [hdr[4..4+hdr[0]-1]][src 0..11][tag, 4 B big-endian at +12][rest, clipped to space],
+    skipping the tag when tag==0 (0x5e8d0) or space<16 (slti @0x5e8d8, SIGNED) or len<12
+    (sltiu @0x5e8e0); it returns the number of SOURCE bytes consumed. Only the FIRST
+    segment can carry either (the loop back-edge j 0x5fb20 @0x5fb88 re-enters the
+    hdr-less call site). ssb_cmd_write passes 0/0 (@0x600c4/0x600d4) and rejects unless
+    the writer consumed the whole command (bne $2,$17 @0x600d8).
+
+OURS: a FIVE-argument chain with no hdr and no tag; ssb_segm_write took a caller-clamped
+length and returned 0/-1; ssb_data_write returned 0, so both queue writers programmed
+`plen` into the SSB command. Correct only while hdr and tag are absent — which is exactly
+what this patch stops being true.
+
+WHY FAITHFUL: binding rule 2. The 802.1Q insertion is real wire behaviour on lct0-3 and
+`dbc` (it reaches the hardware through ssb_equeue_write — W274 §0 item 5, re-derived in
+W277 §2 from the .rodata+0x1E2A4 table's own bytes), and the RX side already implements
+its exact mirror (mod_onu_netdev netdev_util_remove_vlan_tag: p[12]==0x81 && p[13]==0x00,
+pull 4 — PUNT_RX_DELIVERY_SPEC.md). #346 does not apply: nothing here dereferences an
+unprivileged pointer — hdr/tag are produced inside the driver, never off an ioctl payload.
+
+REPRODUCED ORACLE BUG (DEVIATIONS §D style, deliberately NOT fixed): ssb_data_write adds 4
+for any non-zero tag while anon@0x5e844 silently SKIPS the insertion when len < 12, so on a
+1..11-byte payload with the LCT VLAN enabled the SSB command's length field claims 4 bytes
+that were never written. net_pdu_write rejects only plen == 0, so this is reachable. Ours
+now reproduces it exactly; adding a guard would be a divergence and needs a DEVIATIONS row.
+
+SIGNED COMPARISONS ARE LOAD-BEARING: with hdr[0] > 64 `space` goes negative, the writer
+returns 0, and ssb_data_write burns one extra segment before the hdr-less site takes over.
+An unsigned port would memcpy a ~4 GB length instead. Kept signed (int32_t), per oracle
+slti @0x5e8d8 / slt @0x5e950 / blez @0x5e958.
+
+GATE CLAUSE (two-binary, on the EMITTED code):
+  (a) arg_diff.py --module onu: the rows for ssb_iqueue_write / ssb_equeue_write /
+      ssb_data_write must report the ORACLE's argument count (7/7/6) and no ARITY-DRIFT.
+      Pre-registered: three rows RETIRE from the ko_audit ARITY baseline, none added.
+  (b) re_callees on OUR unstripped mod_onu.ko: ssb_seg_write_hdr_tag's callee multiset
+      must contain memcpy (the oracle's anon@0x5e844 calls memcpy 2x @0x5e8b0/0x5e964);
+      ssb_data_write's must be {fsqm_segment_alloc x2, fsqm_llt_write x2,
+      fsqm_segment_free, <segment writer> x1-or-inlined} with ZERO onu_debug_print — the
+      oracle's is exactly {alloc 2, llt_write 2, free 1, anon@0x5e844 2, 0 prints}.
+  (c) a source clause (rebuild_gate marker): `grep -c 'ssb_data_write(plen, data, &hlsa, &tlsa)'`
+      == 0 in build_dir — the 4-argument form must not survive anywhere.
+  ⚠ Do NOT gate on an instruction encoding here: GCC is free to inline the segment writer
+    into ssb_data_write (one caller after this patch is two call sites of one static), and
+    a symbol-keyed clause would then read 0 on correct code.
+
+BLAST RADIUS:
+  · arg_diff (6ap) — three rows move, by construction. caller_diff (6af) — no EDGE changes
+    (same callees, same call sites); ssb_segm_write is renamed to ssb_seg_write_hdr_tag, an
+    OURS-ONLY file-static that appears in no baseline (checked: *_baseline_*.txt and
+    coverage_ledger_onu.txt hold ssb_segm_test_range / ssb_segm_tst_rslt_print, not this).
+  · reg_effect (6t) — NO MMIO change of address or value. The segment write moves from
+    __raw_writel (reg_w32, no barrier) to memcpy over the SAME KSEG1 address
+    (ONU_SBS0RAM_BASE | BAR1(BA1V) | lsa*64 — identical to the oracle's
+    0xBF200000 + (lsa<<6) + (onu_register_read(*sbs0ctrl+8) & 0x00078000)), which is plain
+    SoC RAM, not a register block. It also removes the old word loop's up-to-3-byte
+    over-READ past the caller's buffer and its matching over-WRITE inside the segment.
+  · PUNT_RX_DELIVERY_SPEC.md: this is the TX half of the punt chain it owns. In its terms —
+    nothing on the wire changes today (every reachable caller still passes hdr=NULL,tag=0
+    until the net_pdu_write patch later in this series lands), but the SSB command's PLEN/QOSL and the segment-free count
+    become a function of the TOTAL written rather than of `plen`, which is the field the
+    spec's "payload offset" root cause is expressed in. Its RX-side offset arithmetic is
+    untouched.
+  · byte_account / ko_audit sizes: ssb_data_write and both queue writers grow; the segment
+    writer shrinks (two 4-byte-stride loops replaced by memcpy).
+  · Callers: this patch alone does NOT compile — gpe_omci_send, gpe_iqueue_write_debug and
+    net_pdu_write must be updated. The next two patches in this series (the VINAX-word one
+    and the net_pdu_write one) do that; land all three together.
+
+diff -urN a/src/drv_onu_ll_ssb.c b/src/drv_onu_ll_ssb.c
+--- a/src/drv_onu_ll_ssb.c	2026-09-09 13:16:02.757319600 +0100
++++ b/src/drv_onu_ll_ssb.c	2026-09-09 13:16:02.759282961 +0100
+@@ -15,6 +15,9 @@
+ #include "drv_onu_resource_gpe.h"	/* ONU_GPE_LLT_NIL */
+ #include "drv_onu_ll_sys.h"
+ #include "drv_onu_ll_iqm.h"
++#include <linux/unaligned.h>	/* #FAITHFUL-999zzzzo0: hdr[0] and the tag are UNALIGNED
++				   in the oracle (lwl/lwr @0x5e89c/0x5e8a0, swl/swr
++				   @0x5e930/0x5e938) — never a plain u32 access. */
+ 
+ extern onu_lock_t ictrlc_lock;
+ extern onu_lock_t octrlc_lock;
+@@ -510,55 +513,137 @@
+ 	return ret;
+ }
+ 
+-STATIC int ssb_segm_write(const uint16_t lsa, const uint32_t len,
+-			  const uint8_t *data)
+-{
+-	uint32_t i;
+-	const uint8_t *ptr;
+-	unsigned long psa;
+-
+-	if (len > ONU_GPE_BUFFER_SEGMENT_SIZE || lsa == ONU_GPE_LLT_NIL || !data)
+-		return -1;
+-
+-	psa = ONU_SBS0RAM_BASE + ONU_RAM_PACKET_BUFFER_OFFSET +
+-		    (uint32_t)(lsa * ONU_GPE_BUFFER_SEGMENT_SIZE);
+-
+-	ptr = data;
+-
+-	if (((ulong_t) ptr & (sizeof(ulong_t) - 1)) == 0) {
+-		/* source (ptr) is aligned */
+-		for (i = 0; i < len;) {
+-			reg_w32(*((uint32_t *)ptr), (void *)psa);
+-			ptr += 4;
+-			psa += 4;
+-			i += 4;
+-		}
+-	} else {
+-		for (i = 0; i < len;) {
+-			uint32_t val;
+-			val =
+-			    ((ptr[0]) << 24) + ((ptr[1]) << 16) +
+-			    ((ptr[2]) << 8) + (ptr[3]);
+-			reg_w32(val, (void *)psa);
+-			ptr += 4;
+-			psa += 4;
+-			i += 4;
++/* #FAITHFUL-999zzzzo0 (#365): ssb_seg_write_hdr_tag — the ORACLE's one-segment writer,
++   anon@0x5e844, 360 B (bounded by its own prologue @0x5e84c and its single jr $ra
++   @0x5e9a4; the nearest FUNC symbols are sce_istat_get @0x5e71c/176 B and ssb_init
++   @0x5f0c0, a 2292-byte symbol gap, so --disassemble-symbols= cannot bound it).
++   Callers: ssb_data_write 2x (@0x5fb10 with hdr/tag, @0x5fb30 with 0/0 — the loop's
++   back-edge j 0x5fb20 re-enters ONLY the second, so ONLY THE FIRST SEGMENT can carry a
++   header or a tag) and ssb_cmd_write 1x (@0x600d0, a3=0 ARG5=0).
++
++   WHAT OURS DID: three arguments, no header, no tag, clamped by the CALLER to
++   min(len,64), and it returned 0/-1 rather than the number of SOURCE bytes consumed.
++   The oracle passes the FULL remaining length and clamps HERE, and its return is what
++   ssb_data_write subtracts from the remaining length (0x5fb3c subu $16,$16,$20) and
++   what ssb_cmd_write compares against its own len (0x600d8 bne $2,$17).
++
++   BYTE ORDER, all four (hdr,tag) combinations, from the disassembly:
++     [hdr payload hdr[0] B] [src 0..11] [tag, 4 B BE] [rest of src, clipped to space]
++     · hdr[0] read UNALIGNED @0x5e89c/0x5e8a0; skipped entirely when 0 (@0x5e8a4) —
++       dst is NOT advanced, so a {0,...} header is a no-op.
++     · memcpy(dst, hdr+4, hdr[0]) @0x5e8b0 (a1 = hdr+4 @0x5e8b4, delay slot).
++     · space = 64 - hdr[0] @0x5e8c8, and it is SIGNED from here on.
++     · the tag is inserted only when tag != 0 (@0x5e8d0) AND space >= 16
++       (slti @0x5e8d8, SIGNED) AND len >= 12 (sltiu @0x5e8e0) — three tests, in that
++       order; the 12 bytes are three unaligned lwl/lwr + swl/swr pairs
++       (0x5e8fc-0x5e92c) and the tag is a swl/swr pair at dst+12 (0x5e930/0x5e938),
++       i.e. big-endian bytes 81 00 XX XX at frame offsets 12..15 — an 802.1Q TPID+TCI
++       immediately after DA(6)+SA(6). The RX mirror in mod_onu_netdev
++       (netdev_util_remove_vlan_tag, PUNT_RX_DELIVERY_SPEC.md) tests p[12]==0x81 &&
++       p[13]==0x00 and pulls 4 — the same contract from the other direction.
++     · tail: len -= consumed; if (len > space) len = space (slt/movn @0x5e950/0x5e954,
++       SIGNED); blez -> return consumed (@0x5e958); else memcpy and return
++       consumed + len (@0x5e964/0x5e970).
++   ⚠ THE COMPARISONS MUST STAY SIGNED. With hdr[0] > 64 `space` goes negative, the
++     helper returns 0, and ssb_data_write then allocates a segment per iteration until
++     the FSQM pool is exhausted and it fails with -1. An unsigned port would instead
++     memcpy a ~4 GB length. That is oracle behaviour; reproduce it.
++   ⚠ memcpy, not the old reg_w32 word loop: the oracle copies with memcpy at BOTH sites
++     (0x5e8b0, 0x5e964) and the SSB is plain SoC RAM at KSEG1|0x1F200000 (our
++     ONU_SBS0RAM_BASE) with a dynamic BAR1 offset (our ONU_RAM_PACKET_BUFFER_OFFSET =
++     sbs0ctrl_r32(bar1) & BA1V, the oracle's onu_register_read(*sbs0ctrl+8) & 0x00078000
++     @0x5e878-0x5e890) — identical address arithmetic. reg_w32 is __raw_writel with no
++     barrier, so nothing is lost, and the word loop's `i += 4` over-READ of up to 3
++     bytes past the caller's frame goes away.
++   OURS-ONLY REJECT DELETED, all three clauses. `len > 64` had to go — it would now fire
++   on every multi-segment PDU, because the caller no longer pre-clamps. `lsa == NIL` and
++   `!data` go with it because the oracle has NO guard here and BOTH callers already
++   exclude both cases (ssb_data_write only ever passes an lsa fsqm_segment_alloc just
++   returned and tested; ssb_cmd_write rejects `len > 64 || lsa == NIL || !cmd` itself),
++   so keeping them meant an ours-only -1 that ssb_data_write would then have had to
++   absorb — and absorbing it either loops or adds a second fsqm_segment_free call site,
++   which is a two-binary callee-multiset divergence for a branch that cannot fire.
++   ⚠ #346 does NOT apply: `lsa` is never reachable from an unprivileged ioctl payload —
++   it is either allocator output or an already-validated internal argument. */
++STATIC int ssb_seg_write_hdr_tag(const uint16_t lsa, const uint32_t len,
++				 const uint8_t *data, const uint32_t *hdr,
++				 const uint32_t tag)
++{
++	uint8_t *dst;
++	int32_t space = ONU_GPE_BUFFER_SEGMENT_SIZE;	/* SIGNED — see above */
++	int32_t rest;
++	uint32_t hdr_len, consumed = 0;
++
++	dst = (uint8_t *)(ONU_SBS0RAM_BASE + ONU_RAM_PACKET_BUFFER_OFFSET +
++			  (uint32_t)(lsa * ONU_GPE_BUFFER_SEGMENT_SIZE));
++
++	if (hdr) {					/* oracle 0x5e894 beqz $16 */
++		hdr_len = get_unaligned_be32(hdr);	/* oracle 0x5e89c lwl/lwr */
++		if (hdr_len) {				/* oracle 0x5e8a4 beqz $6 */
++			memcpy(dst, (const uint8_t *)hdr + 4, hdr_len);
++			dst += hdr_len;			/* oracle 0x5e8c4 */
++			space -= (int32_t)hdr_len;	/* oracle 0x5e8c8 */
+ 		}
+ 	}
+ 
+-	return 0;
+-}
+-
++	if (tag && space >= 16 && len >= 12) {		/* 0x5e8d0 / 0x5e8d8 / 0x5e8e0 */
++		memcpy(dst, data, 12);			/* DA + SA, 0x5e8fc-0x5e92c */
++		put_unaligned_be32(tag, dst + 12);	/* 0x5e930 / 0x5e938 */
++		dst += 16;				/* 0x5e940 */
++		data += 12;				/* 0x5e93c */
++		space -= 16;				/* 0x5e944 */
++		consumed = 12;				/* 0x5e948 */
++	}
++
++	rest = (int32_t)(len - consumed);		/* oracle 0x5e94c subu */
++	if (rest > space)				/* oracle 0x5e950/0x5e954 */
++		rest = space;
++	if (rest <= 0)					/* oracle 0x5e958 blez */
++		return (int)consumed;
++
++	memcpy(dst, data, (size_t)rest);		/* oracle 0x5e964 */
++
++	return (int)(consumed + (uint32_t)rest);	/* oracle 0x5e970 */
++}
++
++/* #FAITHFUL-999zzzzo0 (#365): ORACLE ssb_data_write @0x5fa60, 416 B, frame -0x48 ⇒
++   ARG5 (hdr) at sp+0x58 and ARG6 (tag) at sp+0x5c ($20 = hdr @0x5faa4 — a DELAY SLOT,
++   so unconditional; $21 = tag @0x5fa68).
++   TWO behavioural changes, both consumed by our own callers:
++     1. THE RETURN IS THE TOTAL BYTE COUNT, not 0. Four cases, every address re-read:
++          tag=0 hdr=NULL : total = len              (0x5fab0, flag=0 @0x5fab8)
++          tag≠0 hdr=NULL : total = len + 4          (0x5fac4 + 0x5facc, flag=1)
++          tag=0 hdr≠NULL : total = len + hdr[0]     (0x5fbbc lwl/lwr + 0x5fbcc, flag=1)
++          tag≠0 hdr≠NULL : total = len + hdr[0] + 4 (0x5fbac + 0x5fbb8 + 0x5facc)
++        ⇒ total = len + (hdr ? hdr[0] : 0) + (tag ? 4 : 0), hdr[0] read UNALIGNED at
++        both sites. ssb_iqueue_write/ssb_equeue_write put THIS value, not plen, into the
++        SSB command's PLEN field and into the segment count.
++     2. `segments` is COUNTED, not predicted. The oracle seeds $19 = 1 @0x5faf0 and
++        increments it @0x5fb84 after each successful extra alloc, so the
++        fsqm_segment_free on the failing path (@0x5fb64, $6 = $19 & 0xffff) releases
++        exactly the chain built so far. SBB_SEG_GET(max_len) is not that number once a
++        header or a tag has displaced source bytes into a later segment.
++   ⚠ The `flag` at sp+0x18 (0x5fab8/0x5fad0/0x5fbc0) selects the FIRST segment's call
++     site only, and it is 1 whenever hdr != NULL even if hdr[0] == 0 — harmless,
++     because ssb_seg_write_hdr_tag re-tests hdr[0] itself (0x5e8a4). We express the same
++     thing with `first`.
++   ⚠ The two error exits are BARE -1 (0x5fba8, 0x5fb70) and print nothing; that was
++     already the case here (999zzzzc6) and is unchanged. */
+ int ssb_data_write(const uint32_t max_len, const uint8_t *data,
+-		   uint32_t *hlsa, uint32_t *tlsa)
++		   uint32_t *hlsa, uint32_t *tlsa,
++		   const uint32_t *hdr, const uint32_t tag)
+ {
+-	int ret = 0;
+-	uint32_t i, to_copy, len, segments;
++	uint32_t i, len, segments = 1, total;
++	int written, first = 1;
+ 	const uint8_t *ptr;
+ 
+ 	ptr = data;
+ 	len = max_len;
+-	segments = SBB_SEG_GET(max_len);
++	total = max_len;
++	if (hdr)
++		total += get_unaligned_be32(hdr);
++	if (tag)
++		total += 4;
+ 
+ 	*hlsa = *tlsa = fsqm_segment_alloc();
+ 	if (*tlsa == ONU_GPE_LLT_NIL) {
+@@ -581,12 +666,17 @@
+ 	}
+ 
+ 	do {
+-		to_copy = (len > ONU_GPE_BUFFER_SEGMENT_SIZE) ?
+-				ONU_GPE_BUFFER_SEGMENT_SIZE : len;
+-
+-		ssb_segm_write((uint16_t)*tlsa, to_copy, ptr);
+-		ptr += to_copy;
+-		len -= to_copy;
++		/* #FAITHFUL-999zzzzo0: the FULL remaining length goes to the segment
++		   writer, which clamps it (oracle 0x5fb0c/0x5fb28 move $5,$16), and only
++		   the FIRST segment gets hdr/tag (the loop's back-edge j 0x5fb20 @0x5fb88
++		   re-enters the hdr-less call site). `written` is the number of SOURCE
++		   bytes it consumed (oracle 0x5fb3c subu $16,$16,$20). */
++		written = ssb_seg_write_hdr_tag((uint16_t)*tlsa, len, ptr,
++						first ? hdr : NULL,
++						first ? tag : 0);
++		first = 0;
++		ptr += written;
++		len -= (uint32_t)written;
+ 
+ 		if (len) {
+ 			i = *tlsa;
+@@ -604,13 +694,14 @@
+ 				return -1;
+ 			}
+ 			fsqm_llt_write(i, *tlsa);
++			segments++;		/* oracle 0x5fb84 addiu $19,$19,1 */
+ 		} else {
+ 			fsqm_llt_write(*tlsa, ONU_GPE_LLT_NIL);
+ 		}
+ 
+ 	} while (len);
+ 
+-	return ret;
++	return (int)total;		/* oracle 0x5fba0 move $2,$22 */
+ }
+ 
+ /* #B9-STATIC(999zzzzf1): the functions marked `static` in this file were GLOBAL and
+@@ -757,24 +848,42 @@
+ (for short OMCI messages TLSA and HLSA are equal)
+ This message is then sent to the Link 1 Interface according
+ 	*/
++/* #FAITHFUL-999zzzzo0 (#365): ORACLE ssb_equeue_write @0x5fca8, 312 B, frame -0x48 ⇒
++   src at sp+0x58 (0x5fcc0), hdr at sp+0x5c (0x5fcb0 -> sw 0x10($sp) @0x5fcd4) and tag at
++   sp+0x60 (0x5fcb4 -> sw 0x14($sp) @0x5fcdc). Argument POSITIONS are identical to
++   ssb_iqueue_write; only a0/a1/a2's meanings differ.
++   ⭐ THIS is the writer the 802.1Q tag actually reaches the wire through: with the
++   shipped .rodata port table every path into ssb_iqueue_write passes tag == 0, while
++   lct0-3 pass 0x81000000|tci and `dbc` passes the constant 0x81000000 (W274 §2.3,
++   re-derived in W277 §2 from the table's file bytes at .rodata+0x1E2A4).
++   TWO fields move from `plen` to ssb_data_write's TOTAL, and both are visible on the
++   wire the moment a tag is inserted:
++     · QOSL = total + 4   (0x5fd5c addiu $5,$16,0x4 ; $16 = the return, 0x5fd08)
++     · PLEN = total       (0x5fd94 andi $16,$16,0xffff)
++   and the guard is `bltz` (0x5fd04), i.e. NEGATIVE means failure — a zero-length write
++   legitimately returns 0. */
+ int ssb_equeue_write(const uint32_t qid, const uint32_t gem_port_index,
+ 		     const uint32_t pdu_type,
+-		     const uint32_t plen, const uint8_t *data)
++		     const uint32_t plen, const uint8_t *data,
++		     const uint32_t *hdr, const uint32_t tag)
+ {
+ 	int ret = 0;
+-	uint32_t hlsa, tlsa;
++	uint32_t hlsa, tlsa, total;
+ 	uint32_t tmp[4] = {0,0,0,0};
+-	const uint32_t qosl = plen + 4;
++	uint32_t qosl;
+ 	const uint32_t ipn = 7;
+ 	const uint32_t col = 1;
+ 	const uint32_t cmd = 1;
+ 	const uint32_t gpix = (uint32_t)gem_port_index;
+ 
+-	ret = ssb_data_write(plen, data, &hlsa, &tlsa);
++	ret = ssb_data_write(plen, data, &hlsa, &tlsa, hdr, tag);
+ 
+-	if (ret != 0)
++	if (ret < 0)
+ 		return ret;
+ 
++	total = (uint32_t)ret;
++	qosl = total + 4;
++
+ 	ONU_DEBUG_MSG("ssb_equeue_write: hlsa %x tlsa %x", hlsa, tlsa);
+ 
+ 	tmp[0] |= RVAL(ipn, IPN);
+@@ -783,7 +892,7 @@
+ 	tmp[1] |= RVAL(qid, QID);
+ 	tmp[2] |= RVAL(hlsa, HLSA);
+ 	tmp[2] |= RVAL(tlsa, TLSA);
+-	tmp[3] |= RVAL(plen, PLEN);
++	tmp[3] |= RVAL(total, PLEN);	/* #FAITHFUL-999zzzzo0: total, not plen */
+ 	tmp[3] |= RVAL(gpix, GPIX);
+ 	tmp[3] |= RVAL(col, COL);
+ 	tmp[3] |= RVAL(cmd, CMD);
+@@ -800,13 +909,28 @@
+           ports) ONU_GPE_INGRESS_QUEUE_CPU_DS (8)
+ 
+ */
++/* #FAITHFUL-999zzzzo0 (#365): ORACLE ssb_iqueue_write @0x5fef0, 356 B, frame -0x40 ⇒
++   src at sp+0x50 (0x5ff6c), hdr at sp+0x54 (0x5ff68 -> sw 0x10($sp) @0x5ff70) and tag at
++   sp+0x58 (0x5ff74 -> sw 0x14($sp) @0x5ff84, a jal DELAY SLOT so unconditional). Both are
++   forwarded verbatim to ssb_data_write as ARG5/ARG6.
++   As with the egress writer, the length that reaches the hardware is ssb_data_write's
++   RETURN, not plen: 0x5ff8c move $16,$2 (delay slot of the bltz, unconditional) overwrites
++   the saved plen, 0x5ffdc andi $17,$16,0xffff becomes cmd[3]{15:0}, and 0x60018-0x60024
++   derive the free count as ceil($16/64) = (total-1)>>6 + 1 (with the total==0 case jumping
++   to a count of 0 @0x60010) — exactly our SBB_SEG_GET(total).
++   ⚠ The guard is `bltz` @0x5ff88, not != 0.
++   ⚠ With the shipped .rodata both of our callers pass NULL/0 here (gpe_iqueue_write_debug
++   @0x28f40/0x28f48; net_pdu_write's ingress arm passes descriptor A whose word0 is written
++   once, to 0, @0x67bf4). Porting the argument set anyway is binding rule 2: a call-graph
++   and argument-set divergence is a divergence whatever today's constants are. */
+ int ssb_iqueue_write(const uint32_t qid, const uint32_t gem_port_index,
+ 		     const uint32_t pdu_type,
+-		     const uint32_t plen, const uint8_t *data)
++		     const uint32_t plen, const uint8_t *data,
++		     const uint32_t *hdr, const uint32_t tag)
+ {
+ 	int ret = 0;
+ 	uint8_t ictrlc_idx;
+-	uint32_t hlsa, tlsa;
++	uint32_t hlsa, tlsa, total;
+ 	uint32_t gpix = gem_port_index;
+ 	uint32_t tmp[4] = {0};
+ 
+@@ -827,24 +951,27 @@
+ 		return -1;
+ 	}
+ 
+-	ret = ssb_data_write(plen, data, &hlsa, &tlsa);
+-	if (ret != 0)
++	ret = ssb_data_write(plen, data, &hlsa, &tlsa, hdr, tag);
++	if (ret < 0)			/* #FAITHFUL-999zzzzo0: bltz @0x5ff88 */
+ 		return ret;
+ 
++	total = (uint32_t)ret;
++
+ 	ONU_DEBUG_MSG("ssb_iqueue_write: hlsa %x tlsa %x", hlsa, tlsa);
+ 
+ 	tmp[0] |= RVAL(pdu_type, PDUT);
+ 	/* Set Head and Tail, NLSA field set to 0 by default*/
+ 	tmp[2] |= RVAL(hlsa, HLSA);
+ 	tmp[2] |= RVAL(tlsa, TLSA);
+-	tmp[3] |= RVAL(plen, PLEN);
++	tmp[3] |= RVAL(total, PLEN);	/* #FAITHFUL-999zzzzo0: total, not plen */
+ 	tmp[3] |= RVAL(gpix, GPIX);
+ 
+ 	/* Send ENQUEUE_REQUEST message*/
+ 	ret = ssb_ictrlc_write(ictrlc_idx, 4, tmp);
+ 	if (ret != 0) {
++		/* #FAITHFUL-999zzzzo0: ceil(total/64), oracle 0x60018-0x60024 */
+ 		fsqm_segment_free((uint16_t)tlsa, (uint16_t)hlsa,
+-				  SBB_SEG_GET(plen), 0);
++				  SBB_SEG_GET(total), 0);
+ 		return ret;
+ 	}
+ 
+@@ -865,9 +992,12 @@
+ 		return -1;
+ 	}
+ 
+-	ret = ssb_segm_write(lsa, len, cmd);
+-	if (ret != 0)
+-		return ret;
++	/* #FAITHFUL-999zzzzo0: ORACLE ssb_cmd_write calls the same segment writer with
++	   a3 = 0 (hdr) @0x600d4 and ARG5 = 0 (tag) @0x600c4 — it can never exercise the
++	   header or tag paths — and then rejects with -1 unless the writer consumed the
++	   WHOLE command (0x600d8 bne $2,$17 -> 0x600c0 addiu $2,$zero,-1). */
++	if (ssb_seg_write_hdr_tag(lsa, len, cmd, NULL, 0) != (int)len)
++		return -1;
+ 
+ 	tmp[0] |= RVAL(GPE_PDU_TYPE_CMD, PDUT);
+ 	tmp[2] |= RVAL((uint32_t)lsa, HLSA);
+diff -urN a/src/drv_onu_ll_ssb.h b/src/drv_onu_ll_ssb.h
+--- a/src/drv_onu_ll_ssb.h	2026-09-09 13:16:02.757225904 +0100
++++ b/src/drv_onu_ll_ssb.h	2026-09-09 13:16:02.758222046 +0100
+@@ -27,9 +27,18 @@
+ #define SBB_SEG_GET(len_bytes)	\
+ 	((len_bytes) ? ((len_bytes)-1)/ONU_GPE_BUFFER_SEGMENT_SIZE + 1 : 0)
+ 
++/* #FAITHFUL-999zzzzo0 (#365): SEVEN arguments, not five. ORACLE ssb_iqueue_write
++   @0x5fef0 (356 B) and ssb_equeue_write @0x5fca8 (312 B) both take
++   (a0, a1, a2, a3=plen, ARG5=data, ARG6=hdr, ARG7=tag) — frame -0x40 / -0x48, so the
++   caller's outgoing sp+0x10/0x14/0x18 are read at sp+0x50/0x54/0x58 (iqueue:
++   0x5ff6c/0x5ff68/0x5ff74) and sp+0x58/0x5c/0x60 (equeue: 0x5fcc0/0x5fcb0/0x5fcb4).
++   `hdr` is a {u32 len; u8 payload[]} prepend block; `tag` is a 32-bit 802.1Q word
++   inserted at frame offset 12 (after DA+SA). Both are forwarded verbatim to
++   ssb_data_write as its ARG5/ARG6. */
+ typedef int (*ssb_write_t) (const uint32_t qid, const uint32_t gem_port_index,
+ 			    const uint32_t pdu_type,
+-			    const uint32_t plen, const uint8_t *data);
++			    const uint32_t plen, const uint8_t *data,
++			    const uint32_t *hdr, const uint32_t tag);
+ 
+ /**
+    Initialize the SSB block (ssb0).
+@@ -43,9 +52,19 @@
+    \param data       Data to write
+    \param hlsa       Returned Head LSA
+    \param tlsa       Returned Tail LSA
++   \param hdr        Optional prepend block {u32 len; u8 payload[len]}, or NULL
++   \param tag        Optional 802.1Q word inserted at frame offset 12, or 0
++
++   \return on success the TOTAL number of bytes placed in the SSB, i.e.
++	   max_len + (hdr ? hdr[0] : 0) + (tag ? 4 : 0); -1 on failure.
++   #FAITHFUL-999zzzzo0 (#365): ORACLE @0x5fa60, 416 B. The success return is $22
++   (0x5fba0 move $2,$22), built in four cases at 0x5fab0 / 0x5facc / 0x5fbcc /
++   0x5fbb8+0x5facc. Our old version returned 0 and both callers then programmed
++   `plen` into the SSB command — SHORT by hdr[0]+4 as soon as a tag is inserted.
+ */
+ int ssb_data_write(const uint32_t max_len, const uint8_t *data,
+-		   uint32_t *hlsa, uint32_t *tlsa);
++		   uint32_t *hlsa, uint32_t *tlsa,
++		   const uint32_t *hdr, const uint32_t tag);
+ 
+ /**
+    Read the PDU information from the hardware Egress Queue.
+@@ -122,7 +141,8 @@
+ */
+ int ssb_iqueue_write(const uint32_t qid, const uint32_t gem_port_index,
+ 		     const uint32_t pdu_type,
+-		     const uint32_t plen, const uint8_t *data);
++		     const uint32_t plen, const uint8_t *data,
++		     const uint32_t *hdr, const uint32_t tag);
+ 
+ /** Write SCE command to the ingress queue \ref ONU_GPE_INGRESS_QUEUE_CPU_DS
+ 
+@@ -139,7 +159,8 @@
+ 
+ int ssb_equeue_write(const uint32_t qid, const uint32_t gem_port_index,
+ 		     const uint32_t pdu_type,
+-		     const uint32_t plen, const uint8_t *data);
++		     const uint32_t plen, const uint8_t *data,
++		     const uint32_t *hdr, const uint32_t tag);
+ 
+ int ssb_equeue_read(const uint32_t qid, const uint32_t max_len,
+ 		    uint8_t *data, uint32_t *len);

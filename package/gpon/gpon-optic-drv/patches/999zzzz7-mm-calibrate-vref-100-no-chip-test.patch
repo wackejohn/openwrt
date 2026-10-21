@@ -1,0 +1,125 @@
+Faithful 7.5.1 + REGRESSION FIX: the MM gain calibration reference is 100 uA, never 400, and there
+is no chip test — this is the OTHER HALF of patch 999zzzx
+
+🔴🔴 THE DEFECT, AND IT IS A HALF-APPLIED FAITHFULNESS FIX OF MY OWN. 999zzzx correctly deleted
+both CBIAS_CTRL1 FCSI transactions from `optic_ll_mm_prepare` — the "+300 uA via FCSI" injection —
+having established POSITIVELY, four independent ways, that stock never performs it. It left behind
+the CONSUMER in `optic_mm_calibrate`, which still computed as though 400 uA were being injected:
+      case 0: case 1: case 2:
+              if (is_falcon_chip_a2x()) { vref = 400; fuse = vcal_mm400; }
+A calibration that assumes 4x the reference current it actually receives produces a gain correction
+4x too large — and `corr` is LINEAR in vref (`temp = ((vref * factor) << 14)`), so the error is
+exactly the vref ratio, 400/100 = 4.
+
+⭐ MEASURED ON HARDWARE, r201 clone vs stock, both from `/proc/driver/optic/gainset`:
+      gain sel   factor   correction OURS   correction STOCK   ratio
+         0        0.25         3.951             0.980          4.03
+         1        0.50         3.953             0.987          4.005
+         2        1.00         3.950             0.992          3.98
+         3        2.00         1.013             1.004          1.01   <- this arm untouched
+         4        4.00         1.001             0.997          1.00   <- untouched
+         5       16.00         1.013             1.002          1.01   <- untouched
+Exactly 4x, on exactly the three selectors this arm serves, and nowhere else. That is not a
+coincidence surviving a check — it is the ratio of the two constants, on the partition the switch
+defines.
+
+⭐⭐ AND THE ORACLE SETTLES IT WITHOUT THE BENCH, which is what makes this a port decision rather
+than a bench tune. `optic_mm_calibrate` in mod_optic.ko is 92 instructions and:
+  · materialises EXACTLY TWO vref constants into $19 — `addiu $19,$zero,0x14` (20) and
+    `addiu $19,$zero,0x64` (100);
+  · contains **ZERO** occurrences of 400 — neither `0x190` nor a decimal 400;
+  · has a complete relocation set of four checked-arithmetic helpers (optic_mult_u32 x2,
+    optic_div_round_i32 x2, optic_shift_u32 x2, optic_div_round_u32 x1) plus two local `.text`
+    jumps ⇒ **there is NO chip-detect call**, and no `is_falcon_chip_*`-equivalent symbol exists
+    anywhere in the oracle's symbol table.
+⇒ With this change our three arms collapse to {100, 100, 20} = exactly the oracle's two distinct
+constants. Before it we carried a third value 7.5.1 does not have.
+
+⚠ THE CHIP TEST GOES TOO, not merely the 400. Leaving `is_falcon_chip_a2x()` with two identical
+arms would preserve a predicate the oracle does not have and would invite a later reader to
+"restore" the 400 branch. `is_falcon_chip_a2x` has 24 other call sites, so nothing is orphaned.
+⚠ THE FUSE MOVES WITH THE CURRENT. `vcal_mm400` is the 400 uA calibration fuse; reading it while
+injecting 100 uA is the same error one field over. The field itself stays populated by
+`optic_ll_status` and stays reported by `cal.c`/`cli.c` — the oracle's own usage[] lists
+`- uint8_t vcal_mm400` — so this changes the CONSUMER only and has ZERO ABI impact.
+
+⛔ DO NOT "FIX" THIS BY RESTORING THE FCSI INJECTION. 999zzzx's evidence: all 47 `optic_ll_fcsi_*`
+relocations are direct with no indirect path; the only two internal FCSI-0x15 sites are inside
+`optic_ll_fcsi_fuses_set` whose clear mask 0x0F77 PRESERVES bit 7; all three `optic_ll_fcsi_init`
+tables write CBIAS_CTRL1 = 0x0000; and the only other writer is the userland `optic_register_set`
+verb. MCAL / `cb_prog_300u` is zero for the entire life of a stock system.
+
+⭐ WHY THIS MATTERS FAR BEYOND ONE CONSTANT: `gain[].correction` multiplies EVERY voltage the
+measurement module produces (`temp = (reg_value - gain->offset) * gain->correction` in
+`optic_calc_voltage`). A 4x error there corrupts every downstream consumer — which is why the
+external temperature read 194-222 K against stock's ~345, why the internal temperature read 11 K,
+and why both temperature ioctls returned -4006/-4008. One constant, the whole optic measurement
+half.
+⚠ NOT FIXED HERE, and NOT claimed to be fixed: `gain[].offset` also disagrees with stock
+(46/79/121/247/206/789 vs 26/33/44/61/23/14). It is a separate quantity taken straight from
+`average[OPTIC_MEASURE_OFFSET_GS0 + sel]`, so it needs its own investigation. If the offsets are
+still wrong after this lands, that is the next thread — not a failure of this patch.
+⚠ ALSO NOTED, NOT FIXED: the oracle runs this whole function through the CHECKED arithmetic layer
+(the seven relocations above) where ours uses `optic_int_div_rounded`. Same class as W40 D7 / W48 D8,
+in a third function. Filed, not bundled — it changes the return-code set, not the value.
+
+diff -urN a/src/drv_optic_mm.c b/src/drv_optic_mm.c
+--- a/src/drv_optic_mm.c	2026-08-21 18:21:59.763709545 +0100
++++ b/src/drv_optic_mm.c	2026-08-21 18:21:59.763976674 +0100
+@@ -1278,18 +1278,47 @@
+ 	read = measure->average[OPTIC_MEASURE_GAIN_GS0 + gain_selector];
+ 
+ 	switch (gain_selector) {
+-	/* 400 uA: 100 uA via IFREFVAL, +300 uA via FCSI */
++	/* 🔴🔴 999zzzx COMPLETION: 100 uA via IFREFVAL. THERE IS NO 400 uA CASE, because there is
++	   no FCSI 300 uA injection to add to it -- and patch 999zzzx already removed the injection.
++	   THIS IS THE OTHER HALF OF THAT PATCH: 999zzzx deleted the PRODUCER (both CBIAS_CTRL1 FCSI
++	   transactions in optic_ll_mm_prepare) and left this CONSUMER still computing as though the
++	   extra 300 uA were being injected. A calibration that assumes 4x the reference current it
++	   actually gets produces a gain correction 4x too large.
++	   ⭐ MEASURED ON HARDWARE, r201 vs stock, `/proc/driver/optic/gainset':
++	     gain sel   factor   correction OURS   correction STOCK    ratio
++	        0        0.25         3.951            0.980           4.03
++	        1        0.50         3.953            0.987           4.005
++	        2        1.00         3.950            0.992           3.98
++	        3        2.00         1.013            1.004           1.01   <- unaffected
++	        4        4.00         1.001            0.997           1.00   <- unaffected
++	        5       16.00         1.013            1.002           1.01   <- unaffected
++	   Exactly 4x, on exactly the three selectors this arm serves, and nowhere else. 400/100 = 4,
++	   and `corr' is LINEAR in vref (`temp = ((vref * factor) << 14)' below), so the ratio is the
++	   vref ratio and nothing else.
++	   ⭐⭐ AND THE ORACLE SETTLES IT WITHOUT REFERENCE TO THE BENCH. `optic_mm_calibrate' in
++	   mod_optic.ko (92 instructions) materialises EXACTLY TWO vref constants into $19 --
++	   `addiu $19,$zero,0x14' (20) and `addiu $19,$zero,0x64' (100) -- and contains **ZERO**
++	   occurrences of 400 (neither 0x190 nor a decimal 400). Its complete relocation set is four
++	   checked-arithmetic helpers plus two local .text jumps: **there is NO chip-detect call**,
++	   and no `is_falcon_chip_*'-equivalent symbol exists anywhere in the oracle's symbol table.
++	   ⇒ With this change our three arms collapse to {100, 100, 20} = exactly the oracle's two
++	   distinct constants. Before it, we had a third value the oracle does not have.
++	   ⚠ THE CHIP TEST GOES TOO, not just the 400. Keeping `is_falcon_chip_a2x()' with both arms
++	   equal would leave a predicate the oracle does not have and invite someone to "restore" the
++	   400 branch. The oracle has no chip variance here at all.
++	   ⚠ WHY THE FUSE CHANGES WITH IT: vcal_mm400 is the 400 uA calibration fuse. Reading it while
++	   injecting 100 uA is the same error one field over -- the fuse and the current must agree.
++	   ⛔ DO NOT "FIX" THIS BY RESTORING THE FCSI INJECTION INSTEAD. 999zzzx established
++	   POSITIVELY, four independent ways, that MCAL/cb_prog_300u is zero for the entire life of a
++	   stock system: all 47 optic_ll_fcsi_* relocations are direct (no indirect path), the only two
++	   internal FCSI-0x15 sites preserve bit 7, all three fcsi_init tables write CBIAS_CTRL1 = 0,
++	   and the only other writer is the userland `optic_register_set' verb. The injection is a
++	   4.5.0 addition 7.5.1 never performs on this silicon. */
+ 	case 0:
+ 	case 1:
+ 	case 2:
+-		if (is_falcon_chip_a2x()) {
+-			vref = 400;
+-			fuse = p_ctrl->config.fuses.vcal_mm400;
+-		} else {
+-			/* FCSI 300uA not working for A11, A12 */
+-			vref = 100;
+-			fuse = p_ctrl->config.fuses.vcal_mm100;
+-		}
++		vref = 100;
++		fuse = p_ctrl->config.fuses.vcal_mm100;
+ 		break;
+ 	/* 100 uA: 100 uA via IFREFVAL */
+ 	case 3:

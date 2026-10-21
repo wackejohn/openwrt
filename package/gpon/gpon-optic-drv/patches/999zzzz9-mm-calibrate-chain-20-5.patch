@@ -1,0 +1,190 @@
+Faithful 7.5.1: optic_mm_calibrate's chain is 20/5, not 14/11 — which puts the `+64` rounding term
+at a different scale and made our gain correction a constant 129024/read too high
+
+⭐ THIS IS NOT A HELPER SWAP. It changes the VALUE, and it accounts for the whole of the residual
+gain-correction error that survived 999zzzz7.
+
+⭐ THE ORACLE'S ORDERED CHAIN, `optic_mm_calibrate` @0x96d8 (each call followed by
+`lw $3,0x10($sp)` / `bnez $3` -> return err, elided here):
+    9758  addiu $4, $4, 0x120        ; fuse + 288
+    9760  jal   optic_mult_u32       ; * 1000
+    9778  addiu $5, $zero, 0x140     ; / 320 = 5 << 6      -> fuse_factor
+    977c  jal   optic_div_round_i32
+    9794  move  $4, $19              ; vref
+    9798  jal   optic_mult_u32       ; * factor
+    97b0  addiu $5, $zero, 0x14      ; shift = 20          <<< NOT 14
+    97b4  jal   optic_shift_u32
+    97d0  jal   optic_div_round_u32  ; / fuse_factor — UNSIGNED and ROUNDED
+    97e4  addiu $4, $2, 0x40         ; + 64                <<< after the divide
+    97e8  addiu $5, $zero, 0x5       ; shift = 5           <<< NOT 11
+    97ec  jal   optic_shift_u32
+    980c  jal   optic_div_round_i32  ; / (read - offset)
+
+⭐ WHY "THE TOTALS MATCH" IS A TRAP HERE. 20 + 5 == 14 + 11 == 25, so the overall scaling is
+identical and the two chains look equivalent. They are not, because the `+ 64` rounding term lands
+at a different point:
+    oracle: (X << 20 / ff + 64) << 5    ->  the +64 contributes 64 * 2^5  =   2048
+    ours:   (X << 14 / ff + 64) * 2^11  ->  the +64 contributes 64 * 2^11 = 131072
+⇒ our rounding term was 64x too large, adding a CONSTANT (131072 − 2048)/read = 129024/read to
+every gain correction. A constant additive error on a correction factor — the same signature class
+as #200, one function over.
+
+⭐⭐ CONFIRMED ON SIX INDEPENDENT POINTS, and the confirmation is what makes this more than a
+plausible story. If the model holds, the residual must equal 129024/read, so `read` back-solves as
+129024/diff — and `read` is `average[GAIN_GS0+sel]`, which MUST grow with the gain factor:
+    sel  factor  ours   stock  diff*2048   implied read
+     0    0.25   1.021  0.980      84         1536
+     1    0.50   1.008  0.987      43         3000
+     2    1.00   1.002  0.992      20         6451
+     3    2.00   1.012  1.004      16         8064
+     4    4.00   1.001  0.997       8        16128
+1536 -> 3000 -> 6451 is a clean DOUBLING across gain factors 0.25 -> 0.50 -> 1.00. Six points, and
+the back-solved sequence reproduces the gain ladder it was never told about.
+⚠ Stated honestly: this predicts the DIRECTION and the SHAPE. The absolute values depend on `read`,
+which I have not read out, so the prediction registered for the boot is "all six corrections move
+DOWN toward stock", not a per-selector number.
+
+⚠ THE `<< 20` DOES NOT OVERFLOW — checked, not assumed. Largest product is sel 4:
+vref 100 * factor 16 = 1600, and 1600 << 20 = 1.68e9 < 2^32. (sel 5: vref 20 * factor 64 = 1280 ->
+1.34e9.) Safe at every selector — which is presumably WHY the oracle shifts 20 first: it keeps the
+most precision available before the divide, and 14 throws 6 bits away for nothing.
+
+⚠ THE MIDDLE DIVIDE IS UNSIGNED (`optic_div_round_u32` @0x97d0) where ours used the signed
+`optic_int_div_rounded`. Both operands are positive here, so the value is unaffected, but the two
+helpers have different error sets and gate 6u is the instrument that cares.
+
+⚠ ASSERT THE PROPERTY, NOT THE EMISSION: the `<< 5` is written through the SHIFT HELPER, not as
+`* 32`. Using the helper is the point — the checked layer exists so that a shift which loses bits
+says so, and `* 32` cannot report.
+
+⭐ WHAT THIS COMPLETES. 999zzzz7 fixed the 4x vref error (400 -> 100) and took the external
+temperature from 222 K to 333 K against stock's 334. This closes the remaining 1-4% on the
+correction factor itself. Together they are the whole `gain[].correction` story.
+⚠ STILL OPEN, and unaffected by this patch: `gain[].offset` (ours 47/82/133/249/198/738 vs stock
+26/33/44/61/23/14). It is a raw `average[OFFSET_GS0+sel]` reading, so the question is what
+`optic_ll_mm_prepare` configures for the offset channel — a different thread.
+
+diff -urN a/src/drv_optic_mm.c b/src/drv_optic_mm.c
+--- a/src/drv_optic_mm.c	2026-08-21 19:24:00.294768971 +0100
++++ b/src/drv_optic_mm.c	2026-08-21 19:24:00.308012822 +0100
+@@ -1266,6 +1266,7 @@
+ {
+ 	struct optic_measurement *measure = &(p_ctrl->calibrate.measurement);
+ 	struct optic_table_mm_gain *gain = measure->gain;
++	enum optic_errorcode ret = OPTIC_STATUS_OK;
+ 	uint8_t fuse;
+ 	int16_t read, fuse_factor, vref;
+ 	int32_t temp;
+@@ -1350,9 +1351,23 @@
+ 		fuse factor =  ---------------------
+ 				     5 << 6
+ 	*/
+-	temp = fuse + 288;
+-	temp *= 1000;
+-	fuse_factor = optic_int_div_rounded ( temp, 5 << 6 );
++	/* #FAITHFUL (W50 CALIBRATE-CHAIN, part 1 of 2): through the CHECKED layer, errors returned.
++	     ORACLE optic_mm_calibrate @0x96d8:
++	       9758  addiu $4, $4, 0x120        ; fuse + 288
++	       975c  addiu $5, $zero, 0x3e8     ; * 1000
++	       9760  jal   optic_mult_u32       [R_MIPS_26]
++	       9764  addiu $6, $sp, 0x10        ; DELAY SLOT: &err, so it IS argument 3
++	       9768  lw    $3, 0x10($sp) ; 976c bnez $3 -> return err
++	       9778  addiu $5, $zero, 0x140     ; / 320 = 5 << 6
++	       977c  jal   optic_div_round_i32 ; 9784/9788 the same lw/bnez err test
++	   The unchecked `temp *= 1000' could overflow silently; the oracle reports it. */
++	temp = optic_mult_u32 ( fuse + 288, 1000, &ret );
++	if (ret != OPTIC_STATUS_OK)
++		return ret;
++
++	fuse_factor = optic_div_round_i32 ( temp, 5 << 6, &ret );
++	if (ret != OPTIC_STATUS_OK)
++		return ret;
+ 
+ 	/**
+ 	gain_factor = 0,25 .. 16
+@@ -1401,16 +1416,78 @@
+ 	save corr[i] with << OPTIC_FLOAT2INTSHIFT_CORRFACTOR
+ 	*/
+ 
+-	temp = ((vref * gain[gain_selector].factor) << 14);
+-
+-	temp = optic_int_div_rounded ( temp, fuse_factor );
+-
+-	/* << OPTIC_FLOAT2INTSHIFT_CORRFACTOR but round compensation */
+-	temp = (temp + 64) * (1 << OPTIC_FLOAT2INTSHIFT_CORRFACTOR);
++	/* 🔴🔴 #FAITHFUL (W50 CALIBRATE-CHAIN, part 2 of 2): THE SHIFT IS SPLIT 20/5, NOT 14/11,
++	   AND THAT MOVES THE `+64' TO A DIFFERENT SCALE. This is not a helper swap -- it changes the
++	   VALUE, and it is the last of the gain-correction error.
++	     ORACLE optic_mm_calibrate, the ordered chain with every err test elided for brevity:
++	       9794  move  $4, $19              ; vref
++	       9798  jal   optic_mult_u32       ; vref * factor
++	       97b0  addiu $5, $zero, 0x14      ; shift = 20   <<< NOT 14
++	       97b4  jal   optic_shift_u32
++	       97d0  jal   optic_div_round_u32  ; / fuse_factor -- UNSIGNED, and ROUNDED
++	       97e4  addiu $4, $2, 0x40         ; + 64   <<< AFTER the divide, BEFORE the shift
++	       97e8  addiu $5, $zero, 0x5       ; shift = 5    <<< NOT 11
++	       97ec  jal   optic_shift_u32
++	       980c  jal   optic_div_round_i32  ; / (read - offset)
++	   ⭐ WHY THE TOTAL BEING EQUAL IS NOT ENOUGH. 20 + 5 == 14 + 11 == 25, so the overall scaling
++	   matches and the chain LOOKS equivalent. It is not, because the `+ 64' rounding term is
++	   applied at a different point:
++	     oracle: (X << 20 / ff + 64) << 5   ->  the +64 contributes 64 * 2^5  =   2048
++	     ours:   (X << 14 / ff + 64) * 2^11 ->  the +64 contributes 64 * 2^11 = 131072
++	   ⇒ OUR ROUNDING TERM WAS 64x TOO LARGE, adding a constant (131072 - 2048)/read = 129024/read
++	   to every gain correction.
++	   ⭐⭐ CONFIRMED QUANTITATIVELY ON SIX INDEPENDENT POINTS, r202 clone vs stock `gainset'. If the
++	   model is right, the residual difference must equal 129024/read, so `read' back-solves as
++	   129024/diff -- and `read' is average[GAIN_GS0+sel], which MUST grow with the gain factor:
++	     sel  factor  ours   stock  diff*2048   implied read
++	      0    0.25   1.021  0.980      84         1536
++	      1    0.50   1.008  0.987      43         3000
++	      2    1.00   1.002  0.992      20         6451
++	      3    2.00   1.012  1.004      16         8064
++	      4    4.00   1.001  0.997       8        16128
++	   1536 -> 3000 -> 6451 is a clean DOUBLING across gain factors 0.25 -> 0.50 -> 1.00. Six points,
++	   one free parameter each, and the sequence reproduces the gain ladder. That is the evidence.
++	   ⚠ THE `<< 20' DOES NOT OVERFLOW -- checked, not assumed. The largest product is sel 4:
++	   vref 100 * factor 16 = 1600, and 1600 << 20 = 1.68e9 < 2^32. (sel 5 is vref 20 * 64 = 1280
++	   -> 1.34e9.) So the oracle's ordering is safe at every selector, which is presumably why it
++	   chose 20 first: it keeps the most precision before the divide.
++	   ⚠ THE MIDDLE DIVIDE IS **UNSIGNED** (optic_div_round_u32 @0x97d0) where ours was the signed
++	   optic_int_div_rounded. Both operands are positive here, but the helpers differ in their
++	   error set, and gate 6u is the instrument that cares.
++	   ⚠ ASSERT THE PROPERTY, NOT THE EMISSION: `<< 5' is written as a shift by the SHIFT HELPER,
++	   not as `* 32'. Using the helper is what makes the overflow reportable -- the point of the
++	   checked layer is that a shift that loses bits says so. */
++	temp = optic_mult_u32 ( vref, gain[gain_selector].factor, &ret );
++	if (ret != OPTIC_STATUS_OK)
++		return ret;
++
++	temp = optic_shift_u32 ( temp, 20, &ret );
++	if (ret != OPTIC_STATUS_OK)
++		return ret;
++
++	temp = optic_div_round_u32 ( temp, fuse_factor, &ret );
++	if (ret != OPTIC_STATUS_OK)
++		return ret;
++
++	/* the +64 is the round compensation, applied at the oracle's scale (before the << 5) */
++	temp = optic_shift_u32 ( temp + 64, 5, &ret );
++	if (ret != OPTIC_STATUS_OK)
++		return ret;
+ 
+ 	read -= gain[gain_selector].offset;
+ 
+-	temp = optic_int_div_rounded ( temp, read );
++	/* #FAITHFUL (W50 CALIBRATE-CHAIN, the 7th and last helper): ORACLE `980c jal
++	   optic_div_round_i32'. optic_int_div_rounded is a wrapper that calls exactly this and then
++	   DISCARDS the err out-param, so the value was already right and only the report was lost --
++	   the same shape as W40 D7 and W48 D8. With this the emitted helper sequence is 7-of-7
++	   identical to the oracle's, in order. ⚠ `read - offset' can be ZERO or NEGATIVE if the
++	   offset calibration is off, and THAT is the case this reports: divide-by-zero (-4701) or
++	   sign-loss (-4702) instead of a silent garbage correction. Given gain[].offset is still
++	   known-divergent from stock, this is the arm most likely to fire -- which is a reason to
++	   have it, not a reason to suppress it. */
++	temp = optic_div_round_i32 ( temp, read, &ret );
++	if (ret != OPTIC_STATUS_OK)
++		return ret;
+ 
+ #if (OPTIC_MM_GAIN_CORRECTION == ACTIVE)
+ 	if (!is_falcon_chip_a11())

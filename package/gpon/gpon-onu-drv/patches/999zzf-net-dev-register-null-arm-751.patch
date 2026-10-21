@@ -1,0 +1,95 @@
+#219 — net_dev_register had no NULL arm: rmmod would have left dangling ops, and a NULL call
+would have crashed the kernel outright.
+
+WHAT THE ORACLE DOES — net_buf_ops_register @0x67b04, 64 B (llvm-objdump -d -r):
+    beqz $4, 0x67b2c            ; NULL argument => DEREGISTER
+    <non-NULL> lwl/lwr x4 copy two unaligned words into onu_control+0xFDCC   @0x67b0c-0x67b28
+    <NULL>     sw $zero, -0x234($2) / sw $zero, 0x4($3)                      @0x67b34/@0x67b38
+    jr $ra / move $2,$zero      ; always returns 0
+  Field pinned with `./ctx_access.py --ctrl 0xFDCC`: EXACTLY FOUR accesses module-wide — the two
+  stores above, plus two READS in onu_gpe_egress_cpu_port_handle, which is the consumer. So the
+  8-byte field's whole lifecycle is this one function and that one reader.
+  ⚠ The effective offset is onu_control + ((0x1 << 16) + (-0x234)) = +0xFDCC. The task as filed
+    said +0x171fc; that was wrong and is corrected here.
+
+WHAT WE HAD:
+    int net_dev_register(struct net_dev *dev)
+    { memcpy(&(onu_control[0].net_dev), dev, sizeof(struct net_dev)); return 0; }
+  🔴 STRICTLY WORSE THAN THE FILED SYMPTOM. This was filed as "never deregisters, so pointers
+  dangle on rmmod". True — but there is no NULL check at all, so net_dev_register(NULL) would
+  memcpy FROM A NULL POINTER and panic. It is an EXPORTED symbol, so the caller is another module
+  and the contract is not ours to assume.
+
+THE CALLER, VERIFIED AGAINST THE STOCK NETDEV BINARY (not inferred, and not from our own comment):
+  unpacked/device_gpon_stack/lib/modules/3.10.49/mod_onu_netdev.ko, cleanup_module:
+      0x08  jal net_buf_ops_register
+      0x0c  move $4, $zero            <- DELAY SLOT: the argument is NULL, unconditionally
+      0x1c  j   platform_driver_unregister
+  ⇒ stock deregisters the ops FIRST, ahead of the driver unregister. Ours never called it at all.
+  ⚠ ORDER IS PART OF THE FIX: unregistering the platform driver first would leave mod_onu holding
+    onu_netdev_buf_alloc/free across the whole teardown window.
+
+⭐ A STALE CLAIM IN OUR OWN HEADER, noted rather than left to mislead: drv_onu_lan_api_intern.h
+  says "Only `alloc` was ever ported, so EVERY non-delivery path leaked an skb." That WAS true;
+  netdev/drv_onu_netdev.c:648 now builds `{ onu_netdev_buf_alloc, onu_netdev_buf_free }` with both
+  ops present. The leak half is fixed; only the deregister half was outstanding, and it is this
+  patch. (Left in place because it is the historical record for #600 — but it reads as current.)
+
+NOT BENCH-OBSERVABLE: we never rmmod the netdev module during a RAM boot, so no test we run
+reaches either arm. Evidence is the two binaries. 24 bytes of code either way.
+
+⚠ TOOLING: this is the first patch to span TWO top-level directories (src/ and netdev/).
+  patch_gen.py could not express that — it hardcoded an `src/` component in its a/b tree — so it
+  gained a `root=` parameter, with a selftest row AND a negative control asserting the legacy
+  layout still injects `src/`. Fixing the generator was the alternative to a hand-rolled
+  throwaway, which is the exact failure mode that module exists to prevent.
+
+Generated with ./patch_gen.py (root= mode; guard needle "net_dev is being DEREGISTERED").
+
+diff -urN a/netdev/drv_onu_netdev.c b/netdev/drv_onu_netdev.c
+--- a/netdev/drv_onu_netdev.c	2026-08-13 23:33:21.166653464 +0100
++++ b/netdev/drv_onu_netdev.c	2026-08-13 23:33:21.167191447 +0100
+@@ -690,6 +690,16 @@
+ {
+ 	SW_DBG("exit\n");
+ 
++	/* #FAITHFUL-PORT (#219): drop our buffer ops out of mod_onu BEFORE anything else, so its
++	   RX path cannot `jalr` into text that is about to be unloaded.
++	   VERIFIED against the STOCK mod_onu_netdev.ko (unpacked/device_gpon_stack/.../3.10.49):
++	   cleanup_module @0x08 is `jal net_buf_ops_register` with `move $4,$zero` in the DELAY
++	   SLOT — a NULL argument, and it is the FIRST thing cleanup_module does, ahead of
++	   platform_driver_unregister @0x1c.
++	   ⚠ ORDER IS THE POINT. Unregistering the platform driver first would leave mod_onu
++	   holding onu_netdev_buf_alloc/free for the whole teardown window. */
++	net_dev_register(NULL);
++
+ 	platform_device_unregister(onu_netdev_device);
+ 	platform_driver_unregister(&onu_netdev_driver);
+ }
+diff -urN a/src/drv_onu_lan.c b/src/drv_onu_lan.c
+--- a/src/drv_onu_lan.c	2026-08-13 23:33:21.166513952 +0100
++++ b/src/drv_onu_lan.c	2026-08-13 23:33:21.167084135 +0100
+@@ -4121,6 +4121,23 @@
+ 
+ int net_dev_register(struct net_dev *dev)
+ {
++	/* #FAITHFUL-PORT (#219): the oracle's net_buf_ops_register @0x67b04 opens with
++	   `beqz $4, 0x67b2c` — a NULL argument means "net_dev is being DEREGISTERED", and the
++	   NULL arm ZEROES both words of the field (@0x67b34 `sw $zero,-0x234($2)` and @0x67b38
++	   `sw $zero,0x4($3)`) rather than copying through the pointer.
++	   Field is onu_control + 0xFDCC, an 8-byte / 2-word struct — confirmed by
++	   `./ctx_access.py --ctrl 0xFDCC`, which finds exactly 4 accesses: these two stores plus
++	   two READS in onu_gpe_egress_cpu_port_handle, the consumer.
++
++	   🔴 WITHOUT THIS ARM THE FUNCTION DID NOT MERELY "FAIL TO DEREGISTER" — it would
++	   memcpy FROM A NULL POINTER and take the kernel down. That is strictly worse than the
++	   dangling-pointer symptom this was filed as, and it is on an EXPORTED symbol, so the
++	   caller is another module. */
++	if (dev == NULL) {
++		memset(&(onu_control[0].net_dev), 0x00, sizeof(struct net_dev));
++		return 0;
++	}
++
+ 	memcpy(	&(onu_control[0].net_dev), dev, sizeof(struct net_dev));
+ 	return 0;
+ }

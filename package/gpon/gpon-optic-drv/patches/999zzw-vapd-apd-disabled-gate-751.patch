@@ -1,0 +1,160 @@
+#250 / A4 — the VAPD table verbs ignored the APD-enable flag: stock answers +4505 and stores NOTHING
+
+`cal_vapd_table_set` and `cal_vapd_table_get` are gated in the oracle on the APD-enable flag at
+`optic_ctrl+0x644`. With the DC/DC converter disabled, stock accepts the ioctl, does NOT touch the
+table, and answers **+4505** — a POSITIVE status, delivered as the reply's first word. We wrote the
+entry (or read one) and answered 0.
+
+SETTER — the gate is the SECOND thing the function does, read from the bytes:
+
+    106dc  beqz  $5, 0x1079c        param == NULL -> the -1 return
+    106e0  lw    $3, 0x1460($4)     DELAY SLOT: ctx = p_dev->p_ctrl
+    106e4  lw    $4, 0x644($3)      the APD-enable flag
+    106e8  beqz  $4, 0x107a0        flag clear -> RETURN, having stored NOTHING
+    106ec  addiu $2, $zero, 0x1199  DELAY SLOT: +4505
+
+GETTER — same gate, and it ALSO writes a defined sentinel payload:
+
+    10e24  lw    $3, 0x644($2)      the flag
+    10e28  bnez  $3, 0x10e50        set -> the normal path
+    10e30  addiu $2, $zero, -0x1    $2 = -1   <-- THE SENTINEL SOURCE, NOT the return value
+    10e34  sb    $zero, 0x0($6)     out[0] = 0
+    10e38  sb    $zero, 0x1($6)     out[1] = 0
+    10e3c  sb    $zero, 0x2($6)     out[2] = 0
+    10e40  swl   $2, 0x3($6)        out[3..6] = all ones
+    10e44  swr   $2, 0x6($6)
+    10e48  jr    $ra
+    10e4c  addiu $2, $zero, 0x1199  DELAY SLOT: +4505   <-- THE RETURN VALUE
+
+🔴 **READ THAT DELAY SLOT BEFORE BELIEVING THE -1.** `$2` is loaded with -1 purely to source the
+all-ones store, then RELOADED with `0x1199` in the `jr`'s delay slot. Taking `0x10e30` for the return
+value is the natural misreading — a decode agent's own summary of this function reported the payload
+correctly and still left that reading open, and it took `sed`-ing eight more instructions to settle.
+METHOD 10 earning its place.
+
+⭐ THE PAYLOAD MAPS ONTO OUR PACKED STRUCT EXACTLY. `optic_vapd_get_out` is `__PACKED__` as
+`uint16_t vref` (bytes 0-1), `uint8_t sat` (byte 2), `enum optic_tableval_quality quality`
+(bytes 3-6) — so the three byte stores are `vref = 0` and `sat = 0`, and the `swl`/`swr` pair is
+`quality` = all ones. Dropping the sentinel would leave userland unable to distinguish "APD disabled"
+from a genuine all-zero table row. ⚠ `enum optic_tableval_quality` has no all-ones enumerator (its
+members are 0..5), so the cast is deliberate.
+
+⭐ REACHABLE BY A REAL INPUT, which is what makes this owed rather than cosmetic: the flag is
+`config.dcdc_apd.enable`, whose ONLY writer is `dcdc_apd_cfg_set` normalising the
+`FIO_DCDC_APD_CFG_SET` payload's first word — and `optic_ctrl` is `.bss`, so it is **ZERO until
+userland enables the converter**. The oracle's own string for the condition is `"VAPD not enabled"`.
+
+⚠ ORDER: the gate goes after the NULL check and BEFORE the `config_read` gate, matching the oracle
+(whose `0x7d4` read is at `0x106f0`, after the flag). Two tests that return different codes cannot be
+reordered by GCC, so the order is semantics rather than instruction selection.
+
+NEW ENUMERATOR: `OPTIC_STATUS_DCDC_APD_DISABLED = 4505`, placed with the 45xx DCDC_APD family it
+belongs to (4501 RAMP / 4502 CHANGE / 4503 RAMP_WAIT / -4504 RANGE). The immediate's bit 15 is clear,
+so it is `0x00001199` = +4505 and not a negated form — and the module contains no `-0x1199` at all.
+⚠ The NUMBER is the requirement and the IDENTIFIER is ours: mod_optic ships no error-name table, so
+no vendor spelling is recoverable. Stock userland reads the number.
+
+⚠ TWO ANCHOR LESSONS FROM BUILDING THIS PATCH, both mechanical rather than remembered:
+  · my first anchor was built from the body head and matched **TWO** functions — the
+    `config_read[OPTIC_CONFIGTYPE_RANGE]` idiom appears at 6+ sites, the whole `cal_*_table_*` family
+    shares it. patch_gen's guard 2 refused it and printed the count. The anchor is now the function
+    SIGNATURE, which is unique, and the text is SLICED FROM THE FILE rather than retyped.
+  · the values in this header are written in prose, not as trailing C comments, because a quoted
+    `/* ... */` inside an explanatory comment is what broke 999zzv's build.
+
+EVIDENCE: row found by A4 (`./ret_set.py`: ORACLE-ONLY `const:4505` on both functions), mechanism
+decoded by a starved oracle-RE agent, and every instruction above re-read personally from the
+disassembly. Spec: port_scoping/a4_specs/W3_VAPD_TABLE_RETURNS.md · adjudication:
+port_scoping/A4_RETURN_SET_RESULTS_2026-08-18.md
+
+VERIFICATION, stated before the build: `./ret_set.py --diff --fn cal_vapd_table_set` and
+`--fn cal_vapd_table_get` must both stop reporting an ORACLE-ONLY `const:4505`. ⚠ NOT in the
+boot-validated r182 — 999zzu, 999zzv and this one all owe the next boot.
+diff -urN a/src/drv_optic_cal.c b/src/drv_optic_cal.c
+--- a/src/drv_optic_cal.c	2026-08-18 20:50:17.991574167 +0100
++++ b/src/drv_optic_cal.c	2026-08-18 20:50:17.992553300 +0100
+@@ -469,6 +469,25 @@
+ 	if (param == NULL)
+ 		return OPTIC_STATUS_ERR;
+ 
++	/* ⭐ THE VAPD-ENABLED GATE, AND IT IS THE SECOND THING THE ORACLE DOES. Read from the bytes:
++	     106dc beqz  $5,0x1079c        param == NULL -> the -1 return
++	     106e0 lw    $3,0x1460($4)     DELAY SLOT: ctx = p_dev->p_ctrl
++	     106e4 lw    $4,0x644($3)      the APD-enable flag
++	     106e8 beqz  $4,0x107a0        flag clear -> RETURN, having stored NOTHING
++	     106ec addiu $2,$zero,0x1199   DELAY SLOT: +4505, POSITIVE
++	   So with the APD converter disabled, stock accepts the ioctl, writes no table entry, and
++	   answers +4505. We wrote the entry and answered 0.
++	   ⚠ ORDER: after the NULL check and BEFORE everything else -- in particular before the
++	     config_read gate below, which is the oracle's own order (its 0x7d4 read is at 0x106f0,
++	     after the flag). Two tests returning different codes cannot be reordered by GCC, so this
++	     is semantics, not instruction selection.
++	   ⚠ REACHABLE BY A REAL INPUT: the flag is config.dcdc_apd.enable, whose only writer is
++	     dcdc_apd_cfg_set doing a not-equal-zero normalisation straight off the
++	     FIO_DCDC_APD_CFG_SET payload -- and optic_ctrl is .bss, so it is ZERO until userland
++	     enables the converter. The oracle's string for this condition is "VAPD not enabled". */
++	if (p_ctrl->config.dcdc_apd.enable == 0)
++		return OPTIC_STATUS_DCDC_APD_DISABLED;		/* +4505 */
++
+ 	if (p_ctrl->state.config_read[OPTIC_CONFIGTYPE_RANGE] == false)
+ 	    	return OPTIC_STATUS_ERR;
+ 
+@@ -515,6 +534,36 @@
+ 	if ((param_in == NULL) || (param_out == NULL))
+ 		return OPTIC_STATUS_ERR;
+ 
++	/* ⭐ THE SAME GATE, AND ON THIS SIDE IT ALSO WRITES A DEFINED SENTINEL PAYLOAD. Bytes:
++	     10e24 lw    $3,0x644($2)      the APD-enable flag
++	     10e28 bnez  $3,0x10e50        set -> the normal path
++	     10e30 addiu $2,$zero,-0x1     $2 = -1  <-- THE SENTINEL SOURCE, NOT the return value
++	     10e34 sb    $zero,0x0($6)     out[0] = 0
++	     10e38 sb    $zero,0x1($6)     out[1] = 0
++	     10e3c sb    $zero,0x2($6)     out[2] = 0
++	     10e40 swl   $2,0x3($6)        out[3..6] = all ones
++	     10e44 swr   $2,0x6($6)
++	     10e48 jr    $ra
++	     10e4c addiu $2,$zero,0x1199   DELAY SLOT: +4505  <-- THE RETURN VALUE
++	   🔴 READ THAT DELAY SLOT BEFORE BELIEVING THE -1. `$2` is loaded with -1 purely to source the
++	     all-ones store, then RELOADED with 0x1199 in the `jr`'s delay slot. Taking the 0x10e30
++	     instruction for the return value is the natural misreading, and it is wrong: this path
++	     returns +4505, exactly like the setter. An agent's own summary of this function reported
++	     the payload correctly and still invited that misreading.
++	   ⚠ THE PAYLOAD MAPS ONTO OUR PACKED STRUCT EXACTLY: optic_vapd_get_out is __PACKED__ as
++	     uint16_t vref (bytes 0-1), uint8_t sat (byte 2), enum optic_tableval_quality quality
++	     (bytes 3-6). So the three byte stores are vref=0 and sat=0, and the swl/swr pair is
++	     quality = all ones. Dropping the sentinel would leave userland unable to tell "disabled"
++	     from a genuine all-zero table row.
++	   ⚠ `enum optic_tableval_quality` has NO all-ones enumerator (its members are 0..5), so the
++	     cast is deliberate and is the honest way to express what the oracle stores. */
++	if (p_ctrl->config.dcdc_apd.enable == 0) {
++		param_out->vref = 0;
++		param_out->sat = 0;
++		param_out->quality = (enum optic_tableval_quality) -1;
++		return OPTIC_STATUS_DCDC_APD_DISABLED;		/* +4505 */
++	}
++
+ 	if (p_ctrl->state.config_read[OPTIC_CONFIGTYPE_RANGE] == false)
+ 	    	return OPTIC_STATUS_ERR;
+ 
+diff -urN a/src/include/drv_optic_error.h b/src/include/drv_optic_error.h
+--- a/src/include/drv_optic_error.h	2026-08-18 20:50:17.991484041 +0100
++++ b/src/include/drv_optic_error.h	2026-08-18 20:50:17.991700820 +0100
+@@ -275,6 +275,18 @@
+ 	/** calibration debug mode is disabled, so the debug setter did nothing */
+ 	OPTIC_STATUS_CAL_DEBUG_DISABLED = 4801,
+ 
++	/* ⭐ +4505 -- POSITIVE, a STATUS not a failure, and it belongs to the 45xx DCDC_APD family
++	   alongside 4501/4502/4503/-4504 above. Read from the bytes in BOTH consumers:
++	     cal_vapd_table_set  106e4 lw $4,0x644($3) / 106e8 beqz $4 / 106ec addiu $2,$zero,0x1199
++	     cal_vapd_table_get  10e24 lw $3,0x644($2) / 10e28 bnez $3 / 10e4c addiu $2,$zero,0x1199
++	   Immediate bit 15 is clear, so it is 0x00001199 = 4505 and NOT a negated form; the module
++	   contains no -0x1199 anywhere. The oracle's own string for the condition is
++	   "VAPD not enabled", which is what names this member.
++	   ⚠ THE NUMERIC VALUE IS THE REQUIREMENT AND THE IDENTIFIER IS OURS -- mod_optic ships no
++	     error-name table, so no vendor spelling is recoverable. Stock userland reads the NUMBER. */
++	/** the APD DC/DC converter is disabled, so the VAPD table verb did nothing */
++	OPTIC_STATUS_DCDC_APD_DISABLED = 4505,
++
+ 
+ #if 0
+    /* GOI specific errors */

@@ -1,0 +1,118 @@
+# #FAITHFUL-PORT — the fan-in, part 6: `optic_bosa_powerlevel_set`. Spec: W78 §16 row 8.
+# ⛔ AND IT CARRIES THE FAN-IN'S ONE SANCTIONED DEVIATION — read the timer note below before
+# "finishing" this function.
+# 
+# This was the **last remaining user** of our 4.5.0 `optic_mpd_calibrate_level` +
+# `optic_mpd_codeword_calc` pair, which shares ZERO callees with `optic_mpd_ota_calibration` and is
+# ABSENT from the oracle. Three of W78's four guards were already correct — `(unsigned)level < 3` is the
+# enclosing `switch`, and `MutexGet == 0` plus `optic_mpd_tia_offset_set == 0` are checked above — and
+# the lock is already RELEASED before the call, which the oracle also does three instructions before it
+# (`0xfd0c`), because the callee takes the same mutex itself. The return is tested and propagated,
+# aborting the two `biasmod_update` calls, which the existing `== OK` / `>= OK` ladder already does.
+# 
+# ⛔⛔ THE `optic_timer_start(2, 1000)` THAT THE ORACLE ISSUES AFTER THIS IS DELIBERATELY NOT PORTED.
+# It is a sanctioned deviation, not an omission, and the evidence is now complete:
+#   * the oracle's `optic_timer` is **3 × 0x1c with `.function` at `+0x10`** — exactly a Linux 3.10
+#     `struct timer_list` (entry 8 + expires 4 + base 4 = 16) ⇒ its handler runs in **TIMER_SOFTIRQ**;
+#   * `optic_mpd_ota_calibration` holds IFXOS mutex `ctrl+0x108` across the whole four-stage sequence
+#     (W59 §10.1);
+#   * and **`IFXOS_MutexGet` in the oracle's own `drv_ifxos.ko` @`0x1968` is a TAIL CALL INTO LINUX
+#     `down`** (`R_MIPS_26 down` @`0x1998`) — a **sleeping** primitive.
+# ⭐ W59 §12 item 1 named that exact disassembly as the thing that would settle it, and recorded the
+# module as *"not present in `port_scoping/oracle_751/ko/`"*. **It was added to the oracle set on
+# 2026-08-20**, so a question filed as undecidable is now measured. Worth remembering as a class: a
+# residual can expire because the CORPUS grew, not because anyone re-derived anything.
+# ⇒ **7.5.1 itself calls `down()` from a timer softirq on that path.** Illegal on 3.10 and on 6.12
+# alike, and with `CONFIG_DEBUG_ATOMIC_SLEEP=n` we would not even get the warning — we would get silent
+# corruption. This is `FINISH_PLAN` §0 **row 7, the one row that MUST differ** (a kernel-API divergence).
+# ⇒ The BEHAVIOUR — a periodic OTA re-calibration ~1 s after a power-level change — is worth having; the
+# MECHANISM must be a sleepable context, i.e. a workqueue kicked by the timer rather than the timer
+# itself. That is a design step with its own gate, not a line to sneak into this patch.
+# ⚠ Do NOT "complete the fan-in" by adding `optic_timer_start(2,1000)`: our tree defines only
+# `OPTIC_TIMER_ID_MEASURE 0` and `OPTIC_TIMER_ID_APD_ADAPT 1`, so index 2 is **also out of bounds** on
+# `optic_timer[]` today. Two independent reasons to leave it.
+# 
+# ⚠ TWO PRE-EXISTING DIVERGENCES AT THIS SITE ARE LEFT ALONE ON PURPOSE, so they are not silently
+# absorbed into a fan-in patch: the oracle writes `ctrl+0x558 := level` **unconditionally** (in a delay
+# slot, `0xfca8`) where ours does it inside `if (cal->powerlevel != powerlevel)`; and ours has a
+# `debug_mode == true → return OK` early exit that is not among W78's four guards. Both are separate
+# rows.
+# 
+# ⚠ Three orphaned locals deleted (`dac_coarse`, `dac_fine`, `calibrate`), verified used only by the
+# removed pair within this function's span. `ret` and `gainbank` stay.
+# 
+# PRE-REGISTERED EFFECT: `re_callees --callers optic_mpd_ota_calibration` goes **10 → 11 of the oracle's
+# 12**, with the twelfth (`optic_timer_handler`) left unwired for the reason above.
+# `optic_mpd_calibrate_level` and `optic_mpd_codeword_calc` should drop to **0 callers each** — they
+# become dead 4.5.0 code, which is the expected end state, and GCC may drop them from the module
+# entirely.
+
+diff -urN a/src/drv_optic_bosa.c b/src/drv_optic_bosa.c
+--- a/src/drv_optic_bosa.c	2026-08-25 10:17:31.442755026 +0100
++++ b/src/drv_optic_bosa.c	2026-08-25 10:17:31.463918238 +0100
+@@ -1440,9 +1440,6 @@
+ 	enum optic_errorcode ret = OPTIC_STATUS_OK;
+ 	struct optic_calibrate *cal = &(p_ctrl->calibrate);
+ 	struct optic_config_fcsi *fcsi = &(p_ctrl->config.fcsi);
+-	int16_t dac_coarse[2], dac_fine[2];
+-	static const bool calibrate[2] = { OPTIC_MPD_CALIBRATE_P0, 
+-		OPTIC_MPD_CALIBRATE_P1 };
+ 	enum optic_gainbank gainbank;
+ 
+ 	switch (powerlevel) {
+@@ -1476,18 +1473,43 @@
+ 			IFXOS_MutexRelease(&p_ctrl->access.dac_lock);
+ 			if (ret != OPTIC_STATUS_OK)
+ 				return ret;
+-			/* MPD calibration: with offset cancellation,
+-			   for P0 and P1, with ibias/ imod update */
+-			ret = optic_mpd_calibrate_level ( p_ctrl,
+-							  false,
+-							  calibrate,
+-							  dac_coarse,
+-							  dac_fine );
+-			if (ret != OPTIC_STATUS_OK)
+-				return ret;
+-			ret = optic_mpd_codeword_calc ( p_ctrl,
+-				calibrate, OPTIC_MPD_CALIBRATE_OFFSET,
+-				dac_coarse, dac_fine);
++			/* #FAITHFUL-999zzzzfb -- the oracle calls optic_mpd_ota_calibration here
++			   (@0xfd1c, W78 SS16 row 8), not our 4.5.0 pair: the two share ZERO
++			   callees with it and both are ABSENT from the oracle. This was the LAST
++			   remaining user of that pair.
++			   Guards, and three of the four were already right: (u)level < 3 is the
++			   enclosing switch, MutexGet == 0 and tia_offset_set == 0 are checked
++			   above, and the lock is RELEASED before the call -- which the oracle also
++			   does, 3 instructions before it (@0xfd0c), because the callee takes the
++			   same mutex itself.
++			   The return is TESTED and PROPAGATED, aborting the two biasmod updates
++			   below, which is what the existing `== OK' / `>= OK' ladder already does.
++
++			   ⛔⛔ THE `optic_timer_start(2, 1000)` THAT THE ORACLE ISSUES AFTER THIS
++			   IS DELIBERATELY NOT PORTED, AND IT IS A SANCTIONED DEVIATION, NOT AN
++			   OMISSION. Reproducing it would put a SLEEP IN SOFTIRQ:
++			     · the oracle's `optic_timer' is 3 x 0x1c with `.function' at +0x10 --
++			       exactly a Linux 3.10 `struct timer_list' (entry 8 + expires 4 +
++			       base 4 = 16), so its handler runs in TIMER_SOFTIRQ;
++			     · `optic_mpd_ota_calibration' holds IFXOS mutex ctrl+0x108 across the
++			       whole four-stage sequence (W59 SS10.1);
++			     · and `IFXOS_MutexGet' in the oracle's own drv_ifxos.ko @0x1968 is a
++			       TAIL CALL INTO LINUX `down' (R_MIPS_26 `down' @0x1998) -- a SLEEPING
++			       primitive. W59 SS12 item 1 named this exact disassembly as what would
++			       settle the question and recorded the module as unavailable; it was
++			       added to the oracle set on 2026-08-20, so it is now measured.
++			   ⇒ 7.5.1 itself calls `down()' from a timer softirq on that path. That is
++			     illegal on 3.10 and on 6.12 alike, and with CONFIG_DEBUG_ATOMIC_SLEEP=n
++			     we would not even get the warning. This is FINISH_PLAN SS0 row 7 -- the
++			     one row that MUST differ (a kernel-API divergence).
++			   ⇒ The BEHAVIOUR (a periodic OTA re-calibration ~1 s after a power-level
++			     change) is worth having; the MECHANISM has to be a sleepable context,
++			     i.e. a workqueue kicked by the timer rather than the timer itself. That
++			     is a design step with its own gate, not a line to sneak in here.
++			   ⚠ Do NOT "finish the fan-in" by adding optic_timer_start(2,1000): our
++			     tree has only OPTIC_TIMER_ID_MEASURE 0 and _APD_ADAPT 1, so index 2 is
++			     also OUT OF BOUNDS on optic_timer[] today. */
++			ret = optic_mpd_ota_calibration ( p_ctrl );
+ 			/* update can throw
+ 			   OPTIC_STATUS_MPD_UPDATE_THRES_NOT_REACHED */
+ 			if (ret == OPTIC_STATUS_OK)

@@ -1,0 +1,253 @@
+optic_config_omu: the two `bool` members are 32-bit words in 7.5.1
+
+TASK #351(b) (W258 §4 residual 3). PORTED, not refuted — and the divergence is bigger than
+the one field W258 spotted.
+
+WHAT THE ORACLE DOES (port_scoping/oracle_751/ko/mod_optic.ko, decoded for this patch)
+  The CONTROL-block shadow, ctrl+0x724..0x72f, 12 bytes with no padding:
+      +0x724 u32 signal_detect_avail          +0x72a u8  threshold_lol_set
+      +0x728 u8  signal_detect_port           +0x72b u8  threshold_lol_clear
+      +0x729 u8  signal_detect_irq            +0x72c u32 laser_enable_single_ended
+  Bounded absence claim, method stated: `llvm-objdump-18 -d -r` over the WHOLE module, then
+  grep for the displacements. 0x724 appears 9 times, 0x72c 3 times, and EVERY one is `lw` or
+  `sw` — zero `lbu`/`sb`. The byte members are the opposite: 0x728/0x72a/0x72b are only ever
+  `lbu`/`sb`, and 0x729 is only ever addressed (`addiu $6,$16,0x729` @0xea64) as
+  optic_gpio_init's out-parameter, which is why it is absent from the wire struct.
+  Sites: omu_cfg_set @0xe800 (`sw` 0x724 @0xe810, `sb` 0x728/0x72a/0x72b, `sw` 0x72c @0xe858)
+       · omu_cfg_get @0xe86c (`lw` 0x724 @0xe8a0, `lw` 0x72c @0xe8c8)
+       · optic_omu_init @0xe970 (`lw $4,0x72c($4)` @0xe984 — the argument to
+         optic_ll_pll_laser_set, in the jal's DELAY SLOT; `lw` 0x724 @0xea50;
+         `sw $zero,0x724` @0xea88 on the gpio_init failure path)
+       · optic_context_init @0x2608/@0x2618 (`sw $17` into BOTH words — the reset seed).
+  The consumer, not the store, does the truth reduction: optic_ll_pll_laser_set @0x14f54
+  (44 B, fully disassembled) is `sltu $4,$zero,$4` @0x14f60 then an RMW of bit 0 of
+  pma+0x2b0; every signal_detect_avail test is a plain `beqz`.
+
+WHAT OURS DID (snapshot port_scoping/snapshots/src_r489, DWARF via ./struct_offset.py --ko
+port_scoping/snapshots/mod_optic.r489.ko --dump optic_config_omu)
+  struct optic_config_omu byte_size=6: `_Bool` at 0x0, u8 at 0x1/0x2/0x3/0x4, `_Bool` at 0x5.
+  So FIVE of the six members sat at the wrong displacement relative to 7.5.1, and the two
+  words were truncated to one byte each. With both widened the layout becomes
+  0/4/5/6/7/8 — the oracle's, member for member, size 12.
+
+WHY THIS IS FAITHFUL (and it is not only a layout fact)
+  · A 1-byte shadow makes omu_cfg_set(avail=2) → omu_cfg_get return 1 where 7.5.1 returns 2.
+    The reduction belongs at the consumer; C's `bool` conversion moved it to the store.
+  · `== true` on a widened field means `== 1`, which would take the FALSE arm for any other
+    non-zero value. All four `signal_detect_avail == true` tests therefore become `!= 0`,
+    matching the oracle's `beqz`. This is the one place the widening could have introduced a
+    regression, so it is fixed in the same patch rather than left to the compiler.
+  · optic_ll_pll_laser_set's parameter becomes `uint32_t` and reduces with `!= 0` in the
+    callee, as @0x14f54 does. Its other caller (drv_optic_bosa.c:1186, `OPTIC_DISABLE`) is
+    unaffected — an enum constant converts to the wider parameter unchanged.
+
+  ⚠ THE WIRE STRUCT IS ALREADY CORRECT AND IS NOT TOUCHED. `struct optic_omu_config`
+  (include/drv_optic_omu_interface.h) is `u32, u8, u8, u8, u32` __PACKED__ = 11 bytes, which
+  is byte-for-byte what the oracle's omu_cfg_set reads (`lwl/lwr 0x0/0x3`, `lbu 0x4`,
+  `lbu 0x5`, `lbu 0x6`, `lwl/lwr 0x7/0xa` — the last one unaligned, i.e. packed). _IOC_SIZE
+  does not move. The CLI format string is already right too: `"%u %bu %bu %bu %u"`
+  (drv_optic_cli.c:2337) stores 4/1/1/1/4, so gate 6y sees no change.
+
+GATE CLAUSE PROPOSED (property, two-binary, and it must fail on a mutation)
+  (a) From OUR DWARF: `./struct_offset.py --ko <ours> --path optic_control.config.omu.<m>`
+      for all six members, asserting the SPACING 0/4/5/6/7/8 and struct byte_size 12 —
+      a RELATIVE assertion, never the absolute ctrl displacement (ours differs from the
+      oracle's by the embedded 512-byte fifo).
+  (b) In our UNSTRIPPED module, `omu_cfg_set` and `omu_cfg_get` must each contain at least
+      two full-word accesses to the omu block and NO byte access to its first or last
+      member — i.e. mirror the oracle's `lw`/`sw`-only property, asserted on the emitted
+      instruction WIDTH at the offsets (a) resolved, not on a literal displacement.
+  (c) NEGATIVE CONTROL, because (a) alone passes if someone re-narrows only the reader:
+      `grep -c 'signal_detect_avail == true'` over gpon_optic_drv-4.5.0/src must be 0.
+      Run ./mutate_test.sh both ways (re-narrow the field; restore one `== true`).
+
+BLAST RADIUS
+  struct optic_config grows 524 → 528 bytes and every member after `omu` (i.e. `bosa` and
+    beyond, `bosa` 0x1c0 → 0x1c4) shifts by 4. Nothing in the tree takes
+    `sizeof(struct optic_config)` (grep: 0 hits) and no ioctl carries it.
+  wire_layout_check (6p) / ioc_size_check (6z) / cli_fmt_check (6y): NO MOVEMENT — the wire
+    struct and the CLI format are untouched (see above).
+  struct_offset-derived gates (2dy et al.) resolve from DWARF and follow automatically; any
+    gate holding a HARDCODED ours-side offset above config.omu will move by +4 and must be
+    re-resolved, not re-pinned.
+  ko_audit: size rows likely on `omu_cfg_get`/`omu_cfg_set`/`omu_init`/`optic_ll_pll_laser_set`
+    (byte accesses become word accesses; one local disappears).
+  reg_effect: the SAME register (pma+0x2b0, bit 0) with the SAME values — the reduction moves
+    between functions, it does not change the write. Expect no new row.
+  ret_set: unchanged.
+
+RISKS
+  · Anything that memcpy'd or memset a `struct optic_config_omu` by size now moves 12 bytes,
+    not 6. Grepped: the only whole-struct operation in the tree is
+    `memset(param, 0, sizeof(struct optic_omu_config))` in omu_cfg_get, which is the WIRE
+    struct and unchanged.
+  · If a default-config initialiser somewhere assigns `true`/`false` to either member it
+    still compiles and still yields 1/0. Nothing in the tree seeds them today.
+
+DRAFTED AGAINST SNAPSHOT src_r489. Re-run --validate and the dry-run against the live tree.
+⚠ NAME: `e6` may be taken by another agent in this wave; the orchestrator should renumber if
+so. Any DIGIT-suffixed name sorting after 999zzzzzzzzzze5 is equivalent for this patch.
+
+diff -urN a/src/drv_optic_common.c b/src/drv_optic_common.c
+--- a/src/drv_optic_common.c	2026-09-08 21:08:36.486811603 +0100
++++ b/src/drv_optic_common.c	2026-09-08 21:08:36.520725701 +0100
+@@ -3564,7 +3564,8 @@
+ 	optic_timer_stop (OPTIC_TIMER_ID_MEASURE);
+ 	if (mode_old == OPTIC_OMU) {
+ 		/* cleanup omu stuff */
+-		if (p_ctrl->config.omu.signal_detect_avail == true) {
++		/* #FAITHFUL-999zzzzzzzzzze8: non-zero test on the widened u32 field. */
++		if (p_ctrl->config.omu.signal_detect_avail != 0) {
+ 			i = p_ctrl->config.omu.signal_detect_port;
+ #ifndef OPTIC_LIBRARY
+ 			ret = optic_ll_gpio_exit ( i );
+@@ -4095,7 +4096,8 @@
+ 	struct optic_control *p_ctrl = (struct optic_control *) ctrl;
+ #ifndef OPTIC_LIBRARY
+ 	struct optic_device *p_dev, *p_delete;
+-	if (p_ctrl->config.omu.signal_detect_avail == true)
++	/* #FAITHFUL-999zzzzzzzzzze8: non-zero test on the widened u32 field. */
++	if (p_ctrl->config.omu.signal_detect_avail != 0)
+ 		optic_ll_gpio_exit ( p_ctrl->config.omu.signal_detect_port );
+ 
+ 	/* 🔴 999zzzzzz6 (b) — THE TX_DISABLE IRQ AND THE TX_DISABLE/TX_FAULT GPIOs WERE NEVER
+diff -urN a/src/drv_optic_common.h b/src/drv_optic_common.h
+--- a/src/drv_optic_common.h	2026-09-08 21:08:36.486641958 +0100
++++ b/src/drv_optic_common.h	2026-09-08 21:08:36.507701467 +0100
+@@ -1162,8 +1162,37 @@
+ 
+ /** OMU config parameters */
+ struct optic_config_omu {
++	/** #FAITHFUL-999zzzzzzzzzze8 (W261, task #351(b)).  BOTH `bool' MEMBERS OF THIS STRUCT
++	    ARE `uint32_t' IN 7.5.1, AND THE WIDENING MAKES THE WHOLE STRUCT ORACLE-SHAPED.
++	    Measured on port_scoping/oracle_751/ko/mod_optic.ko, every access to the two words
++	    (grep over the FULL disassembly for the displacement: 9 hits on 0x724, 3 on 0x72c,
++	    ALL of them `lw'/`sw', ZERO `lbu'/`sb'):
++	      ctrl+0x724 u32 signal_detect_avail        omu_cfg_set  @0xe810 `sw'
++	                                                omu_cfg_get  @0xe8a0 `lw'
++	                                                optic_omu_init @0xea50 `lw' / @0xea88 `sw $zero'
++	                                                optic_context_init @0x2608 `sw' (seed)
++	      ctrl+0x728 u8  signal_detect_port         @0xe818 `sb' / @0xea5c `lbu'
++	      ctrl+0x729 u8  signal_detect_irq          @0xea64 `addiu $6,$16,0x729' (out-param)
++	      ctrl+0x72a u8  threshold_lol_set          @0xe83c `sb'
++	      ctrl+0x72b u8  threshold_lol_clear        @0xe848 `sb'
++	      ctrl+0x72c u32 laser_enable_single_ended  @0xe858 `sw' / @0xe8c8 `lw'
++	                                                optic_omu_init @0xe984 `lw' (the arg to
++	                                                optic_ll_pll_laser_set, in its delay slot)
++	    4+1+1+1+1+4 = 12 bytes, 0x724..0x72f, no padding — and with these two members widened
++	    OUR member offsets become 0/4/5/6/7/8, i.e. the oracle's layout member for member.
++	    Before this patch ours was SIX bytes and every member after the first was misplaced
++	    relative to 7.5.1.
++	    ⚠ THE WIRE STRUCT WAS ALREADY RIGHT and is NOT touched: `struct optic_omu_config'
++	    (include/drv_optic_omu_interface.h) is `u32,u8,u8,u8,u32' __PACKED__ = 11 bytes, which
++	    is exactly what the oracle's omu_cfg_set reads — `lwl/lwr 0x0/0x3', `lbu 0x4', `lbu
++	    0x5', `lbu 0x6', `lwl/lwr 0x7/0xa'.  So _IOC_SIZE does not move and gates 6p/6z/6y
++	    stay put; the divergence was only in the CONTROL-block shadow.
++	    ⚠ AND IT WAS NOT ONLY A LAYOUT FACT: with a 1-byte `bool' shadow, omu_cfg_set(avail=2)
++	    followed by omu_cfg_get returned 1, where 7.5.1 returns the 2 it stored. The oracle
++	    normalises at the CONSUMER (`sltu $4,$zero,$4' inside optic_ll_pll_laser_set @0x14f60,
++	    `beqz' at every signal_detect_avail test), never at the store. */
+ 	/** Indicate if the "signal detect" status signal is available. */
+-	bool signal_detect_avail;
++	uint32_t signal_detect_avail;
+ 	/** GPIO port used as "signal detect" input
+ 	\todo Define the GPIO numbering scheme.*/
+ 	uint8_t signal_detect_port;
+@@ -1176,8 +1205,9 @@
+ 	/** Laser enable signal mode selection. The control signal can be
+ 	single-ended (CMOS) or differential (PECL).
+ 	- true: single-ended laser enable signal
+-	- false: differential laser enable signal */
+-	bool laser_enable_single_ended;
++	- false: differential laser enable signal
++	#FAITHFUL-999zzzzzzzzzze8: oracle ctrl+0x72c, a 32-bit word — see the banner above. */
++	uint32_t laser_enable_single_ended;
+ };
+ 
+ /** BOSA config parameters */
+diff -urN a/src/drv_optic_linux.c b/src/drv_optic_linux.c
+--- a/src/drv_optic_linux.c	2026-09-08 21:08:36.486914985 +0100
++++ b/src/drv_optic_linux.c	2026-09-08 21:08:36.509246036 +0100
+@@ -1964,7 +1964,8 @@
+ {
+ 	struct optic_control *p_ctrl = (struct optic_control *) ctrl;
+ 
+-	if (p_ctrl->config.omu.signal_detect_avail == true) {
++	/* #FAITHFUL-999zzzzzzzzzze8: non-zero test on the widened u32 field. */
++	if (p_ctrl->config.omu.signal_detect_avail != 0) {
+ 		optic_ll_int_omu_handle ( OPTIC_IRQ_TYPE_GPIO_SD ,
+ 				          p_ctrl->config.callback_isr,
+ 				          p_ctrl->config.omu.signal_detect_port,
+diff -urN a/src/drv_optic_ll_pll.c b/src/drv_optic_ll_pll.c
+--- a/src/drv_optic_ll_pll.c	2026-09-08 21:08:36.486982871 +0100
++++ b/src/drv_optic_ll_pll.c	2026-09-08 21:08:36.520889114 +0100
+@@ -409,9 +409,16 @@
+ }
+ 
+ 
+-enum optic_errorcode optic_ll_pll_laser_set ( const bool single_ended )
++/* #FAITHFUL-999zzzzzzzzzze8 (W261, task #351(b)). ORACLE optic_ll_pll_laser_set @0x14f54,
++   44 B, fully disassembled: `lw $3,pma' / `addiu $5,$zero,-0x2' / `sltu $4,$zero,$4' /
++   `lw $6,0x2b0($3)' / `and $5,$6,$5' / `or $4,$4,$5' / `sw $4,0x2b0($3)' / return 0. The
++   argument is a full WORD reduced to 0/1 HERE, by `sltu' — bit 0 of pma+0x2b0. Ours took a
++   `bool' and reduced at the call site instead, which is the same result today but puts the
++   normalisation in the wrong function and, with the caller's field only 1 byte wide, threw
++   away the upper 24 bits before this patch could see them. */
++enum optic_errorcode optic_ll_pll_laser_set ( const uint32_t single_ended )
+ {
+-	pma_w32_mask ( PMA_PMA_TOP_CTRL_EXT_LASER_EN, (single_ended == true)?
++	pma_w32_mask ( PMA_PMA_TOP_CTRL_EXT_LASER_EN, (single_ended != 0)?
+ 		       PMA_PMA_TOP_CTRL_EXT_LASER_EN : 0,
+ 		       gpon_pll_slice_pdi_pma_top_ctrl );
+ 
+diff -urN a/src/drv_optic_ll_pll.h b/src/drv_optic_ll_pll.h
+--- a/src/drv_optic_ll_pll.h	2026-09-08 21:08:36.487027394 +0100
++++ b/src/drv_optic_ll_pll.h	2026-09-08 21:08:36.520837458 +0100
+@@ -38,7 +38,9 @@
+ enum optic_errorcode optic_ll_pll_vco_set ( void );
+ enum optic_errorcode optic_ll_pll_check ( void );
+ enum optic_errorcode optic_ll_pll_start ( const enum optic_manage_mode mode );
+-enum optic_errorcode optic_ll_pll_laser_set ( const bool single_ended );
++/* #FAITHFUL-999zzzzzzzzzze8: `uint32_t', not `bool' — oracle @0x14f54 takes the raw word
++   and reduces it itself with `sltu $4,$zero,$4' @0x14f60. */
++enum optic_errorcode optic_ll_pll_laser_set ( const uint32_t single_ended );
+ enum optic_errorcode optic_ll_pll_module_set ( const enum optic_pll_module
+ 					       module,
+ 					       const enum optic_activation mode );
+diff -urN a/src/drv_optic_omu.c b/src/drv_optic_omu.c
+--- a/src/drv_optic_omu.c	2026-09-08 21:08:36.486764395 +0100
++++ b/src/drv_optic_omu.c	2026-09-08 21:08:36.508816458 +0100
+@@ -231,7 +231,12 @@
+ {
+ 	enum optic_errorcode ret;
+ 	struct optic_config_omu *omu = &(p_ctrl->config.omu);
+-	bool single_ended;
++	/* #FAITHFUL-999zzzzzzzzzze8: was `bool single_ended'. The oracle hands the RAW word to
++	   optic_ll_pll_laser_set — `lw $4,0x72c($4)' @0xe984, in the jal's delay slot — and lets
++	   the callee reduce it (`sltu $4,$zero,$4' @0x14f60). Narrowing at the caller instead
++	   would put the reduction in the wrong function and, before this patch, in the wrong
++	   WIDTH as well. */
++	uint32_t single_ended;
+ 	/* #FAITHFUL-999zzzzzzzzzze4 (B13, task #345). Oracle optic_omu_init @0xe970,
+ 	   320 B: `lw $17,run_mode' + `ext $17,$17,0x1,0x1' do not exist there and no
+ 	   `run_mode'/`ignore' string exists anywhere in mod_optic.ko. Its five
+@@ -277,13 +282,17 @@
+ 		return OPTIC_STATUS_INIT_FAIL;
+ 	}
+ 
+-	if (p_ctrl->config.omu.signal_detect_avail == true) {
++	/* #FAITHFUL-999zzzzzzzzzze8: `!= 0', not `== true'. On the widened field `== true' is
++	   `== 1' and would take the false arm for any other non-zero value; the oracle's test is
++	   `lw $2,0x724($16)' + `beqz $2,0xea94' @0xea50, i.e. plain non-zero. */
++	if (p_ctrl->config.omu.signal_detect_avail != 0) {
+ 		ret = optic_ll_gpio_init ( omu->signal_detect_port,
+ 				     		 &(omu->signal_detect_irq) );
+ 		if (ret != OPTIC_STATUS_OK) {
+ 			OPTIC_DEBUG_ERR("omu_init/optic_ll_gpio_init: %d",
+ 					ret);
+-			p_ctrl->config.omu.signal_detect_avail = false;
++			/* oracle @0xea88 `sw $zero,0x724($16)' */
++			p_ctrl->config.omu.signal_detect_avail = 0;
+ 			return OPTIC_STATUS_INIT_FAIL;
+ 		}
+ 	}

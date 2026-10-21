@@ -1,0 +1,294 @@
+#182 — the post-power tail of optic_mm_calculate, and it is the SAME BUG AS 740 ONE STEP LATER
+
+SYMPTOM (r133): dmesg took "optic_dcdc_apd_update(): -4008" x1365 in ~90 s, and the optic FSM
+cycled 2->3->4->8 where stock SETTLES at 9=RUN. Patch 740 had silenced "eTemp overflow"; the flood
+came straight back under a different name. That is not a coincidence — 740 fixed a `continue` that
+was abandoning the measure cycle in the temperature arms, the cycle then ran ONE STEP FURTHER, and
+hit an identical `continue` in the dcdc arm.
+
+THE ORACLE, optic_mm_calculate @0xa404-0xa468, decoded instruction by instruction:
+
+    a404  lw    $2, 0x77c($16)       ; config.debug_mode
+    a408  bnez  $2, 0xa460           ; debug mode -> SKIP the pair
+    a40c  addiu $2, $zero, 0x1       ; (delay slot)
+    a410  lw    $3, 0x644($16)       ; config.dcdc_apd.enable
+    a414  bne   $3, $2, 0xa460       ; != 1 -> SKIP the pair
+    a41c  jal   optic_dcdc_apd_update
+    a424  beqz  $2, 0xa43c           ; ok -> skip the LOGGING only
+    a42c  addiu $4, $zero, 0x1       ; LEVEL 1 = OPTIC_DBG_WRN
+    a434  jal   optic_debug_print    ; $LC8 "optic_dcdc_apd_update(): %d"
+    a43c  jal   optic_calc_offset    ; <-- FALLS THROUGH, unconditionally
+    a444  beqz  $2, 0xa460
+    a450  addiu $4, $zero, 0x1       ; LEVEL 1 = WRN
+    a458  jal   optic_debug_print    ; $LC9 "optic_calc_offset(): %d"
+    a460  jal   optic_check_rx_alarm ; <-- FALLS THROUGH, unconditionally
+    a468  jal   optic_check_tx_alarm
+
+$LC8/$LC9 resolved by SYMBOL INDEX (the `$LC` names repeat once per translation unit, so a name
+lookup is not enough): sym#124 -> .rodata.str1.4+0x14e8, sym#125 -> +0x1504.
+
+FOUR DEFECTS:
+
+ 1. CONTROL FLOW — the `beqz` skips only the LOGGING. Our `continue` restarted the whole
+    while-loop, so with temperature_ext pinned at 0 (#106 residue) the cycle died at this step
+    every tick and NOTHING after it ever ran: not calc_offset, not the alarm checks, not
+    biasmod_average. This is #182's stall.
+ 2. LEVEL — oracle `$4 = 1` = OPTIC_DBG_WRN, silent at the default onu_debug_lvl (ERR). We used
+    OPTIC_DEBUG_ERR. Lowering it is the FAITHFUL fix, not a suppression.
+ 3. THE TWO GATES — dcdc_apd_update + calc_offset run only when debug_mode == 0 AND
+    config.dcdc_apd.enable == 1. We ran them unconditionally, and `enable` had no field on our
+    side at all: 7.5.1's dcdc_apd_cfg_set payload is 16 bytes and LEADS with `uint32_t enable`
+    (oracle usage[] help; dcdc_apd_cfg_set @0x12584-0x125a8 normalising param+0x0 to literal 1/0
+    before storing to ctrl+0x644). Ours was 12 bytes.
+    ⚠ RISK MEASURED BEFORE WRITING THE GATE, not after: a gate that reads a field nothing sets
+    would have "fixed" the storm by switching the code off. The spare's own STOCK firmware
+    answers `optic dcdcacg` -> enable=1, so the block still runs. Capture:
+    port_scoping/stock_bench_baseline/stock_dcdc_bosa_tx_cfg_2026-08-09.txt
+ 4. CALL ORDER — patch 700 had MOVED optic_check_rx_alarm ABOVE this block precisely because the
+    `continue`s made it unreachable. With the cause fixed, that workaround is itself a divergence:
+    it is undone here and the call returns to the oracle's position.
+    ⭐ 700's LESSON IS KEPT because it was right and it generalises: "leaf-correct is not
+    init-complete, from the other end — the function was verified and not what stands between the
+    loop head and it." 700 diagnosed the reachability correctly and treated the symptom.
+
+IDENTIFICATION OF ctrl+0x77c = config.debug_mode is by CORRESPONDENCE, not assumption: the
+oracle's own loop tail tests `lhu 0x578 == 0` then `lw 0x77c != 0`, and ours tests
+`temperature_ext == 0 || debug_mode == true` — same two tests, same order, immediately below.
+optic_dcdc_apd_update itself re-tests ctrl+0x77c and early-returns OK, which is what a debug-mode
+flag should do to a hardware write.
+
+NOT CHANGED, deliberately: optic_mm_thresh_calc has no counterpart in the oracle's
+optic_mm_calculate (13-callee set has no thresh call; the branch graph leaves no room between
+0xa43c and 0xa460). Deleting a call on the strength of an absence is how phantom regressions are
+made, and optic_calc_digitword has no oracle symbol to compare against — so the call stays and
+only its `continue` goes. Ledger item, not a fix.
+
+optic_check_tx_alarm @0xa468 is the remaining gap; it needs the bosa_tx 34-byte payload and lands
+in patches 760/770.
+
+GATE: build_verify.sh 2cl.
+--- a/src/drv_optic_common.c
++++ b/src/drv_optic_common.c
+@@ -1415,55 +1415,90 @@
+ 				OPTIC_DEBUG_ERR("power measurement: %d", ret);
+ 			}
+ 
+-			/* #FAITHFUL-PORT patch 700 — MOVED UP FROM WHERE 690 PUT IT.
+-			   690 placed this at the end of the 4.5.0 chain, BEHIND the three
+-			   `if (ret != OPTIC_STATUS_OK) continue;` guards on optic_dcdc_apd_update,
+-			   optic_calc_offset_and_thresh and optic_mm_thresh_calc. r128 booted clean
+-			   and the PRE-REGISTERED acceptance test caught it: loss_of_signal stayed 0
+-			   where stock reports 1, and /sys/kernel/debug/gpio showed `gpio-3 out` where
+-			   stock shows `in` — i.e. optic_gpio_set(3,1) never ran, so the LOS-assert arm
+-			   was never reached. The BODY was oracle-exact (gate 2cf); the CALL SITE was
+-			   gated more tightly than stock.
+-			   ORACLE: in optic_mm_calculate the equivalent steps (#7 optic_dcdc_apd_update
+-			   @0xa41c, #8 optic_calc_offset @0xa43c) are LOGGED AND NOT PROPAGATED, and the
+-			   branches at 0xa408/0xa414 SKIP them while still falling through to 0xa460
+-			   (optic_check_rx_alarm). Only ctrl+0x5fc != 2 and four earlier failures can
+-			   skip the alarm checks.
+-			   ⚠ WHY MOVING UP RATHER THAN DELETING THE `continue`s: the oracle's own order
+-			   is power_get -> dcdc -> calc -> check_rx_alarm, but this function's ONLY input
+-			   is calibrate.meas_power_1490_rssi, written by optic_mm_power_get above — it
+-			   reads nothing that dcdc/calc/thresh produce. So before-vs-after is equivalent
+-			   for its inputs, and moving it is the minimal change that restores the oracle's
+-			   REACHABILITY without altering 4.5.0's error handling for the rest of the loop
+-			   (the biasmod_average tail still bails as it did).
+-			   🔴 THE LESSON: leaf-correct is not init-complete, from the other end — I
+-			   verified the function and not what stands between the loop head and it. */
+-			optic_check_rx_alarm ( p_ctrl );
++			/* #FAITHFUL-750 -- the post-power tail of optic_mm_calculate, made oracle-exact.
++			   Oracle @0xa404-0xa468, decoded instruction by instruction:
++
++			     a404  lw    $2, 0x77c($16)       ; config.debug_mode
++			     a408  bnez  $2, 0xa460           ; debug mode -> SKIP the pair
++			     a410  lw    $3, 0x644($16)       ; config.dcdc_apd.enable
++			     a414  bne   $3, $2(=1), 0xa460   ; not enabled -> SKIP the pair
++			     a41c  jal   optic_dcdc_apd_update
++			     a424  beqz  $2, 0xa43c           ; ok -> skip the LOGGING only
++			     a42c  addiu $4, $zero, 0x1       ; LEVEL 1 = OPTIC_DBG_WRN
++			     a434  jal   optic_debug_print    ; $LC8 "optic_dcdc_apd_update(): %d"
++			     a43c  jal   optic_calc_offset    ; <-- FALLS THROUGH, unconditionally
++			     a444  beqz  $2, 0xa460
++			     a450  addiu $4, $zero, 0x1       ; LEVEL 1 = WRN again
++			     a458  jal   optic_debug_print    ; $LC9 "optic_calc_offset(): %d"
++			     a460  jal   optic_check_rx_alarm ; <-- FALLS THROUGH, unconditionally
++
++			   FOUR DEFECTS. The first two are #182's dmesg storm and its stalled cycle:
+ 
++			   1. CONTROL FLOW -- the oracle's `beqz` skips only the LOGGING; both arms fall
++			      into the next call. Our `continue` restarted the whole while-loop. With
++			      calibrate.temperature_ext pinned at 0 (#106 residue) the dcdc step fails
++			      EVERY tick with -4008 = EXTTEMP_UNDERRUN, so the cycle was abandoned at
++			      exactly that point every single time and nothing after it ever ran -- not
++			      calc_offset, not the alarm checks, not biasmod_average.
++			      This is the SAME defect patch 740 fixed one step earlier. 740 made the
++			      cycle reach here; here it stopped again, which is why the r133 dmesg storm
++			      MOVED from "eTemp overflow" to "optic_dcdc_apd_update(): -4008" instead of
++			      going away. Two instances of one bug, one step apart.
++			   2. LEVEL -- the oracle passes `$4 = 1` = OPTIC_DBG_WRN, silent at the default
++			      onu_debug_lvl (ERR). We used OPTIC_DEBUG_ERR => 1365 lines in ~90 s on
++			      r133 (~16/s). Lowering it is the FAITHFUL fix, not a suppression: WRN is
++			      the level stock prints this at.
++			   3. THE TWO GATES -- the oracle runs the dcdc/offset pair only when
++			      debug_mode == 0 AND config.dcdc_apd.enable == 1; we ran it unconditionally.
++			      `enable` had no field on our side at all until this patch (7.5.1's
++			      dcdc_apd_cfg_set payload leads with `uint32_t enable`).
++			      MEASURED, not assumed: the spare's own stock firmware reports
++			      `optic dcdcacg` -> enable=1, so adding the gate does NOT switch the block
++			      off on this unit. Capture:
++			      port_scoping/stock_bench_baseline/stock_dcdc_bosa_tx_cfg_2026-08-09.txt
++			      ctrl+0x77c == config.debug_mode is proven by correspondence, not guessed:
++			      the oracle's own loop-tail tests `lhu 0x578 == 0` then `lw 0x77c != 0`, and
++			      ours tests `temperature_ext == 0 || debug_mode == true` -- same two tests,
++			      same order, right below.
++			   4. CALL ORDER -- patch 700 had MOVED optic_check_rx_alarm UP above this block
++			      because the `continue`s made it unreachable. With the cause fixed that
++			      workaround is itself a divergence, so it is undone and the call sits where
++			      the oracle puts it (@0xa460, after calc_offset, ungated).
++			      KEEPING 700'S LESSON, which was correct and is durable: "leaf-correct is
++			      not init-complete, from the other end -- the function was verified and not
++			      what stands between the loop head and it." 700 diagnosed the reachability
++			      right; it treated the symptom (move the call) instead of the cause (the
++			      `continue`).
++
++			   optic_mm_thresh_calc has NO counterpart in the oracle's optic_mm_calculate:
++			   its 13-callee set contains no thresh call, and the branch graph leaves no room
++			   between calc_offset @0xa43c and check_rx_alarm @0xa460. It is KEPT -- deleting
++			   a call on the strength of an absence is how phantom regressions are made, and
++			   optic_calc_digitword has no oracle symbol to compare against -- but its
++			   `continue` goes for the same reason as the others: nothing in the oracle
++			   abandons the measure cycle here. Recorded as a ledger item, not fixed. */
+ #if (OPTIC_DCDC_APD_UPDATE == ACTIVE)
+-			/* temp -> VAPD, duty cycle saturation -> config apd */
+-			ret = optic_dcdc_apd_update ( p_ctrl );
+-			if (ret != OPTIC_STATUS_OK) {
+-				OPTIC_DEBUG_ERR("optic_dcdc_apd_update(): %d",
+-						ret);
+-				continue;
+-			}
++			if ((p_ctrl->config.debug_mode == false) &&
++			    (p_ctrl->config.dcdc_apd.enable == 1)) {
++				/* temp -> VAPD, duty cycle saturation -> config apd */
++				ret = optic_dcdc_apd_update ( p_ctrl );
++				if (ret != OPTIC_STATUS_OK)
++					OPTIC_DEBUG_WRN("optic_dcdc_apd_update(): %d",
++							ret);
+ 
+-			ret = optic_calc_offset_and_thresh ( p_ctrl );
+-			if (ret != OPTIC_STATUS_OK) {
+-	 			OPTIC_DEBUG_ERR("optic_calc_current_thresh(): %d",
+-	 					ret);
+-				continue;
++				ret = optic_calc_offset_and_thresh ( p_ctrl );
++				if (ret != OPTIC_STATUS_OK)
++					OPTIC_DEBUG_WRN("optic_calc_offset(): %d",
++							ret);
+ 			}
+-
+ #endif
++			optic_check_rx_alarm ( p_ctrl );
++
+ 			/** update LOS, RX Overload thresholds */
+ 			ret = optic_mm_thresh_calc ( p_ctrl );
+-			if (ret != OPTIC_STATUS_OK) {
++			if (ret != OPTIC_STATUS_OK)
+ 				OPTIC_DEBUG_ERR("optic_mm_thresh_calc(): %d",
+ 						ret);
+-				continue;
+-			}
+ 
+ 			/** debug mode? stop processing */
+ 			if ((p_ctrl->calibrate.temperature_ext == 0) ||
+--- a/src/drv_optic_common.h
++++ b/src/drv_optic_common.h
+@@ -601,6 +601,11 @@
+ 
+ /** dcdc apd config parameters */
+ struct optic_config_dcdc_apd {
++	/** DC/DC APD enabled, NORMALISED to exactly 0 or 1 (oracle ctrl+0x644).
++	    Read by optic_mm_calculate's `enable == 1` gate; measured on the spare's own
++	    stock firmware as 1 (`optic dcdcacg` -> enable=1, r_diff="10000 294000",
++	    v_ext=1689), so the gate does not disable the block on this unit. */
++	uint32_t enable;
+ 	/** external attenuation <<OPTIC_FLOAT2INTSHIFT_EXTATT */
+ 	uint16_t ext_att;
+ 	/** voltage divider, ext_att = (r_diff[1] + r_diff[0]) / r_diff[0] */
+--- a/src/drv_optic_dcdc_apd.c
++++ b/src/drv_optic_dcdc_apd.c
+@@ -42,6 +42,13 @@
+ 	if (param == NULL)
+ 		return OPTIC_STATUS_ERR;
+ 
++	/* #FAITHFUL-750: the oracle NORMALISES rather than copying --
++	   `beqz $3, 0x125a4` stores literal 1 for any non-zero input and 0 otherwise
++	   (dcdc_apd_cfg_set @0x12594-0x125a4). The measure-loop gate then tests
++	   `== 1`, so a caller passing e.g. 2 must still enable. Reproduce both halves:
++	   normalise here, compare against 1 there. */
++	p_ctrl->config.dcdc_apd.enable = (param->enable != 0) ? 1 : 0;
++
+ 	p_ctrl->config.dcdc_apd.v_ext = param->v_ext;
+ 
+ 	for (i=0; i<2; i++)
+@@ -81,6 +88,8 @@
+ 
+ 	memset ( param, 0, sizeof(struct optic_dcdc_apd_config) );
+ 
++	param->enable = p_ctrl->config.dcdc_apd.enable;
++
+ 	for (i=0; i<2; i++)
+ 		param->r_diff[i] = p_ctrl->config.dcdc_apd.r_diff[i];
+ 
+--- a/src/drv_optic_cli.c
++++ b/src/drv_optic_cli.c
+@@ -1061,6 +1061,7 @@
+ 		"Short Form: dcdcacs" OPTIC_CRLF
+ 		OPTIC_CRLF
+ 		"Input Parameter" OPTIC_CRLF
++		"- uint32_t enable" OPTIC_CRLF
+ 		"- uint32_t r_diff[2]" OPTIC_CRLF
+ 		"- uint32_t v_ext" OPTIC_CRLF
+ 		OPTIC_CRLF
+@@ -1075,8 +1076,8 @@
+ 	if ((ret = optic_cli_check_help(p_cmd, usage, bufsize_max, p_out)) >= 0) {
+ 		return ret;
+ 	}
+-	ret = optic_cli_sscanf(p_cmd, "%u[2] %u", &param.r_diff[0], &param.v_ext);
+-	if (ret != 3) {
++	ret = optic_cli_sscanf(p_cmd, "%u %u[2] %u", &param.enable, &param.r_diff[0], &param.v_ext);
++	if (ret != 4) {
+ 		return optic_cli_check_help("-h", usage, bufsize_max, p_out);
+ 	}
+ 	fct_ret = dcdc_apd_cfg_set(p_dev, &param);
+@@ -1106,6 +1107,7 @@
+ 		OPTIC_CRLF
+ 		"Output Parameter" OPTIC_CRLF
+ 		"- enum optic_errorcode errorcode" OPTIC_CRLF
++		"- uint32_t enable" OPTIC_CRLF
+ 		"- uint32_t r_diff[2]" OPTIC_CRLF
+ 		"- uint32_t v_ext" OPTIC_CRLF
+ 		OPTIC_CRLF;
+@@ -1118,7 +1120,7 @@
+ 		return ret;
+ 	}
+ 	fct_ret = dcdc_apd_cfg_get(p_dev, &param);
+-	return sprintf(p_out, "errorcode=%d r_diff=\"%u %u\" v_ext=%u " OPTIC_CRLF, (int)fct_ret, param.r_diff[0], param.r_diff[1], param.v_ext);
++	return sprintf(p_out, "errorcode=%d enable=%u r_diff=\"%u %u\" v_ext=%u " OPTIC_CRLF, (int)fct_ret, param.enable, param.r_diff[0], param.r_diff[1], param.v_ext);
+ }
+ 
+ /** Handle command
+--- a/src/include/drv_optic_dcdc_apd_interface.h
++++ b/src/include/drv_optic_dcdc_apd_interface.h
+@@ -49,6 +49,12 @@
+ /** APD configuration parameters. Used by \ref FIO_DCDC_APD_CFG_SET and
+     \ref FIO_DCDC_APD_CFG_GET. */
+ struct optic_dcdc_apd_config {
++	/** DC/DC APD enable. NEW in the 7.5.1 wire layout, which leads with this field:
++	    the oracle's usage[] help reads "uint32_t enable / uint32_t r_diff[2] /
++	    uint32_t v_ext" (16 bytes), and dcdc_apd_cfg_set @0x12584-0x125a8 loads
++	    param+0x0 and stores 1 or 0 to ctrl+0x644 accordingly, then param+0x4/+0x8
++	    to r_diff and param+0xc to v_ext. Our 12-byte payload was missing it. */
++	uint32_t enable;
+ 	/** Voltage divider value,
+ 	    ext_att = (r_diff[1] + r_diff[0]) / r_diff[0] */
+ 	uint32_t r_diff[2];

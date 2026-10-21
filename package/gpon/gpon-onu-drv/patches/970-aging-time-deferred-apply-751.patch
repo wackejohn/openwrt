@@ -1,0 +1,322 @@
+#132 residue + #144: the DEFERRED AGING-TIME mechanism, and the byte our ACL lock should have read.
+
+Two findings, both of the same shape — state the oracle keeps that we did not — and both settled from
+the binary with ctx_access, no hardware.
+
+=== A. THE DEFERRED AGING TIME (#132's last open item) ===
+#132's callee-set diff of gpe_low_level_modules_enable found the oracle calling
+`gpe_aging_time_modify` (@0x3bc8c, 324 B) guarded by a value at ctrl+0x12FF8 it reads/tests/CLEARS,
+and recorded "we have neither the function nor the field". Decoded in full:
+
+  gpe_aging_time_set @0x3bdd0 (224 B) does FOUR things, only the last touching hardware:
+    1. RANGE  aging_time < 0xDB61 (56161) else **literal -5** (@0x3bdf8 / @0x3be30).
+              Our ONU_GPE_COP_AGE_MAX is 56160 = the same boundary. ✔
+    2. DEDUPE if the stored value already equals the request -> return 0, do NOTHING (@0x3be58).
+    3. STORE  the new value ⚠ **UNCONDITIONALLY** — @0x3be70 `sw $2,0x2ff8($3)` is in the DELAY SLOT
+              of @0x3be6c `beqz $4` (the gate test), so it is recorded whether or not it can be
+              applied yet. Getting this wrong either way changes what gpe_cfg_get reports and
+              whether gpellme has anything to drain.
+    4. APPLY  only if the gate byte is set, by TAIL-CALLING _modify (@0x3be90 `j`).
+  gpe_low_level_modules_enable @0x228d4-0x228e8 then drains it:
+              lw $5,0x2ff8 ; beqz ; sw $zero,0x2ff8 ; jal gpe_aging_time_modify
+              ...and sets the gate byte to 1 at @0x228f8, AFTER the drain.
+
+  ⇒ OUR OLD CODE HAD NEITHER HALF: it applied immediately and unconditionally and stored nothing. So
+    an aging time configured before the low-level modules came up was pushed at hardware that was
+    not ready and then never re-applied; one configured after was never recorded.
+
+  ⭐ THE TWO FIELDS WERE IDENTIFIED, NOT GUESSED — `./ctx_access.py` enumerated every addressing form:
+    ctrl+0x12FF8 (5 accesses): gpellme READ+CLEAR · **gpe_cfg_get READ** · _set READ+WRITE
+        ⇒ it is not merely "pending": it is the configured aging time that `onu gpecg` REPORTS.
+    ctrl+0xE938  (3 accesses): onu_is_initialized READ · gpellme WRITE 1 · gpe_aging_time_set READ
+        ⇒ and the oracle's onu_is_initialized is `lbu $2,-0x16c8($2)` off onu_control, i.e. byte-for-
+          byte our `onu_control[0].init`. ⛔ So this patch REUSES ctrl->init and does not invent a
+          second flag for one piece of state (#124's lesson).
+
+  ⭐ A THIRD DEFECT FELL OUT: gpe_cfg_get had `\todo add handling for aging time` + `aging_time = 0`,
+    so `onu gpecg` reported 0 whatever was configured. The oracle reads the stored value there
+    (@0x22b6c). #134's getter shape exactly — a getter answering a constant.
+
+  ⚠ THE ARITHMETIC LOOKS DIFFERENT AND IS IDENTICAL — do not "fix" it. The oracle emits
+    `(aging*125)>>4`; our source says `(aging*1000)>>7`. 1000/128 == 125/16 == 7.8125, and since
+    a*1000 = a*125*8, floor(8x/128) == floor(x/16) for every non-negative integer. GCC just
+    strength-reduced the vendor's constant. `prescale` (drv_onu_gpe_tables.c:56) is likewise already
+    the oracle's u16 shadow at .bss+0x5780.
+  ⚠ NOT BUNDLED, on purpose: the oracle returns -3099 where we return GPE_STATUS_ERR on a failed COP
+    write, and the `ONU_COP_BUGFIX`/is_falcon_chip_a11() bracket around the timer half is 4.5.0-only
+    (the oracle has no chip guard here). Both are their own decisions; this image tests one variable.
+
+=== B. #144: OUR "ACL LAYOUT LOCK" WAS THE GPE-INITIALISED FLAG ===
+static_audit flagged `gpe_acl_layout_locked` READ-ONLY-ABSENT — a private static nothing wrote, with
+a TODO. The oracle check settled what the byte is: `./ctx_access.py --ctrl 0xe939` gives 8 accessors,
+and `gpe_is_initialized` @0x2ba60 IS EXACTLY `lbu $2,-0x16c7($2)` off onu_control — the same byte —
+with three more reads inside the ioctl dispatcher (0x4c008/0x4c060/0x4c0c0, the is_cmd_allowed ->
+ONU_STATUS_GPE_NOT_INITIALIZED check). gpe_acl_layout_cfg_set @0x30870 only LOADS it.
+⇒ ctrl+0xE939 is the GPE-initialised flag; "ACL lock" was a misreading. We already have it as
+  ctrl->gpe_init, so the fix is to read the real field. BEHAVIOURAL: our ACL layout stayed changeable
+  after GPE init where stock returns -3011.
+
+⚠ #144's OTHER row is NOT a defect and is ledgered instead of "fixed": `netdev_os_init_done`
+  (ctrl+0x102B0 — ⓘ and note the base, `lbu $3,0x2b0($2)` with $2 = ctrl+0x10000, NOT ctrl+0x2b0;
+  ctx_access matched the raw displacement and I checked the base rather than trusting the row) is
+  READ by lan_netdev_init_cfg_set and WRITTEN only by lan_netdev_os_init @0x4d9e4/@0x4d9f4 — which
+  in our tree is a DELIBERATE STUB (3.10 MDIO-bus glue). A never-written latch is the CORRECT
+  consequence of that stub; adding a store would be a latch for an init that never happened, i.e.
+  the hollow-wrapper shape. Effect: lan_netdev_init_cfg_set never becomes inert. Unobservable while
+  the glue is stubbed.
+
+LANDED
+  drv_onu_gpe_tables.c  split gpe_aging_time_set -> _modify (apply) + _set (validate/dedupe/store/
+                        gated apply) + a non-static shim; the module-global stored aging time
+  drv_onu_gpe.c         gpellme drains the stored value (read/test/clear) before setting ctrl->init;
+                        gpe_cfg_get reports it; gpe_acl_layout_cfg_set reads ctrl->gpe_init
+
+--- a/src/drv_onu_abi751.h
++++ b/src/drv_onu_abi751.h
+@@ -88,6 +88,12 @@
+ enum onu_errorcode lan_port_mac_cfg_set(struct onu_device *p_dev, void *buf);
+ enum onu_errorcode lan_port_mac_disable(struct onu_device *p_dev, void *buf);
+ enum onu_errorcode lan_port_mac_enable(struct onu_device *p_dev, void *buf);
++/* patch 970 (#132 residue): the non-static shim gpe_low_level_modules_enable uses to drain a
++   deferred aging time. Declared here so both translation units agree and -Wmissing-prototypes
++   stays quiet; gpe_aging_time_modify itself stays static, as it is in the oracle. */
++enum onu_errorcode gpe_aging_time_modify_apply(struct onu_device *p_dev, uint32_t aging_time);
++extern uint32_t gpe_aging_time_stored;	/* oracle onu_control+0x12FF8 */
++
+ enum onu_errorcode lan_synce_cfg_get(struct onu_device *p_dev, void *buf);
+ enum onu_errorcode lan_synce_cfg_set(struct onu_device *p_dev, void *buf);
+ enum onu_errorcode lan_synce_pin_cfg_get(struct onu_device *p_dev, void *buf);
+--- a/src/drv_onu_gpe_tables.c
++++ b/src/drv_onu_gpe_tables.c
+@@ -2886,8 +2886,44 @@
+ 	return ONU_STATUS_OK;
+ }
+ 
+-enum onu_errorcode gpe_aging_time_set(struct onu_device *p_dev,
+-				      const struct sce_aging_time *in)
++/* #FAITHFUL-PORT (task #132 residue): the 7.5.1 aging-time pair, SPLIT as the oracle splits it.
++   4.5.0 had ONE function; 7.5.1 has gpe_aging_time_set@0x3bdd0 (validate + store + GATED apply) and
++   gpe_aging_time_modify@0x3bc8c (the COP write + trigger/timer work), and the split point IS the
++   deferred-apply mechanism #132's callee diff found missing from gpe_low_level_modules_enable.
++
++   THE STORED AGING TIME = oracle onu_control+0x12FF8. Access set enumerated EXHAUSTIVELY with
++   ./ctx_access.py --ctrl 0x12ff8 (5 accesses, every addressing form):
++       gpe_low_level_modules_enable  @0x228d4 READ   @0x228e0 CLEAR
++       gpe_cfg_get                   @0x22b6c READ          <- it is REPORTED to userspace
++       gpe_aging_time_set            @0x3be54 READ   @0x3be70 WRITE
++   so it is NOT merely a "pending" flag as the #132 note called it: it is the configured aging time
++   that `onu gpecg` reports, and gpellme consumes-and-clears it as the apply-on-enable trigger.
++   ctrl+0x1xxxx does not map in our layout, so it lives here -- module-global rather than file-static
++   because gpe_cfg_get in drv_onu_gpe.c is one of the oracle's own three readers.
++
++   THE APPLY GATE = oracle onu_control+0xE938, and WE ALREADY HAVE IT: ./ctx_access.py --ctrl 0xe938
++   gives exactly 3 accesses -- onu_is_initialized (read), gpe_low_level_modules_enable (write 1),
++   gpe_aging_time_set (read) -- and the oracle's onu_is_initialized is `lbu $2,-0x16c8($2)` off
++   onu_control, byte-for-byte our `onu_control[0].init`. So this uses ctrl->init and does NOT invent
++   a second name for one piece of state (#124's lesson). */
++uint32_t gpe_aging_time_stored;		/* oracle onu_control+0x12FF8 */
++
++/** Apply an aging time to the hardware. #FAITHFUL-PORT: oracle gpe_aging_time_modify@0x3bc8c, 324 B.
++
++    ⚠ THE ARITHMETIC LOOKS DIFFERENT FROM THE ORACLE'S AND IS IDENTICAL -- do not "fix" it. The
++    oracle emits `(aging*125) >> 4` (sll 7 / sll 2 / subu / addu / ext 4,25 at 0x3bd04-0x3bd18); our
++    source says `(aging*1000) >> 7`. 1000/128 == 125/16 == 7.8125, and since a*1000 = a*125*8,
++    floor(8x/128) == floor(x/16) for every non-negative integer, so they agree on ALL inputs -- GCC
++    strength-reduced the vendor's constant. The prescale likewise: the oracle's
++    onu_round_div(aging*298, 0x100) is exactly ONU_GPE_COP_PSCALE_FAC_SET=298 / _DIV_SET=256, and
++    `prescale` (line 56 of this file) is already the oracle's u16 shadow at .bss+0x5780 (`sh $2,
++    0x5780($5)` @0x3bcec), written before the COP write on both sides.
++    ⚠ NOT CHANGED HERE, deliberately, so this image tests one variable: the oracle returns -3099
++    where we return GPE_STATUS_ERR on a failed COP write and a failed fsqm_segment_alloc; and the
++    ONU_COP_BUGFIX / is_falcon_chip_a11() bracket below is 4.5.0-ONLY (the oracle has no chip guard
++    here at all). Removing that bracket is an errata decision of task #39's kind, on its own. */
++static enum onu_errorcode gpe_aging_time_modify(struct onu_device *p_dev,
++						uint32_t aging_time)
+ {
+ 	enum onu_errorcode ret = ONU_STATUS_OK;
+ 	enum cop_errorcode cop_ret;
+@@ -2913,15 +2949,13 @@
+ 	 * prescale_factor = aging_time * 298 >> 8
+ 	 */
+ 
+-	/* check max range: 15,6 [h] * 3600 */
+-	if (in->aging_time > ONU_GPE_COP_AGE_MAX)
+-		return ONU751_VALUE_RANGE_ERR;
+-
+-	ONU_DEBUG_MSG("age time: %u", in->aging_time);
++	/* The range check lives in gpe_aging_time_set now, exactly as the oracle splits it: only the
++	   SETTER validates (@0x3bdf8 `sltu $2,$6,0xdb61`), and _modify is also reached from gpellme,
++	   where the value was already validated on its way into the store. */
++	ONU_DEBUG_MSG("age time: %u", aging_time);
+ 
+ 	prescale = (uint16_t)onu_round_div(
+-				((uint32_t)in->aging_time) *
+-					ONU_GPE_COP_PSCALE_FAC_SET,
++				aging_time * ONU_GPE_COP_PSCALE_FAC_SET,
+ 				ONU_GPE_COP_PSCALE_DIV_SET);
+ 
+ 	entry.data.message.data[0] = prescale;
+@@ -2935,8 +2969,7 @@
+ #endif
+ 	onu_timer_stop(ONU_TIMER_AGING_TRIG);
+ 
+-	ctrl->gpe_aging_trigger.ttrig =
+-				(((uint32_t)in->aging_time) * 1000) >> 7;
++	ctrl->gpe_aging_trigger.ttrig = (aging_time * 1000) >> 7;
+ 
+ 	if (ctrl->gpe_aging_trigger.ttrig) {
+ 		if (ctrl->gpe_aging_trigger.lsa == ONU_GPE_LLT_NIL) {
+@@ -2967,6 +3000,52 @@
+ 
+ 	return ONU_STATUS_OK;
+ }
++/** Configure the SCE aging time. #FAITHFUL-PORT: oracle gpe_aging_time_set@0x3bdd0, 224 B.
++
++    The oracle does FOUR things and only the last touches hardware:
++      1. RANGE  `aging_time < 0xDB61` (56161) else **literal -5** (@0x3bdf8 / @0x3be30). Our
++                ONU_GPE_COP_AGE_MAX is 56160 -- the same boundary -- and ONU751_VALUE_RANGE_ERR is -5.
++      2. DEDUPE if the stored value already equals the request, return 0 having done NOTHING
++                (@0x3be54 lw / @0x3be58 bne / @0x3be60 return 0).
++      3. STORE  the new value ⚠ **UNCONDITIONALLY**: @0x3be70 `sw $2,0x2ff8($3)` sits in the DELAY
++                SLOT of @0x3be6c `beqz $4` (the gate test), so the value is recorded whether or not
++                it can be applied yet. Getting this wrong in either direction changes what
++                gpe_cfg_get reports and whether gpellme has anything to drain.
++      4. APPLY  only if the gate byte is set (`lbu $4,-0x16c8($3)` = ctrl->init), by TAIL-CALLING
++                gpe_aging_time_modify (@0x3be90 `j`). Otherwise return 0 with the value merely
++                stored, for gpellme to apply when the low-level modules come up.
++
++    ⇒ OUR OLD CODE HAD NEITHER HALF: it applied immediately and unconditionally and stored nothing.
++      An aging time set BEFORE the modules were enabled was pushed at hardware that was not ready and
++      then never re-applied; one set after was never recorded, so gpe_cfg_get had nothing to report. */
++enum onu_errorcode gpe_aging_time_set(struct onu_device *p_dev,
++				      const struct sce_aging_time *in)
++{
++	struct onu_control *ctrl = (struct onu_control *)p_dev->ctrl;
++
++	/* check max range: 15,6 [h] * 3600 */
++	if (in->aging_time > ONU_GPE_COP_AGE_MAX)
++		return ONU751_VALUE_RANGE_ERR;		/* oracle @0x3be30: literal -5 */
++
++	if (gpe_aging_time_stored == in->aging_time)	/* oracle @0x3be58 */
++		return ONU_STATUS_OK;			/* unchanged -> total no-op */
++
++	/* Recorded even when it cannot be applied: the oracle's store is in the gate's delay slot. */
++	gpe_aging_time_stored = in->aging_time;		/* oracle @0x3be70 */
++
++	if (!ctrl->init)				/* oracle @0x3be68 lbu ctrl+0xE938 */
++		return ONU_STATUS_OK;			/* deferred; gpellme will drain it */
++
++	return gpe_aging_time_modify(p_dev, in->aging_time);	/* oracle @0x3be90 tail call */
++}
++
++/** Non-static shim so gpe_low_level_modules_enable can drain the deferred value without
++    gpe_aging_time_modify having to become global (the oracle keeps it local too). */
++enum onu_errorcode gpe_aging_time_modify_apply(struct onu_device *p_dev, uint32_t aging_time)
++{
++	return gpe_aging_time_modify(p_dev, aging_time);
++}
++
+ enum onu_errorcode gpe_aging_time_get(	struct onu_device *p_dev,
+ 					struct sce_aging_time *out)
+ {
+--- a/src/drv_onu_gpe.c
++++ b/src/drv_onu_gpe.c
+@@ -717,10 +717,20 @@
+ 	return ONU_STATUS_OK;
+ }
+ 
+-/* ACL-layout lock (oracle byte @ctrl+0xE939): 0=unlocked at init. Nothing in our tree
+-   sets it yet, so cfg_set proceeds — matches the oracle at init. TODO: wire if an oracle
+-   path freezes the layout. */
+-static bool gpe_acl_layout_locked;
++/* 🔴 #144, RESOLVED 2026-08-05 BY IDENTIFYING THE BYTE: this used to be a private `static bool
++   gpe_acl_layout_locked` that NOTHING ever wrote, with a TODO saying "wire if an oracle path freezes
++   the layout". static_audit flagged it (READ-ONLY-ABSENT: GCC folded the constant 0 and deleted the
++   object), and the oracle check settled what the byte actually is.
++   `./ctx_access.py --ctrl 0xe939` gives 8 accessors, and the decisive two are:
++       gpe_is_initialized      @0x2ba60  IS EXACTLY `lbu $2, -0x16c7($2)` off onu_control
++       gpe_acl_layout_cfg_set  @0x30870  `lbu $5, -0x16c7($5)`  (a LOAD, not a store)
++   plus three reads inside the ioctl dispatcher (0x4c008/0x4c060/0x4c0c0 — the is_cmd_allowed →
++   ONU_STATUS_GPE_NOT_INITIALIZED check) and one in onu_cli_command_execute.
++   ⇒ ctrl+0xE939 is NOT an ACL-specific lock at all: it is the **GPE-initialised flag**, and
++   gpe_acl_layout_cfg_set simply refuses to change the layout once GPE is up. We ALREADY HAVE that
++   flag as ctrl->gpe_init (set at the end of gpe_modules_init below), so the fix is to read the real
++   thing rather than a second name for it — the #124 lesson: one piece of state, one owner.
++   ⇒ BEHAVIOURAL: our ACL layout stayed changeable after GPE init, where stock returns -3011. */
+ 
+ /* #FAITHFUL-PORT (task #64): ACL layout cfg get/set — the per-port ACL end-index
+    (gpe_acl_end_idx[], oracle ctrl+0x12f98, read by gpe_acl_init). Personally verified vs
+@@ -756,9 +766,9 @@
+ 		ONU_DEBUG_ERR("gpe_acl_layout_cfg_set: zero end-index");
+ 		return ONU751_VALUE_RANGE_ERR;
+ 	}
+-	if (gpe_acl_layout_locked) {
+-		ONU_DEBUG_ERR("gpe_acl_layout_cfg_set: ACL layout locked");
+-		return GPE_STATUS_NOT_AVAILABLE;	/* oracle @0x30890: locked -> -0xbc3 (-3011) */
++	if (((struct onu_control *)p_dev->ctrl)->gpe_init) {	/* oracle @0x30870 lbu ctrl+0xE939 */
++		ONU_DEBUG_ERR("gpe_acl_layout_cfg_set: GPE already initialised, layout frozen");
++		return GPE_STATUS_NOT_AVAILABLE;	/* oracle @0x30890: -0xbc3 (-3011) */
+ 	}
+ 	gpe_acl_end_idx[port] = value;
+ 	return ONU_STATUS_OK;
+@@ -5969,6 +5979,17 @@
+ 	return gpe_modules_init(p_dev, true, param);
+ }
+ 
++/* Both live in drv_onu_gpe_tables.c. `gpe_aging_time_modify` itself stays static there (the oracle
++   keeps it local too) and is reached through a thin non-static shim, which keeps the single caller
++   explicit and the oracle's locality intact.
++   ⚠ Declared LOCALLY here as well as in drv_onu_abi751.h, because this file does not include that
++   header — the same local-extern idiom drv_onu_cli.c uses for lan_total_counter_get and
++   gpe_vinax_tag_cfg_set. The header copy is what keeps -Wmissing-prototypes quiet at the
++   definition site; this copy is what makes the symbol visible at the call site. */
++extern uint32_t gpe_aging_time_stored;
++extern enum onu_errorcode gpe_aging_time_modify_apply(struct onu_device *p_dev,
++						      uint32_t aging_time);
++
+ enum onu_errorcode
+ gpe_low_level_modules_enable(struct onu_device *p_dev,
+ 			     const struct gpe_ll_mod_sel *param)
+@@ -6116,7 +6137,25 @@
+ 	   ONE variable): the oracle's gpellme also calls `gpe_aging_time_modify` (@0x3bc8c, 324 B) at
+ 	   0x228e4, guarded by a pending value at ctrl+0x12ff8 which it reads, tests, and CLEARS
+ 	   (`lw $5,0x2ff8; beqz; sw $zero,0x2ff8`). We have neither the function nor the field — a
+-	   deferred aging-time that never gets drained. Its own patch. */
++	   deferred aging-time that never gets drained. ✅ CLOSED by patch 970, below. */
++
++	/* #FAITHFUL-PORT (task #132 residue): drain a deferred aging time. Oracle @0x228d4-0x228e8:
++	       lw   $5, 0x2ff8($2)      ; the stored aging time (ctrl+0x12FF8)
++	       beqz $5, +0x14           ; nothing stored -> skip
++	       sw   $zero, 0x2ff8($2)   ; CLEAR it
++	       jal  gpe_aging_time_modify
++	   ⚠ THE CLEAR IS PART OF THE CONTRACT AND IS VISIBLE IN gpe_cfg_get: that getter reads the
++	   same field, so after gpellme drains it `onu gpecg` reports aging_time 0 again. That is the
++	   oracle's behaviour, not an oversight of ours — the field means "configured but not yet
++	   applied", and once applied there is nothing pending to report.
++	   ⚠ ORDER MATTERS: this runs BEFORE ctrl->init is set, so it calls the apply path DIRECTLY
++	   rather than through gpe_aging_time_set — which would see init==0 and re-defer forever. */
++	if (gpe_aging_time_stored != 0) {
++		uint32_t aging = gpe_aging_time_stored;
++
++		gpe_aging_time_stored = 0;
++		(void)gpe_aging_time_modify_apply(p_dev, aging);
++	}
+ 
+ 	((struct onu_control*)p_dev->ctrl)->init = true;
+ 
+@@ -6216,9 +6255,12 @@
+ 
+ 	octrlg_dbru_mode_dbg_get(&param->dbru_dbg_mode);
+ 
+-	/** \todo add handling for aging time
+-	*/
+-	param->aging_time = 0;
++	/* #FAITHFUL-PORT (task #132 residue): was `\todo add handling for aging time` + a hardcoded
++	   0, so `onu gpecg` reported 0 whatever had been configured. The oracle reads the stored
++	   aging time here — @0x22b6c `lw $3, 0x2ff8($17)` — one of the three accessors ctx_access
++	   finds for onu_control+0x12FF8. Same defect shape as #134's getters: a getter answering a
++	   constant because the state behind it was never wired. */
++	param->aging_time = gpe_aging_time_stored;
+ 
+ 	return ONU_STATUS_OK;
+ }

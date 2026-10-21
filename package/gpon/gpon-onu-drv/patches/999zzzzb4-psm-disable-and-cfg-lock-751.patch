@@ -1,0 +1,180 @@
+mod_onu: finish psm_fsm_disable, and lock psm_cfg_set — both exposed BY landing the FSM
+
+Two real gaps that only became gaps when 999zzzzb3 made the PSM FSM live. Both were found
+by gates, not by reading:
+
+1. psm_fsm_disable was a 56-byte stub against the oracle's 148 (ko_audit SIZE-UNDERSIZE,
+   62% unaccounted). Its own comment justified the stub with "the FSM tick is not ported so
+   state never leaves idle(0) — this path is unreachable", which was true and is now false.
+   ⛔ And the stub was worse than incomplete: it returned OK unconditionally, telling userland
+   the FSM had stopped while the thread was still running and could still arm the laser.
+   Now the oracle's full body — locked state read, post 0x1000, then up to 100 rounds of
+   {read state, sleep 10 ms, test}, else a level-2 print and -1.
+   ⚠ The read-then-sleep ORDER is the oracle's and is kept: a state already 0 on the first
+   turn still costs one 10 ms sleep before the test sees it.
+
+2. psm_cfg_set did its compare and its 40-byte copy with no lock. The oracle holds psm_lock
+   across both (@0x41280 acquire, @0x41328/@0x4135c release). Until b3 nothing else read
+   psm_cfg_store; the FSM thread now reads it on every wake, so an unlocked write is a torn
+   read and a timer can be armed from a config that was never set as a unit.
+   ⚠ The lock is dropped BEFORE psm_fsm_disable, as the oracle does — that function sleeps up
+   to a second and holding it there would deadlock against every softirq psm_event_set.
+
+Also adds psm_state_get_locked (oracle anon@0x3f898), whose state load sits in the
+onu_spin_lock_release jal's DELAY SLOT and is therefore a LOCKED read, not a post-release one.
+
+⚠ ko_audit attributes that anon to psm_cfg_set; measured, psm_cfg_set has no direct call to it
+(its only .text relocations are two intra-function j to 0x41368/0x4136c) — it reaches it only
+through psm_fsm_disable.
+diff -urN a/src/drv_onu_gpe.c b/src/drv_onu_gpe.c
+--- a/src/drv_onu_gpe.c	2026-09-01 15:51:42.448577753 +0100
++++ b/src/drv_onu_gpe.c	2026-09-01 15:51:42.453077576 +0100
+@@ -1275,16 +1275,32 @@
+ {
+ 	const uint32_t *in = (const uint32_t *)buf;
+ 	enum onu_errorcode ret;
++	unsigned long flags = 0;
+ 
+ 	/* oracle @0x4121c: mode (in[0]) valid iff < 3 (0/1/2) or == 4 */
+ 	if (in[0] >= 3 && in[0] != 4) {
+ 		ONU_DEBUG_ERR("psm_cfg_set: invalid mode %u", in[0]);
+ 		return ONU751_VALUE_RANGE_ERR;
+ 	}
+-	/* oracle @0x41290: identical config -> return OK without an FSM restart */
+-	if (memcmp(psm_cfg_store, in, sizeof(psm_cfg_store)) == 0)
+-		return ONU_STATUS_OK;
++	/* #FAITHFUL-PORT(999zzzzb4): HOLD psm_lock ACROSS THE COMPARE **AND** THE COPY.
++	   ORACLE @0x41280 `jal onu_spin_lock_get` … @0x41290 `jal memcmp` … and the release is at
++	   @0x41328 / @0x4135c — i.e. one critical section spanning the comparison and the 40-byte
++	   `lwl/lwr`+`swl/swr` copy, with a release on BOTH exits.
++	   ⭐ WHY IT MATTERS NOW AND DID NOT BEFORE: until 999zzzzb3 nothing else read
++	   `psm_cfg_store`, so an unlocked 40-byte memcpy was harmless. The FSM thread now reads it
++	   on every wake (the mode in the state-3 poll arm, the sleep intervals in states 2/4/5/7),
++	   so an unlocked write here is a TORN READ — the thread can see half the old config and
++	   half the new one and arm a timer from a value that was never set as a unit.
++	   ⚠ The lock is dropped BEFORE psm_fsm_disable, deliberately: that function sleeps for up
++	   to a second, and the oracle releases at @0x41328 before calling it @0x41330. Holding it
++	   across the sleep would be an ours-only deadlock against every softirq psm_event_set. */
++	onu_spin_lock_get(&psm_lock, &flags);
++	if (memcmp(psm_cfg_store, in, sizeof(psm_cfg_store)) == 0) {
++		onu_spin_lock_release(&psm_lock, flags);
++		return ONU_STATUS_OK;			/* oracle @0x41290 -> @0x41368 */
++	}
+ 	memcpy(psm_cfg_store, in, sizeof(psm_cfg_store));
++	onu_spin_lock_release(&psm_lock, flags);	/* oracle @0x41328, BEFORE the disable */
+ 	ret = psm_fsm_disable(p_dev);		/* oracle @0x41330 */
+ 	if (ret != ONU_STATUS_OK)		/* oracle @0x41338: propagate disable error */
+ 		return ret;
+@@ -1372,26 +1388,100 @@
+ 	return psm_event_set(*(const uint32_t *)buf & 0xffffu);
+ }
+ 
++/** oracle `anon@0x3f898`, 100 B — a LOCKED read of the current FSM state.
++
++    #FAITHFUL-PORT(999zzzzb4). Body verbatim: `onu_spin_lock_get(psm+0x98, 1, &flags)` @0x3f8bc ·
++    `onu_spin_lock_release(psm+0x98, 1, flags, tag)` @0x3f8d8 · and the state load
++    `lw $17,0x3c($17)` @0x3f8dc sits in THAT `jal`'s DELAY SLOT, so it executes while the lock is
++    still held and the value returned @0x3f8e4 is the locked one. Reading it as a post-release
++    load would make this an unlocked read and lose the whole point of the helper.
++    ⚠ Its two callers are `psm_fsm_disable` (twice) and nothing else; `psm_cfg_set` reaches it
++    only THROUGH `psm_fsm_disable` — ko_audit attributes it to `psm_cfg_set` transitively, and a
++    direct call is NOT there (measured: `psm_cfg_set`'s only `.text` relocations are two
++    intra-function `j` to 0x41368/0x4136c). */
++static uint32_t psm_state_get_locked(void)
++{
++	unsigned long flags = 0;
++	uint32_t v;
++
++	/* ⚠ The lock/read/unlock is written out here rather than routed through
++	   `psm_locked_get32` (the same shape, in the engine block) purely for DECLARATION ORDER:
++	   this function has to sit next to psm_fsm_disable, its only caller, and that is ~9000
++	   lines above where the engine block declares that helper. Same three instructions. */
++	onu_spin_lock_get(&psm_lock, &flags);
++	v = psm_state_store[0];
++	onu_spin_lock_release(&psm_lock, flags);
++	return v;
++}
++
+ enum onu_errorcode psm_fsm_enable(struct onu_device *p_dev)
+ {
+-	(void)p_dev;				/* oracle @0x41108 */
+-	if (psm_state_store[0] != 0)		/* not idle -> reject */
+-		return ONU_STATUS_ERR;		/* -1 */
+-	psm_event_set(0x800);			/* enable event (oracle discards the return) */
+-	return ONU_STATUS_OK;
++	(void)p_dev;
++	/* #FAITHFUL-PORT(999zzzzb4): the state test is a LOCKED read. ORACLE @0x41124
++	   `jal 0x3f898` then @0x4112c `bnez $2,0x41144` -> -1; ours read psm_state_store[0]
++	   directly. Unlocked was harmless while nothing wrote the word; the FSM thread and
++	   psm_state_set now both do, so an unlocked read here can see a half-updated state pair.
++	   ⭐ ko_audit found this indirectly and the indirection is worth recording: its row was
++	   MISSING-ANON-STATIC on **psm_cfg_set**, because GCC INLINES psm_fsm_enable into it, so
++	   the missing locked read surfaced under the caller's name, not this function's. */
++	if (psm_state_get_locked() != 0)		/* @0x4112c: not idle -> reject */
++		return ONU_STATUS_ERR;			/* @0x41144: -1 */
++	psm_event_set(0x800);				/* @0x41134, a1 in the delay slot @0x41138 */
++	return ONU_STATUS_OK;				/* @0x41140 */
+ }
+ 
+ enum onu_errorcode psm_fsm_disable(struct onu_device *p_dev)
+ {
+-	(void)p_dev;				/* oracle @0x41158 */
+-	if (psm_state_store[0] == 0)		/* already idle */
++	uint32_t i;
++
++	(void)p_dev;
++	/* #FAITHFUL-PORT(999zzzzb4) — ORACLE psm_fsm_disable @0x41158, 148 B, in full.
++	   ⭐ THIS BODY WAS A 56-BYTE STUB, AND THE STUB'S OWN JUSTIFICATION EXPIRED WHEN THE FSM
++	   LANDED. It read: "the oracle posts 0x1000 then polls state->0 up to 100x10ms (else -1);
++	   the FSM tick is not ported so state never leaves idle(0) — this path is unreachable."
++	   That was true and is now false: 999zzzzb3 landed the thread, the timer and all eleven
++	   handlers, so the state really does leave 0 and the poll is the only thing that makes
++	   FIO_PSM_FSM_DISABLE mean anything. ko_audit's SIZE-UNDERSIZE row on this function is
++	   what surfaced it — 56 B vs 148 B, 62% unaccounted.
++	   ⛔ AND THE STUB WAS WORSE THAN INCOMPLETE: it returned ONU_STATUS_OK unconditionally, so
++	   userland was told the FSM had stopped while the thread was still running and could still
++	   arm the laser. omcid treats a PSM disable as a precondition, not a hint.
++
++	   Decode, every branch re-derived:
++	     4117c  jal 0x3f898          ; v = psm_state_get_locked()
++	     41184  beqz $2,0x411d4      ; v == 0 -> return 0  ($2 = 0 in the delay slot @0x41188)
++	     41190  jal psm_event_set    ; a1 = 0x1000 in the DELAY SLOT @0x41194
++	     41198  addiu $16,$zero,0x64 ; i = 100
++	   LOOP:
++	     4119c  jal 0x3f898          ; v = psm_state_get_locked()   ($17 = v @0x411a4)
++	     411ac  jal IFXOS_MSecSleep  ; a0 = 10 @0x411a8
++	     411b0  addiu $16,$16,-1     ; DELAY SLOT: i-- happens on EVERY turn
++	     411b4  beqz $17,0x411d4     ; v == 0 -> return 0
++	     411bc  bnez $16,0x4119c     ; i != 0 -> LOOP
++	     411c8  jal onu_debug_print  ; level 2, $LC36
++	     411d0  addiu $2,$zero,-1    ; return -1
++	   ⚠ THE READ AND THE SLEEP ARE IN THIS ORDER, and the order is load-bearing: the oracle
++	   reads the state and THEN sleeps, so a state that is already 0 on the first turn still
++	   costs one 10 ms sleep before the test at @0x411b4 sees it. Reversing them would make the
++	   fast path faster and diverge on timing that userland can observe.
++	   ⚠ SLEEPS — up to 100 x 10 ms = 1 s. That is safe HERE and only here: this is an ioctl
++	   handler in process context. Never call it from the timer arm or from psm_event_set. */
++	if (psm_state_get_locked() == 0)		/* @0x41184: already idle */
+ 		return ONU_STATUS_OK;
+-	/* oracle posts 0x1000 then polls state->0 up to 100x10ms (else -1); the FSM tick is
+-	   not ported so state never leaves idle(0) — this path is unreachable. Post + OK. */
+-	psm_event_set(0x1000);
+-	return ONU_STATUS_OK;
+-}
+ 
++	psm_event_set(0x1000);				/* @0x41190, the DISABLE event */
++
++	for (i = 100; i != 0; i--) {			/* @0x41198 / @0x411bc */
++		uint32_t v = psm_state_get_locked();	/* @0x4119c */
++
++		IFXOS_MSecSleep(10);			/* @0x411ac */
++		if (v == 0)				/* @0x411b4 */
++			return ONU_STATUS_OK;
++	}
++
++	ONU_DEBUG_ERR("psm fsm disable failed");	/* @0x411c8, oracle level 2 */
++	return ONU_STATUS_ERR;				/* @0x411d0: -1 */
++}
+ /* #FAITHFUL-PORT (task #70): VINAX host-tag config get/set. Personally .ko-verified vs
+    mod_onu.ko gpe_vinax_tag_cfg_get@0x323a4 / gpe_vinax_tag_cfg_set@0x34154. Both key the
+    LAN_PORT table (id 0x43, instance 0x3F) by index=instance (<4) and touch data[2] bit30

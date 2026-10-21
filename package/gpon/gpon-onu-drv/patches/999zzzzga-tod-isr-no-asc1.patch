@@ -1,0 +1,121 @@
+Stop printing six lines to ASC1 from the ToD HARD IRQ handler
+
+Found by Phase 1a: six ours-only string rows all attributed to tod_isr_handle.
+
+onu_isr_tod() is a real irqreturn_t handler. It called tod_isr_handle(), which built six
+strings and pushed them through onu_asc1_puts(). onu_asc1_putc() busy-waits UNBOUNDED on the
+TX FIFO free level, once per character:
+
+    do { txFl = (asc_readl(asc_fstat) & ASCFSTAT_TXFREEMASK) >> ASCFSTAT_TXFREEOFF; }
+    while (txFl == 0);
+
+so ~120 characters at 115200 baud is on the order of 10 ms of busy-wait inside a hard
+interrupt handler, once per PPS. With no cap, an unclocked or disabled TX path makes it a
+HANG in interrupt context rather than a slow ISR.
+
+The oracle does none of this, measured: all six literals occur 0 times in mod_onu.ko, and
+onu_asc1_puts (defined there @0x678a0, 60 B) has ZERO R_MIPS_26 callers. Stock emits nothing
+on ASC1 from this path.
+
+So removing the output moves us TOWARD the oracle and is safe ahead of the full W115 port.
+What stays: tod_thread_wakeup(), which IS faithful (the oracle opens with
+IFXOS_EventWakeUp(ctrl+0x12F54) @0x4a884). What stays open: the oracle also calls the
+registered PTP callback and keeps a max-latency high-water mark -- W115. Its acknowledge
+(read tod+0xF0, write it back) is already done by our caller onu_isr_tod.
+
+The TAI/GPS arithmetic went with the prints because nothing else consumed it; to_gps_sec()
+and the SEC_PER_* helpers are kept for the W115 body.
+
+Closes 6 string_diff rows.
+
+diff -urN a/src/drv_onu_ll_tod.c b/src/drv_onu_ll_tod.c
+--- a/src/drv_onu_ll_tod.c	2026-09-05 20:13:23.583746768 +0100
++++ b/src/drv_onu_ll_tod.c	2026-09-05 20:13:23.584781341 +0100
+@@ -609,7 +609,12 @@
+ 	return (is_leap(year) ? 366 : 365) * SEC_PER_DAY;
+ }
+ 
+-static unsigned long to_gps_sec(unsigned long tai_sec)
++/* TOD-ISR-NO-ASC1: its only caller was the ASC1 debug block removed below, so it is
++   unreferenced today. KEPT, not deleted: it is the TAI->GPS epoch conversion the W115 body
++   will need, and CLAUDE.md is explicit that deleting a function to silence
++   -Wunused-function erases the evidence of an unported edge. __maybe_unused keeps it
++   compiled and warning-free until that caller lands. */
++static unsigned long __maybe_unused to_gps_sec(unsigned long tai_sec)
+ {
+ 	return tai_sec -
+ 		sec_per_year(1970) -
+@@ -628,56 +633,31 @@
+ 
+ void tod_isr_handle(void)
+ {
+-	char buf[50];
+-
+ 	/* #FAITHFUL-PORT: WAKE THE ToD THREAD FIRST. The oracle's ToD interrupt handler
+ 	   (anon@0x4a860, decoded in a4_specs/W115) opens with
+ 	   `IFXOS_EventWakeUp(ctrl + 0x12F54)` @0x4a884 — before it touches anything else — and the
+ 	   thread body waits on exactly that object (W112 §3.3). Without this the thread only ever
+ 	   times out at 2 s and no ONU_EVENT_TOD is ever raised.
+-	   ⚠ THIS FUNCTION IS NOT THE ORACLE'S HANDLER. Ours is the 4.5.0 body below (it prints five
+-	   lines to ASC1); the oracle's instead calls the registered PTP callback with
+-	   `tod_pps_get()`, keeps a max-latency high-water mark, and acknowledges by reading
+-	   `tod+0xF0` (`irncr`) and writing it back. Porting that shape is a separate row — see
+-	   W115 — and it must keep the write-back, or the ToD IRQ stays asserted forever. */
++	   ⚠ THIS FUNCTION IS STILL NOT THE ORACLE'S HANDLER, and that row stays open: the oracle's
++	   calls the registered PTP callback with `tod_pps_get()` and keeps a max-latency high-water
++	   mark. See W115. (The acknowledge it also does — read `tod+0xF0` and write it back — is
++	   already performed by our caller `onu_isr_tod`, so that half is not missing.)
++
++	   🔴 TOD-ISR-NO-ASC1 (TASKS #279): THE 4.5.0 BODY THAT USED TO LIVE HERE PRINTED SIX LINES
++	     TO ASC1 FROM HARD IRQ CONTEXT, AND IT IS GONE. `onu_asc1_putc` busy-waits UNBOUNDED on
++	     the TX FIFO free level — `do { txFl = ... } while (txFl == 0);` — once PER CHARACTER,
++	     so ~120 characters at 115200 baud was on the order of 10 ms of busy-wait inside an
++	     `irqreturn_t` handler, once per PPS interrupt. With no cap on that wait, an unclocked or
++	     disabled TX path turns it into a HANG in interrupt context rather than a slow ISR.
++	   ⭐ REMOVING IT MOVES US TOWARD THE ORACLE, which is why it is safe to do ahead of the W115
++	     port: all six literals occur ZERO times in mod_onu.ko, and `onu_asc1_puts` (defined
++	     there @0x678a0, 60 B) has ZERO R_MIPS_26 callers — stock emits nothing on ASC1 from this
++	     path. The TAI/GPS arithmetic went with the prints because it had no other consumer;
++	     `to_gps_sec()` and the SEC_PER_* helpers are kept for the W115 body. */
+ 	tod_thread_wakeup();
+-
+-	/* TAI: number of seconds since 1 Jan 1970 00:00:00 */
+-	unsigned long tai_sec;
+-	/* GPS: number of seconds since 6 Jan 1980 00:00:00 */
+-	unsigned long gps_sec;
+-	/* Number of GPS weeks */
+-	unsigned long gps_week;
+-	/* Number of seconds since last GPS week */
+-	unsigned long gps_week_sec;
+-
+-	tai_sec = tod_pps_get();
+-
+-	gps_sec = to_gps_sec(tai_sec);
+-	gps_week = gps_sec / SEC_PER_WEEK;
+-	gps_week_sec = gps_sec % SEC_PER_WEEK;
+-
+-#if defined(LINUX) && defined(__KERNEL__)
+-	snprintf(buf, sizeof(buf), "jiffies_sec = %lu\n", jiffies / HZ);
+-	onu_asc1_puts(buf);
+-
+-	snprintf(buf, sizeof(buf), "jiffies = %lu\n", jiffies);
+-	onu_asc1_puts(buf);
+-#endif
+-
+-	onu_snprintf(buf, sizeof(buf), "tai_sec = %lu\n", tai_sec);
+-	onu_asc1_puts(buf);
+-
+-	onu_snprintf(buf, sizeof(buf), "gps_sec = %lu\n", gps_sec);
+-	onu_asc1_puts(buf);
+-
+-	onu_snprintf(buf, sizeof(buf), "gps_week = %lu\n", gps_week);
+-	onu_asc1_puts(buf);
+-
+-	onu_snprintf(buf, sizeof(buf), "gps_week_sec = %lu\n", gps_week_sec);
+-	onu_asc1_puts(buf);
+ }
+ 
++
+ #if defined(LINUX) && defined(__KERNEL__)
+ 
+ 

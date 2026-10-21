@@ -1,0 +1,126 @@
+#252 — the two etemp rangechecks returned an error WITHOUT writing their out-param; 7.5.1 writes it
+
+This is #252's one real finding, and it arrived by refuting #252's own premise. The task asked
+whether the extcorr range `[223..423]` is MIS-SCALED. It is not: inside a rangecheck the oracle uses
+the SAME scaling on both sides — the compare is `value(1/16 K)` against `bound_K << 4`
+(`optic_shift_u32(min,4)` @0x4830) and the index is `div_round(value,16) - min_K` (@0x49b0), so every
+value that passes yields an index in `[0, max-min]`, exactly the allocated row count. No off-by-one
+is reachable in the range logic at all. What the decode found instead is on the ERROR paths.
+
+    ORACLE optic_rangecheck_etemp_corr @0x47ec (range pair at +0x00/+0x02):
+      4894  beqz $18, 0x48a0      ; out == NULL -> skip
+      489c  sh   $zero, 0x0($18)  ; UNDERRUN: *out = 0
+      490c / 4910                 ; return -0xfa8 = -4008
+      491c  beqz $18, 0x4934      ; out == NULL -> skip
+      4924  lhu  $3, 0x2($16)     ; max_raw   (range ptr still live; clobbered only at 0x4934)
+      4928  lhu  $2, 0x0($16)     ; min_raw
+      492c  subu $2, $3, $2
+      4930  sh   $2, 0x0($18)     ; OVERFLOW: *out = max_raw - min_raw
+      49a0 / 49a4                 ; return -0xfa9 = -4009
+
+Both stores are guarded ONLY by `out != NULL`. So stock leaves a BOUNDED table index behind on every
+rejection — row 0 at the bottom, the LAST valid row at the top — and the subtraction is of the RAW
+whole-Kelvin bounds, not the shifted ones. We returned early and wrote nothing.
+
+⭐ WHY THIS IS WORTH MORE THAN A FIDELITY TICK: IT LETS A DELIBERATE DEVIATION BE NARROWED.
+`drv_optic_mpd.c` carries `uint16_t temp_index = 0;` with a stated justification that begins
+"optic_rangecheck_etemp_corr returns EXTTEMP_UNDERRUN / EXTTEMP_OVERFLOW *WITHOUT WRITING* its
+out-parameter (drv_optic_calc.c:589/592 return before the store)". That sentence is accurate about
+OUR code — it is a description of the divergence this patch removes — and false about the oracle. So
+the r162 panic it was protecting against was our own bug, not stock's.
+⚠ THE `= 0` STAYS ANYWAY, and the header now says why in a way that survives: the oracle DOES leave
+`*out` untouched on its two early `optic_shift_u32` error exits (0x4844 / 0x487c), which fire when a
+bound shifted left by 4 overflows 16 bits. There its caller frame genuinely can be read
+uninitialised. The deviation is therefore NARROWED, not deleted. ⛔ Do not "finish the job".
+
+⚠ BOTH SIBLINGS GET IT (METHOD 11 — dump the parent, list the omitted siblings): the decode states
+`optic_rangecheck_etemp_nom` @0x45d4 is byte-for-byte the same shape with the +0x04/+0x06 pair, so
+patching only `_corr` would leave the same defect one function above. The other two siblings need
+NOTHING: `optic_rangecheck_itemp_nom` @0x4474 is 2-arg with no out-param and no print, and
+`optic_rangecheck_itemp_corr` @0x4524 has ZERO `R_MIPS_26` callers.
+
+⚠ AND THE IN-RANGE PATH WAS ALREADY RIGHT, checked rather than assumed: the oracle computes
+`div_round_i32(value,16) - min_raw` while we compute `optic_shift_temp_back(value) - min`, and
+`optic_shift_temp_back` is `(x + 8) >> 4` — which the same decode proves is EXACTLY
+`optic_div_round_u32(x,16)` for non-negative x. `value` arrives as `a1 & 0xffff`, so non-negative
+always. Equal, not merely similar.
+
+EVIDENCE: port_scoping/a4_specs/W8_TEMPERATURE_EXT_SCALING.md item 2 (the range-struct offsets are
+proven twice there — disassembly plus the oracle's own dump string at `.rodata`+0x3856c — and the
+units are pinned by `$LC10 = "%s (%d --> %dK), use %d --> %dK"`, where the literal `K` follows
+`div_round(value,16)`). Decoded by a starved oracle-RE agent reading only the oracle `.ko`.
+diff -urN a/src/drv_optic_calc.c b/src/drv_optic_calc.c
+--- a/src/drv_optic_calc.c	2026-08-19 00:00:28.295465938 +0100
++++ b/src/drv_optic_calc.c	2026-08-19 00:00:28.297199711 +0100
+@@ -562,11 +562,23 @@
+ 	uint16_t etemp_nom_max = range->tabletemp_extnom_max <<
+ 	                         OPTIC_FLOAT2INTSHIFT_TEMPERATURE;
+ 
+-	if (etemp_nom < etemp_nom_min)
++	/* #FAITHFUL-999zzzb: write the out-param on the error paths, exactly as 7.5.1 does.
++	   ORACLE optic_rangecheck_etemp_nom @0x45d4 — byte-for-byte the same shape as
++	   optic_rangecheck_etemp_corr, reading the range pair at +0x04/+0x06 instead of
++	   +0x00/+0x02. ⇒ The instruction-level evidence, and the reason this matters for one of
++	   our documented deviations, is on optic_rangecheck_etemp_corr FURTHER DOWN this file. */
++	if (etemp_nom < etemp_nom_min) {
++		if (temp_index != NULL)
++			*temp_index = 0;
+ 	     	return OPTIC_STATUS_EXTTEMP_UNDERRUN;
++	}
+ 
+-	if (etemp_nom > etemp_nom_max)
++	if (etemp_nom > etemp_nom_max) {
++		if (temp_index != NULL)
++			*temp_index = range->tabletemp_extnom_max -
++			              range->tabletemp_extnom_min;
+ 	     	return OPTIC_STATUS_EXTTEMP_OVERFLOW;
++	}
+ 
+ 	if (temp_index != NULL) {
+ 		*temp_index = optic_shift_temp_back ( etemp_nom ) -
+@@ -586,11 +598,43 @@
+ 	uint16_t etemp_corr_max = range->tabletemp_extcorr_max <<
+ 	                          OPTIC_FLOAT2INTSHIFT_TEMPERATURE;
+ 
+-	if (etemp_corr < etemp_corr_min)
++	/* #FAITHFUL-999zzzb: 7.5.1 WRITES THE OUT-PARAM ON BOTH ERROR PATHS. We returned without
++	   touching it, leaving the caller holding whatever was already in that variable.
++	       ORACLE optic_rangecheck_etemp_corr @0x47ec (range pair at +0x00/+0x02):
++	         4894  beqz $18, 0x48a0      ; out == NULL -> skip the store
++	         489c  sh   $zero, 0x0($18)  ; UNDERRUN: *out = 0
++	         490c / 4910                 ; return -0xfa8 = -4008
++	         491c  beqz $18, 0x4934      ; out == NULL -> skip
++	         4924  lhu  $3, 0x2($16)     ; max_raw  (the range ptr is still live here — it is
++	         4928  lhu  $2, 0x0($16)     ; min_raw   only clobbered at 0x4934, AFTER both loads)
++	         492c  subu $2, $3, $2
++	         4930  sh   $2, 0x0($18)     ; OVERFLOW: *out = max_raw - min_raw
++	         49a0 / 49a4                 ; return -0xfa9 = -4009
++	   Both stores are guarded ONLY by `out != NULL`. So stock leaves a BOUNDED table index
++	   behind on every rejection: row 0 at the bottom, the LAST valid row at the top. Note the
++	   subtraction is of the RAW whole-Kelvin bounds, not the shifted ones.
++
++	   ⭐ AND THIS REFUTES THE PREMISE OF ONE OF OUR DOCUMENTED DELIBERATE DEVIATIONS.
++	   `drv_optic_mpd.c`'s `uint16_t temp_index = 0;` is justified there by "…returns
++	   EXTTEMP_UNDERRUN / EXTTEMP_OVERFLOW *WITHOUT WRITING* its out-parameter" — which was true
++	   of OUR code (that is the divergence being fixed here) and false of the oracle.
++	   ⚠ THE INITIALISER STAYS, for a NARROWER reason that does survive: the oracle still leaves
++	   *out untouched on its two early `optic_shift_u32` error exits (0x4844 / 0x487c), which
++	   fire when a bound shifted left by 4 overflows 16 bits. There the oracle's caller frame
++	   really can be read uninitialised — its own latent bug. So the deviation is NARROWED, not
++	   deleted. ⛔ Do not "finish the job" by removing the `= 0`; re-read this first. */
++	if (etemp_corr < etemp_corr_min) {
++		if (temp_index != NULL)
++			*temp_index = 0;
+ 	     	return OPTIC_STATUS_EXTTEMP_UNDERRUN;
++	}
+ 
+-	if (etemp_corr > etemp_corr_max)
++	if (etemp_corr > etemp_corr_max) {
++		if (temp_index != NULL)
++			*temp_index = range->tabletemp_extcorr_max -
++			              range->tabletemp_extcorr_min;
+ 	     	return OPTIC_STATUS_EXTTEMP_OVERFLOW;
++	}
+ 
+ 	if (temp_index != NULL) {
+ 		*temp_index = optic_shift_temp_back ( etemp_corr ) -

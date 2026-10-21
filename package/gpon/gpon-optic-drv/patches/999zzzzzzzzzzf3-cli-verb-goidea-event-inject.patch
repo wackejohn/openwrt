@@ -1,0 +1,228 @@
+Port the 7.5.1 `goidea` CLI verb (event-FIFO injector) and close #OPTIC-STATIC(...b4)
+
+TASK #356 (CLI verb parity, mod_optic). W265 §2 row 10 -- the last oracle-only verb, and the
+only one whose handler is not a thin wrapper.
+
+WHAT THE ORACLE DOES (port_scoping/oracle_751/ko/mod_optic.ko)
+  optic_cli_misc_register @0x23a2c registers, LAST, @0x23b30:
+      ("goidea", "goi_dbg_event_add", handler @0x23880, 428 B)
+  ⛔ THERE IS NO `goi_dbg_event_add` FUNCTION on either side (./already_done.py --module optic
+  goi_dbg_event_add -> "DEFINED in our source: NO / ORACLE has it: NO"). The long form names a
+  verb, not a symbol. The handler's own callee closure (./re_callees.py --ko <oracle> 0x23880)
+  is: optic_cli_check_help x2, optic_strsep x2, strlen x2, optic_strtoul x2, optic_fifo_write,
+  sprintf -- nine edges, no ioctl-layer function at all.
+
+  Decoded from the emission (offsets in the header comment on the function itself):
+    · p_cmd is copied into p_out first, bounded by bufsize_max, because strsep tokenises in
+      place and p_cmd is const. bufsize_max == 0 skips the copy (`beqz $20` @0x238d4).
+    · id from base 10 (`addiu $6,$zero,0xa` @0x239dc); up to EIGHT data bytes from base 16
+      (`addiu $6,$zero,0x10` @0x23974, bound `sltiu $3,$16,0x8` @0x239f0).
+    · optic_fifo_write(&p_ctrl->event_worker, &p_ctrl->fifo_worker, id, data, len) -- the
+      SAME (+0x18, +0x68) pair optic_alarm passes @0x13334/@0x13338.
+    · reply literal `errorcode=%d\n`, WITHOUT the trailing space every other verb has. Byte
+      probe over the whole .ko: `errorcode=%d\n\0` occurs exactly ONCE (@0x39d64) and
+      `errorcode=%d \n\0` once (@0x39c20) -- two different strings, not one.
+
+WHAT OURS DID
+  No verb, no handler. And the two pieces it needs were already sitting there flagged:
+    · optic_strtoul, drv_optic_cli_core.c:58, `__maybe_unused static`, with a comment saying in
+      as many words that its zero callers were "a MISSING CALL SITE, not dead code" and that
+      7.5.1 calls it twice. Those two calls are @0x23934 and @0x239d8 -- both inside goidea.
+      This patch supplies them and RETIRES the marker (PROCESS 8: rewrite, do not append).
+    · optic_strsep is an 8-byte `j <strsep>` thunk in the oracle, already adjudicated
+      NO-BEHAVIOUR (coverage_ledger_optic.txt:154), so we call the kernel's strsep directly.
+
+WHERE IT LIVES, AND WHY
+  In drv_optic_cli_core.c, next to optic_strtoul. In 7.5.1 optic_strtoul is LOCAL with goidea
+  as its only caller, so the two are in ONE translation unit; our tree splits the oracle's
+  single CLI-misc TU into drv_optic_cli_core.c + drv_optic_cli_misc.c (our cli_core.c already
+  registers `help`/`vig`, which the oracle registers from misc_register). Putting the handler
+  here keeps optic_strtoul LOCAL exactly as the oracle binds it -- the alternative, exporting
+  optic_strtoul so cli_misc.c could use it, would ADD a symbol-binding divergence to remove a
+  file-placement one. The registration is inserted immediately after optic_cli_misc_register(),
+  i.e. at the oracle's own position in the sequence, in BOTH the CLI_COUNT and CLI_ALLOCATE
+  passes -- missing the count pass would under-allocate optic_cli_node_array by one.
+
+WHY THIS IS FAITHFUL
+  Every branch above is reproduced including the two that look like bugs: the bufsize_max == 0
+  path parses uninitialised p_out, and an over-long hex list is silently truncated at 8 bytes
+  rather than rejected. Both are the oracle's behaviour; a bound that rejects would change a
+  user-visible reply. ⚠ THE 8-BYTE BOUND IS REAL AND IS ENFORCED HERE -- `len >= sizeof(data)`
+  is the oracle's own `sltiu ... 0x8`, not an added guard, and it is what keeps the writes
+  inside the 8-byte array. This is NOT a #FAITHFUL-DEVIATION.
+
+GATE CLAUSE PROPOSED
+  Gate 2fd: oracle-only ceiling 1 -> 0 (empty). Plus a clause asserting the reply literal:
+  our .rodata must contain `errorcode=%d\n\0` exactly once, distinct from `errorcode=%d \n\0`.
+  Assert on the EMITTED string set, not on the source text.
+
+BLAST RADIUS
+  string_diff (6ao): +1 usage[] block and +1 reply literal, BOTH of which the oracle has.
+  Name-keyed axes: 1 new ours-only name (cli_goi_dbg_event_add); the oracle has 0 cli_* FUNC
+    symbols so all wrappers pair by address.
+  optic_strtoul: 0 -> 2 callers, matching the oracle's 2 exactly. It also STOPS being
+    dead-stripped, so it appears in our built module for the first time (byte_account: +1
+    function, ~48 B); `__maybe_unused` is removed with it.
+  optic_fifo_write: 10 -> 11 callers.
+  cli_fmt_check (6y): unchanged -- goidea uses strsep/strtoul, not optic_cli_sscanf.
+  reg_effect (6t): unchanged. lock_audit: optic_fifo_write takes its own fifo spinlock and this
+    caller holds none, exactly like optic_alarm.
+
+RISKS
+  * This verb can inject ANY id into the event FIFO, including ids the worker treats as alarms.
+    That is stock behaviour and stock exposure; it is a debug verb no shipped userland issues
+    (`grep -ral goidea` over unpacked/ and device_backup/ -> no file).
+  * The in-place tokenise WRITES to p_out before the reply is formatted. p_out is the CLI's own
+    output buffer, sized bufsize_max, and the copy is bounded by it.
+
+diff -urN a/src/drv_optic_cli_core.c b/src/drv_optic_cli_core.c
+--- a/src/drv_optic_cli_core.c	2026-09-08 22:54:11.825411334 +0100
++++ b/src/drv_optic_cli_core.c	2026-09-08 22:54:11.826266243 +0100
+@@ -48,14 +48,13 @@
+ 	return simple_strtol(cp, endp, base);
+ }
+ 
+-/* ⚠ #OPTIC-STATIC(999zzzzzzzzzzb4): __maybe_unused because making this static let
+-   -Wunused-function finally see that NOTHING IN OUR TREE CALLS IT -- and that is a
+-   MISSING CALL SITE, not dead code. The oracle's optic_strtoul is LOCAL, 48 B, with
+-   2 callers and 2 relocations (positive control on the same sweep:
+-   optic_debug_print = 234 relocations). So 7.5.1 calls it twice and we call it never.
+-   ⛔ Do NOT delete it to silence the warning: that erases the evidence of an
+-   unported edge. Its sibling optic_strtol IS still called and is left alone. */
+-__maybe_unused static unsigned long optic_strtoul ( const char *cp, char ** endp, unsigned int base )
++/* #OPTIC-STATIC(999zzzzzzzzzzb4), CLOSED by 999zzzzzzzzzzf3.  The comment here used to say
++   __maybe_unused was carrying the evidence of a MISSING CALL SITE: 7.5.1's optic_strtoul is
++   LOCAL, 48 B @0x23bbc, with exactly 2 callers.  Both of those callers are inside the
++   `goidea` handler @0x23934 and @0x239d8, which this patch ports as cli_goi_dbg_event_add
++   below -- so the count is now 2 on both sides and the marker is retired rather than
++   restated.  Kept static: the oracle binds it LOCAL and its only callers are in this file. */
++static unsigned long optic_strtoul ( const char *cp, char ** endp, unsigned int base )
+ {
+ 	if (cp && cp[0] != 0 && cp[1] != 0 && cp[0] == '0' && cp[1] == 'x')
+ 		base = 16;
+@@ -347,6 +346,109 @@
+ 	               (int)OPTIC_STATUS_OK, OPTIC_VER_STR, GPON_OPTIC_TYPE);
+ }
+ 
++/** #FAITHFUL-999zzzzzzzzzzf3 -- 7.5.1 CLI verb `goidea`, oracle handler @0x23880 (428 B),
++   registered LAST by optic_cli_misc_register @0x23b30 as ("goidea", "goi_dbg_event_add").
++   There is NO `goi_dbg_event_add` function on either side: the handler injects a synthetic
++   record straight into the optic event FIFO via optic_fifo_write @0x23990, with the same
++   (&p_ctrl->event_worker, &p_ctrl->fifo_worker) pair optic_alarm uses (`addiu $4,$18,0x18`
++   and `addiu $5,$18,0x68` @0x13334, and identically @0x23988/@0x23984 here).
++
++   THE PARSE, read off the emission rather than assumed:
++     - The command line is copied into p_out first (byte loop @0x238e4-0x238fc, bounded by
++       bufsize_max) because strsep TOKENISES IN PLACE and p_cmd is const.  When bufsize_max
++       is 0 the copy is skipped entirely (`beqz $20` @0x238d4) and the parse runs over
++       whatever p_out already held -- reproduced, not corrected.
++     - id  = optic_strtoul(tok, NULL, 10)  -- base TEN (`addiu $6,$zero,0xa` @0x239dc).
++     - data[i] = optic_strtoul(tok, NULL, 16) -- base SIXTEEN (`addiu $6,$zero,0x10` @0x23974),
++       bounded by `sltiu $3,$16,0x8` @0x239f0, i.e. AT MOST 8 BYTES.
++     - An absent or empty first token prints usage (`optic_cli_check_help("-h", ...)` @0x239c4).
++     - id, the count and all 8 data bytes are pre-zeroed (four `sw $zero` @0x238c8-0x238d8).
++   ⚠ THE REPLY HAS NO TRAILING SPACE, unlike every other verb in this driver: the oracle's
++   literal is `errorcode=%d\n` (one occurrence in the whole .ko), not `errorcode=%d \n`.
++   Do not "normalise" it against its siblings.
++   ⚠ optic_strsep is a bare `j <strsep>` thunk in 7.5.1 (coverage_ledger_optic.txt:154,
++   NO-BEHAVIOUR), so this calls the kernel's strsep directly.
++
++   \param[in] p_dev     OPTIC device pointer
++   \param[in] p_cmd     Input commands
++   \param[in] bufsize_max Output buffer size
++   \param[out] p_out    Output FD
++*/
++static int cli_goi_dbg_event_add(
++	struct optic_device *p_dev,
++	const char *p_cmd,
++	const uint32_t bufsize_max,
++	char *p_out)
++{
++	struct optic_control *p_ctrl = p_dev->p_ctrl;
++	int ret = 0;
++	enum optic_errorcode fct_ret = (enum optic_errorcode) 0;
++	uint32_t id = 0;
++	uint32_t len = 0;
++	uint8_t data[8];
++	char *stringp, *token;
++
++#ifndef OPTIC_DEBUG_DISABLE
++	static const char usage[] =
++		"Long Form: goi_dbg_event_add" OPTIC_CRLF
++		"Short Form: goidea" OPTIC_CRLF
++		OPTIC_CRLF
++		"Input Parameter" OPTIC_CRLF
++		"- uint32_t id" OPTIC_CRLF
++		"- uint8_t data[] (hex)" OPTIC_CRLF
++		OPTIC_CRLF
++		"Output Parameter" OPTIC_CRLF
++		"- enum optic_errorcode errorcode" OPTIC_CRLF
++		OPTIC_CRLF;
++#else
++#undef usage
++#define usage ""
++#endif
++
++	if ((ret = optic_cli_check_help(p_cmd, usage, bufsize_max, p_out)) >= 0) {
++		return ret;
++	}
++
++	memset ( data, 0, sizeof(data) );
++
++	if (bufsize_max != 0) {
++		uint32_t left = bufsize_max;
++		char *d = p_out;
++		const char *s = p_cmd;
++
++		do {
++			*d = *s;
++			left--;
++			if (*d == 0)
++				break;
++			d++;
++			s++;
++		} while (left != 0);
++	}
++
++	stringp = p_out;
++	token = strsep ( &stringp, " " );
++	if ((token == NULL) || (strlen(token) == 0)) {
++		return optic_cli_check_help("-h", usage, bufsize_max, p_out);
++	}
++	id = (uint32_t) optic_strtoul ( token, NULL, 10 );
++
++	while ((token = strsep ( &stringp, " " )) != NULL) {
++		if (strlen(token) == 0)
++			break;
++		if (len >= sizeof(data))
++			break;
++		data[len] = (uint8_t) optic_strtoul ( token, NULL, 16 );
++		len++;
++	}
++
++	fct_ret = optic_fifo_write ( &(p_ctrl->event_worker),
++				     &(p_ctrl->fifo_worker),
++				     id, (void *) data, len );
++
++	return sprintf(p_out, "errorcode=%d" OPTIC_CRLF, (int)fct_ret);
++}
++
+ /**
+    For a detailed description of the function, its arguments and return value
+    please refer to the description in the header file 'drv_optic_cli_core.h'
+@@ -366,6 +468,7 @@
+ 	optic_cli_command_add("vig", "version_info_get",
+ 	                             optic_cli_version_info_get);
+ 	optic_cli_misc_register();
++	optic_cli_command_add("goidea", "goi_dbg_event_add", cli_goi_dbg_event_add);
+ 	optic_cli_autogen_register();
+ 
+ 	if (optic_cli_nodes_number == 0) {
+@@ -390,6 +493,7 @@
+ 	optic_cli_command_add("vig", "version_info_get",
+ 	                             optic_cli_version_info_get);
+ 	optic_cli_misc_register();
++	optic_cli_command_add("goidea", "goi_dbg_event_add", cli_goi_dbg_event_add);
+ 	optic_cli_autogen_register();
+ 	optic_cli_register_mode = CLI_ACTIVE;
+ 

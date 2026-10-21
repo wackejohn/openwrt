@@ -1,0 +1,440 @@
+#68: PORT lan_synce_cfg_set + the whole SyncE helper cluster it needs. LANDMINE COUNT: 3 -> 2.
+
+Full instruction-level oracle decode, personally disassembled before any code was written:
+    port_scoping/SYNCE_CFG_SET_ORACLE_SPEC.md
+This header states only what a reviewer needs; the spec has the register-by-register derivation.
+
+=== WHAT LANDED (6 functions) ===
+
+  lan_synce_cfg_set              oracle @0x4a334  380 B   <- was a stub_p1 LANDMINE
+  lan_sgmii_intf_squelch_force   oracle @0x4a2e8   76 B   NEW  (drv_onu_lan.c)
+  eim_sgmii_tx_amplitude_get     oracle @0x52d40   48 B   NEW  (drv_onu_lan.c)
+  eim_sgmii_tx_amplitude_set     oracle @0x52cd4  108 B   NEW  (drv_onu_lan.c)
+  onu_irq_fx700_lol_set          oracle @0x4c998  116 B   NEW  (drv_onu_gpe.c)
+  onu_gpio_dir_input_set         oracle @0x4dfa8    8 B   NEW  (drv_onu_gpe.c)
+plus 6 previously-absent onu_control fields (map in the spec, §2).
+
+⛔ BODY FIRST, VERB SECOND — no CLI wrapper is wired to the handler.
+The stub it replaces funnelled into onu_abi751_stub_p1, which memsets ONU_IO_BUF_SIZE = 8192 bytes
+into whatever pointer it is handed: harmless on the ioctl path (buf IS p_dev->io_buf) but a
+~8180-byte kernel-stack overrun the moment a CLI wrapper passes &param — patch 580's panic.
+De-fanging that hazard is the concrete, immediate win here.
+
+=== 🔴 THE HEADLINE: THE TWO REMAINING SYNCE LANDMINES ARE ONE COUPLED UNIT ===
+
+`lan_synce_cfg_set` opens with a capability gate on ctrl+0x13530 (@0x4a350 lbu / @0x4a354 bnez):
+when that byte is 0 it prints ONE debug line and RETURNS 0 having done nothing — not even the
+memcpy of its own payload. `./ctx_access.py --ctrl 0x13530` enumerates every accessor in every
+addressing form: 8 real hits, and the ONLY writer is **lan_synce_pin_cfg_set** (@0x45dcc,
+@0x45dfc storing $zero, @0x45eb0) — the OTHER still-stubbed SyncE landmine. That one needs
+mod_optic's `optic_register_los_pin_update`, which task #108 decoded and DELIBERATELY did not ship
+because its only consumer (`optic_check_rx_alarm`) does not exist in our tree.
+
+⇒ So on this image the handler always takes the early return, and that is FAITHFUL: stock behaves
+identically before its pin config has run. This patch removes the hazard and lands the cluster; the
+follow-up patch ports the pin setter and flips the gate on, making the subsystem live.
+
+⚠ That same ctx_access query also prints five `tmu_ppt_dump` rows as `-0x3530($17)`. Those are
+NEGATIVE displacements onto a different address — false positives of the tool's textual matcher.
+Counted and discarded, not silently included.
+
+=== ⚠ THE GATE IS A PATCH-880 TRAP, AND IT IS HANDLED TWO WAYS ===
+
+With no writer, a plain `static uint8_t synce_capability;` is a COMPILER-VISIBLE CONSTANT ZERO. GCC
+would be entitled to fold the gate and dead-code-eliminate the entire faithful body — which is
+exactly how patch 880 compiled a correct handler down to 24 bytes (#134). Both mitigations are in:
+  1. the gate is `static volatile uint8_t`, with an in-code comment stating this is a deliberate,
+     minimal, TEMPORARY divergence to be reverted in the patch that lands the writer;
+  2. NEW build_verify gate **2s** asserts, from the EMITTED disassembly, that lan_synce_cfg_set still
+     relocates against the oracle's exact callee multiset — onu_debug_print x3,
+     lan_sgmii_intf_squelch_force x3, optic_ntr_enable x1, onu_irq_fx700_lol_set x1,
+     onu_gpio_dir_input_set x1 — and no longer against onu_abi751_stub_p1.
+Gate 2s is shaped by the gate-2o lesson: disassemble first, then assert what was actually emitted.
+A comment cannot catch folding; a callee-count assertion on real code can.
+
+=== SEMANTICS THAT WOULD BE EASY TO GET WRONG (all verified, all reproduced) ===
+
+* `lan_sgmii_intf_squelch_force(A)` POSTCONDITION is `tx_amplitude == !A`, via read-compare-
+  conditional-write: when the amplitude already differs from A there is NO register access at all
+  (bne @0x4a2fc -> bare return @0x4a328). All three call sites in the handler pass **0** (un-squelch);
+  the oracle never squelches from here, so no squelch path was invented.
+* `eim_sgmii_tx_amplitude_get()` TAKES NO ARGUMENT — the oracle overwrites a0 with the `sgmii` base
+  at 0x52d40 before use. squelch_force does pass one; it is dead there too, and that is reproduced.
+* ⭐ `eim_sgmii_tx_amplitude_set(1)` writes `(reg & 0xFFFF800F) | 0x700` to sgmii+0x74 — and
+  drv_onu_lan.c:1310 ALREADY contained exactly that RMW inline in sgmii_serdes_init, landed by the
+  Area-A GLP transplant long before this decode existed. Register, mask and value independently
+  corroborated from our own tree.
+* `onu_irq_fx700_lol_set` is IDEMPOTENT (@0x4c9ac beq returns through a bare jr when the shadow bit
+  already equals the argument), and it updates the shadow BEFORE touching the interrupt, so a failing
+  gpio_to_irq leaves the shadow claiming the new state. Ordering reproduced, not "fixed".
+* The two pins are DIFFERENT: onu_irq_fx700_lol_set uses synce_pin_store[0] (ctrl+0x1351a),
+  onu_gpio_dir_input_set uses synce_pin_store[1] (ctrl+0x1351e). Swapping them is silent.
+* The mode is RE-READ FROM THE STORE (@0x4a3d8), not reused from the register that held in[0].
+* Only the range check returns non-zero, and it is a LITERAL -5 (@0x4a3b0 addiu $17,$zero,-0x5 =
+  ONU751_VALUE_RANGE_ERR). The gate returns ONU_STATUS_OK, so a caller cannot distinguish
+  "unsupported" from "applied" — the oracle's choice, left alone.
+* Mode 1 does NOTHING when synce_cfg_store[1] != 0, and the function arms NO timer: there is not one
+  onu_timer_start/add_timer relocation in 0x4a334..0x4a4b0. SyncE mode 1 is inert on its own; the
+  real bring-up lives elsewhere. Not "improved".
+* `onu_gpio_dir_input_set`'s `& 0xff` is real: it is the delay-slot instruction of the oracle's bare
+  tail jump (@0x4dfac), so it applies to the argument.
+* Both 8-byte SyncE stores are read as UNALIGNED u32s (lwl/lwr) because the wire struct is packed. A
+  `*(uint32_t *)&buf[n]` cast would be UB on MIPS and may be emitted as an aligned lw; a 4-byte
+  memcpy is the portable spelling and GCC compiles it back to lwl/lwr.
+
+=== 6.12 PORTABILITY, CHECKED NOT ASSUMED ===
+
+* `enable_irq` and `disable_irq_nosync` are EXPORT_SYMBOL (kernel/irq/manage.c:854, :731).
+* `gpio_to_irq` and `gpio_direction_input` are static inlines over the EXPORT_SYMBOL_GPL
+  `gpiod_to_irq` / `gpiod_direction_input` (include/linux/gpio.h:109, :82).
+* ⚠ `__gpio_to_irq` — the symbol the ORACLE relocates against — DOES NOT EXIST in 6.12 (grep of
+  include/ and drivers/gpio/ is empty). Use `gpio_to_irq()`. Same documented-rename class as
+  `gpio_direction_input`; see #135, which also established that patch 103 sets the falcon gpiochip
+  base to `bank * PINS_PER_PORT` (32) so integer gpio N really is falcon bank-0 pin N.
+* GPL linkage is PROVEN, not assumed: MODULE_LICENSE is "Dual BSD/GPL" (drv_onu_linux.c:2498) and
+  the module already imports the GPL-only kthread_create_on_node / wake_up_process / kthread_stop
+  and builds and loads today.
+* `<linux/gpio.h>` and `<linux/interrupt.h>` are included directly in drv_onu_gpe.c, following the
+  precedent that patch 760 set there with `<linux/semaphore.h>`.
+
+=== ACCEPTANCE ===
+
+Compile-time + build gate: 2s, above, two-sided (stub funnel absent AND the full callee multiset
+present), ratchet-tested against a pre-930 module.
+In-band: no verb is registered and none should be added. While the gate is 0 the observable contract
+is `error == 0` with `synce_cfg_store` UNCHANGED — because the oracle returns before its own memcpy —
+so a raw-ioctl probe can assert exactly that, plus that the handler no longer reaches the stub funnel.
+The strong in-band assertion arrives with lan_synce_pin_cfg_set, which is when the gate opens.
+diff -ur a/src/drv_onu_abi751_stubs.c b/src/drv_onu_abi751_stubs.c
+--- a/src/drv_onu_abi751_stubs.c	2026-08-04 11:24:59.075269051 +0100
++++ b/src/drv_onu_abi751_stubs.c	2026-08-04 12:29:14.732157011 +0100
+@@ -167,8 +167,23 @@
+ /* lan_port_mac_disable: FAITHFUL-PORT in drv_onu_gpe.c (task #66) — stub removed. */
+ /* lan_port_mac_enable: FAITHFUL-PORT in drv_onu_gpe.c (task #66) — stub removed. */
+ /* lan_synce_cfg_get: FAITHFUL-PORT in drv_onu_gpe.c (task #68/#66) — stub removed. */
+-enum onu_errorcode lan_synce_cfg_set(struct onu_device *p_dev, void *buf)
+-{ return onu_abi751_stub_p1(p_dev, buf); }
++/* lan_synce_cfg_set: FAITHFUL-PORT in drv_onu_gpe.c (task #68, patch 930) — stub removed.
++ * LANDMINE COUNT: 3 -> 2. The helper cluster it needed landed in the same patch:
++ * eim_sgmii_tx_amplitude_get/_set + lan_sgmii_intf_squelch_force (drv_onu_lan.c, they need its
++ * glp_* accessors) and onu_gpio_dir_input_set + onu_irq_fx700_lol_set (drv_onu_gpe.c, they own the
++ * SyncE state region). VERB STILL NOT WIRED.
++ * ⚠⚠ THE HANDLER IS GATED OFF ON THIS IMAGE AND THAT IS FAITHFUL: the oracle tests ctrl+0x13530
++ * first and returns 0 doing nothing when it is clear, and that byte's ONLY writer is
++ * `lan_synce_pin_cfg_set` — the last SyncE landmine, which is blocked on mod_optic's
++ * `optic_register_los_pin_update` (decoded by #108, deliberately unshipped: its only consumer is
++ * absent). So the two remaining SyncE landmines are ONE COUPLED UNIT; this patch removes the
++ * 8192-byte-memset hazard and lands the cluster, the follow-up flips the gate on.
++ * ⚠ Because nothing writes that gate yet, `synce_capability` is declared `volatile` — a deliberate,
++ * documented, TEMPORARY divergence that stops GCC folding the branch and dead-code-eliminating the
++ * whole faithful body, which is exactly what happened to patch 880 (#134). Revert it to a plain
++ * uint8_t in the patch that ports lan_synce_pin_cfg_set. build_verify gate 2s asserts the emitted
++ * callee multiset so folding is caught by measurement, not just by this comment.
++ * Full oracle decode incl. the 7 easy-to-get-wrong points: port_scoping/SYNCE_CFG_SET_ORACLE_SPEC.md */
+ /* lan_synce_pin_cfg_get: FAITHFUL-PORT in drv_onu_gpe.c (task #68/#66) — stub removed. */
+ enum onu_errorcode lan_synce_pin_cfg_set(struct onu_device *p_dev, void *buf)
+ { return onu_abi751_stub_p1(p_dev, buf); }
+diff -ur a/src/drv_onu_gpe.c b/src/drv_onu_gpe.c
+--- a/src/drv_onu_gpe.c	2026-08-04 11:24:59.074642696 +0100
++++ b/src/drv_onu_gpe.c	2026-08-04 12:29:14.731355817 +0100
+@@ -25,6 +25,8 @@
+ #include "drv_onu_resource_gpe.h"
+ #include "drv_onu_register.h"
+ #include <linux/semaphore.h>	/* counter-engine coarse lock (task #69) */
++#include <linux/gpio.h>		/* #68/930: gpio_direction_input + gpio_to_irq (see #135) */
++#include <linux/interrupt.h>	/* #68/930: enable_irq / disable_irq_nosync */
+ #include "drv_onu_ll_fsqm.h"
+ #include "drv_onu_ll_gpearb.h"
+ #include "drv_onu_ll_iqm.h"
+@@ -4246,6 +4248,101 @@
+ static uint32_t synce_status_word;		/* oracle ctrl+0x1352c */
+ static uint8_t  synce_cfg_store[8];		/* oracle ctrl+0x13512 */
+ static uint8_t  synce_pin_store[8];		/* oracle ctrl+0x1351a */
++/* ===== #FAITHFUL-PORT (task #68, patch 930): the rest of the oracle's SyncE state region =====
++   Field map: port_scoping/SYNCE_CFG_SET_ORACLE_SPEC.md §2. All are reached in the oracle off a
++   `ctrl + 0x10000` biased base, which is why they are FILE-STATICS here (the durable rule for
++   divergent onu_control offsets ctrl+0x1xxxx). */
++static uint8_t  synce_b13508;			/* oracle ctrl+0x13508 — cleared by mode 0 @0x4a42c */
++static uint32_t synce_w1350c;			/* oracle ctrl+0x1350c — cleared by mode 0 @0x4a430 */
++static uint8_t  synce_b13510;			/* oracle ctrl+0x13510 — cleared by mode 0 @0x4a434 */
++static uint8_t  synce_b13511;			/* oracle ctrl+0x13511 — cleared by mode 0 @0x4a43c */
++static uint8_t  synce_lol_irq_shadow;		/* oracle ctrl+0x13528 — bit0 = LOL IRQ enabled */
++
++/** The SyncE capability gate — oracle ctrl+0x13530.
++
++    ⚠⚠ `volatile` IS A DELIBERATE, MINIMAL, TEMPORARY DIVERGENCE, and removing it without also
++    landing the writer would silently gut lan_synce_cfg_set below. The oracle's gate is a plain
++    byte, and its ONLY writer in the whole module is `lan_synce_pin_cfg_set` (@0x45dcc / @0x45dfc
++    storing $zero / @0x45eb0 — established EXHAUSTIVELY with `./ctx_access.py --ctrl 0x13530`,
++    8 real accessors; ⚠ that query also prints five `tmu_ppt_dump` rows as `-0x3530($17)`, which are
++    NEGATIVE displacements onto a different address and are false positives of its textual matcher).
++    `lan_synce_pin_cfg_set` is the OTHER still-stubbed SyncE landmine — it needs mod_optic's
++    `optic_register_los_pin_update`, which task #108 decoded and deliberately did not ship because
++    its only consumer is absent.
++    So until that lands, nothing here writes this byte. Declared as a plain static it would be a
++    COMPILER-VISIBLE CONSTANT ZERO, and GCC would be entitled to fold the gate below and
++    dead-code-eliminate the entire faithful body — which is EXACTLY how patch 880 compiled a correct
++    handler down to 24 bytes (#134). `volatile` forbids that reasoning.
++    ⇒ REVERT THIS TO A PLAIN uint8_t in the same patch that ports lan_synce_pin_cfg_set.
++    ⇒ build_verify gate 2s asserts the emitted callee multiset, so folding is caught by measurement
++       and not only by this comment. */
++static volatile uint8_t synce_capability;	/* oracle ctrl+0x13530 */
++
++/** Read an UNALIGNED little-of-the-wire u32 out of one of the packed 8-byte SyncE stores.
++
++    The oracle reaches every one of these with `lwl`/`lwr` pairs, because the wire struct is packed
++    and the compiler cannot prove alignment. A plain `*(uint32_t *)&buf[n]` cast would be undefined
++    behaviour on MIPS and may be emitted as an aligned `lw`; memcpy of 4 bytes is the portable
++    spelling and GCC compiles it back to the oracle's lwl/lwr.
++
++    ⚠ `inline` IS LOAD-BEARING, and it was added in response to a measurement, not a hunch. Without
++    it GCC kept this as a real out-of-line call, and `ko_audit` correctly reported
++    `OURS-EXTRA-CALLEE lan_synce_cfg_set: we call ['synce_u32']` — the oracle has no such helper, it
++    emits the lwl/lwr pairs directly into each caller. Inlining removes a structural divergence
++    rather than papering over it, so this is the fix and not a ledger entry. */
++static inline uint32_t synce_u32(const uint8_t *p)
++{
++	uint32_t v;
++
++	memcpy(&v, p, sizeof(v));
++	return v;
++}
++
++/** Set the GPIO pin direction to input.
++
++    #FAITHFUL-PORT: oracle onu_gpio_dir_input_set@0x4dfa8 — EIGHT BYTES, a bare
++    `j gpio_direction_input` whose delay slot is `andi $4, $4, 0xff` (@0x4dfac), so the mask really
++    does apply to the argument and is not decoration.
++    ⚠ 6.12 has no `__gpio_to_irq`/`gpio_direction_input` exported symbol pair the way 3.10 did:
++    `gpio_direction_input` is now a static inline over `gpiod_direction_input(gpio_to_desc(gpio))`
++    (include/linux/gpio.h:82). Same semantics, different resulting symbol — the documented rename
++    class from #135, which also established that the falcon gpiochip base is `bank * 32` so integer
++    gpio N really is falcon bank-0 pin N. */
++static int onu_gpio_dir_input_set(const uint32_t gpio)
++{
++	return gpio_direction_input(gpio & 0xff);
++}
++
++/** Enable or disable the FX700 Loss-of-Lock GPIO interrupt.
++
++    #FAITHFUL-PORT: oracle onu_irq_fx700_lol_set@0x4c998 (116 B).
++    ⭐ IDEMPOTENT BY DESIGN: the oracle compares the shadow's bit0 against the argument and returns
++    through a bare `jr $ra` when they already agree (@0x4c9a8 andi / @0x4c9ac beq -> 0x4ca04). Only a
++    real change touches the interrupt.
++    ⚠ ORDERING IS THE ORACLE'S: the shadow is updated BEFORE the IRQ call (@0x4c9c4 sb, then the
++    tail jumps at @0x4c9e4 / @0x4c9fc), so a failing gpio_to_irq still leaves the shadow claiming the
++    new state. Reproduced deliberately rather than "fixed".
++    ⚠ The gpio number comes from synce_pin_store[0] (oracle ctrl+0x1351a, read unaligned at
++    @0x4c9c8/@0x4c9d0) — NOT [1]. [1] is a different pin, used by onu_gpio_dir_input_set below. */
++static void onu_irq_fx700_lol_set(const uint8_t enable)
++{
++	uint8_t en = enable & 0xff;
++	int irq;
++
++	if ((synce_lol_irq_shadow & 0x01) == en)	/* oracle @0x4c9ac */
++		return;
++
++	synce_lol_irq_shadow = (uint8_t)((synce_lol_irq_shadow & 0xfe) | en);	/* @0x4c9c4 */
++
++	irq = gpio_to_irq(synce_u32(&synce_pin_store[0]));	/* @0x4c9c8 + @0x4c9d4/@0x4c9ec */
++	if (irq < 0)
++		return;
++
++	if (en)
++		enable_irq(irq);		/* oracle @0x4c9e4, tail jump */
++	else
++		disable_irq_nosync(irq);	/* oracle @0x4c9fc, tail jump */
++}
+ static struct { uint8_t valid; uint32_t f1, f2; } netdev_init_cfg[4];	/* oracle ctrl+0x280+lport*0xC */
+ static uint32_t netdev_os_init_done;		/* oracle ctrl+0x2b0 one-shot */
+ 
+@@ -4338,6 +4435,92 @@
+ 	return ONU_STATUS_OK;
+ }
+ 
++/** Configure Synchronous Ethernet.
++
++    #FAITHFUL-PORT (task #68, patch 930): oracle lan_synce_cfg_set@0x4a334 (380 B). Full
++    instruction-level decode, including the seven things that are easy to get wrong:
++    port_scoping/SYNCE_CFG_SET_ORACLE_SPEC.md §8.
++
++    Was an ABI landmine stub: it funnelled into onu_abi751_stub_p1, which memsets
++    ONU_IO_BUF_SIZE = 8192 bytes into whatever pointer it is handed — harmless on the ioctl path
++    (buf IS p_dev->io_buf) but a ~8180-byte kernel-stack overrun the moment a CLI wrapper passes
++    &param, which is exactly how patch 580 panicked the box.
++    ⛔ BODY FIRST, VERB SECOND: no CLI wrapper is wired here. LANDMINE COUNT: 3 -> 2.
++
++    ⚠⚠ THIS HANDLER IS CURRENTLY GATED OFF, AND THAT IS FAITHFUL, NOT A BUG. The oracle's first act
++    is to test ctrl+0x13530 and, if zero, print one debug line and RETURN 0 having done nothing at
++    all — not even the memcpy. That byte's only writer is lan_synce_pin_cfg_set, the other still-
++    stubbed SyncE landmine (see the synce_capability comment above for the exhaustive ctx_access
++    evidence and why `volatile` is load-bearing until it lands). So on this image every call takes
++    the early return. Stock behaves identically before its pin config runs.
++    ⇒ The two remaining SyncE landmines are ONE COUPLED UNIT; this patch de-fangs the hazard and
++      lands the whole helper cluster, and the follow-up patch flips the gate on.
++
++    ⚠ The gate returns ONU_STATUS_OK, not an error, so a caller cannot distinguish "not supported"
++    from "applied". That is the oracle's choice (@0x4a36c move $17,$zero) — do not improve it.
++    ⚠ Only the range check returns non-zero, and it is a LITERAL -5 (@0x4a3b0
++    addiu $17,$zero,-0x5 = ONU751_VALUE_RANGE_ERR), per the durable 7.5.1 rule.
++    ⚠ The mode is RE-READ FROM THE STORE (@0x4a3d8), not reused from the register that held in[0].
++    ⚠ Mode 1 does nothing at all when synce_cfg_store[1] != 0, and this function arms NO timer —
++    there is not one onu_timer_start/add_timer relocation in 0x4a334..0x4a4b0. SyncE mode 1 is
++    therefore inert on its own; the real bring-up lives elsewhere. Do not "fix" it.
++    ⚠ All THREE lan_sgmii_intf_squelch_force call sites pass 0, i.e. "ensure amplitude == 1"
++    (un-squelch). The oracle never squelches from here. */
++enum onu_errorcode lan_synce_cfg_set(struct onu_device *p_dev, void *buf)
++{
++	const uint8_t *in = (const uint8_t *)buf;
++	uint32_t mode;
++
++	(void)p_dev;	/* ctrl is reached through our file-statics; see the field map in the spec */
++
++	if (synce_capability == 0) {			/* oracle @0x4a350 lbu / @0x4a354 bnez */
++		ONU_DEBUG_ERR("lan_synce_cfg_set: SyncE not initialized");	/* @0x4a360 */
++		return ONU_STATUS_OK;			/* @0x4a36c: returns 0, NOT an error */
++	}
++
++	mode = synce_u32(&in[0]);			/* @0x4a370 lwl/lwr — unaligned */
++	if (mode >= 3) {				/* @0x4a378 sltiu $3,$3,0x3 */
++		ONU_DEBUG_ERR("lan_synce_cfg_set: synce_mode=%u out of range", mode);	/* @0x4a3a4 */
++		return ONU751_VALUE_RANGE_ERR;		/* @0x4a3b0 literal -5 */
++	}
++
++	memcpy(synce_cfg_store, in, sizeof(synce_cfg_store));	/* @0x4a3c8-0x4a3d4: 8 B, swl/swr */
++
++	switch (synce_u32(&synce_cfg_store[0])) {	/* @0x4a3d8: RE-READ from the store */
++	case 0:						/* @0x4a404 — SyncE off, full teardown */
++		onu_irq_fx700_lol_set(0);					/* @0x4a408 */
++		(void)onu_gpio_dir_input_set(synce_u32(&synce_pin_store[4]));	/* @0x4a410/@0x4a418 */
++		(void)optic_ntr_enable(0);					/* @0x4a420, a0=0 */
++		{
++			uint32_t st = synce_status_word;	/* @0x4a428, read BEFORE the clears */
++
++			synce_b13508 = 0;			/* @0x4a42c */
++			synce_w1350c = 0;			/* @0x4a430 */
++			synce_b13510 = 0;			/* @0x4a434 */
++			synce_b13511 = 0;			/* @0x4a43c, in the branch delay slot */
++			if (st)					/* @0x4a438 beqz */
++				ONU_DEBUG_ERR("lan_synce_cfg_set: SyncE deactivated");	/* @0x4a448 */
++		}
++		synce_status_word = 0;				/* @0x4a458 */
++		lan_sgmii_intf_squelch_force(0);		/* @0x4a45c */
++		break;
++	case 1:						/* @0x4a46c — SyncE on */
++		/* oracle reads synce_cfg_store+4 and does NOTHING unless it is zero (@0x4a474 bnez). */
++		if (synce_u32(&synce_cfg_store[4]) == 0)
++			lan_sgmii_intf_squelch_force(0);	/* @0x4a47c */
++		break;
++	case 2:						/* @0x4a48c */
++		lan_sgmii_intf_squelch_force(0);
++		break;
++	default:
++		/* @0x4a3fc — unreachable: mode < 3 was already enforced. Present because the oracle's
++		   dispatch has the same fall-through, and it returns 0 there. */
++		break;
++	}
++
++	return ONU_STATUS_OK;				/* @0x4a49c move $2,$17 with $17 == 0 */
++}
++
+ enum onu_errorcode lan_synce_pin_cfg_get(struct onu_device *p_dev, void *buf)
+ {
+ 	(void)p_dev;
+diff -ur a/src/drv_onu_lan.c b/src/drv_onu_lan.c
+--- a/src/drv_onu_lan.c	2026-08-04 11:24:59.073555330 +0100
++++ b/src/drv_onu_lan.c	2026-08-04 12:29:14.730029436 +0100
+@@ -1200,6 +1200,49 @@
+ #define tbi_w32(v, o) reg_w32((v), (unsigned long *)(ONU_TBI_PCS + (o)))
+ #define tbi_r32(o)    reg_r32((unsigned long *)(ONU_TBI_PCS + (o)))
+ 
++/* ===== #FAITHFUL-PORT (task #68, patch 930): SGMII TX amplitude + SyncE squelch =====
++   Oracle decode: port_scoping/SYNCE_CFG_SET_ORACLE_SPEC.md §3-§5. Prototypes and the per-function
++   rationale are in drv_onu_ll_eim.h. These sit here, immediately after the glp_* macros, because
++   the oracle's `sgmii` base IS our ONU_GLP_SERDES (KSEG1|0x1D808C00). */
++
++#define SGMII_TX_AMPL_REG	0x74		/* oracle: sgmii + 0x74 */
++#define SGMII_TX_AMPL_MASK	0x00007FF0UL	/* oracle andi 0x7ff0 @0x52d5c */
++#define SGMII_TX_AMPL_ON	0x00000700UL	/* oracle xori/ori 0x700 @0x52d60 / @0x52d10 */
++#define SGMII_TX_AMPL_CLR	0xFFFF800FUL	/* oracle addiu $3,$zero,-0x7ff1 @0x52d00 */
++
++uint32_t eim_sgmii_tx_amplitude_get(void)
++{
++	/* oracle @0x52d44 lw sgmii base; @0x52d50 onu_register_read(base + 0x74);
++	   @0x52d5c andi 0x7ff0 ; @0x52d60 xori 0x700 ; @0x52d64 sltiu <1
++	   => 1 iff the field equals 0x700, else 0. */
++	return ((glp_r32(SGMII_TX_AMPL_REG) & SGMII_TX_AMPL_MASK) == SGMII_TX_AMPL_ON) ? 1 : 0;
++}
++
++void eim_sgmii_tx_amplitude_set(const uint8_t enable)
++{
++	uint32_t reg = glp_r32(SGMII_TX_AMPL_REG) & SGMII_TX_AMPL_CLR;
++
++	/* oracle @0x52cec beqz splits the two paths; BOTH clear the field with 0xFFFF800F and only
++	   the enable path ORs 0x700 back in (@0x52d10 ori vs @0x52d34 plain and). */
++	if (enable)
++		reg |= SGMII_TX_AMPL_ON;
++
++	glp_w32(reg, SGMII_TX_AMPL_REG);
++}
++
++void lan_sgmii_intf_squelch_force(const uint8_t squelch)
++{
++	uint32_t cur = eim_sgmii_tx_amplitude_get();
++
++	/* oracle @0x4a2fc: bne cur, (squelch & 0xff) -> return with NO register access.
++	   So the postcondition is "amplitude != squelch"; when that already holds, do nothing. */
++	if (cur != (uint32_t)(squelch & 0xff))
++		return;
++
++	/* oracle @0x4a304 beqz cur: 0 -> set(1) @0x4a31c, non-0 -> set(0) @0x4a310. Both tail jumps. */
++	eim_sgmii_tx_amplitude_set(cur ? 0 : 1);
++}
++
+ /* #52 SGMII carrier robustness: forward decl so the 500ms LAN poll can re-kick the lane
+    (sgmii_port_enable is defined below), + a per-port not-synced miss counter (mirrors the
+    oracle lan-state +0x330; the oracle poll handler @0x46e84 re-inits after 9 misses). */
+diff -ur a/src/drv_onu_ll_eim.h b/src/drv_onu_ll_eim.h
+--- a/src/drv_onu_ll_eim.h	2026-08-04 11:24:59.074167307 +0100
++++ b/src/drv_onu_ll_eim.h	2026-08-04 12:29:14.730719672 +0100
+@@ -383,6 +383,40 @@
+ 
+ #endif
+ 
++/* ===== #FAITHFUL-PORT (task #68, patch 930): SGMII TX-amplitude / SyncE squelch =====
++   All three live in drv_onu_lan.c because they need its glp_r32/glp_w32 accessors on
++   ONU_GLP_SERDES (= the oracle's `sgmii` base). Full decode:
++   port_scoping/SYNCE_CFG_SET_ORACLE_SPEC.md §3-§5. */
++
++/** Read the SGMII TX amplitude enable state.
++
++    #FAITHFUL-PORT: oracle eim_sgmii_tx_amplitude_get@0x52d40 (48 B).
++    Returns 1 iff (reg(sgmii+0x74) & 0x7ff0) == 0x700, else 0 (andi/xori/sltiu @0x52d5c-0x52d64).
++    ⚠ TAKES NO ARGUMENT — the oracle overwrites a0 with the `sgmii` base at 0x52d40 before using
++    it, so any value a caller passes is discarded. lan_sgmii_intf_squelch_force does pass one; it
++    is dead there too, and that is reproduced rather than tidied away. */
++uint32_t eim_sgmii_tx_amplitude_get(void);
++
++/** Set the SGMII TX amplitude enable state.
++
++    #FAITHFUL-PORT: oracle eim_sgmii_tx_amplitude_set@0x52cd4 (108 B). Read-modify-write on
++    sgmii+0x74 with mask 0xFFFF800F, ORing 0x700 only when enabling (@0x52d00-0x52d14 vs
++    @0x52d1c-0x52d38).
++    ⭐ The enable-path RMW is independently corroborated: drv_onu_lan.c already contained
++    `glp_w32((glp_r32(0x74) & 0xffff800f) | 0x700, 0x74)` inline in sgmii_serdes_init, landed by the
++    Area-A GLP transplant long before this function was decoded. */
++void eim_sgmii_tx_amplitude_set(const uint8_t enable);
++
++/** Force the SGMII interface out of (or into) squelch.
++
++    #FAITHFUL-PORT: oracle lan_sgmii_intf_squelch_force@0x4a2e8 (76 B).
++    POSTCONDITION: tx_amplitude == !squelch. Implemented as read-compare-conditional-write, so no
++    register write happens at all when the amplitude already differs from the argument
++    (bne @0x4a2fc -> the bare return at 0x4a328).
++    ⚠ Every call site in lan_synce_cfg_set passes 0 (= un-squelch). The oracle never calls it with
++    1 from there — do not invent a squelch path. */
++void lan_sgmii_intf_squelch_force(const uint8_t squelch);
++
+ /*! @} */
+ 
+ /*! @} */

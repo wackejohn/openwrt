@@ -1,0 +1,185 @@
+#223 — port the WRITER of tod_pin_latch (oracle ctrl+0x1364C). We had only the reader.
+
+THE DEFECT, and it is live on this bench today:
+  drv_onu_gpe.c declared `static volatile uint8_t tod_pin_latch;` and READ it in
+  gpe_tod_pin_cfg_set (`if (tod_pin_latch != 0) return ONU_STATUS_ERR;`), but NOTHING ON OUR SIDE
+  EVER WROTE IT. Permanently 0 ⇒ we never refuse ⇒ we accept a PPS/LOS/NTR8K pin configuration
+  that stock REFUSES.
+
+MEASURED, NOT INFERRED (`./ctx_access.py --ctrl 0x1364C` — note --ctrl; without it the tool reads
+the number as a ploam_context offset and correctly answers a different question):
+    .text 0x0205c0  onu_device_init      STORE  $17, 0x364c($16)   [ctrl+0x10000 biased base]
+    .text 0x025bc8  gpe_tod_pin_cfg_set  READ   $2,  0x364c($18)
+  EXACTLY TWO accesses in the whole oracle ⇒ this pair is the complete lifecycle.
+
+WHAT THE ORACLE ACTUALLY DOES (llvm-objdump -d -r, @0x2053c-0x205c0):
+    gpio_request(5, "gpio5/los")                        @0x20548
+    if (ret != 0) -> latch = 1, ERR "... (pin is in use) ..."   @0x20550 bnez -> @0x205a8
+    gpio_direction_output(5, 1)                         @0x2055c
+    __gpio_set_value(5, 1)                              @0x20568
+    gpio_direction_input(5)                             @0x20570
+    v = __gpio_get_value(5)                             @0x20578
+    latch = (v == 0)                                    @0x20580 `sltiu $17,$2,0x1`
+    if (v == 0) ERR "GPIO5 stuck detected : ..."        @0x20588
+    gpio_free(5)                                        @0x20598
+  ⭐ A STUCK-PIN TEST: drive high, float, read back. Reading 0 means something else owns the pin.
+  ⚠ THE DELAY SLOT MATTERS AT @0x205a0: `j 0x205bc` with `lui $2,0x1` in the slot, so the normal
+    path reaches the store with $17 = (v == 0). The block at @0x205a8 that sets $17 = 1 is NOT
+    fallthrough — it is the gpio_request-failure branch target. Reading straight down the dump
+    past that `j` would invent a sequence in which every path stores 1.
+
+WHERE IT GOES: our onu_device_init is verdicted MERGED into onu_init (drv_onu_linux.c) — correct
+for the FUNCTION, but the merge dropped this tail. Hence a cross-TU entry point called immediately
+before onu_init's `return 0`, which is the oracle's own position.
+
+⭐ `volatile` IS REMOVED, AS ITS OWN COMMENT INSTRUCTED. It was a prop against GCC deleting a
+  provably-constant-0 load ("remove it the moment a writer is ported"). With a real writer the load
+  survives on its own.
+🔴 AND THAT COMMENT CARRIED A FALSE CLAIM, now rewritten rather than appended to: it said "NOTHING
+  WRITES IT, in the oracle's closure or ours". The second half was true; THE FIRST HALF WAS NOT —
+  the oracle writes it at 0x205c0. Believing it is what kept the reader unpaired.
+  (Third false in-source claim found today; the other two are recorded in coverage_ledger_onu.txt.)
+
+⚠ STRINGS lifted verbatim from the oracle's .rodata, resolved by relocation symbol INDEX, never by
+  `$LC` name — `$LC` names repeat once per translation unit, and resolving $LC47 BY NAME first gave
+  me a LAN-counters format string from a different TU.
+
+EXPECTED BEHAVIOUR CHANGE ON THE BENCH, stated in advance so it is not read as a regression:
+  RX_LOS *is* GPIO5 and this bench forces it LOW ⇒ the read returns 0 ⇒ the latch becomes 1 ⇒
+  a NEW boot line "GPIO5 stuck detected : PPS/LOS/NTR8K features are not available" SHOULD appear,
+  and gpe_tod_pin_cfg_set SHOULD start returning ONU_STATUS_ERR. That is stock's behaviour on this
+  bench. ITS ABSENCE WOULD MEAN THE PROBE DID NOT RUN.
+
+6.12: __gpio_set_value/__gpio_get_value are spelled gpio_set_value/gpio_get_value (static inlines
+over gpiod_*, include/linux/gpio.h:100/104) — the documented #135 rename class. gpio_request/free/
+direction_* are already used unchanged elsewhere in this tree.
+
+Generated with ./patch_gen.py (guard needle onu_tod_pin_latch_probe — an identifier this patch
+introduces).
+
+diff -urN a/src/drv_onu_gpe_api.h b/src/drv_onu_gpe_api.h
+--- a/src/drv_onu_gpe_api.h	2026-08-13 22:56:41.224501940 +0100
++++ b/src/drv_onu_gpe_api.h	2026-08-13 22:56:41.226203858 +0100
+@@ -532,6 +532,13 @@
+ void lan_led_cfg_defaults_apply(void);
+ #endif
+ 
++/** Probe GPIO5 and latch whether PPS/LOS/NTR8K are usable (#223).
++    Faithful to the tail of the oracle's onu_device_init @0x2053c-0x205c0; our
++    onu_device_init merged into onu_init, which is why this needs a cross-TU entry
++    point rather than living inline. MUST be called LATE in onu_init, matching the
++    oracle's position immediately before its `return 0`. */
++void onu_tod_pin_latch_probe(void);
++
+ /*! @} */
+ 
+ /*! @} */
+diff -urN a/src/drv_onu_gpe.c b/src/drv_onu_gpe.c
+--- a/src/drv_onu_gpe.c	2026-08-13 22:56:41.224230370 +0100
++++ b/src/drv_onu_gpe.c	2026-08-13 22:56:41.225677646 +0100
+@@ -4914,14 +4914,81 @@
+ 	return onu_pinctrl_state_select(onu_pinctrl_asc0, state[function]);
+ }
+ 
+-/** The oracle's "pin config already latched" gate — ctrl+0x1364C, read as a byte @0x25bc8.
++/** The oracle's GPIO5 usability latch — ctrl+0x1364C. Written by onu_tod_pin_latch_probe()
++    below, read as a byte by gpe_tod_pin_cfg_set @0x25bc8.
+ 
+-    ⚠ NOTHING WRITES IT, in the oracle's closure or ours, so it is a compiler-visible constant
+-    0 and GCC is entitled to delete the early return entirely — patch 880's exact failure mode,
+-    and the mirror of r81's write-only-static finding. `volatile` is therefore TEMPORARY, on
+-    the same terms patch 930 used for synce_capability until 940 landed its writer: remove it
+-    the moment a writer is ported. Build gate 2u asserts the load survives. */
+-static volatile uint8_t tod_pin_latch;		/* oracle ctrl+0x1364C */
++    ⚠ SEMANTICS, AND THE POLARITY IS THE WHOLE POINT: 1 means the pin group is UNUSABLE.
++    gpe_tod_pin_cfg_set returns ONU_STATUS_ERR when it is set, so a stuck 0 does not merely lose
++    a diagnostic — it silently ENABLES a PPS/LOS/NTR8K pin configuration that stock REFUSES.
++
++    ⚠ ctx_access --ctrl 0x1364C reports EXACTLY TWO accesses in the whole oracle: the store at
++    the tail of onu_device_init (@0x205c0 `sb $17,0x364c($16)`) and that one read (@0x25bc8).
++    There is no third writer, so the pair below is the complete lifecycle.
++
++    🔴 THIS COMMENT PREVIOUSLY CLAIMED "NOTHING WRITES IT, in the oracle's closure or ours",
++    and the first half was FALSE — the oracle writes it at 0x205c0. Only the "or ours" half was
++    true, and porting the reader without the writer is exactly what left the field a constant 0
++    (#223, the #190 class). `volatile` was a TEMPORARY prop for that missing writer, on the terms
++    patch 930 used for synce_capability; the writer has now landed, so it is gone. */
++static uint8_t tod_pin_latch;		/* oracle ctrl+0x1364C */
++
++/** Probe GPIO5 and latch whether the PPS/LOS/NTR8K pin group is usable.
++
++    #FAITHFUL-PORT (#223): the tail of the oracle's onu_device_init, @0x2053c-0x205c0. Our
++    onu_device_init is verdicted MERGED into onu_init (drv_onu_linux.c) — correctly, for the
++    FUNCTION — but that merge dropped this tail, which is why the latch had no writer.
++
++    THE ORACLE'S SEQUENCE, every step load-bearing:
++        gpio_request(5, "gpio5/los")                        @0x20548
++        if (ret != 0) -> latch = 1 + ERR "(pin is in use)"  @0x20550 `bnez $2` -> @0x205a8
++        gpio_direction_output(5, 1)                         @0x2055c ($5 = 1 in the delay slot)
++        __gpio_set_value(5, 1)                              @0x20568
++        gpio_direction_input(5)                             @0x20570
++        v = __gpio_get_value(5)                             @0x20578
++        latch = (v == 0)                                    @0x20580 `sltiu $17,$2,0x1`
++        if (v == 0) ERR "GPIO5 stuck detected : ..."        @0x20588
++        gpio_free(5)                                        @0x20598
++    ⭐ IT DRIVES THE PIN HIGH, FLOATS IT, THEN READS BACK. Reading 0 when nothing should be
++    pulling it down means something else owns the pin ⇒ unusable ⇒ latch = 1.
++
++    ⚠ BOTH failure legs latch 1 but print DIFFERENT strings and both are ONU_DEBUG_ERR (which
++    prints at the default level) — do not merge them. Strings lifted verbatim from the oracle's
++    .rodata, resolved by relocation symbol INDEX rather than by `$LC` name, because `$LC` names
++    repeat once per translation unit.
++
++    ⚠ EXPECTED ON THIS FIBER-LESS BENCH: RX_LOS *is* GPIO5 and it is forced LOW, so the read
++    returns 0 and the latch becomes 1 — i.e. the second ERR line SHOULD now appear at boot and
++    gpe_tod_pin_cfg_set SHOULD start refusing. That is stock's own behaviour on this bench, not a
++    regression, and its absence would mean the probe did not run.
++
++    6.12 NOTE: the oracle calls __gpio_set_value/__gpio_get_value; 6.12 spells them
++    gpio_set_value/gpio_get_value (static inlines over gpiod_* in include/linux/gpio.h:100/104).
++    Documented rename class (#135). gpio_request/free/direction_* are already used unchanged
++    throughout this tree, so only the value accessors differ. */
++void onu_tod_pin_latch_probe(void)
++{
++	int v;
++
++	if (gpio_request(5, "gpio5/los") != 0) {		/* @0x20548, label from .rodata */
++		ONU_DEBUG_ERR("GPIO5 stuck detected (pin is in use) : "
++			      "PPS/LOS/NTR8K features are not available");
++		tod_pin_latch = 1;			/* @0x205b4 addiu $17,$zero,0x1 */
++		return;
++	}
++
++	gpio_direction_output(5, 1);			/* @0x2055c */
++	gpio_set_value(5, 1);				/* @0x20568 */
++	gpio_direction_input(5);			/* @0x20570 */
++	v = gpio_get_value(5);				/* @0x20578 */
++
++	if (v == 0)					/* @0x20580 sltiu $17,$2,0x1 */
++		ONU_DEBUG_ERR("GPIO5 stuck detected : "
++			      "PPS/LOS/NTR8K features are not available");
++
++	gpio_free(5);					/* @0x20598 */
++
++	tod_pin_latch = (v == 0) ? 1 : 0;		/* @0x205c0 sb $17,0x364c($16) */
++}
+ 
+ /** Configure the TOD pin muxing: the PPS/NTR pin and the serial (ASC) pins.
+ 
+diff -urN a/src/drv_onu_linux.c b/src/drv_onu_linux.c
+--- a/src/drv_onu_linux.c	2026-08-13 22:56:41.224553106 +0100
++++ b/src/drv_onu_linux.c	2026-08-13 22:56:41.226365021 +0100
+@@ -2401,6 +2401,13 @@
+ 
+ 	register_die_notifier(&onu_die_notifier);
+ 
++	/* #FAITHFUL-PORT (#223): the oracle runs this GPIO5 stuck-pin probe at the very TAIL of
++	   onu_device_init, immediately before its `return 0` (@0x2053c-0x205c0), and stores the
++	   result in ctrl+0x1364C. Our onu_device_init is merged into this function, so the tail
++	   belongs here. Without it the latch stays 0 and gpe_tod_pin_cfg_set takes the OPPOSITE
++	   branch from stock — it accepts a pin configuration stock refuses. */
++	onu_tod_pin_latch_probe();
++
+ 	return 0;
+ 
+ out_stop_timer_threads:

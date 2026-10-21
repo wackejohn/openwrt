@@ -1,0 +1,328 @@
+# 998-optic-init-mpdcf-callers-751
+#
+# Wires optic_init_mpdcf's four existing callers, and DELETES a duplicate struct field patch 997
+# added an hour earlier. Two halves, and the second one is the interesting half.
+#
+# ══════════════════════════════════════════════════════════════════════════════════════════════
+# 🔴🔴 PART 1 — 997 ADDED A SECOND DEBUG-MODE FLAG. WE ALREADY HAD ONE, FULLY WIRED.
+# 997's `uint32_t cal_debug_mode` was introduced on two claims about oracle ctrl+0x77c, and BOTH
+# were false. One grep each would have said so:
+#   · `config.debug_mode` (bool, struct optic_config) is read at 31 sites across 7 files.
+#   · It has THREE real writers: drv_optic_cal.c:58 (`= true`) and :111 (`= false`) — our port of
+#     the oracle's optic_debug_switch pair, which writes ctrl+0x77c at exactly two sites (@0xfad4
+#     set, @0xfbb4 clear), matching ours 1:1 — plus optic_ctrl_reset (`= false`), matching the
+#     oracle's unconditional `sw $zero, 0x77c` @0x1ea0. Its PLACEMENT was already right too: our
+#     store sits above the first_start test exactly as @0x1ea0 sits above @0x1f30.
+# ⇒ The port was COMPLETE and correctly wired before 997 touched it, and 997's own comment
+#   asserting "NO WRITER YET ON OUR SIDE" was simply wrong.
+#
+# ⚠⚠ AND THE DUPLICATE WOULD HAVE BEEN WORSE THAN NOTHING — this is not tidiness. optic_init_mpdcf
+# reads the flag to decide whether to write the debug shadow. Reading the field with no writer, it
+# would have taken the debug-OFF branch forever and silently skipped the shadow whenever debug mode
+# was actually enabled, while the real flag sat one struct away holding the answer. No gate, no
+# auditor and no boot would have reported that: both branches return OPTIC_STATUS_OK.
+#
+# ⭐⭐ THE LESSON, and this tree already records it for the GPIO family (the oracle has five
+# optic_gpio_* and zero optic_ll_gpio_*; ours has the exact inverse, so "add the 4 absent
+# functions" would have left two parallel GPIO layers in one driver):
+#     BEFORE ADDING A FIELD FOR AN ORACLE OFFSET, GREP OUR OWN TREE FOR THE SEMANTIC.
+# ctx_access answers "what does the ORACLE do at this offset". It structurally cannot answer "do we
+# already have this under a different name" — and that second question is the one that decides
+# whether you are porting or duplicating. Here the whole check was
+# `grep -rn 'debug_mode' src/*.c`, and it was not run.
+# ⚠ How it was actually caught: not by review and not by a gate, but by reading the FOUR CALLERS
+#   this patch wires. Both cal_mpd_* callers test `p_ctrl->config.debug_mode` in code I had to read
+#   to place the call. §the callee-set diff is the highest-yield technique — the callers pay too.
+# ⚠ The width differs deliberately: ours is `bool`, the oracle's a 32-bit word. That is NOT the
+#   #186 hazard, which is about a NARROW READ OF A WIDE WIRE FIELD yielding a plausible zero on
+#   big-endian. This is an internal flag with our own writers, only ever tested for zero/non-zero,
+#   and every oracle use is a bare `beqz`. TWO SOURCES OF TRUTH for one flag is the real hazard.
+#
+# ══════════════════════════════════════════════════════════════════════════════════════════════
+# PART 2 — THE FOUR CALL SITES. Each mode and each placement is measured, not inferred.
+#
+#   | caller                | mode              | oracle site        | why that mode              |
+#   |-----------------------|-------------------|--------------------|----------------------------|
+#   | fcsi_cfg_set          | 3 (=POWERLEVEL_MAX)| @0x8550           | gvs changed => ALL levels  |
+#   | mpd_cfg_set           | 3                 | @0xc98c            | ditto                      |
+#   | cal_mpd_gain_set      | **gainbank** 0..2 | @0x11a1c           | ONE bank's selector changed|
+#   | cal_mpd_dbg_gain_set  | **0xFF** (255)    | @0x11aa8           | debug shadow ONLY          |
+#
+# ⭐⭐ THE 0xFF CASE IS WHY optic_init_mpdcf'S `mode > 3` ARM EXISTS. 997's header called that arm
+# out as trap 3 — "mode > 3 IS NOT AN ERROR; adding a range check would diverge" — derived from the
+# control flow alone. This caller is the reason: 255 is the vendor's way of saying "only the debug
+# shadow". A port that had 'hardened' optic_init_mpdcf with a range check would have broken it.
+#
+# 🔴🔴 AND ONE PLACEMENT IS DECIDED BY A DELAY SLOT, WHERE READING TOP-DOWN GIVES THE WRONG ANSWER.
+# In mpd_cfg_set the oracle's `sw $2, 0x7e0($16)` — config_read[MPD] = 1 — sits in the DELAY SLOT of
+# the `jal` @0xc990: AFTER the call in address order, EXECUTED BEFORE the callee's first
+# instruction. optic_init_mpdcf GATES on config_read[MPD] and returns −4802 when it is clear. So a
+# transcriber who put the assignment after the call would produce a call that does nothing, every
+# time, and — because the rc is discarded at all three oracle sites — nothing would ever report it.
+# The same ordering constraint holds in fcsi_cfg_set (set at @0x8534, called at @0x8550) and in
+# cal_mpd_gain_set (selector stored @0x11a0c/@0x11a18, called @0x11a1c), where the callee reads the
+# selector it is about to convert.
+# ⚠ rc DISCARDED at all four sites, deliberately: no `beqz $2`/`bnez $2` follows any oracle call,
+#   and optic_init_mpdcf discards its own callee's rc too. Adding propagation would diverge.
+#
+# ══════════════════════════════════════════════════════════════════════════════════════════════
+# PART 3 — THREE DIVERGENCES IN cal_mpd_dbg_gain_set, FOUND WHILE PLACING ITS CALL. Two of them are
+# userland-visible, and stock omcid reads the numbers.
+#   11a88: lw    $3, 0x77c($16)      ; the debug flag
+#   11a8c: beqz  $3, 0x11acc         ; not in debug mode -> exit
+#   11a90: addiu $2, $zero, 0x12c1   ; DELAY SLOT, unconditional: $2 = +4801
+#   11a94: lbu   $2, 0x0($5)         ; only the fall-through overwrites $2
+#   (1) WE RETURNED 0 WHERE STOCK RETURNS +4801, so "succeeded" and "ignored, debug mode is off"
+#       were indistinguishable to the caller.
+#   (2) WE STORED THE SELECTOR ANYWAY. The oracle exits before the store, leaving
+#       config.debug.tia_gain_selector untouched; ours committed a value nothing would then apply.
+#   (3) THE CHECK ORDER: the oracle tests debug mode BEFORE the range check, so a garbage selector
+#       with debug off returns +4801 and not −4001.
+# ⭐ +4801 was added by 997 with no consumer, on a spec that attributed it only to
+#   cal_dbg_cfratio_set / cal_dbg_scalefactor_set. This is a THIRD consumer, found by reading the
+#   binary rather than the spec — so the 48xx family is wider than recorded.
+# ⚠ THE ORDERING CLAIM HERE IS SEMANTICS, NOT INSTRUCTION SELECTION. The two tests return different
+#   codes, so GCC is not free to swap them; that is what makes it safe to assert (unlike gate 2cg,
+#   which asserted a source ORDER that encoded a workaround and later blocked its own fix).
+#
+# ══════════════════════════════════════════════════════════════════════════════════════════════
+# GATE 2dr asserts the PROPERTIES:
+#   C1  optic_init_mpdcf has >= 4 callers (re_callees --callers), i.e. the code 997 landed is now
+#       REACHABLE rather than an unreferenced global.
+#   C2  each of the four callers relocates against optic_init_mpdcf exactly once.
+#   C3  the two all-levels callers load the constant 3, and cal_mpd_dbg_gain_set loads 0xFF.
+#   C4  cal_mpd_dbg_gain_set loads +0x12c1 (+4801) — the status our version used to omit.
+#   C5  `cal_debug_mode` appears NOWHERE in the source: exactly one debug-mode flag exists.
+#   C6  optic_init_mpdcf reads config.debug_mode (the real flag) at both of its gates.
+# ⚠ NO CLAUSE ON PLACEMENT ORDER IN THE BINARY. GCC schedules freely across the store/call boundary
+#   and the correct order is not distinguishable from the wrong one by any single instruction — the
+#   evidence for ordering is the header above plus C1/C2 proving the call exists at all. Asserting a
+#   schedule would be the sixth gate to encode an accident.
+#
+diff -urN a/src/drv_optic_cal.c b/src/drv_optic_cal.c
+--- a/src/drv_optic_cal.c	2026-08-12 11:30:07.640644055 +0100
++++ b/src/drv_optic_cal.c	2026-08-12 11:30:07.644364824 +0100
+@@ -758,6 +758,20 @@
+ 	monitor->tia_gain_selector[gainbank] = param->tia_gain_selector;
+ 	monitor->tia_gain_selector_quality[gainbank]= OPTIC_QUALITY_CALIBRATION;
+ 
++	/* 7.5.1 cal_mpd_gain_set @0x119b8: `jal optic_init_mpdcf` @0x11a1c with
++	   `move $5,$16` in the delay slot, where $16 is the GAINBANK read from the payload
++	   (`lwl/lwr $16, 0($5)` @0x119dc). #192, patch 998.
++	   ⭐ SO THE MODE IS THE GAINBANK ITSELF, 0..2 -- the single-index arm of
++	     optic_init_mpdcf, not the all-levels refresh. That distinction is the whole reason
++	     the function takes a mode: this caller has just changed ONE bank's selector and only
++	     that bank's ratio is stale.
++	   🔴 IT MUST FOLLOW THE TWO STORES ABOVE. optic_init_mpdcf reads
++	     monitor.tia_gain_selector[mode] to index the .rodata table, so calling it before the
++	     store would recompute the ratio from the OLD selector -- a wrong value with no error
++	     anywhere. The oracle stores at @0x11a0c/@0x11a18 and calls at @0x11a1c.
++	   ⚠ rc DISCARDED, as at all three oracle sites. */
++	(void) optic_init_mpdcf ( p_ctrl, (uint8_t) gainbank );
++
+ 	if ((p_ctrl->config.debug_mode == false) &&
+ 	    (gainbank == gainbank_active)) {
+ 		ret = optic_mpd_gainctrl_set ( p_ctrl, gainbank_active,
+@@ -812,21 +826,50 @@
+ 	struct optic_control *p_ctrl = p_dev->p_ctrl;
+ 
+ 	if (param == NULL)
+-		return OPTIC_STATUS_ERR;
++		return OPTIC_STATUS_ERR;			/* -1, oracle @0x11ac4 */
++
++	/* 7.5.1 cal_mpd_dbg_gain_set @0x11a74 -- THE DEBUG GATE COMES FIRST AND IT RETURNS A
++	   POSITIVE STATUS. #192, patch 998.
++	       11a88: lw    $3, 0x77c($16)          ; the debug-mode flag
++	       11a8c: beqz  $3, 0x11acc             ; not in debug mode -> straight to the exit
++	       11a90: addiu $2, $zero, 0x12c1       ; DELAY SLOT, unconditional: $2 = +4801
++	       11a94: lbu   $2, 0x0($5)             ; only the fall-through overwrites $2
++	   ⭐ THIS IS THE CONSUMER OF THE +4801 MEMBER PATCH 997 ADDED, found while wiring the
++	     call site rather than from the spec -- which had attributed +4801 only to
++	     cal_dbg_cfratio_set / cal_dbg_scalefactor_set. The family is wider than recorded.
++	   🔴 THREE DIVERGENCES WERE FIXED HERE, and the first two are userland-visible:
++	     (1) WE RETURNED 0 WHERE STOCK RETURNS +4801. Stock omcid reads the numbers, so
++	         "succeeded" and "ignored because debug mode is off" were indistinguishable.
++	     (2) WE STORED THE SELECTOR ANYWAY. The oracle leaves config.debug.tia_gain_selector
++	         UNTOUCHED when debug mode is off -- it exits before the store. Ours committed a
++	         value that nothing would then apply.
++	     (3) THE CHECK ORDER. The oracle tests debug mode BEFORE the range check, so a
++	         garbage selector with debug off returns +4801, not -4001. Ours returned -4001.
++	   ⚠ The ordering claim is the oracle's SEMANTICS, not its instruction selection: the two
++	     tests return different codes, so GCC is not free to swap them and the order is a
++	     real property. */
++	if (p_ctrl->config.debug_mode == false)
++		return OPTIC_STATUS_CAL_DEBUG_DISABLED;		/* +4801, @0x11a90 */
+ 
+ 	if (param->tia_gain_selector > 3)
+-		return OPTIC_STATUS_POOR;
++		return OPTIC_STATUS_POOR;			/* -4001, @0x11ac8 */
+ 
+ 	p_ctrl->config.debug.tia_gain_selector = param->tia_gain_selector;
+ 
+-	if (p_ctrl->config.debug_mode == true) {
+-		/* debug mode detected -> special configuration */
+-		ret = optic_mpd_gainctrl_set ( p_ctrl,
+-						     OPTIC_GAINBANK_MAX,
+-						     OPTIC_CAL_OFF );
+-		if (ret != OPTIC_STATUS_OK)
+-			return ret;
+-	}
++	/* 7.5.1: `jal optic_init_mpdcf` @0x11aa8 with `addiu $5,$zero,0xff` @0x11aa4 => MODE
++	   255. That is > 3, which optic_init_mpdcf treats as "refresh ONLY the debug shadow"
++	   and NOT as an error -- and this call site is precisely why that arm exists. A port
++	   that added a range check to optic_init_mpdcf would break this caller.
++	   ⚠ The selector store above must precede it (the oracle's store is in the jal's DELAY
++	     SLOT @0x11aac, so it lands before the callee runs), because optic_init_mpdcf reads
++	     config.debug.tia_gain_selector to index the table. */
++	(void) optic_init_mpdcf ( p_ctrl, 0xFF );
++
++	/* debug mode is guaranteed ON here, so this is unconditional -- the oracle reaches its
++	   own tia-gain apply (@0x11ab0) with no further test. */
++	ret = optic_mpd_gainctrl_set ( p_ctrl, OPTIC_GAINBANK_MAX, OPTIC_CAL_OFF );
++	if (ret != OPTIC_STATUS_OK)
++		return ret;
+ 
+ 	return OPTIC_STATUS_OK;
+ }
+diff -urN a/src/drv_optic_calc.c b/src/drv_optic_calc.c
+--- a/src/drv_optic_calc.c	2026-08-12 11:30:07.640455169 +0100
++++ b/src/drv_optic_calc.c	2026-08-12 11:30:07.643946516 +0100
+@@ -3709,7 +3709,7 @@
+ 				&(p_ctrl->coarse_fine_ratio_mpd[pl]) );
+ 		}
+ 	} else if (mode < (uint8_t) OPTIC_POWERLEVEL_MAX) {
+-		if (p_ctrl->cal_debug_mode == 0) {
++		if (p_ctrl->config.debug_mode == false) {
+ 			/* @0x2308-0x2330: the single indexed write. Reached ONLY
+ 			   with debug OFF, so the test below cannot fire (trap 2). */
+ 			sel = p_ctrl->config.monitor.tia_gain_selector[mode];
+@@ -3721,7 +3721,7 @@
+ 	}
+ 	/* mode > 3 arrives here directly, and that is not an error (trap 3). */
+ 
+-	if (p_ctrl->cal_debug_mode == 0)			/* @0x2334/0x2338 */
++	if (p_ctrl->config.debug_mode == false)			/* @0x2334/0x2338 */
+ 		return OPTIC_STATUS_OK;
+ 
+ 	/* @0x22e4-0x22fc: the debug shadow. Indexed by config.debug's SCALAR
+diff -urN a/src/drv_optic_common.c b/src/drv_optic_common.c
+--- a/src/drv_optic_common.c	2026-08-12 11:30:07.640373585 +0100
++++ b/src/drv_optic_common.c	2026-08-12 11:30:07.643309747 +0100
+@@ -2701,8 +2701,12 @@
+ 	     @0x1f30 (`beqz $18,0x2064`, $18 = the a1 first_start argument saved at
+ 	     @0x1dfc), so this store is UNCONDITIONAL -- unlike temp_ref @0x1f38 and the
+ 	     three pin bytes @0x1f28, which really are first-start-only. Putting it in the
+-	     first_start block would leave debug mode latched across a re-init. */
+-	p_ctrl->cal_debug_mode = 0;
++	     first_start block would leave debug mode latched across a re-init.
++	   ⭐ AND THAT REQUIREMENT WAS ALREADY MET, which is why patch 998 removed the store
++	     997 added here: `p_ctrl->config.debug_mode = false` above is the same flag, and it
++	     already sits ABOVE the first_start test -- so the oracle's unconditional @0x1ea0
++	     semantics were correct before either patch. See the note at the tail of
++	     struct optic_control in drv_optic_common.h. */
+ 
+ 	if (first_start == true) {
+ 		for (i=0; i<OPTIC_CONFIGTYPE_MAX; i++)
+diff -urN a/src/drv_optic_common.h b/src/drv_optic_common.h
+--- a/src/drv_optic_common.h	2026-08-12 11:30:07.640264480 +0100
++++ b/src/drv_optic_common.h	2026-08-12 11:30:07.643011244 +0100
+@@ -806,7 +806,7 @@
+ 	    calibration path fills it in.
+ 	    🔴 THE OLD TEXT HERE CITED "oracle ctrl+0x77c" AND THAT WAS WRONG -- corrected
+ 	      by patch 997. ctrl+0x77c is the calibration DEBUG-MODE ENABLE FLAG (a uint32_t
+-	      boolean; see optic_control::cal_debug_mode), not a ratio: optic_ctrl_reset
++	      boolean on our side; see config.debug_mode), not a ratio: optic_ctrl_reset
+ 	      stores $zero there @0x1ea0, optic_debug_switch writes it @0xfad4 and clears it
+ 	      @0xfbb4, and 40+ sites read it with `lw` -- every use in optic_init_mpdcf is a
+ 	      plain `beqz` boolean test. Enumerate them with `./ctx_access.py 0x77c --optic`.
+@@ -1310,23 +1310,30 @@
+ 	      write. A field reached only that way reads as "never written" to a displacement
+ 	      scan. */
+ 	uint16_t dbg_coarse_fine_ratio_mpd;
+-	/** 7.5.1 ctrl+0x77c -- THE CALIBRATION DEBUG-MODE ENABLE FLAG. uint32_t, and the
+-	    width is measured, not inferred: every one of the 40+ accessors uses `lw`/`sw`
+-	    (`./ctx_access.py 0x77c --optic`), which is the #186 shape checked for explicitly.
+-	    Reset 0 = debug OFF, stored UNCONDITIONALLY by optic_ctrl_reset @0x1ea0 -- note
+-	    that address is BELOW the first_start test at @0x1f30, so it is not inside the
+-	    first-start block the way temp_ref and the pin bytes are.
+-	    🔴 IT IS NOT A RATIO. Two comments in this tree said ctrl+0x77c held the
+-	      measured coarse/fine ratio (config.monitor.ratio_coarse_fine's doc block and
+-	      drv_optic_mpd.c's seeding note); both are corrected by patch 997. Acting on the
+-	      old reading would have put a 16-bit ratio where a 32-bit boolean lives.
+-	    ⚠ NO WRITER YET ON OUR SIDE: the oracle's writer is optic_debug_switch
+-	      (@0xfad4 set, @0xfbb4 clear), which is not ported. So this reads 0 always, and
+-	      every debug-shadow arm gated on it is currently dead -- correctly, because stock
+-	      with debug off behaves the same way. That is a REACHABILITY fact, not a stub:
+-	      the arms are transcribed in full so they work the day the switch lands. */
+-	uint32_t cal_debug_mode;
+ };
++/* 🔴🔴 THE CALIBRATION DEBUG-MODE FLAG (7.5.1 ctrl+0x77c) LIVES AT `config.debug_mode`, AND
++   PATCH 998 DELETED THE SECOND COPY PATCH 997 HAD JUST ADDED HERE.
++   997 introduced `uint32_t cal_debug_mode` believing ctrl+0x77c had no counterpart and no writer
++   on our side. Both halves of that were FALSE, and one command each would have said so:
++     · `config.debug_mode` (bool, above in struct optic_config) is read at 31 sites across 7 files
++     · it has THREE real writers -- drv_optic_cal.c:58 (= true) and :111 (= false), which are our
++       port of the oracle's optic_debug_switch pair (@0xfad4 set / @0xfbb4 clear -- exactly two
++       sites, matching ours 1:1), plus optic_ctrl_reset (= false), matching the oracle's
++       unconditional `sw $zero, 0x77c` @0x1ea0. The placement was ALREADY right: our store sits
++       above the first_start test, exactly as @0x1ea0 sits above @0x1f30.
++   ⇒ So the port was COMPLETE and correctly wired before 997 touched it. The duplicate would have
++     been strictly worse than nothing: optic_init_mpdcf would have read a field with no writer,
++     taken the debug-OFF branch forever, and silently skipped the debug shadow whenever debug mode
++     was actually enabled -- while the real flag sat one struct away holding the answer.
++   ⭐⭐ THE LESSON IS THE ONE THIS TREE ALREADY RECORDS FOR THE GPIO FAMILY: before adding a field
++     for an oracle offset, GREP OUR OWN TREE FOR THE SEMANTIC, not just for the offset. A ctx_access
++     run tells you what the ORACLE does; it cannot tell you we already had it under another name.
++     `grep -rn 'debug_mode' src/*.c` was the whole check.
++   ⚠ The width differs deliberately: ours is `bool`, the oracle's a 32-bit word. That is NOT the
++     #186 hazard -- #186 is about a NARROW READ OF A WIDE WIRE FIELD, where the high half yields a
++     plausible zero on big-endian. This is an internal flag with our own writers, only ever tested
++     for zero/non-zero, and every one of the oracle's uses is a bare `beqz`. Two sources of truth
++     for one flag is the real hazard, and that is what was removed. */
+ /* driver context */
+ 
+ /** Device related data. */
+diff -urN a/src/drv_optic_fcsi.c b/src/drv_optic_fcsi.c
+--- a/src/drv_optic_fcsi.c	2026-08-12 11:30:07.640531844 +0100
++++ b/src/drv_optic_fcsi.c	2026-08-12 11:30:07.644020906 +0100
+@@ -98,6 +98,18 @@
+ 
+ 	/* ready to read tables & read configs */
+ 	p_ctrl->state.config_read[OPTIC_CONFIGTYPE_FCSI] = true;
++	/* 7.5.1 fcsi_cfg_set @0x84d4: `jal optic_init_mpdcf` @0x8550 with
++	   `addiu $5,$zero,0x3` in the delay slot => mode 3 == OPTIC_POWERLEVEL_MAX, i.e.
++	   refresh the coarse/fine ratio for ALL power levels. #192, patch 998.
++	   🔴 THE ORDER IS LOAD-BEARING AND IT IS NOT COSMETIC: optic_init_mpdcf GATES on
++	     config_read[FCSI] and returns -4802 if it is clear, so the line above must run
++	     FIRST. The oracle sets it at @0x8534, sixteen instructions before the call.
++	     Placing the call earlier would make it a silent no-op -- and since the rc is
++	     discarded (see below) nothing would report it.
++	   ⚠ rc DISCARDED, deliberately: the oracle does not test $2 after any of the three
++	     optic_init_mpdcf call sites, and its own callee's rc is discarded inside
++	     optic_init_mpdcf too. Adding propagation here would diverge. */
++	(void) optic_init_mpdcf ( p_ctrl, OPTIC_POWERLEVEL_MAX );
+ 	optic_state_set ( p_ctrl, OPTIC_STATE_CONFIG );
+ 
+ 	return OPTIC_STATUS_OK;
+diff -urN a/src/drv_optic_mpd.c b/src/drv_optic_mpd.c
+--- a/src/drv_optic_mpd.c	2026-08-12 11:30:07.640575145 +0100
++++ b/src/drv_optic_mpd.c	2026-08-12 11:30:07.644182681 +0100
+@@ -131,6 +131,18 @@
+ 
+ 	/* ready to read tables & read configs */
+ 	p_ctrl->state.config_read[OPTIC_CONFIGTYPE_MPD] = true;
++	/* 7.5.1 mpd_cfg_set @0xc7ec: `jal optic_init_mpdcf` @0xc98c, mode 3 from
++	   `addiu $5,$zero,0x3` @0xc988. #192, patch 998.
++	   🔴🔴 THE DELAY SLOT IS WHAT DECIDES THE ORDER HERE, AND READING TOP-DOWN GETS IT
++	     BACKWARDS. The oracle's `sw $2, 0x7e0($16)` -- config_read[MPD] = 1 -- sits in the
++	     DELAY SLOT of the jal @0xc990, i.e. AFTER the call instruction in address order but
++	     EXECUTED BEFORE the callee's first instruction. A transcriber reading straight down
++	     would put the assignment after the call, optic_init_mpdcf's own gate would find
++	     config_read[MPD] still clear, and it would return -4802 having done nothing --
++	     invisibly, because the rc is discarded. §MIPS traps: a delay slot belongs to the
++	     branch, not to the code around it.
++	   ⚠ rc DISCARDED to match the oracle (no `beqz $2`/`bnez $2` follows). */
++	(void) optic_init_mpdcf ( p_ctrl, OPTIC_POWERLEVEL_MAX );
+ 	optic_state_set ( p_ctrl, OPTIC_STATE_CONFIG );
+ 
+ 	return OPTIC_STATUS_OK;

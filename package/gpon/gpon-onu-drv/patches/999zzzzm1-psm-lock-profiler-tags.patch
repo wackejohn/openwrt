@@ -1,0 +1,133 @@
+Restore the five PSM lock-profiler worst-holder tags the oracle passes (#352, W268)
+
+WHAT THE ORACLE DOES.  onu_spin_lock_release is a FOUR-argument function whose a3 is a
+caller-name string stored at lock+0x0c as the worst holder when the release sets a new max
+hold (W238 §2.2; the shape is already ported, 999zzzzi9/999zzzzk1).  In the PSM block the
+oracle passes exactly TEN distinct tags, at .rodata+0x1BD50..+0x1BDF0.  Two of them are the
+ones this patch is about:
+  * .rodata+0x1BDF0 = "psm_locked_memcpy" — the release @0x3f660 inside anon@0x3f608, which
+    is the helper EVERY locked 4-byte PSM field access routes through
+    (`addiu $7,$7,-0x4210` R_MIPS_LO16 .rodata @0x3f664, personally re-derived).
+  * .rodata+0x1BDB8 = "psm_fsm_time_update" — a3 of the FSM thread's own dwell-accumulator
+    release @0x40064, loaded @0x40058 as `addiu $7,$21,-0x4248` R_MIPS_LO16 .rodata.
+    ⭐ THERE IS NO FUNCTION OF THAT NAME IN 7.5.1.  It is a hand-written SECTION label for
+    an inline critical section, which is why __func__ structurally cannot produce it.
+
+WHAT OURS DID (measured on port_scoping/snapshots/mod_onu.r492.ko, a3 read at every
+R_MIPS_LO16 that writes $7 inside each PSM span):
+  psm_timer_arm              -> "psm_timer_arm"      (oracle: psm_locked_memcpy, @0x3f9b4)
+  psm_leave.isra.0           -> "psm_leave"          (oracle: psm_locked_memcpy, @0x3fb18)
+  psm_on_timer               -> "psm_on_timer"       (oracle: psm_locked_memcpy, @0x3fdfc)
+  psm_fsm_thread  (2 sites)  -> "psm_fsm_thread"     (oracle: psm_locked_memcpy @0x3ff30,
+                                                      and psm_fsm_time_update @0x40064)
+All five are places where WE inlined a helper the oracle CALLS, so __func__ yields the
+enclosing function instead of the helper.  The eleven other PSM release sites already match
+(psm_cfg_set, psm_state_get, psm_fsm_state_get, psm_state_set, psm_event_set, psm_event_clr,
+psm_event_is_set, psm_fsm_time_pick, psm_locked_memcpy x6 in the handlers) — this is the
+residue of 999zzzzk1, which fixed the same axis in psm_locked_get32 and psm_state_get_locked
+and did not reach the five inline sites.
+
+WHY THIS IS FAITHFUL, not cosmetic.  The tag is DATA the driver STORES (lock+0x0c) and the
+port already treats it as a fidelity axis: drv_onu_gpe.c's ipv6_reduct_entry_find was NAMED
+for the oracle's a3 for exactly this reason ("Naming it for the oracle's a3 makes __func__
+emit that literal"), and 999zzzzk1 passes two tags explicitly where __func__ was wrong.  The
+spelling used here is the same one 999zzzzk1 introduced — the parenthesised
+(onu_spin_lock_release)(...) form, which bypasses the 3-argument macro without recursing and
+leaves the SYMBOL unchanged for every gate.
+
+NO BEHAVIOUR OTHER THAN THE STORED STRING CHANGES.  Same lock, same mode, same critical
+section, same order; only a3 differs.  No MMIO, no callee-set change, no new sleep, no new
+lock nesting.
+
+GATE CLAUSE PROPOSED (property on the EMITTED code, TWO-BINARY).  For the module pair
+(oracle mod_onu.ko, ours), build the multiset of strings passed as a3 to onu_spin_lock_release
+from every span in the PSM cluster and require the ORACLE's ten tags to be a SUBSET of ours,
+with "psm_fsm_time_update" and "psm_locked_memcpy" both present in ours at >= 1 and >= 6 sites
+respectively.  Read a3 from the R_MIPS_LO16 that writes $7 (and from a `move $7,$rN` whose
+source was last written by such a LO16 — the register-copy form is why a naive LO16-only scan
+under-counts).  Assert the STRINGS, never the site count: GCC's inlining decides how many
+sites there are on our side.
+
+BLAST RADIUS.  string_diff (gate 6ao): "psm_fsm_time_update" moves from ORACLE-ONLY to
+matched; "psm_leave" stays OURS-ONLY (it is also a function name).  ko_audit: no class moves
+(no callee, size or static change beyond a few instructions per site).  reg_effect: unchanged
+(the PSM cluster performs zero register accesses; W263 §2.8, relocation census over all 43
+spans).  ret_set: unchanged.  Sizes grow by ~1-2 instructions at each of the five sites.
+
+#FAITHFUL-999zzzzm1
+diff -urN a/src/drv_onu_gpe.c b/src/drv_onu_gpe.c
+--- a/src/drv_onu_gpe.c	2026-09-09 07:57:20.717162752 +0100
++++ b/src/drv_onu_gpe.c	2026-09-09 07:57:20.759104164 +0100
+@@ -11273,7 +11273,14 @@
+ 
+ 	onu_spin_lock_get(&psm_lock, ONU_LOCK_MODE_NONE, &flags);	/* oracle psm_locked_memcpy(psm+0x98, ...) */
+ 	psm_timer_reason = reason;
+-	onu_spin_lock_release(&psm_lock, ONU_LOCK_MODE_NONE, flags);
++	/* #FAITHFUL-999zzzzm1: the oracle does NOT inline this store — it calls
++	   psm_locked_memcpy (anon@0x3f608) @0x3f9b4, whose release @0x3f660 passes
++	   a3 = .rodata+0x1BDF0 = "psm_locked_memcpy" (verified: `addiu $7,$7,-0x4210`
++	   R_MIPS_LO16 .rodata @0x3f664, string read from the section). We inline it,
++	   so __func__ emitted "psm_timer_arm" and the profiler's worst-holder name
++	   diverged. Same axis as 999zzzzk1. */
++	(onu_spin_lock_release)(&psm_lock, ONU_LOCK_MODE_NONE, flags,
++				"psm_locked_memcpy");
+ 
+ 	ticks = timeout >> 3;			/* oracle @0x3f9bc: 1/8 ms -> ms */
+ 	if (ticks == 0)				/* oracle @0x3f9cc movz: floor of 1 */
+@@ -11417,7 +11424,11 @@
+ 
+ 	onu_spin_lock_get(&psm_lock, ONU_LOCK_MODE_NONE, &flags);	/* oracle psm_locked_memcpy from a const 0 */
+ 	psm_timer_reason = 0;
+-	onu_spin_lock_release(&psm_lock, ONU_LOCK_MODE_NONE, flags);
++	/* #FAITHFUL-999zzzzm1: oracle @0x3fb18 `jal 0x3f608` — the release inside
++	   psm_locked_memcpy tags the hold with "psm_locked_memcpy", not with this
++	   function's name. Ours emitted "psm_leave". */
++	(onu_spin_lock_release)(&psm_lock, ONU_LOCK_MODE_NONE, flags,
++				"psm_locked_memcpy");
+ 
+ 	ret = psm_lwi_enable(ctrl, false);	/* oracle @0x3fb24, a1 = 0 in the delay slot */
+ 	if (ret != ONU_STATUS_OK)		/* oracle @0x3fb2c */
+@@ -11473,7 +11484,11 @@
+ 
+ 	onu_spin_lock_get(&psm_lock, ONU_LOCK_MODE_NONE, &flags);	/* oracle's locked READ @0x3fdfc */
+ 	reason = psm_timer_reason;
+-	onu_spin_lock_release(&psm_lock, ONU_LOCK_MODE_NONE, flags);
++	/* #FAITHFUL-999zzzzm1: the oracle's locked read goes through psm_locked_memcpy
++	   @0x3fdfc, so the profiler slot records "psm_locked_memcpy". Ours emitted
++	   "psm_on_timer". */
++	(onu_spin_lock_release)(&psm_lock, ONU_LOCK_MODE_NONE, flags,
++				"psm_locked_memcpy");
+ 
+ 	if (reason >= 4) {			/* oracle @0x3fe08 sltiu, inverted by the bnez */
+ 		ONU_DEBUG_ERR("PSM unknown timer %u", reason);	/* level 2 */
+@@ -13299,7 +13314,12 @@
+ 					   MODE, which is psm_cfg_store[0]. */
+ 					onu_spin_lock_get(&psm_lock, ONU_LOCK_MODE_NONE, &flags);
+ 					mode = psm_cfg_store[0];
+-					onu_spin_lock_release(&psm_lock, ONU_LOCK_MODE_NONE, flags);
++					/* #FAITHFUL-999zzzzm1: oracle @0x3ff30 `jal 0x3f608`,
++					   so the tag is "psm_locked_memcpy"; ours emitted
++					   the enclosing "psm_fsm_thread". */
++					(onu_spin_lock_release)(&psm_lock,
++								ONU_LOCK_MODE_NONE, flags,
++								"psm_locked_memcpy");
+ 
+ 					/* The oracle re-loads the stack copy before each test
+ 					   (@0x3ff38/@0x3ff54/@0x3ff70) but nothing writes it in
+@@ -13327,7 +13347,15 @@
+ 		   ⚠ NO call inside this section, exactly as in the oracle. */
+ 		onu_spin_lock_get(&psm_lock, ONU_LOCK_MODE_NONE, &flags);
+ 		psm_fsm_time[psm_state_store[0]] += elapsed;
+-		onu_spin_lock_release(&psm_lock, ONU_LOCK_MODE_NONE, flags);
++		/* #FAITHFUL-999zzzzm1: THE ONE ORACLE LOCK TAG THAT IS NOT A FUNCTION NAME.
++		   The oracle's release @0x40064 loads a3 @0x40058 as
++		   `addiu $7,$21,-0x4248` R_MIPS_LO16 .rodata = .rodata+0x1BDB8, whose
++		   string is "psm_fsm_time_update" — and no such function exists in 7.5.1.
++		   It is a hand-written SECTION name for the inline dwell accumulator, so
++		   __func__ can never produce it; it has to be passed explicitly. Ours
++		   emitted "psm_fsm_thread". This is W263 §2.11 item 5's named clause. */
++		(onu_spin_lock_release)(&psm_lock, ONU_LOCK_MODE_NONE, flags,
++					"psm_fsm_time_update");
+ 
+ 		pending = psm_event_is_set(0x7fff);	/* oracle @0x40070; 0x7fff = all but 15 */
+ 		if (pending != 0) {			/* oracle @0x40078 */

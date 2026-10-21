@@ -1,0 +1,264 @@
+# #153 part 4 of 4 -- the two PLOAM call sites. THIS CLOSES #152's LAST TWO ITEMS.
+#
+# ---- D1: fsm_o5_rng_time_handle (O5 Ranging_Time, msg 0x04) -----------------------------
+# ORACLE @0x688D0 calls tod_reload_update(NULL, ctx+0x34) immediately after
+# gtc_ranged_delay_enable(true): stock reloads the ToD counter on EVERY equalisation-delay
+# change. Our handler carried a comment saying so and did not do it, because the callee did
+# not exist. It does now. a0 = NULL is `move $4,$zero` @0x688D4 in the jal's delay slot.
+#
+# ---- handler 23: fsm_o5_rng_adj (O5 Ranging_Adjustment, msg 0x17) -----------------------
+# ORACLE @0x69500, 276 B -- a NAME-STRIPPED STATIC, so ko_audit is structurally blind to it
+# and the source comment is the only record of the mapping (#156 territory: 36% of our
+# functions have no same-name oracle symbol, and this is one of them).
+#
+# It replaces fsm_o5_rng_adj_unported, a placeholder that has logged "NOT IMPLEMENTED" since
+# patch 992. The placeholder's own note said the chain "also needs optic_ll_tx_laserdelay_get,
+# a mod_optic export we do not have -- this is #108's cross-module hole." THAT WAS WRONG, and
+# checking beat believing: readelf shows the symbol GLOBAL and __ksymtab-exported in our
+# mod_optic, along with the other two optic reads the chain needs. #108 shrinks by three
+# edges that were never actually missing.
+#
+# ⚠⚠ AN ORACLE QUIRK REPRODUCED, NOT NORMALISED. The three gtc_ranged_delay_set() calls DO
+# honour the direction flag -- each argument computed in a branch delay slot:
+#     @0x69580  subu $4,$19,$18   (subtract)
+#     @0x69590  move $4,$zero     (clamp to 0 on underflow, gated by sltu @0x69570)
+#     @0x695A0  addu $4,$19,$18   (add)
+# but the software shadow and gtc_delay_adjust()'s argument are `old + adj` UNCONDITIONALLY
+# (`addu $5,$18,$5` @0x695B0, `addu $18,$18,$2` @0x695C4). After a SUBTRACT the hardware
+# register and the shadow therefore disagree BY DESIGN. Matching that is the entire point of
+# a faithful port; "fixing" it would put us out of step with the OLT's own view of our delay.
+# This is also why the closing debug print re-reads the register (@0x695D4) instead of
+# printing the shadow -- it reports what the hardware ended up with.
+#
+# ⚠ THE SHADOW IS COMMITTED IN A BRANCH DELAY SLOT. `sw $18,0x34($17)` @0x695D0 is the delay
+# slot of `jal tod_reload_update` @0x695CC, so ploam_ctx->ranged_delay is updated BEFORE the
+# call on every path. A store in a delay slot is unconditional -- CLAUDE.md's most-repeated
+# MIPS trap, and here it also fixes the ORDER the C must be written in.
+#
+# ⚠ THE BROADCAST ACK GATE IS REAL AND IS UNIQUE TO THIS HANDLER. `beq $3,$2,0x69534`
+# @0x69524 jumps PAST ploam_ack_send when msg[0] == 0xFF. No other O5 handler does this.
+#
+# ⬜ RECORDED, NOT RESOLVED: gtc_ranged_delay_enable(1) is ABSENT here while both sibling
+# paths call it (@0x688C4 Ranging_Time, @0x6A95C O4->O5). The ABSENCE is provable -- no such
+# relocation exists anywhere in 0x69500-0x69610 -- but the INTENT is not. Reproduced as-is
+# and flagged in the source, because a reader will otherwise assume it was overlooked.
+#
+# ---- the wire struct ---------------------------------------------------------------------
+# struct ploam_dn_rng_adj is added rather than reusing struct ploam_dn_rng_time, whose layout
+# is byte-identical. Deliberate: byte 2 is an eqd_path selector there and a DIRECTION FLAG
+# here, and `msg->ranging_time.eqd_path & 0x2` is precisely the sort of line a later reader
+# corrects in the wrong direction.
+#
+# ⚠ Only ctx+0x34 (ranged_delay, r/w) and ctx+0x6E6 (offset_curr, read, <<3) are touched --
+# a bounded absence check: no other ctx displacement appears anywhere in the handler's span.
+--- a/src/include/drv_onu_ploam_interface.h
++++ b/src/include/drv_onu_ploam_interface.h
+@@ -341,6 +341,35 @@
+ 
+ /** Deactivate_ONU-ID message.
+    \see 9.2.3.5 */
++/** Ranging_Adjustment message (PLOAM downstream id 0x17).
++
++    #FAITHFUL-PORT (patch 999m, #153): byte-for-byte the layout the oracle's O5 handler
++    @0x69500 reads. It is the SAME 12-byte shape as struct ploam_dn_rng_time above, and the
++    two were NOT merged deliberately: byte 2 means something different in each (an eqd_path
++    selector there, a direction flag here), and reusing `ranging_time.eqd_path` for a sign
++    bit is exactly the kind of name that makes a later reader "fix" the wrong thing. */
++struct ploam_dn_rng_adj {
++	/**
++	Directed message to one ONU. 0xFF is the broadcast form, which is NOT acked
++	(oracle @0x69524 `beq $3,$2` jumps past ploam_ack_send when equal). */
++	uint8_t onu_id;
++	/**
++	Must be 0x17 "Ranging_Adjustment" */
++	uint8_t msg_id;
++	/**
++	Direction flag. BIT 1 SET means SUBTRACT the adjustment, clear means ADD
++	(oracle @0x69564 `lbu $2,0x2($16)` + `andi $2,$2,0x2`). Every other bit is
++	untouched by the oracle. */
++	uint8_t direction;
++	/**
++	Adjustment magnitude, big-endian (oracle @0x69534-@0x6955C shifts
++	delay[0]<<24 | delay[1]<<16 | delay[2]<<8 | delay[3]). */
++	uint8_t delay[4];
++	/**
++	Reserved.*/
++	uint8_t unspecified[5];
++};
++
+ struct ploam_dn_deact_onu_id {
+ 	/**
+ 	Directed message to one ONU or all ONUs */
+@@ -780,6 +809,8 @@
+ 	struct ploam_dn_assign_onu_id assign_onu_id;
+ 	/** PLOAM downstream message: Ranging time */
+ 	struct ploam_dn_rng_time ranging_time;
++	/** PLOAM downstream message: Ranging adjustment */
++	struct ploam_dn_rng_adj ranging_adj;
+ 	/** PLOAM downstream message: Deactivate ONU ID */
+ 	struct ploam_dn_deact_onu_id deactivate_onu;
+ 	/** PLOAM downstream message: Serial number disable */
+--- a/src/drv_onu_ploam.c
++++ b/src/drv_onu_ploam.c
+@@ -40,6 +40,14 @@
+ int optic_powerlevel_set ( const uint8_t powerlevel );
+ int goi_lts_trigger ( void );
+ void optic_tx_enable (bool enable);
++/* #FAITHFUL-PORT (patch 999m, #153): the ToD reload, called from BOTH O5 equalisation-delay
++   handlers below (oracle @0x688D0 Ranging_Time and @0x695CC Ranging_Adjustment). Declared
++   here rather than by including drv_onu_ll_tod.h, matching how this file already imports its
++   mod_optic entry points. The struct is forward-declared because only its ADDRESS is
++   passed here (both call sites pass NULL), so pulling in drv_onu_ll_tod.h would be a
++   header dependency bought for nothing. */
++struct tod_sync_shadow;
++int tod_reload_update(const struct tod_sync_shadow *src, const uint32_t eqd_us_bits);
+ 
+ /** \addtogroup ONU_MAPI_REFERENCE_INTERNAL
+    @{
+@@ -881,10 +889,12 @@
+ 			 (uint32_t)ploam_ctx->offset_curr << 3);
+ 	gtc_ranged_delay_enable(true);
+ 
+-	/* ⚠ ORACLE @0x688D0 also calls tod_reload_update(0, ranged_delay) here,
+-	   i.e. stock reloads the ToD counter on EVERY equalisation-delay change.
+-	   That function (oracle @0x66E3C, 0x360 B) does not exist anywhere in our
+-	   tree - PLOAM-9, tracked under #68. Omitted, NOT forgotten. */
++	/* ✅ #152 D1 CLOSED (patch 999m, #153). ORACLE @0x688D0: stock reloads the ToD
++	   counter on EVERY equalisation-delay change, and until now our tree had no
++	   tod_reload_update at all to call. a0 = NULL (`move $4,$zero` @0x688D4, the delay
++	   slot) means "reuse the last sync values"; a1 = ctx+0x34 (`lw $5,0x34($16)`
++	   @0x688CC) is the equalisation delay just written above. */
++	tod_reload_update(NULL, ploam_ctx->ranged_delay);
+ 
+ 	ONU_DEBUG_MSG("FSM O5 received Ranging_Time message");
+ 	return 0;
+@@ -1980,46 +1990,78 @@
+ /**
+    O5 Ranging_Adjustment handler — index 0x17.
+ 
+-   ⛔ **NOT PORTED, AND DELIBERATELY NOT STUBBED SILENTLY.** The oracle has real
+-   code here (ANONYMOUS@0x69500, 276 B) which adjusts the equalisation delay:
+-   conditional ACK (skipped when msg[0] == 0xFF — the only O5 handler that gates
+-   its ACK on a broadcast ONU-ID), a signed-magnitude EqD delta from
+-   msg[3..6] with the sign in msg[2] bit 1, a clamp to 0 on underflow, then
+-   gtc_ranged_delay_set / gtc_delay_adjust / **tod_reload_update**.
+-
+-   ⚠ THE BLOCKER IS A DEPENDENCY CHAIN, MEASURED — not a decision:
+-     tod_reload_update            oracle 864 B @0x66e3c   ABSENT from our tree
+-       needs onu_i64div           164 B @0x21f64          ABSENT (→ __div64_32)
+-       needs gtc_pma_dsdly_get     48 B @0x56b18          ABSENT
+-       needs gtc_onu_resp_time_ds_bit_get 236 B @0x56b48   ABSENT
+-             ...which needs optic_ll_tx_laserdelay_get     ABSENT (mod_optic
+-             export we do not have — this is #108's cross-module hole)
+-   ⇒ ~1312 B over 4 functions PLUS a new mod_optic export. Its own task.
+-
+-   ⭐ The same missing `tod_reload_update` is ALSO a pre-existing gap in our
+-   already-ported `fsm_o5_rng_time_handle` (oracle calls it @0x688d0), so
+-   porting the chain fixes two rows at once.
+-
+-   WHY THIS LOGS INSTEAD OF BEING ABSENT: before patch 992 the dispatch bound
+-   was `< 21`, so a Ranging_Adjustment was logged by the generic
+-   "FSM O5 received message %d" line and then silently dropped. 992 widens the
+-   bound to the oracle's 0x18 (correct), which would otherwise route 0x17 into
+-   the incorrect-message stub and mislabel a legitimate message as malformed.
+-   A named function that says exactly what is missing is honest; returning
+-   ONU_STATUS_OK here is NOT claiming the adjustment happened, and the ERR line
+-   makes that visible the moment fiber is attached.
+-   ⛔ Do not "complete" this by calling gtc_ranged_delay_set without
+-   tod_reload_update — a partial EqD update is worse than none, because the
+-   framer and the TOD reload would then disagree.
+-*/
+-STATIC INLINE int fsm_o5_rng_adj_unported(struct ploam_context *ploam_ctx,
+-					  union ploam_dn_msg *msg)
+-{
+-	(void)ploam_ctx;
+-	(void)msg;
++   ✅ PORTED (patch 999m, #153). ORACLE @0x69500, 276 B — a name-stripped static, so
++   ko_audit cannot see it and this comment is the only record of the mapping (#156
++   territory). It replaces a placeholder that had logged "NOT IMPLEMENTED" since patch
++   992; the blocker was never a decision, it was the tod_reload_update dependency chain
++   (onu_i64div + gtc_pma_dsdly_get + gtc_onu_resp_time_ds_bit_get + tod_reload_update),
++   all four of which land in this same series. The placeholder's own note that the chain
++   "also needs a mod_optic export we do not have" turned out to be WRONG on inspection:
++   optic_ll_tx_laserdelay_get is GLOBAL and __ksymtab-exported in our mod_optic already.
++
++   ALWAYS RETURNS LITERAL 0, single exit @0x69608 (`move $2,$zero`). No error path exists
++   in the oracle; do not add one.
++
++   ⚠⚠ AN ORACLE QUIRK TO REPRODUCE, NOT A BUG TO NORMALISE. The three
++   gtc_ranged_delay_set() calls DO honour the direction flag:
++       @0x69580  subu $4,$19,$18   (subtract)   @0x69590  move $4,$zero   (clamp to 0)
++       @0x695A0  addu $4,$19,$18   (add)        — each in a branch delay slot
++   but the shadow update and gtc_delay_adjust()'s argument are `old + adj`
++   UNCONDITIONALLY (`addu $5,$18,$5` @0x695B0, `addu $18,$18,$2` @0x695C4). So after a
++   SUBTRACT the register and the software shadow deliberately disagree. That asymmetry is
++   stock's; matching it is the whole point of a faithful port, and "fixing" it would make
++   us diverge from the OLT's own view of our delay.
++
++   ⚠ THE SHADOW IS COMMITTED IN A DELAY SLOT. `sw $18,0x34($17)` @0x695D0 is the delay
++   slot of `jal tod_reload_update` @0x695CC, so ploam_ctx->ranged_delay is updated BEFORE
++   the call on every path — which is why the assignment below precedes it in source order.
++
++   ⬜ RECORDED, NOT RESOLVED: gtc_ranged_delay_enable(1) is ABSENT here, while both
++   sibling paths call it (@0x688C4 Ranging_Time, @0x6A95C O4→O5). The absence is provable
++   — there is no such relocation anywhere in 0x69500-0x69610 — but the INTENT is not.
++   Reproduced as-is because the oracle is truth; flagged because a reader will wonder.
++*/
++STATIC INLINE int fsm_o5_rng_adj(struct ploam_context *ploam_ctx,
++				 union ploam_dn_msg *msg)
++{
++	uint32_t adj, cur;
++
++	/* ORACLE @0x69518-@0x6952C: the ONLY O5 handler that gates its ACK on the
++	   broadcast ONU-ID. `beq $3,$2,0x69534` skips ploam_ack_send when msg[0] == 0xFF. */
++	if (msg->ranging_adj.onu_id != 0xFF)
++		ploam_ack_send(ploam_ctx, msg);
++
++	/* ORACLE @0x69534-@0x6955C: big-endian magnitude out of bytes 3..6 */
++	adj = (uint32_t)msg->ranging_adj.delay[0] << 24 |
++	      (uint32_t)msg->ranging_adj.delay[1] << 16 |
++	      (uint32_t)msg->ranging_adj.delay[2] << 8 |
++	      (uint32_t)msg->ranging_adj.delay[3];
++
++	cur = gtc_ranged_delay_get();			/* ORACLE @0x69558 -> $19 */
++
++	/* ORACLE @0x69564-@0x695A4. Bit 1 of byte 2 selects SUBTRACT; the underflow clamp
++	   is `sltu $2,$19,$18` @0x69570 -> gtc_ranged_delay_set(0) @0x6958C. */
++	if (msg->ranging_adj.direction & 0x2)
++		gtc_ranged_delay_set(cur < adj ? 0 : cur - adj);
++	else
++		gtc_ranged_delay_set(cur + adj);
++
++	/* ORACLE @0x695A8-@0x695B4: `adj + shadow`, WITHOUT the direction flag — see the
++	   quirk note above. offset_curr is ctx+0x6E6, the same field fsm_o5_rng_time_handle
++	   feeds gtc_delay_adjust. */
++	gtc_delay_adjust(false, adj + ploam_ctx->ranged_delay,
++			 (uint32_t)ploam_ctx->offset_curr << 3);
+ 
+-	ONU_DEBUG_ERR("FSM O5 Ranging_Adjustment (msg 0x17) NOT IMPLEMENTED - "
+-		      "needs tod_reload_update (see #118); EqD left unchanged");
++	/* ORACLE @0x695BC-@0x695D0: shadow recomputed from ctx+0x34 a SECOND time (the
++	   oracle re-loads it rather than reusing the value it just passed), committed in
++	   the jal's delay slot, then the ToD reload with a0 = NULL. */
++	ploam_ctx->ranged_delay += adj;
++	tod_reload_update(NULL, ploam_ctx->ranged_delay);
++
++	/* ORACLE @0x695D4-@0x695EC: re-reads the register so the print shows what the
++	   HARDWARE ended up with, which after a subtract is NOT ploam_ctx->ranged_delay. */
++	ONU_DEBUG_MSG("FSM O5 Ranging Adjustment: old EqD 0x%x, new EqD 0x%x",
++		      cur, gtc_ranged_delay_get());
+ 
+ 	return 0;
+ }
+@@ -2112,9 +2154,8 @@
+ 	fsm_o5_incorrect_msg_handle,
+ 	/* 0x16 not allowed in the O5 state (oracle aliases) */
+ 	fsm_o5_incorrect_msg_handle,
+-	/* 0x17 Ranging_Adjustment — oracle @0x69500, 276 B; NOT PORTED, blocked
+-	   on the tod_reload_update chain. See the handler's own comment. */
+-	fsm_o5_rng_adj_unported,
++	/* 0x17 Ranging_Adjustment — oracle @0x69500, 276 B; PORTED FAITHFULLY */
++	fsm_o5_rng_adj,
+ 	/* 0x18 Sleep_Allow — oracle @0x69614, 184 B; PORTED FAITHFULLY */
+ 	fsm_o5_sleep_allow_handle
+ };

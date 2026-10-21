@@ -1,0 +1,117 @@
+led_interval_store: distinguish a PARSE failure from a RANGE failure, like the oracle does.
+
+W262 (the W162/W163-vs-ours per-function reconcile) re-verified review/11_led_trigger.md §5 item 1
+at the byte level and confirms it: mod_onu_led_trigger.ko's interval_store (a4_specs/
+W163_MOD_ONU_LED_TRIGGER_FULL_CENSUS.md §7.6) calls `_kstrtoul(buf, 10, &val)` and, on a PARSE
+failure (`bnez $2,0x15c` @0x12c taken), returns `_kstrtoul`'s OWN ERRNO unchanged -- verified
+here by disassembling .text+0xfc again: no instruction between that branch and the epilogue at
+0x15c touches $2. Only a value that parses cleanly but falls outside [5,10000] reaches the
+SEPARATE `beqz $3,0x160` arm, which 999zzzzb8 already ported faithfully (returns literal 0, not
+-EINVAL -- the oracle's own asymmetry against its other two sysfs stores).
+
+The bug: simple_strtoul() cannot tell those two failure classes apart (it never fails; it just
+reports how far it got), so 999zzzzb8's `int ret = 0;` default silently started answering BOTH
+classes the same way the moment it replaced the old (also wrong, but differently wrong) `int
+ret = -EINVAL;` default. The range-failure fix was correct and is kept verbatim; the
+parse-failure regression it introduced as a side effect was never separately noticed because
+999zzzzb8's own citation is scoped to the out-of-range arm only.
+
+The fix: kstrtoul() is the 6.12 name for the same function (`_kstrtoul` is EXPORT_SYMBOL and so
+is `kstrtoul` on our kernel -- neither is a forced KAPI substitution; review/10_netdev_punt.md's
+companion review already made this observation without acting on it). Unlike simple_strtoul(),
+it fails cleanly on non-numeric input and returns that failure as a negative errno, exactly
+mirroring _kstrtoul. Using it collapses the parse-tracking (`after`, `count`, `isspace`) that
+existed only to work around simple_strtoul()'s API, and reproduces the oracle's three-way return
+untouched: its own errno on a parse failure, literal 0 on a range failure (kept), `size` (the
+oracle's own $17/"count") on success.
+
+Gate clause proposed: on the built .ko, a WRITE to `interval` with non-numeric content must
+return a negative value (assert `ret < 0` is REACHABLE from this function, not a specific
+errno -- kstrtoul's own value is what the oracle also passes through unexamined); a write with a
+numeric value outside [5,10000] must still return exactly 0 (the property 999zzzzb8 already
+gates, unchanged here); a write of a valid value must still return `size`. Two-binary where
+possible: this is a body-only C change with no `.rodata`/`.data` table touched, so ko_audit and
+byte_account (which do not cover mod_onu_led_trigger.ko at all -- W262 §1) cannot see it; the
+gate lives in a mutate-tested behavioural probe, not a symbol-keyed axis.
+
+Blast radius: one function, no new import beyond kstrtoul (already EXPORT_SYMBOL on our
+kernel), no change to the struct layout, no change to the two OTHER sysfs stores or to
+set_baseline_state. `<linux/ctype.h>` is no longer needed for isspace() by this function but is
+left included (harmless; minimizes diff surface, and this file has no other user to check).
+This module is off the fibre-critical path today (review/11_led_trigger.md §0: no `leds` DTS
+node, no `config led`, callbacks never activated) -- LOW urgency, but "if it's on the driver
+then we port" makes this the correct fix regardless of urgency.
+
+Risk: LOW. Behaviour-preserving on every previously-correct path (range failure, success);
+changes ONLY the previously-wrong parse-failure return from 0 to a negative errno, matching
+stock. #FAITHFUL-PORT(999zzzzj3) marker at the one hunk; 999zzzzb8's own citation is preserved
+verbatim rather than deleted, so its history stays legible. Needs the orchestrator's own compile
+gate -- this wave drafted the change against the FROZEN r489 snapshot with no build available
+(STAGE C rule).
+
+diff -urN a/led-trigger/drv_onu_led_trigger.c b/led-trigger/drv_onu_led_trigger.c
+--- a/led-trigger/drv_onu_led_trigger.c	2026-09-08 21:08:11.286433271 +0100
++++ b/led-trigger/drv_onu_led_trigger.c	2026-09-08 21:08:11.286543376 +0100
+@@ -265,35 +265,36 @@
+ {
+ 	struct led_classdev *led_cdev = dev_get_drvdata(dev);
+ 	struct led_onu_data *trigger_data = led_cdev->trigger_data;
+-	/* 🔴 #FAITHFUL-PORT(999zzzzb8): STOCK RETURNS 0 HERE, NOT -EINVAL, and the asymmetry is
+-	   the oracle's own — its OTHER two sysfs stores (device_name, mode) return -0x16.
+-	   Decoded from mod_onu_led_trigger.ko (a4_specs/W163 §4): on the out-of-range path NO
+-	   instruction writes $2, so the value returned is whatever the string-to-ulong helper
+-	   left there, which is 0.
+-	   ⚠ THE CONSEQUENCE IS REAL AND IS STOCK'S: a sysfs store returning 0 means "0 bytes
+-	     consumed", so a userland `echo` of an out-of-range interval loops instead of failing.
+-	     It is reproduced rather than corrected because it is not a memory-safety issue — the
+-	     four sanctioned deviations in this tree all remove attacker-reachable OOB, and this
+-	     is not one.  In-range behaviour is identical either way, and stock's own userland
+-	     never writes an out-of-range value. */
+-	int ret = 0;
+-	char *after;
+-	unsigned long value = simple_strtoul(buf, &after, 10);
+-	size_t count = after - buf;
++	/* 🔴 #FAITHFUL-PORT(999zzzzj3): simple_strtoul() CANNOT DISTINGUISH "not a number" FROM
++	   "a number that parsed cleanly", so 999zzzzb8's `int ret = 0;` default (below, kept)
++	   quietly started answering BOTH failure classes the oracle keeps separate. Verified
++	   against mod_onu_led_trigger.ko .text+0xfc (a4_specs/W163 §7.6), re-disassembled here:
++	   `124 jal _kstrtoul` / `12c bnez $2,0x15c` -- between the branch and the epilogue at
++	   0x15c NO instruction writes $2, so a PARSE failure returns _kstrtoul's OWN ERRNO
++	   unchanged. Only a numeric-but-out-of-[5,10000] value falls through to the SEPARATE
++	   `beqz $3,0x160` arm that 999zzzzb8 fixed to literal 0. kstrtoul() is the 6.12 rename of
++	   _kstrtoul (both EXPORT_SYMBOL on our kernel -- neither is a forced KAPI substitution,
++	   see port_scoping/review/11_led_trigger.md §5 item 1, which first found this by hand)
++	   and gives the same three-way return the oracle has: its own negative errno on a parse
++	   failure, 0 on a range failure (999zzzzb8's fix, preserved verbatim below), and `size`
++	   (the oracle's own $17 = "count") on success. */
++	unsigned long value;
++	int ret = kstrtoul(buf, 10, &value);
+ 
+-	if (*after && isspace(*after))
+-		count++;
++	if (ret)
++		return ret;
+ 
+-	/* impose some basic bounds on the timer interval */
+-	if (count == size && value >= 5 && value <= 10000) {
+-		write_lock(&trigger_data->lock);
+-		trigger_data->interval = msecs_to_jiffies(value);
+-		set_baseline_state(trigger_data); // resets timer
+-		write_unlock(&trigger_data->lock);
+-		ret = count;
+-	}
++	/* #FAITHFUL-PORT(999zzzzb8), preserved unchanged: STOCK RETURNS 0 HERE, NOT -EINVAL --
++	   full citation in that patch's header (mod_onu_led_trigger.ko .text+0x13c/0x160). */
++	if (value < 5 || value > 10000)
++		return 0;
+ 
+-	return ret;
++	write_lock(&trigger_data->lock);
++	trigger_data->interval = msecs_to_jiffies(value);
++	set_baseline_state(trigger_data); // resets timer
++	write_unlock(&trigger_data->lock);
++
++	return size;
+ }
+ 
+ static DEVICE_ATTR(interval, 0644, led_interval_show, led_interval_store);

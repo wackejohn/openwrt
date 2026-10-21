@@ -1,0 +1,326 @@
+7.5.1 GPIO LAYER + mpd_param_set (#192) — and the SEQUENCING FINDING that reduced this patch.
+
+🔴🔴 THE PLAN SAID "APPEND-ONLY, ZERO ABI RISK, LAND IT FIRST" AND THAT ORDERING WAS WRONG.
+The seven 7.5.1 table appends (bosa 18-21, mpd 3, fcsi 2, goi 17) look dependency-free because
+they only ADD table slots — nothing existing moves, so no working ioctl can break. That is true
+about ABI risk and it is the reason the step was sequenced first. But it is FALSE about data:
+the handler BODIES read `optic_control` state our tree does not have yet, and that state is
+introduced by the very restructures the plan sequenced LATER.
+
+MEASURED, per handler:
+  bosa_tx_fault_pin_output/input  need config.<...>.tx_fault_pin  -> the oracle's ctrl+0x778.
+                                  NO equivalent member exists in our tree (only a comment in
+                                  drv_optic_common.h mentions tx_fault). Belongs to the pin_cfg
+                                  field set, i.e. the event_function_table work.
+  bosa_tx_power_get               needs optic_calc_mpd_tx_power, which reads mpd_target[2] and
+                                  mpd_actual[2] (oracle ctrl+0x5b0..0x5b6). ABSENT: our
+                                  cal_mpd_level_get reports digit_codeword_p0/p1 instead, and
+                                  optic_wire_check already flags that row as ours 1/6 vs oracle
+                                  1/12. Belongs to the cal slots 39-41 restructure.
+  goi_ranges_get                  needs the ibias/imod fuse bytes (oracle ctrl+0x608/0x609).
+                                  ABSENT: struct optic_fuses has no such members, confirmed by
+                                  reading all 17 of them out of our own cal_fusing_get.
+  fcsi_tia_gain_set               needs optic_init_mpdcf -> optic_tiagain_to_cfratio ->
+                                  optic_float_init, a 3-deep chain, all absent.
+  bosa_tx_fault_pin_free          UNBLOCKED — it is a pure no-op (8 B in the oracle).
+  mpd_param_set                   UNBLOCKED with ONE new storage field.
+
+⇒ THE CORRECT ORDER IS DATA-FIRST: a field set must land before or with the handlers that read
+  it. Ordering by ABI risk alone hid that, because ABI risk and dependency depth point opposite
+  ways here — the safest slots to add have the deepest state requirements.
+⇒ And bosa gets NOTHING in this patch even though slot 21 is unblocked: appending 21 without
+  18/19/20 would leave holes, and optic_ioctl asserts `_IOC_NR(id) == index`, so every bosa
+  ioctl from 18 up would return -EINVAL. Slots must be filled contiguously or not at all.
+
+WHAT THIS PATCH THEREFORE DOES — the two genuinely unblocked pieces, both of which everything
+later needs:
+
+1. THE 7.5.1 GPIO LAYER (4 functions). ⭐ A LAYER RESTRUCTURE, NOT FOUR ADDITIONS, and
+   measuring that is what stopped it becoming a duplicate abstraction. `readelf -sW` on the
+   oracle shows FIVE optic_gpio_* and ZERO optic_ll_gpio_*; our tree has the exact inverse
+   (optic_gpio_set plus a 4-function optic_ll_gpio_* layer the oracle lacks). Blindly adding
+   the four absent optic_gpio_* would have left two parallel GPIO layers in one driver.
+   ⬜ The 4.5.0 layer is LEFT IN PLACE and its four call sites are untouched, so this patch
+   cannot change the behaviour of anything working today. Its retirement is a later patch, and
+   the mapping is already certain: the oracle's optic_omu_init passes
+   optic_gpio_init(ctrl[0x728], 0, &ctrl[0x729], "OPTIC SignalDetectAlarm") and that label is
+   BYTE-IDENTICAL to the one our optic_ll_gpio_init already uses — the string survived the
+   4.5.0 -> 7.5.1 refactor unchanged.
+   ⭐ optic_gpio_set was ALREADY correct, and this was checked rather than assumed: ours is
+   68 B against the oracle's 32 B — an alarming 2x on a two-branch function — but the
+   semantics match exactly. dir==1 -> gpio_direction_INPUT (release to high-Z), else
+   gpio_direction_output(pin, 0) (actively drive low): OPEN-DRAIN emulation. Implementing it as
+   gpio_set_value() would INVERT the electrical behaviour of TX_FAULT and TX_DISABLE. The size
+   delta is purely 6.12's API — gpio_direction_input() is now a static inline expanding to
+   gpio_to_desc() + gpiod_direction_input(), two calls where 3.10 had one.
+   ⚠ `movn rd,rs,rt` MOVES WHEN rt IS NON-ZERO, so in optic_gpio_init a NON-ZERO irq is the
+   SUCCESS case. Spelled out in the code because reading movn/movz backwards has silently
+   inverted logic on this project before.
+
+2. mpd_param_set + mpd table slot 3 + OPTIC_MPD_MAX 3->4.
+   ⚠⚠ ctrl+0x90c IS WRITE-ONLY inside mod_optic, and the absence claim carries its method: an
+   operand-position scan (`,\s*0x90c\(\$`) over ALL THREE executable sections finds exactly two
+   hits, both `sh` STORES, and ZERO loads. Bounded, not absolute — the argument-aliasing blind
+   spot would hide a helper receiving ctrl+K; the two known ctrl-derived pointers nearby were
+   checked. Confidence `inferred`. ⛔ Do NOT delete it as dead: it is faithful, and a
+   write-only shadow field is exactly what a later reader consumes.
+   ⚠ MAX widening was grepped first: all three uses mean "number of table slots", so there is
+   no second meaning. The r123 regression was exactly a constant with two meanings.
+
+⚠ `errorcode` IS NOT A PAYLOAD FIELD — it is word 0 of the separate 12-byte ioctl control block
+{u32 errorcode; u32 size; void *payload;}. Two independent oracle-RE passes confirmed this three
+ways each. Including it in a payload struct makes every field 4 bytes late, and it is the single
+easiest way to get a 7.5.1 payload wrong.
+
+--- a/src/include/drv_optic_mpd_interface.h
++++ b/src/include/drv_optic_mpd_interface.h
+@@ -208,7 +208,36 @@
+ */
+ #define FIO_MPD_TRACE_GET _IOR(OPTIC_MPD_MAGIC, 2, struct optic_mpd_trace)
+ 
+-#define OPTIC_MPD_MAX 3
++/** 7.5.1 mpd table slot 3 payload (#192, patch 920).
++    ORACLE: id 0x8002cc03 = _IOW(0xcc, 3, 2), size_in 2 / size_out 0, handler in the
++    optic_entry `+0x14` slot. Width sum 2 == size_in 2, no disagreement.
++    ⚠ `errorcode` is NOT a wire field. It is word 0 of the SEPARATE 12-byte ioctl control
++    block {u32 errorcode; u32 size; void *payload;}. The oracle's CLI help lists it because
++    the CLI prints it; putting it in the payload would make every field 4 bytes late. This
++    was confirmed independently by two oracle-RE passes, three ways each, and it is the
++    single easiest way to get a 7.5.1 payload struct wrong.
++    ⚠ __PACKED__ is not decoration: the handler assembles the value BYTE-WISE
++    (lbu +0 ; lbu +1 ; sll 8 ; or), i.e. GCC treated the payload as unaligned. */
++struct optic_mpd_param {
++	/** number of comparator reads per MPD sample, CLI format "%u" */
++	uint16_t comp_reads;
++} __PACKED__;
++
++/** Set the MPD comparator read count.
++   ⚠ The oracle performs NO NULL check and NO range check and returns literal 0
++   unconditionally (`move $2,$zero` in the `jr $ra` delay slot). Reproduced deliberately —
++   adding a check would change the user-visible errorcode.
++   \return OPTIC_STATUS_OK, always. */
++#define FIO_MPD_PARAM_SET _IOW(OPTIC_MPD_MAGIC, 3, struct optic_mpd_param)
++
++/* 3 -> 4: patch 920 appends 7.5.1 slot 3 (FIO_MPD_PARAM_SET).
++   ⚠ ALL THREE uses of this constant mean "number of table slots" — the array bound,
++   the `nr < MAX` ioctl dispatch guard (3 sites) and optic_table_check's argument — so
++   widening it has NO second meaning. Grepped before changing, because the r123
++   regression was exactly a constant with two meanings: widening
++   ONU_NET_MAX_NETDEV_PORT 6->8 for callback slots ALSO made onu_netdev_probe create
++   two phantom netdevs, and lct0 never existed. No gate caught it. */
++#define OPTIC_MPD_MAX 4
+ 
+ 
+ /*! @} */
+--- a/src/drv_optic_api.h
++++ b/src/drv_optic_api.h
+@@ -193,6 +193,9 @@
+ 			           struct optic_mpd_config *param );
+ enum optic_errorcode mpd_trace_get ( struct optic_device *p_dev,
+ 			             struct optic_mpd_trace *param );
++/* 7.5.1 mpd table append, slot 3 (#192, patch 920). */
++enum optic_errorcode mpd_param_set ( struct optic_device *p_dev,
++				     struct optic_mpd_param *param );
+ 
+ /* BERT block -> drv_optic_bert_interface.h, drv_optic_bert.c */
+ enum optic_errorcode bert_cfg_set ( struct optic_device *p_dev,
+--- a/src/drv_optic_common.h
++++ b/src/drv_optic_common.h
+@@ -1164,6 +1164,11 @@
+ 	void (*laser_age_update)(uint32_t *seconds);
+ 	/** measurement interval time */
+ 	uint32_t mm_interval;
++	/** 7.5.1 ctrl+0x90c — the MPD comparator read count, written ONLY by mpd_param_set
++	    (slot 3) and zeroed by optic_mpd_init. WRITE-ONLY inside mod_optic; see the
++	    bounded absence method in mpd_param_set. Placed here rather than in a config
++	    sub-struct because the oracle's own offset sits outside every config block. */
++	uint16_t mpd_comp_reads;
+ 	/** number of internal temperature measurements to allow a 
+ 	    range check only if stable */
+ 	uint32_t temp_measure;
+@@ -1334,6 +1339,39 @@
+ /** announce ONE alarm on the worker FIFO (7.5.1 oracle optic_alarm @0x132f4) */
+ /** set a GPIO direction (7.5.1 optic_gpio_set @0x14d70, 32 B) */
+ void optic_gpio_set ( const uint8_t pin, const uint8_t dir );
++
++/* ── THE 7.5.1 GPIO LAYER (#192, patch 920) ────────────────────────────────────────────
++   ⭐ THIS IS A LAYER RESTRUCTURE, NOT FOUR MISSING FUNCTIONS, and measuring that first is
++   what stopped it becoming a duplicate abstraction. The oracle has FIVE optic_gpio_*
++   functions and ZERO optic_ll_gpio_* — method:
++       readelf -sW mod_optic.ko | awk '$8 ~ /gpio/'
++   lists optic_gpio_{init,free,set,set_input,get} + optic_isr_gpio_sd and nothing else.
++   Our 4.5.0 tree has the exact inverse: optic_gpio_set plus a four-function
++   optic_ll_gpio_* layer the oracle does not have. So "add the 4 absent optic_gpio_*"
++   would have left TWO parallel GPIO abstractions in one driver.
++   ⬜ The 4.5.0 layer is deliberately LEFT IN PLACE here and its four call sites
++   (drv_optic_omu.c x1, drv_optic_common.c x2, drv_optic_ll_int.c x1) are untouched, so this
++   patch cannot change the behaviour of anything that works today. Retiring it is a later
++   patch and the mapping is already established: the oracle's optic_omu_init calls
++       optic_gpio_init(ctrl[0x728], as_output=0, &ctrl[0x729], "OPTIC SignalDetectAlarm")
++   and that label is BYTE-IDENTICAL to the one our optic_ll_gpio_init already passes to
++   gpio_request — the string survived the 4.5.0 -> 7.5.1 refactor unchanged, which is what
++   makes the correspondence certain rather than plausible. */
++
++/** claim a GPIO (7.5.1 optic_gpio_init @0x14c00, 260 B). */
++enum optic_errorcode optic_gpio_init ( const uint8_t pin, const uint8_t as_output,
++				       uint8_t *p_irq, const char *label );
++/** release a GPIO (7.5.1 optic_gpio_free @0x14d04, 8 B — a bare tail call to gpio_free).
++    ⚠ Linux gpio_free() returns void, so the oracle's $2 is UNDEFINED on return and both of
++    its callers ignore it. Declared void here so nobody can test a garbage value. */
++void optic_gpio_free ( const uint8_t pin );
++/** claim a GPIO as an INPUT (7.5.1 optic_gpio_set_input @0x14d2c, 68 B).
++    ⚠ gpio_direction_input()'s return is DISCARDED by the oracle — only gpio_request can
++    fail this function. Dropping it is the faithful choice, not an omission. */
++enum optic_errorcode optic_gpio_set_input ( const uint8_t pin, const char *label );
++/** read a GPIO, NORMALISED to 0/1 (7.5.1 optic_gpio_get @0x14d0c, 32 B: the raw
++    __gpio_get_value result is squashed by `sltu $2,$zero,$2`). */
++int optic_gpio_get ( const uint8_t pin );
+ /** register the LOS-pin update callback (7.5.1 optic_register_los_pin_update) */
+ void optic_register_los_pin_update ( void (*cb)(uint32_t los) );
+ /** register the laser-age update callback (7.5.1 optic_register_laser_age_update @0x12da0) */
+--- a/src/drv_optic_ll_gpio.c
++++ b/src/drv_optic_ll_gpio.c
+@@ -94,6 +94,95 @@
+ 		(void) gpio_direction_output ( pin, 0 );
+ }
+ 
++/* ==========================================================================================
++   THE 7.5.1 GPIO LAYER (#192, patch 920) — four wrappers, transcribed instruction by
++   instruction. See drv_optic_common.h for why this is a restructure and not four additions.
++
++   ⭐ optic_gpio_set (above) was ALREADY oracle-correct and this was checked, not assumed:
++   ours is 68 B against the oracle's 32 B, an alarming 2x on a two-branch function, but the
++   semantics match exactly — dir==1 -> gpio_direction_input (release to high-Z), anything
++   else -> gpio_direction_output(pin, 0) (actively drive low). That is OPEN-DRAIN emulation,
++   and implementing it as gpio_set_value() would INVERT the electrical behaviour of TX_FAULT
++   and TX_DISABLE. The size delta is purely 6.12's kernel API: gpio_direction_input() is now
++   a static inline expanding to gpio_to_desc() + gpiod_direction_input(), two calls where
++   3.10 had one. Confirmed by the emitted relocations.
++   ========================================================================================== */
++
++/* #FAITHFUL-PORT 7.5.1 optic_gpio_init @0x14c00 (260 B). Four arguments.
++   Oracle control flow, including the retry that is easy to read past:
++       14c34  bltz  $2, ...              gpio_request failed
++       14c54  bnez  ...                  ... and the pin currently reads HIGH
++              -> gpio_free(pin) ; optic_debug_print(2, ...) ; gpio_request AGAIN, once
++       14c6c  addiu $2, $zero, -0xfb2    still failing -> -4018      (DELAY SLOT)
++       14c9c  addiu $2, $zero, -0xfb3    direction_output failed -> -4019 (DELAY SLOT)
++       14c7c  move  $2, $zero            p_irq == NULL -> 0         (DELAY SLOT)
++       14cb8  movn  $2, $zero, $3        irq nibble != 0 -> 0, else -0xfb4 = -4020
++   ⚠⚠ `movn rd,rs,rt` MOVES WHEN rt IS NON-ZERO, so a NON-ZERO irq is the SUCCESS case.
++     Reading movn/movz the wrong way round has silently inverted logic on this project
++     before (PSM sleep semantics), which is why it is spelled out here.
++   ⚠ The p_irq == NULL early-out is checked AFTER the direction step, not before it. */
++enum optic_errorcode optic_gpio_init ( const uint8_t pin, const uint8_t as_output,
++				       uint8_t *p_irq, const char *label )
++{
++	int irq;
++
++	if (gpio_request ( pin, label ) < 0) {
++		/* @14c54: only clean up if the pin is actually asserted. */
++		if (gpio_get_value ( pin ) != 0) {
++			gpio_free ( pin );
++			OPTIC_DEBUG_ERR("gpio port %d busy, freed", pin);
++		}
++		/* ONE retry, then give up. */
++		if (gpio_request ( pin, label ) < 0)
++			return OPTIC_STATUS_ERR;
++	}
++
++	if (as_output != 0) {
++		if (gpio_direction_output ( pin, 1 ) != 0)
++			return OPTIC_STATUS_ERR;
++	}
++
++	if (p_irq == NULL)
++		return OPTIC_STATUS_OK;
++
++	irq = gpio_to_irq ( pin ) & 0xff;   /* @14cac andi 0xff — the store is ONE byte */
++	*p_irq = (uint8_t) irq;
++
++	return (irq != 0) ? OPTIC_STATUS_OK : OPTIC_STATUS_ERR;
++}
++
++/* #FAITHFUL-PORT 7.5.1 optic_gpio_free @0x14d04 (8 B):
++       14d04  j    gpio_free            TAIL CALL
++       14d08  andi $4, $4, 0xff         DELAY SLOT: pin masked to 8 bits
++   Returns nothing usable — see the header note. */
++void optic_gpio_free ( const uint8_t pin )
++{
++	gpio_free ( pin );
++}
++
++/* #FAITHFUL-PORT 7.5.1 optic_gpio_set_input @0x14d2c (68 B).
++       14d44  bltz  $2, 0x14d5c            gpio_request < 0
++       14d58  move  $2, $zero              DELAY SLOT: return 0, DISCARDING direction's rc
++       14d5c  addiu $2, $zero, -0xfb2      = -4018 */
++enum optic_errorcode optic_gpio_set_input ( const uint8_t pin, const char *label )
++{
++	if (gpio_request ( pin, label ) < 0)
++		return OPTIC_STATUS_ERR;
++
++	(void) gpio_direction_input ( pin );
++
++	return OPTIC_STATUS_OK;
++}
++
++/* #FAITHFUL-PORT 7.5.1 optic_gpio_get @0x14d0c (32 B).
++   @14d20 `sltu $2,$zero,$2` NORMALISES the raw __gpio_get_value result to 0/1. Its five
++   oracle callers compare against 1, so returning the raw value would break them on any
++   platform where gpio_get_value returns something other than 0 or 1. */
++int optic_gpio_get ( const uint8_t pin )
++{
++	return (gpio_get_value ( pin ) != 0) ? 1 : 0;
++}
++
+ enum optic_errorcode optic_ll_gpio_init ( const uint8_t signal_detect_port,
+ 					  uint8_t *signal_detect_irq )
+ {
+--- a/src/drv_optic_mpd.c
++++ b/src/drv_optic_mpd.c
+@@ -2268,11 +2268,45 @@
+ 
+ /* ------------------------------------------------------------------------- */
+ 
++/* #FAITHFUL-PORT 7.5.1 mpd_param_set @0xa4f0 (32 B) — #192, patch 920.
++   Oracle body, COMPLETE (8 instructions):
++       a4f0  lbu  $3, 0x0($5)     payload byte 0
++       a4f4  lbu  $2, 0x1($5)     payload byte 1
++       a4f8  lw   $4, 0x1460($4)  ctrl = *(p_dev + 0x1460)
++       a4fc  sll  $3, $3, 0x8
++       a500  or   $2, $2, $3      BIG-ENDIAN u16, assembled BYTE-WISE
++       a504  sh   $2, 0x90c($4)   ctrl+0x90c = comp_reads
++       a508  jr   $ra
++       a50c  move $2, $zero       DELAY SLOT: literal 0, unconditionally
++   ⚠ Zero callees, no lock, no NULL check, no range check. Return is always 0.
++   ⚠⚠ ctrl+0x90c IS WRITE-ONLY INSIDE mod_optic, and the absence claim carries its method:
++   an operand-position scan (`,\s*0x90c\(\$`) over ALL THREE executable sections
++   (.text 0x25060 B, .init.text 0x428 B, .exit.text 0x10c B) finds exactly TWO hits, both
++   `sh` STORES — here and optic_mpd_init — and ZERO loads at that displacement anywhere.
++   The only other appearance of the literal is an addiu off a .rodata HI16, not off ctrl.
++   ⇒ This verb stores a value nothing in this module reads. That is BOUNDED, not absolute:
++   the documented argument-aliasing blind spot would hide a helper receiving ctrl+K and
++   loading at 0x90c-K, so the two known ctrl-derived pointers in the neighbourhood
++   (ctrl+0x690 and ctrl+0x694, taken by mpd_cfg_set/get) were checked — no loads at the
++   aliasing displacements 0x27c/0x278. Confidence `inferred`, not `verified`.
++   ⛔ Do NOT delete this as dead code. It is faithful, and a write-only shadow field is
++   exactly what a later mod_onu or userland reader consumes. */
++enum optic_errorcode mpd_param_set ( struct optic_device *p_dev,
++				     struct optic_mpd_param *param )
++{
++	struct optic_control *p_ctrl = p_dev->p_ctrl;
++
++	p_ctrl->mpd_comp_reads = param->comp_reads;
++
++	return OPTIC_STATUS_OK;
++}
++
+ const struct optic_entry mpd_function_table[OPTIC_MPD_MAX] =
+ {
+ /*  0 */  TE1in  (FIO_MPD_CFG_SET,     sizeof(struct optic_mpd_config),         mpd_cfg_set),
+ /*  1 */  TE1out (FIO_MPD_CFG_GET,     sizeof(struct optic_mpd_config),         mpd_cfg_get),
+ /*  2 */  TE1out (FIO_MPD_TRACE_GET,   sizeof(struct optic_mpd_trace),          mpd_trace_get),
++/*  3 */  TE1in  (FIO_MPD_PARAM_SET,   sizeof(struct optic_mpd_param),          mpd_param_set),
+ };
+ 
+ /*! @} */

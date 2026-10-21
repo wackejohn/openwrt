@@ -1,0 +1,311 @@
+Lantiq Falcon: add gpio-falcon driver (P0..P4 port controllers + ICU gpio_cascade 44-48).
+Forward-port of the dropped 3.10 gpio-falcon.c to the 6.12 gpiolib-irqchip API.
+Registers one gpio_chip per bank; the DTS lantiq,falcon-gpio nodes were orphaned
+(pinctrl-falcon is pinmux-only). Makes /proc/interrupts show 44-48 icu gpio_cascade.
+
+--- a/drivers/gpio/Kconfig
++++ b/drivers/gpio/Kconfig
+@@ -454,3 +454,13 @@
++config GPIO_FALCON
++	bool "Lantiq Falcon GPIO"
++	depends on PINCTRL_FALCON
++	select GPIOLIB_IRQCHIP
++	default y if SOC_FALCON
++	help
++	  Driver for the on-chip GPIO port controllers (P0..P4) of the Lantiq
++	  Falcon SoC. Registers one gpio_chip per bank and cascades the per-pin
++	  interrupts through the ICU (irqs 44..48, "gpio_cascade").
++
+ config GPIO_MM_LANTIQ
+ 	bool "Lantiq Memory mapped GPIOs"
+ 	depends on LANTIQ && SOC_XWAY
+--- a/drivers/gpio/Makefile
++++ b/drivers/gpio/Makefile
+@@ -114 +114,2 @@
++obj-$(CONFIG_GPIO_FALCON)		+= gpio-falcon.o
+ obj-$(CONFIG_GPIO_MM_LANTIQ)		+= gpio-mm-lantiq.o
+--- /dev/null
++++ b/drivers/gpio/gpio-falcon.c
+@@ -0,0 +1,282 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/*
++ *  GPIO driver for the Lantiq Falcon SoC (P0..P4 port controllers).
++ *  Forward-port of the 3.10-era gpio-falcon.c (Thomas Langer / John Crispin,
++ *  (C) 2012 Lantiq) to the 6.12 gpiolib-irqchip API.
++ */
++#include <linux/bitops.h>
++#include <linux/clk.h>
++#include <linux/err.h>
++#include <linux/gpio/driver.h>
++#include <linux/interrupt.h>
++#include <linux/io.h>
++#include <linux/irq.h>
++#include <linux/module.h>
++#include <linux/of.h>
++#include <linux/of_irq.h>
++#include <linux/pinctrl/consumer.h>
++#include <linux/platform_device.h>
++#include <linux/slab.h>
++
++#include <lantiq_soc.h>
++
++/* --- Falcon GPIO port register offsets (0x80 window) --- */
++#define GPIO_OUT	0x00
++#define GPIO_IN		0x04
++#define GPIO_DIR	0x08
++#define GPIO_EXINTCR0	0x18
++#define GPIO_EXINTCR1	0x1C
++#define GPIO_IRNCR	0x20	/* irq capture (write-1-to-clear)  */
++#define GPIO_IRNCFG	0x2C	/* irq config: 1=level, 0=edge     */
++#define GPIO_IRNRNSET	0x30	/* irq enable  set                 */
++#define GPIO_IRNENCLR	0x34	/* irq enable  clear               */
++#define GPIO_OUTSET	0x40
++#define GPIO_OUTCLR	0x44
++#define GPIO_DIRSET	0x48
++#define GPIO_DIRCLR	0x4C
++
++#define MAX_BANKS	5
++#define PINS_PER_PORT	32
++
++/* pinmux helpers exported (non-static) by drivers/pinctrl/pinctrl-falcon.c */
++extern int  pinctrl_falcon_get_range_size(int id);
++extern void pinctrl_falcon_add_gpio_range(struct pinctrl_gpio_range *range);
++
++struct falcon_gpio_port {
++	struct gpio_chip gpio_chip;
++	void __iomem	*port;
++	unsigned int	cascade_irq;
++	struct clk	*clk;
++	char		name[8];
++};
++
++#define port_r32(p, reg)		ltq_r32((p)->port + (reg))
++#define port_w32(p, val, reg)		ltq_w32((val), (p)->port + (reg))
++static inline void port_w32_mask(struct falcon_gpio_port *p,
++				 u32 clr, u32 set, unsigned int reg)
++{
++	port_w32(p, (port_r32(p, reg) & ~clr) | set, reg);
++}
++
++/* ---------- gpio_chip ops ---------- */
++static int falcon_gpio_direction_input(struct gpio_chip *gc, unsigned int off)
++{
++	struct falcon_gpio_port *p = gpiochip_get_data(gc);
++
++	port_w32(p, BIT(off), GPIO_DIRCLR);
++	return 0;
++}
++
++static void falcon_gpio_set(struct gpio_chip *gc, unsigned int off, int val)
++{
++	struct falcon_gpio_port *p = gpiochip_get_data(gc);
++
++	if (val)
++		port_w32(p, BIT(off), GPIO_OUTSET);
++	else
++		port_w32(p, BIT(off), GPIO_OUTCLR);
++}
++
++static int falcon_gpio_direction_output(struct gpio_chip *gc, unsigned int off,
++					int val)
++{
++	struct falcon_gpio_port *p = gpiochip_get_data(gc);
++
++	falcon_gpio_set(gc, off, val);
++	port_w32(p, BIT(off), GPIO_DIRSET);
++	return 0;
++}
++
++static int falcon_gpio_get(struct gpio_chip *gc, unsigned int off)
++{
++	struct falcon_gpio_port *p = gpiochip_get_data(gc);
++
++	if ((port_r32(p, GPIO_DIR) >> off) & 1)
++		return (port_r32(p, GPIO_OUT) >> off) & 1;
++	return (port_r32(p, GPIO_IN) >> off) & 1;
++}
++
++/* ---------- per-pin irq_chip (child domain) ---------- */
++static void falcon_gpio_irq_mask(struct irq_data *d)
++{
++	struct falcon_gpio_port *p =
++		gpiochip_get_data(irq_data_get_irq_chip_data(d));
++
++	port_w32(p, BIT(irqd_to_hwirq(d)), GPIO_IRNENCLR);
++}
++
++static void falcon_gpio_irq_unmask(struct irq_data *d)
++{
++	struct falcon_gpio_port *p =
++		gpiochip_get_data(irq_data_get_irq_chip_data(d));
++
++	port_w32(p, BIT(irqd_to_hwirq(d)), GPIO_IRNRNSET);
++}
++
++static void falcon_gpio_irq_ack(struct irq_data *d)
++{
++	struct falcon_gpio_port *p =
++		gpiochip_get_data(irq_data_get_irq_chip_data(d));
++
++	port_w32(p, BIT(irqd_to_hwirq(d)), GPIO_IRNCR);
++}
++
++static int falcon_gpio_irq_set_type(struct irq_data *d, unsigned int type)
++{
++	struct falcon_gpio_port *p =
++		gpiochip_get_data(irq_data_get_irq_chip_data(d));
++	u32 mask = BIT(irqd_to_hwirq(d));
++
++	if ((type & IRQ_TYPE_SENSE_MASK) == IRQ_TYPE_NONE)
++		return 0;
++
++	if (type & (IRQ_TYPE_LEVEL_HIGH | IRQ_TYPE_LEVEL_LOW)) {
++		port_w32_mask(p, 0, mask, GPIO_IRNCFG);
++		irq_set_handler_locked(d, handle_level_irq);
++	} else {
++		port_w32_mask(p, mask, 0, GPIO_IRNCFG);
++		irq_set_handler_locked(d, handle_simple_irq);
++	}
++
++	if ((type & IRQ_TYPE_EDGE_BOTH) == IRQ_TYPE_EDGE_BOTH) {
++		port_w32_mask(p, mask, 0, GPIO_EXINTCR0);
++		port_w32_mask(p, 0, mask, GPIO_EXINTCR1);
++	} else {
++		if (type & (IRQ_TYPE_EDGE_RISING | IRQ_TYPE_LEVEL_HIGH))
++			port_w32_mask(p, mask, 0, GPIO_EXINTCR0);
++		else
++			port_w32_mask(p, 0, mask, GPIO_EXINTCR0);
++		port_w32_mask(p, mask, 0, GPIO_EXINTCR1);
++	}
++
++	port_w32(p, mask, GPIO_DIRCLR);	/* interrupt lines are inputs */
++	return 0;
++}
++
++static struct irq_chip falcon_gpio_irqchip = {
++	.name		= "gpio_mux",
++	.irq_mask	= falcon_gpio_irq_mask,
++	.irq_unmask	= falcon_gpio_irq_unmask,
++	.irq_ack	= falcon_gpio_irq_ack,
++	.irq_set_type	= falcon_gpio_irq_set_type,
++};
++
++/* ---------- ICU cascade demux (the "gpio_cascade" line) ---------- */
++static irqreturn_t falcon_gpio_irq_handler(int irq, void *data)
++{
++	struct falcon_gpio_port *p = data;
++	unsigned long irncr = port_r32(p, GPIO_IRNCR);
++	int off;
++
++	if (!irncr)
++		return IRQ_NONE;
++
++	port_w32(p, irncr, GPIO_IRNCR);	/* ack at source */
++	for_each_set_bit(off, &irncr, p->gpio_chip.ngpio)
++		generic_handle_domain_irq(p->gpio_chip.irq.domain, off);
++
++	return IRQ_HANDLED;
++}
++
++static int falcon_gpio_probe(struct platform_device *pdev)
++{
++	struct device *dev = &pdev->dev;
++	struct device_node *node = dev->of_node;
++	struct falcon_gpio_port *p;
++	struct pinctrl_gpio_range *range;
++	u32 bank;
++	int size, virq, ret;
++
++	if (of_property_read_u32(node, "lantiq,bank", &bank) || bank >= MAX_BANKS)
++		return -EINVAL;
++
++	size = pinctrl_falcon_get_range_size(bank);
++	if (size < 1)
++		return -EPROBE_DEFER;	/* pad bank not remapped yet */
++
++	p = devm_kzalloc(dev, sizeof(*p), GFP_KERNEL);
++	if (!p)
++		return -ENOMEM;
++	range = devm_kzalloc(dev, sizeof(*range), GFP_KERNEL);
++	if (!range)
++		return -ENOMEM;
++
++	p->port = devm_platform_ioremap_resource(pdev, 0);
++	if (IS_ERR(p->port))
++		return PTR_ERR(p->port);
++
++	p->clk = devm_clk_get(dev, NULL);
++	if (IS_ERR(p->clk))
++		return PTR_ERR(p->clk);
++	clk_activate(p->clk);
++
++	snprintf(p->name, sizeof(p->name), "gpio%u", bank);
++	p->gpio_chip.label		= p->name;
++	p->gpio_chip.parent		= dev;
++	p->gpio_chip.owner		= THIS_MODULE;
++	p->gpio_chip.request		= gpiochip_generic_request;
++	p->gpio_chip.free		= gpiochip_generic_free;
++	p->gpio_chip.direction_input	= falcon_gpio_direction_input;
++	p->gpio_chip.direction_output	= falcon_gpio_direction_output;
++	p->gpio_chip.get		= falcon_gpio_get;
++	p->gpio_chip.set		= falcon_gpio_set;
++	p->gpio_chip.base		= bank * PINS_PER_PORT;
++	p->gpio_chip.ngpio		= size;
++
++	/* cascade IRQ from the ICU (hwirq 44..48) */
++	virq = platform_get_irq_optional(pdev, 0);
++	if (virq > 0) {
++		struct gpio_irq_chip *girq = &p->gpio_chip.irq;
++
++		girq->chip		= &falcon_gpio_irqchip;
++		girq->handler		= handle_simple_irq;
++		girq->default_type	= IRQ_TYPE_NONE;
++		girq->parent_handler	= NULL;	/* we own the parent line */
++		girq->num_parents	= 0;
++		girq->parents		= NULL;
++	}
++
++	ret = devm_gpiochip_add_data(dev, &p->gpio_chip, p);
++	if (ret)
++		return ret;
++
++	if (virq > 0) {
++		p->cascade_irq = virq;
++		ret = devm_request_irq(dev, virq, falcon_gpio_irq_handler, 0,
++				       "gpio_cascade", p);
++		if (ret)
++			return ret;
++	}
++
++	range->name	= "FALCON GPIO";
++	range->id	= bank;
++	range->base	= p->gpio_chip.base;
++	range->pin_base	= p->gpio_chip.base;
++	range->npins	= p->gpio_chip.ngpio;
++	range->gc	= &p->gpio_chip;
++	pinctrl_falcon_add_gpio_range(range);
++
++	platform_set_drvdata(pdev, p);
++	return 0;
++}
++
++static const struct of_device_id falcon_gpio_match[] = {
++	{ .compatible = "lantiq,falcon-gpio" },
++	{},
++};
++MODULE_DEVICE_TABLE(of, falcon_gpio_match);
++MODULE_LICENSE("GPL");
++
++static struct platform_driver falcon_gpio_driver = {
++	.probe	= falcon_gpio_probe,
++	.driver	= {
++		.name		= "gpio-falcon",
++		.of_match_table	= falcon_gpio_match,
++	},
++};
++
++static int __init falcon_gpio_init(void)
++{
++	return platform_driver_register(&falcon_gpio_driver);
++}
++subsys_initcall(falcon_gpio_init);

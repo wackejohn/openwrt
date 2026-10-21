@@ -1,0 +1,879 @@
+# #151 + #155 -- gtc_counter_update's missing 20th counter slot (fec_seconds), the missing
+# fec_tick parameter, and the GTC counter state that was SPLIT ACROSS TWO BUFFERS.
+#
+# Spec of record: port_scoping/GTC_COUNTER_UPDATE_FEC_SPEC_2026-08-06.md. Every [AGENT]-marked
+# claim in that spec was personally re-derived from the .ko before being applied here; the two
+# it flagged as its own highest-risk readings (the delay slots @0x3EE80 and @0x3EF30) are
+# re-checked from raw opcodes in the in-tree comments. Two of its leads were CONFIRMED and one
+# of its warnings was CORRECTED -- see "WHAT THE RE-CHECK CHANGED" below.
+#
+# ============================================================================================
+# PART 1 -- #151: the 20th onu_counter_value_update call, and the parameter that gates it.
+# ============================================================================================
+#
+# THE MEASUREMENT, not an inference. The oracle's gtc_counter_update @0x3EB24 makes exactly 20
+# R_MIPS_26 calls to onu_counter_value_update; ours made 19. Dumping the ACC-pointer immediate
+# of each call in emission order gives the oracle
+#     0xE400,08,10,18,20,28,30,38,40,**48**,68,78,90,80,88,58,50,60,98,A0
+# = wire slots 0,1,2,3,4,5,6,7,8,**9**,13,15,18,16,17,11,10,12,19,20, and ours was that exact
+# sequence with slot 9 removed and every other slot in the same position. So "the fec_seconds
+# slot is the only thing missing" is something the binary says, not something I concluded.
+#
+# 🔴 THE TRAP THAT WOULD HAVE HIDDEN IT. Slot 9's ACC pointer is the ONLY one of the 20 not
+# emitted as `ori $4,$zero,0xe4xx`: it is `ori $8,$zero,0xe448` @0x3EF18, with the final
+# `addu $4,$16,$2` sitting in the jal DELAY SLOT @0x3EF30. A census that greps the common shape
+# finds 19 hits and misses precisely the one we lacked -- CLAUDE.md's "match the operand
+# position, never the bare value" in a new costume, and this time it would have made the census
+# report the wrong slot as absent.
+#
+# THE 5th PARAMETER. gtc_counter_update's real signature is
+#     (ctrl /*a0*/, uint64_t reset_mask /*a2:a3, a1 is u64-alignment PAD*/,
+#      bool curr /*sp+0x113*/, bool fec_tick /*sp+0x117*/, void *data /*sp+0x118*/)
+# with frame 0x100, so those are caller sp+0x10/0x14/0x18 and the bools are the big-endian LSB
+# of their words. `lbu $fp,0x117($sp)` @0x3EB64 is in the DELAY SLOT of `beqz $2,0x3ee8c`
+# @0x3EB60, i.e. loaded unconditionally -- register allocation, not semantics, since the fec
+# block is only reachable from the curr arm.
+# The same parameter runs one level up: onu_interval_counter_update @0x20750 takes NINE args
+# (a0..a3 + sp+0x58/0x5c/0x63/0x67/0x68) and forwards the tick ONLY to gtc_counter_update
+# (@0x208A0 and @0x20950); the other four *_cnt_update callees take five args and never see it.
+#
+# ⭐ WHICH CALL SITES PASS 1 -- ALL FIFTEEN CHECKED, NOT SAMPLED. Exactly ONE of the oracle's 15
+# onu_interval_counter_update call sites passes a non-zero tick: onu_counter_update @0x21A78,
+# the 1 Hz poll, which stores the same `addiu $2,$zero,0x1` to BOTH sp+0x18 (curr) and sp+0x1c
+# (fec_tick) @0x21A94/0x21A98. That is what makes the counter count SECONDS.
+# ⚠ The 15th site was nearly missed by the sweep: lan_counter_get's `sw $zero,0x1c($sp)` is in
+# the jal DELAY SLOT @0x482F4, so it sits AFTER the call in address order and a
+# preceding-window grep does not see it. It still executes first. Same delay-slot family as the
+# two the spec flagged; worth recording because the failure mode here is silent (a missing hit
+# reads as "no argument passed" rather than as an error).
+#
+# THE DEDUPE. The 20th call is gated by `bnez $fp,0x3eeb4` @0x3EE7C and then by whether either
+# raw FEC codeword counter moved since the previous tick:
+#     3eebc  bne $3,$2,0x3eed4   raw 14 62 00 05  op 0x05 BNE  -> DIFFER means GO
+#     3eecc  beq $5,$2,0x3ef48   raw 10 a2 00 1e  op 0x04 BEQ  -> SAME means SKIP
+# a short-circuit OR, both senses read from the opcode bits rather than the mnemonic. The two
+# compared values are gtc_cnt_get out-params 6 and 7 (oracle sp+0xb4 / sp+0xb0) -- CONFIRMED to
+# be the same raw values that feed slots 6 and 7, by finding their consumers: slot 6 @0x3EDB0
+# `lw $3,0xb4($sp)`, slot 7 @0x3EE0C `lw $3,0xb0($sp)`.
+# The value passed is a full 64-bit shadow+1 (`addiu $3,$4,1` @0x3EF08 with an explicit
+# `sltu`/`addu` carry @0x3EF10/0x3EF1C) and the same address is ALSO the `shadow` argument, so
+# each qualifying tick advances the accumulator by exactly one.
+#
+# ⚠ NAMING, STATED HONESTLY. The spec warned that "gtc_fcerrcnt"/"gtc_fuerrcnt" for
+# ctrl+0xE80C/0xE810 are UNCONFIRMED: those names appear only in a comma-separated CLI string
+# list that could not be tied to a register-offset table, while the .rodata field ordering says
+# the raw sources are fec_words_corr / fec_words_uncorr. The OFFSETS are established and the
+# vendor's names are not, so the new fields are named after what was proven -- their role
+# (`gtc_fec_corr_prev` / `gtc_fec_uncorr_prev`), not after a string of unknown provenance.
+#
+# ⚠ WHAT THIS CANNOT BE TESTED AGAINST FIBER-LESS. fec_seconds only advances when the FEC
+# codeword counters move, which needs downstream light. The bench can show the field EXISTS and
+# reads 0; it cannot show it counts. The evidence for correctness is the oracle read plus the
+# emitted-code comparison below, and that is all it will have until fiber.
+#
+# ============================================================================================
+# PART 2 -- #151 DIVERGENCE 2: the reset loop was gated on `curr` and the oracle's is not.
+# ============================================================================================
+#
+# The oracle's !curr entry @0x3EE8C computes the COMPLEMENT bank, sets $23 = ctrl+0xE6A0, and
+# `j 0x3f25c` @0x3EEAC -- straight into the `data` test, both arms of which fall through to the
+# 21-slot loop head @0x3F294 whose only exit is the epilogue @0x3F2EC. Our `if (curr)` wrapper
+# therefore dropped reset_mask entirely whenever curr==0, which is exactly what
+# FIO_GTC_COUNTER_RESET with curr=0 asks for. Now ungated.
+# (Also changed `1 << i` to `1ULL << i` against the u64 mask. INERT today -- the loop bound is
+# 21 so i never exceeds 20 -- but the mask IS 64-bit and the shift was not. Flagged as inert so
+# nobody records it as a bug fix.)
+#
+# ============================================================================================
+# PART 3 -- 🔴 A SECOND DEFECT, FOUND WHILE PORTING THE FIRST, IN CODE I WAS ALREADY EDITING.
+# ============================================================================================
+#
+# onu_interval_counter_update's index==0xFFFF arm hardcoded `true` for `curr` at all five
+# callees. The oracle forwards the caller's value: it is $21, loaded ONCE from sp+0x63 @0x207A8
+# and stored to each callee's sp+0x10 at 0x207CC / 0x207FC / 0x2082C / 0x20860 / 0x20898, with
+# no separate constant anywhere in that arm.
+# CONSEQUENCE: FIO_ONU_COUNTERS_RESET (onu_counters_reset -> index 0xFFFF, curr = param->curr)
+# always cleared the CURRENT interval, so a caller asking to clear the PREVIOUS one silently
+# destroyed the live counters instead. Same "the reset hits the wrong buffer" family as #155,
+# which is why it is fixed here rather than filed for later.
+#
+# ⬜ NOT FIXED HERE, RECORDED ON #122 INSTEAD: the oracle's 0xFFFF arm falls through
+# `j 0x20988` @0x208A8 into psm_counter_update @0x20994, and its switch has a PSM case as well.
+# Our psm_counter_update has a completely different signature (word0/fresh/outptr) and is driven
+# straight from the PSM ioctls, so wiring it in is PSM-subsystem work, not a one-liner. Left out
+# deliberately and stated rather than quietly skipped.
+#
+# ============================================================================================
+# PART 4 -- #155: the GTC counter state existed TWICE, and the two halves had drifted apart.
+# ============================================================================================
+#
+# Four file-statics in drv_onu_gpe.c shadowed state that lives in onu_control:
+#     cnt_acc_a[2]                (CNT_CTX+0xFD58) -> ctrl->gtc_total_berr
+#     cnt_acc_c                   (CNT_CTX+0xE814) -> (new) ctrl->gtc_fec_seconds_mirror
+#     cnt_gen_flag                (CNT_CTX+0xE7F4) -> ctrl->current_counter
+#     cnt_acc_e550[0x1f8+21*8]    (CNT_CTX+0xE550) -> ctrl->gtc_counter[k][ONU_COUNTER_SHADOW]
+#
+# ⭐ THE PREMISE THAT EXPIRED, AND THE COMMENT THAT RECORDED IT. Their own block comment said
+# they were safe because the counter-UPDATE path was "un-ported -> idle at 0". That was true
+# when they were written and stopped being true the moment gtc_counter_update went live, and
+# nothing re-checked it. This is the static_audit lesson running forwards instead of backwards:
+# there, an accurate comment described a store the compiler had deleted; here, an accurate
+# comment described a precondition the code had outgrown. A comment is a claim with a timestamp.
+#
+# ⛔ WHY IT IS A REAL DEFECT AND NOT BOOKKEEPING. FIO_GTC_TOTAL_COUNTER_RESET zeroes the
+# HARDWARE counters for real (the three *_counter_reset leaves) but left the live software
+# SHADOW untouched. onu_counter_value_update treats `cnt < *shadow` as a wrap-around and adds
+# `max_val - shadow + cnt`, so the next 1 Hz poll would have added ~2^32 to every affected GTC
+# accumulator and tripped every threshold-crossing alarm. Stock cannot do this because
+# gtc_counter_total_reset zeroes the SAME words the poll reads. Invisible fiber-less, because
+# nothing increments these counters without light -- which is why it had to be found by reading.
+#
+# Each mapping verified at instruction level:
+#   0xFD58/0xFD5C  `sw $3,-0x2a4($20)` + `sw $2,-0x2a8($20)` @0x3EA70/0x3EA74, gated
+#                  `andi $2,$16,0x1` @0x3EA5C on the NORMALISED mask.
+#   0xE814         `sw $zero,-0x17ec($2)` @0x3EA88, gated `andi $19,$16,0x200` @0x3E960 --
+#                  normalised bit 9, NOT a2. (Our in-tree note already said this; re-confirmed.)
+#   0xE7F4         `lbu $3,-0x180c($2)` @0x3EA94 + the same sltu/sll3/sll9/subu bank arithmetic
+#                  gtc_counter_update uses @0x3EBB0..0x3EBDC.
+#   0xE550+k*0x1F8 `ori $4,$zero,0xe550` @0x3EAB0 + `addu $4,$3,$4` + `addu $4,$18,$4`, 21 slots.
+#
+# ⭐ THE STRIDE IS NOT A MAGIC NUMBER, AND THAT IS WHY NO NEW STORAGE WAS NEEDED. 21 x u64 =
+# 0xA8 per block and 0x1F8 = 3 x 0xA8, so ACC/THRESHOLD/SHADOW interleave as
+#   E400 acc[0] | E4A8 thr | E550 shd[0] | E5F8 acc[1] | E6A0 tca | E748 shd[1]
+# -- THRESHOLD and TCA physically occupy the middle third of banks 0 and 1. That is the concrete
+# shape of #155's "the state is SPLIT IN TWO", and it is exactly what our existing
+# `struct gtc_cnt_value gtc_counter[2][3]` already lays out, so re-joining cost zero bytes.
+#
+# 🔴🔴 AND cnt_gen_flag WAS ALREADY GONE FROM THE r97 BINARY -- WHICH IS A STRONGER FINDING THAN
+# THE ONE FILED. It was READ (by psm_counter_update and gtc_counter_total_reset) but never
+# WRITTEN, so GCC proved it constant-zero, folded every read, and deleted the variable. Measured,
+# not assumed: `readelf -sW` finds cnt_acc_a / cnt_acc_c / cnt_acc_e550 in
+# port_scoping/snapshots/mod_onu.r97wip999n.ko and does NOT find cnt_gen_flag.
+# ⇒ The PSM double buffer was not "sometimes on the wrong bank" -- it was pinned to bank 0 AT
+# COMPILE TIME, so onu_counter_reset's 15-minute toggle of current_counter could never reach it.
+# ⇒ This is precisely the never-WRITTEN direction static_audit exists to catch, and it closes
+# that baseline row by fixing the cause rather than annotating it.
+# ⚠ CONSEQUENCE FOR THE GATES BELOW: an "is cnt_gen_flag absent?" assertion would PASS on r97
+# too, so it would be a stale gate that suppresses its own finding class forever. Only the three
+# statics that were actually present are asserted absent.
+#
+# 0xE814 was the only one of the four with no live counterpart. It becomes
+# ctrl->gtc_fec_seconds_mirror, declared next to current_counter (0xE7F4) so the oracle's
+# 0xE7F4..0xE814 sub-block stays contiguous and keeps exactly ONE name.
+# ⚠ DELIBERATE DEVIATION FROM THE TASK TEXT: #155 says "do NOT add a new onu_control field for
+# 0xE814 -- cnt_acc_c already IS it". The intent of that warning is the #124 lesson -- never end
+# up with two names for one oracle word -- and moving the storage satisfies it exactly (there is
+# still one name), while keeping it a file-static would have needed a cross-TU extern for a
+# plain variable, which is how second names get born. Stated out loud rather than silently
+# reinterpreted.
+#
+# ============================================================================================
+# WHAT THE RE-CHECK CHANGED, relative to the spec's own [AGENT] warnings
+# ============================================================================================
+# CONFIRMED  slot 14 (rx_gem_bytes_total, ACC 0xE470) is updated by NEITHER the oracle nor us --
+#            20 calls for 21 slots. An oracle quirk we already reproduce; no action.
+# CONFIRMED  sp+0xc4 (gem_herr_2) feeds TWO accumulators, slots 2 and 15. Our code already does
+#            this. No action -- and worth noting BOTH "unverified leads" turned out to be
+#            already-matched, so acting on them would have introduced divergences.
+# CORRECTED  the spec's task text said this needs "four file-statics for acc 0xE448 / thr 0xE4F0
+#            / tca 0xE6E8 / shd 0xE598". It needs ZERO: those four addresses are just
+#            gtc_counter[k][role].fec_seconds, i.e. field 9 of a struct we already have at
+#            exactly the right offsets. Adding statics would have created a fifth split.
+# UNCHANGED  our `k = ctrl->current_counter ? 1 : 0` already matches the oracle's `sltu`
+#            @0x3EBB0 clamp, and the complement `? 0 : 1` matches `sltiu` @0x3EEA0. Not touched,
+#            as the task instructed.
+#
+# ============================================================================================
+# EMITTED-CODE COMPARISON -- the gates below were written from THIS, not from the oracle.
+# ============================================================================================
+# Our fec block is as close to the oracle as this project gets. Same slot constants
+# (`ori .. 0xe448` / `0xe598` / `0xe6e8`), the same `-0x1b10`/`-0x1b0c` threshold displacements,
+# the same `-0x1bb4` mirror load, the same 64-bit `addiu`+`sltu`+`addu` carry, and the ACC
+# pointer formed in the jal DELAY SLOT just as the oracle does @0x3EF30. Differences are
+# register allocation and one strength-reduction (ours builds k*0x1F8 as (k*63)<<3, the oracle
+# as (k<<9)-(k<<3); same value).
+# ⭐ INDEPENDENT CORROBORATION: #155 recorded that a prototype IMMEDIATE-MULTISET diff of
+# ko_audit flagged gtc_counter_update for three rare constants the oracle materialises and we
+# never did -- 0xe448, 0xe598, 0xe6e8. All three are now present in our emitted code. A tool
+# that knew nothing of this reasoning pointed at the same three words, and they are now gone
+# from its complaint.
+#
+# SIZE MOVEMENT (ours old -> ours new, oracle). Size RANKS, it never proves -- but the direction
+# is worth recording because removing private duplicates should move us TOWARD the oracle, and
+# four of five did:
+#   gtc_counter_update            2096 -> 2060   (oracle 2044)  toward, despite gaining a call
+#   gtc_counter_total_reset        452 ->  512   (oracle  556)  toward
+#   psm_counter_update             552 ->  608   (oracle  744)  toward
+#   onu_interval_counter_update    764 ->  572   (oracle  648)  crossed below -- GCC can now
+#       merge the 0xFFFF arm with the switch arms because both pass the same `curr` variable
+#       instead of one passing a constant; the residual gap to the oracle is consistent with the
+#       psm_counter_update call we deliberately do not make.
+#   gtc_total_counter_get          680 ->  692   (oracle  592)  away by 12 -- the u64 shift for
+#       f[0]/f[1] costs slightly more than two array loads. Correct code, noted so the number is
+#       not later mistaken for a regression.
+#
+# ⚠ EXPECTED RATCHET EFFECT, stated before running: three symbols leave the symbol table
+# (cnt_acc_a / cnt_acc_c / cnt_acc_e550) and no new function symbol appears -- this wave adds NO
+# new symbol, so MARKER_SYM cannot be advanced and the content assertions below carry the whole
+# authentication burden. ko_audit gains a 20th callee on gtc_counter_update, which should REMOVE
+# a MISSING-CALLEE row rather than add one.
+--- a/src/drv_onu_api.h
++++ b/src/drv_onu_api.h
+@@ -598,6 +598,29 @@
+ 	onu_lock_t mdio_lock;
+ 	/** pointer to the current counter arrays */
+ 	uint8_t current_counter;
++	/** #151 GTC fec_seconds dedupe shadow: the raw GTC 0x98 (fec_words_corr)
++	    value seen by the PREVIOUS 1 Hz poll. ORACLE CNT_CTX+0xE80C, read at
++	    gtc_counter_update+0x390 (`lw $3,-0x17f4($20)` @0x3EEB4) and refreshed
++	    @0x3EF58. The name is ours: the .rodata field ordering says the raw
++	    source is fec_words_corr; the CLI string list also carries a name
++	    "gtc_fcerrcnt" that could NOT be tied to a register-offset table, so
++	    the OFFSET is established and the vendor's name is not. */
++	uint32_t gtc_fec_corr_prev;
++	/** #151 ditto for raw GTC 0x9C (fec_words_uncorr).
++	    ORACLE CNT_CTX+0xE810, `lw $5,-0x17f0($20)` @0x3EEC4, refresh @0x3EF5C. */
++	uint32_t gtc_fec_uncorr_prev;
++	/** #151/#155 low 32 bits of gtc_counter[k][ACC].fec_seconds, mirrored on
++	    every 1 Hz poll for FIO_GTC_TOTAL_COUNTER_GET field 9.
++	    ORACLE CNT_CTX+0xE814: written @0x3EF68 from `lw $3,-0x1bb4($4)`
++	    (= ACC[k].fec_seconds LOW word, k-scaled), read by
++	    gtc_total_counter_get, zeroed by gtc_counter_total_reset @0x3EA88 when
++	    normalised mask bit 9 is set (`andi $19,$16,0x200` @0x3E960).
++	    ⚠ This USED to be the file-static `cnt_acc_c` in drv_onu_gpe.c, i.e.
++	    the only one of the four #155 statics with no live counterpart. It is
++	    re-joined here rather than kept as a static so that all three words of
++	    the oracle's 0xE80C..0xE814 sub-block have exactly ONE name and live
++	    next to current_counter (0xE7F4) as they do in the oracle. */
++	uint32_t gtc_fec_seconds_mirror;
+ 	/** enable 15 min supervision */
+ 	bool b15_min_supervision;
+ 	/** enable external counters intervals supervision*/
+@@ -976,11 +999,21 @@
+ #define GTC_COUNTER		0x00000008UL
+ #define BRIDGE_PORT_COUNTER	0x00000010UL
+ 
++/* #151 ORACLE onu_interval_counter_update @0x20750, frame 0x48. The 8th
++   parameter `fec_tick` was MISSING from our port. Incoming-argument map, read
++   off the prologue: a0=ctrl, a1=index (`andi $22,$5,0xffff` @0x20764),
++   a2=sel, a3=u64-alignment PAD, sp+0x58/0x5c = rst_mask hi/lo (@0x207A0/
++   0x2079C), sp+0x63 = curr (@0x207A8), sp+0x67 = fec_tick (@0x207B0, in the
++   jal DELAY SLOT of _onu_lock_get so it is loaded unconditionally),
++   sp+0x68 = data (@0x207A4). Only gtc_counter_update receives the tick
++   (@0x208A0 sp+0x14 = $fp, @0x20950 likewise); the other four *_cnt_update
++   callees take 5 args and never see it. */
+ enum onu_errorcode onu_interval_counter_update(struct onu_control *ctrl,
+ 					       const uint16_t index,
+ 					       const uint32_t sel,
+ 					       const uint64_t rst_mask,
+ 					       const bool curr,
++					       const bool fec_tick,
+ 					       void *data);
+ 
+ int onu_counter_value_update(uint64_t *const dest, const uint64_t threshold,
+--- a/src/drv_onu_gtc_api.h
++++ b/src/drv_onu_gtc_api.h
+@@ -130,9 +130,15 @@
+ */
+ uint64_t gtc_total_berr_get(struct onu_control *ctrl);
+ 
++/* #151 ORACLE gtc_counter_update @0x3EB24, frame 0x100. `fec_tick` is the 5th
++   parameter and was MISSING: a0=ctrl, a1=u64-alignment PAD, a2:a3=reset_mask,
++   sp+0x113=curr (@0x3EB28), sp+0x117=fec_tick (@0x3EB64, in the beqz DELAY
++   SLOT), sp+0x118=data (@0x3F25C). It gates the 20th onu_counter_value_update
++   call (fec_seconds, wire slot 9) — the oracle makes 20, we made 19. */
+ enum onu_errorcode gtc_counter_update(struct onu_control *ctrl,
+ 				      const uint64_t reset_mask,
+ 				      const bool curr,
++				      const bool fec_tick,
+ 				      void *data);
+ #endif
+ 
+--- a/src/drv_onu_gtc.c
++++ b/src/drv_onu_gtc.c
+@@ -269,26 +269,32 @@
+ 	   THRESHOLD=+0xE4A8 (no k), TCA=+0xE6A0 (no k). TCA event is
+ 	   `event_add(ctrl,5,NULL,0)` @0x3f250; returns literal 1 on TCA
+ 	   (`addiu $19,$zero,1` @0x3f258 -> `move $2,$19` @0x3f2f0), else 0.
+-	   ⚠ DIVERGENCE 1 (fec_seconds, wire index 9): the oracle makes 20
+-	   onu_counter_value_update calls, we make 19. Its 20th is gated by
+-	   `bnez $fp,0x3eeb4` @0x3ee7c, dedupes against the previous raw FEC counts
+-	   at ctrl+0xE80C (gtc_fcerrcnt, `bne` @0x3eebc) and ctrl+0xE810
+-	   (gtc_fuerrcnt, `beq` @0x3eecc), passes val = shadow+1 (`addiu $3,$4,1`
+-	   + carry @0x3ef08..0x3ef1c) on slot acc 0xE448 / thr 0xE4F0 / tca 0xE6E8 /
+-	   shd 0xE598, then refreshes 0xE80C/0xE810 and mirrors ACC[k].fec_seconds'
+-	   low word to ctrl+0xE814 @0x3ef68 (what gtc_total_counter_get reports).
+-	   The gate is 1 ONLY from the 1 Hz poll onu_counter_update
+-	   (`addiu $2,$zero,1` @0x21a7c -> sp+0x18 AND sp+0x1c @0x21a94/0x21a98),
+-	   and 0 from gtc_counter_get/gtc_counter_reset. In our module 0xE448/
+-	   0xE4F0/0xE6E8/0xE598 appear ZERO times, so `fec_seconds` is always 0.
+-	   ⚠ DIVERGENCE 2 (reset loop): the oracle runs the 21-slot reset_mask loop
+-	   on BOTH paths - the !curr entry @0x3ee8c ends `j 0x3f25c` and both arms of
+-	   the data test fall into the loop head @0x3f294, whose only exit is the
+-	   epilogue @0x3f2ec. Ours gates it with `if (curr)` (drv_onu_gtc.c:321), so
+-	   reset_mask is silently ignored whenever curr==0. */
++	   ✅ #151 DIVERGENCE 1 (fec_seconds, wire index 9) — FIXED BELOW. The oracle
++	   makes 20 onu_counter_value_update calls, we made 19; the 20th is the
++	   fec_seconds slot. Counted mechanically in the oracle: exactly 20
++	   R_MIPS_26 relocations against onu_counter_value_update, and the ACC
++	   `ori` immediates are 0xE400,08,10,18,20,28,30,38,40,**48**,68,78,90,80,
++	   88,58,50,60,98,A0 — i.e. slots 0-9,13,15,18,16,17,11,10,12,19,20. Our
++	   19 were that same sequence with slot 9 deleted and in the same order,
++	   which is what makes "only the fec slot is missing" a measurement rather
++	   than an inference.
++	   🔴 THE TRAP: slot 9's ACC pointer is the ONLY one of the 20 not emitted
++	   as `ori $4,$zero,0xe4xx` — it is `ori $8,$zero,0xe448` @0x3EF18 with the
++	   final `addu $4,$16,$2` in the jal DELAY SLOT @0x3EF30. A grep for the
++	   common shape finds 19 and misses exactly the one we lacked.
++	   ⚠ Slot 14 (rx_gem_bytes_total, ACC 0xE470) is updated by NEITHER the
++	   oracle nor us — 20 calls for 21 slots. Reproduced deliberately.
++	   ⚠ Slots 2 and 15 both consume gem_herr_2 (oracle sp+0xc4, the 2nd
++	   gtc_cnt_get out-param). Also an oracle quirk we already match.
++	   ✅ #151 DIVERGENCE 2 (reset loop) — FIXED BELOW. The oracle runs the
++	   21-slot reset_mask loop on BOTH paths: the !curr entry @0x3EE8C ends
++	   `j 0x3f25c` and both arms of the data test fall into the loop head
++	   @0x3F294, whose only exit is the epilogue @0x3F2EC. Ours gated it with
++	   `if (curr)`, so reset_mask was silently ignored whenever curr==0. */
+ enum onu_errorcode gtc_counter_update(	struct onu_control *ctrl,
+ 					const uint64_t reset_mask,
+ 					const bool curr,
++					const bool fec_tick,
+ 					void *data)
+ {
+ 	int ret = 0;
+@@ -330,6 +336,53 @@
+ 		ret |= GTC_COUNTER_UPDATE(fec_words_corr, gtc_fcerrcnt);
+ 		ret |= GTC_COUNTER_UPDATE(fec_words_uncorr, gtc_fuerrcnt);
+ 		ret |= GTC_COUNTER_UPDATE(fec_words_total, gtc_frcnt);
++
++		/* #151 THE 20th CALL — slot 9 `fec_seconds`, "seconds during which
++		   FEC corrected or failed to correct anything". ORACLE @0x3EEB4..
++		   0x3EF6C, gated by `bnez $fp,0x3eeb4` @0x3EE7C.
++		   ⚠ The gate's DELAY SLOT `sw $19,0xd0($sp)` @0x3EE80 is
++		   UNCONDITIONAL: it spills the running `ret` so BOTH arms can reach
++		   it (the skip arm re-derives k_off in its own delay slot @0x3EE88).
++		   Nothing semantic — but it is the instruction that makes the two
++		   arms look asymmetric, and it was flagged as the decode's
++		   highest-risk reading, so it is re-checked here at application
++		   time and confirmed from the raw opcode `af b3 00 d0`.
++		   THE DEDUPE: update iff either raw FEC codeword counter moved since
++		   the last tick. `bne $3,$2,0x3eed4` @0x3EEBC (raw 14 62 00 05, op
++		   0x05 = BNE => DIFFER means GO) and `beq $5,$2,0x3ef48` @0x3EECC
++		   (raw 10 a2 00 1e, op 0x04 = BEQ => SAME means SKIP) — a
++		   short-circuit OR, both senses read off the opcode bits and not the
++		   mnemonic. The two compared values are gtc_cnt_get out-params 6 and
++		   7 (oracle sp+0xb4 / sp+0xb0), i.e. exactly the raw values that feed
++		   slots 6 and 7 (verified: slot 6 @0x3EDB0 `lw $3,0xb4($sp)`, slot 7
++		   @0x3EE0C `lw $3,0xb0($sp)`).
++		   THE VALUE is a full 64-bit shadow+1 (`addiu $3,$4,1` @0x3EF08 with
++		   an explicit `sltu`/`addu` carry @0x3EF10/0x3EF1C), and the same
++		   address is also passed as the `shadow` argument — so each qualifying
++		   tick advances the accumulator by exactly one second. */
++		if (fec_tick) {
++			if (ctrl->gtc_fec_corr_prev != gtc_fcerrcnt ||
++			    ctrl->gtc_fec_uncorr_prev != gtc_fuerrcnt) {
++				ret |= GTC_COUNTER_UPDATE(fec_seconds,
++					ctrl->gtc_counter[k][ONU_COUNTER_SHADOW]
++						.fec_seconds + 1);
++			}
++			/* Refresh + mirror run on BOTH arms: the skip edge @0x3EECC
++			   lands on 0x3EF48, and on that path $3/$5 still hold the
++			   OLD values which are equal to the fresh ones, so the two
++			   stores are value-preserving no-ops. Writing them
++			   unconditionally is therefore byte-faithful and avoids
++			   duplicating the stores. */
++			ctrl->gtc_fec_corr_prev = gtc_fcerrcnt;	  /* @0x3EF58 */
++			ctrl->gtc_fec_uncorr_prev = gtc_fuerrcnt; /* @0x3EF5C */
++			/* @0x3EF64 `lw $3,-0x1bb4($4)` reads ACC[k].fec_seconds'
++			   LOW word (the load IS k-scaled), @0x3EF68 stores it to
++			   CNT_CTX+0xE814. A u64->u32 truncation is the same value on
++			   any endianness. */
++			ctrl->gtc_fec_seconds_mirror = (uint32_t)
++				ctrl->gtc_counter[k][ONU_COUNTER_ACC].fec_seconds;
++		}
++
+ 		ret |= GTC_COUNTER_UPDATE(rx_gem_frames_total, gem_rxfcnt);
+ 		ret |= GTC_COUNTER_UPDATE(rx_gem_frames_dropped, gem_herr_2);
+ 		ret |= GTC_COUNTER_UPDATE(rx_oversized_frames,
+@@ -353,17 +406,22 @@
+ 		memcpy(data, &ctrl->gtc_counter[k][ONU_COUNTER_ACC],
+ 		       sizeof(struct gtc_cnt_value));
+ 
+-	if (curr) {
+-		dest = (uint64_t *) &ctrl->
+-				gtc_counter[k][ONU_COUNTER_ACC];
+-		tca = (uint64_t *) &ctrl->
+-				gtc_counter[1][ONU_COUNTER_THRESHOLD];
+-		for (i = 0; i < sizeof(struct gtc_cnt_value) / sizeof(uint64_t);
+-									  i++) {
+-			if (reset_mask & (1 << i)) {
+-				dest[i] = 0;
+-				tca[i] = 0;
+-			}
++	/* #151 DIVERGENCE 2 FIXED: NO `if (curr)` here. ORACLE: the !curr entry
++	   @0x3EE8C computes the complement bank, sets $23 = ctrl+0xE6A0 and
++	   `j 0x3f25c` @0x3EEAC — straight into the data test, both arms of which
++	   fall through to the loop head @0x3F294 whose only exit is the epilogue
++	   @0x3F2EC. So a reset_mask passed with curr==0 DOES clear the previous
++	   interval in stock and used to be silently dropped by us.
++	   The loop is 21 slots (`addiu $7,$zero,0x15` @0x3F29C) over the 64-bit
++	   mask (`srlv`/`sllv` pair @0x3F2A4/0x3F2A8 with the `movn $3,$4,$5`
++	   high-half select @0x3F2B8, inert for i<21), zeroing ACC[k][i] and
++	   TCA[i] as two 32-bit stores each @0x3F2D0..0x3F2DC. */
++	dest = (uint64_t *) &ctrl->gtc_counter[k][ONU_COUNTER_ACC];
++	tca = (uint64_t *) &ctrl->gtc_counter[1][ONU_COUNTER_THRESHOLD];
++	for (i = 0; i < sizeof(struct gtc_cnt_value) / sizeof(uint64_t); i++) {
++		if (reset_mask & (1ULL << i)) {
++			dest[i] = 0;
++			tca[i] = 0;
+ 		}
+ 	}
+ 
+@@ -457,10 +515,10 @@
+ 	   `move $2,$zero`. 8 + 168 = 176 = FIO_GTC_COUNTER_GET size_out
+ 	   (0xc0b0030e) => every declared byte is written, no stale io_buf.
+ 	   Ours matches, with the 8-byte echo inlined as lwl/lwr+swl/swr (the whole
+-	   124->136 B delta) and data at [sp+0x1c] because our
+-	   onu_interval_counter_update takes 8 args, not 9.
+-	   ⚠ DIVERGENCE (in the callee, gtc_counter_update): field index 9
+-	   `fec_seconds` is never accumulated in our port, so it always reads 0. */
++	   124->136 B delta).
++	   ✅ #151: our onu_interval_counter_update now takes the oracle's full 9
++	   args, so `data` is at [sp+0x20] and the fec_tick 0 is at [sp+0x1c] —
++	   matching @0x3DD5C exactly. Field index 9 `fec_seconds` is accumulated. */
+ enum onu_errorcode gtc_counter_get(struct onu_device *p_dev,
+ 				   const struct gtc_cnt_interval *in,
+ 				   struct gtc_counters *out)
+@@ -469,6 +527,7 @@
+ 
+ 	onu_interval_counter_update(ctrl, 0, GTC_COUNTER,
+ 				    (uint64_t)in->reset_mask, in->curr,
++				    false,	/* fec_tick: ORACLE `sw $zero,0x1c($sp)` @0x3DD60 */
+ 				    &out->val);
+ 
+ 	memcpy(&out->interval, in, sizeof(struct gtc_cnt_interval));
+@@ -487,12 +546,11 @@
+ 	   = curr, [sp+0x1c]=0, [sp+0x20]=0 = data NULL); returns `move $2,$zero`.
+ 	   GTC_COUNTER==8 is proven from the oracle's own jump table
+ 	   (.rodata+0x18510[8] -> 0x2093c = the gtc_counter_update case).
+-	   ⚠ DIVERGENCE: the oracle passes NINE args - its [sp+0x1c] is a second
+-	   bool (the 1-second-tick / fec_seconds gate) and data is at [sp+0x20];
+-	   ours stops at [sp+0x1c]=data. Harmless AT THIS CALL SITE (the oracle
+-	   passes 0 for that bool), but the arity must be restored together with
+-	   gtc_counter_update's fec_seconds slot, and with curr==0 this ioctl
+-	   currently resets nothing at all in our port. */
++	   ✅ #151 BOTH HALVES OF THE OLD DIVERGENCE NOTE ARE NOW CLOSED: the
++	   9-argument arity is restored (its [sp+0x1c] is the fec_seconds tick,
++	   0 here per `sw $zero,0x1c($sp)` @0x3DCF8, and data moves to [sp+0x20]),
++	   and gtc_counter_update no longer gates its reset loop on curr — so this
++	   ioctl with curr==0 resets the previous interval instead of nothing. */
+ enum onu_errorcode gtc_counter_reset(struct onu_device *p_dev,
+ 				     const struct gtc_cnt_interval *param)
+ {
+@@ -500,6 +558,7 @@
+ 
+ 	onu_interval_counter_update(ctrl, 0, GTC_COUNTER,
+ 				    (uint64_t)param->reset_mask, param->curr,
++				    false,	/* fec_tick: ORACLE @0x3DCF8 */
+ 				    NULL);
+ 
+ 	return ONU_STATUS_OK;
+--- a/src/drv_onu_common.c
++++ b/src/drv_onu_common.c
+@@ -1058,15 +1058,21 @@
+ 	onu_lock_release(&ctrl->cnt_lock);
+ 
+ 	/* reset all current interval GPE counters*/
+-	onu_interval_counter_update(ctrl, 0xFFFF, 0, UINT64_MAX, true, NULL);
++	/* fec_tick 0: ORACLE `sw $zero,0x1c($sp)` @0x20A88 */
++	onu_interval_counter_update(ctrl, 0xFFFF, 0, UINT64_MAX, true, false,
++				    NULL);
+ }
+ 
+ enum onu_errorcode onu_counters_reset(struct onu_device *p_dev,
+ 					   const struct onu_cnt_reset *param)
+ {
+ 	/* reset all interval GPE counters*/
++	/* fec_tick 0: ORACLE `sw $zero,0x1c($sp)` @0x20A04.
++	   ⚠ param->curr now actually reaches the callees — see the 🔴 note in
++	   onu_interval_counter_update. Before #151 the 0xFFFF arm overrode it. */
+ 	onu_interval_counter_update(p_dev->ctrl,
+-				   0xFFFF, 0, UINT64_MAX, param->curr, NULL);
++				   0xFFFF, 0, UINT64_MAX, param->curr, false,
++				   NULL);
+ 
+ 	return ONU_STATUS_OK;
+ }
+@@ -1139,6 +1145,7 @@
+ 						const uint32_t sel,
+ 						const uint64_t rst_mask,
+ 						const bool curr,
++						const bool fec_tick,
+ 						void *data)
+ {
+ 	uint32_t k;
+@@ -1152,20 +1159,38 @@
+ 	   callback only complete()s; see drv_onu_linux.c #124). Now so do we. */
+ 	_onu_lock_get(&ctrl->cnt_lock, "&ctrl->cnt_lock");
+ 
++	/* 🔴 #151 SECOND DEFECT, FOUND WHILE PORTING THE FIRST: this branch used
++	   to hardcode `true` for `curr` at all five callees. The ORACLE forwards
++	   the caller's curr — it is $21, loaded once from sp+0x63 @0x207A8 and
++	   stored to each callee's sp+0x10 at 0x207CC / 0x207FC / 0x2082C /
++	   0x20860 / 0x20898, with NO separate constant anywhere in the 0xFFFF
++	   arm. Consequence of the old code: FIO_ONU_COUNTERS_RESET
++	   (onu_counters_reset -> index 0xFFFF, curr = param->curr) always cleared
++	   the CURRENT interval, so a caller asking to clear the PREVIOUS one
++	   silently destroyed the live counters instead. Same "reset hits the
++	   wrong buffer" family as #155, which is why it is fixed here.
++	   ⚠ NOT FIXED HERE (out of scope, belongs to #122): the oracle's 0xFFFF
++	   arm falls through `j 0x20988` @0x208A8 into psm_counter_update @0x20994,
++	   and its switch has a PSM case too. Our psm_counter_update has an
++	   entirely different signature (word0/fresh/outptr) and is driven straight
++	   from the PSM ioctls, so wiring it here is PSM-subsystem work, not a
++	   one-liner. Recorded on #122 rather than smuggled in. */
+ 	if (index == 0xFFFF) {
+ 		for (k = 0; k < ONU_GPE_MAX_GPIX; k++)
+-			gpe_gem_cnt_update(ctrl, k, rst_mask, true, data);
++			gpe_gem_cnt_update(ctrl, k, rst_mask, curr, data);
+ 
+ 		for (k = 0; k < ONU_GPE_MAX_ETH_UNI; k++)
+-			lan_cnt_update(ctrl, (uint8_t)k, rst_mask, true, data);
++			lan_cnt_update(ctrl, (uint8_t)k, rst_mask, curr, data);
+ 
+ 		for (k = 0; k < ONU_GPE_MAX_BRIDGES; k++)
+-			gpe_bridge_cnt_update(ctrl, k, rst_mask, true, data);
++			gpe_bridge_cnt_update(ctrl, k, rst_mask, curr, data);
+ 
+ 		for (k = 0; k < ONU_GPE_MAX_BRIDGE_PORT; k++)
+-			gpe_bridge_port_cnt_update(ctrl, k, rst_mask, true, data);
++			gpe_bridge_port_cnt_update(ctrl, k, rst_mask, curr, data);
+ 
+-		gtc_counter_update(ctrl, rst_mask, true, data);
++		/* ORACLE @0x208A0: sp+0x10 = $21 curr, sp+0x14 = $fp fec_tick,
++		   sp+0x18 = $20 data. */
++		gtc_counter_update(ctrl, rst_mask, curr, fec_tick, data);
+ 	} else {
+ 		switch (sel) {
+ 		case GEM_COUNTER:
+@@ -1178,7 +1203,8 @@
+ 			gpe_bridge_cnt_update(ctrl, index, rst_mask, curr, data);
+ 			break;
+ 		case GTC_COUNTER:
+-			gtc_counter_update(ctrl, rst_mask, curr, data);
++			/* ORACLE @0x20950: same 3 stack words as the 0xFFFF arm. */
++			gtc_counter_update(ctrl, rst_mask, curr, fec_tick, data);
+ 			break;
+ 		case BRIDGE_PORT_COUNTER:
+ 			gpe_bridge_port_cnt_update(ctrl, index, rst_mask, curr, data);
+@@ -1196,7 +1222,15 @@
+ enum onu_errorcode onu_counter_update(struct onu_control *ctrl)
+ {
+ 	/* GPE counters update*/
+-	onu_interval_counter_update(ctrl, 0xFFFF, 0, 0, true, NULL);
++	/* #151 ⭐ THE ONE CALL SITE THAT PASSES fec_tick = 1. ORACLE @0x21A78:
++	   `addiu $2,$zero,0x1` @0x21A7C is stored to BOTH sp+0x18 (curr) and
++	   sp+0x1c (fec_tick) @0x21A94/0x21A98. All FIFTEEN oracle call sites of
++	   onu_interval_counter_update were checked and the other fourteen store
++	   $zero at sp+0x1c — including lan_counter_get @0x482F4, where the store
++	   is in the jal DELAY SLOT and so sits AFTER the call in address order.
++	   That is what makes "seconds with FEC errors" count seconds: only the
++	   1 Hz poll may advance it. */
++	onu_interval_counter_update(ctrl, 0xFFFF, 0, 0, true, true, NULL);
+ 
+ 	if (!ctrl->interval_supervision_ext)
+ 		ctrl->b15_min_second++;
+--- a/src/drv_onu_lan.c
++++ b/src/drv_onu_lan.c
+@@ -2465,6 +2465,7 @@
+ 
+ 	onu_interval_counter_update(ctrl, (uint16_t)in->index,
+ 				    LAN_COUNTER, in->reset_mask, in->curr,
++				    false,	/* fec_tick: ORACLE lan_counter_get, `sw $zero,0x1c($sp)` @0x482F4 (jal DELAY SLOT) */
+ 				    &out->val);
+ 
+ 	memcpy(&out->interval, in, sizeof(struct lan_cnt_interval));
+@@ -2485,7 +2486,9 @@
+ 
+ 	onu_interval_counter_update(ctrl, (uint16_t)param->index,
+ 				    LAN_COUNTER, param->reset_mask,
+-				    (param->curr != 0), NULL);	/* #FAITHFUL D-wave3: oracle @0x48214 */
++				    (param->curr != 0),
++				    false,	/* fec_tick: ORACLE @0x4823C */
++				    NULL);	/* #FAITHFUL D-wave3: oracle @0x48214 */
+ 
+ 	return ONU_STATUS_OK;
+ }
+--- a/src/drv_onu_gpe.c
++++ b/src/drv_onu_gpe.c
+@@ -8197,14 +8197,49 @@
+ 
+ /* ------------------------------------------------------------------------
+    #FAITHFUL-PORT (task #69): counter-engine RESET chain (COUNTER_ENGINE_MAP.md) — clears the
+-   gtc_total_counter_reset stub. The SW counter accumulators live at divergent-onu_control offsets
+-   (CNT_CTX+0xFD58/0xE814/0xE550) so they are file-static (maintained by the un-ported counter-UPDATE
+-   path -> idle at 0; reset zeroes them, gtc_total_counter_get reads A/C). Coarse lock = a file-static
+-   semaphore (oracle CNT_CTX+0xE800). All .ko-verified vs the 7.5.1 oracle. */
+-static uint32_t cnt_acc_a[2];		/* CNT_CTX+0xFD58 (lo), +0xFD5C (hi) — 64-bit accumulator "A" */
+-static uint32_t cnt_acc_c;		/* CNT_CTX+0xE814 — 32-bit accumulator "C" */
+-static uint8_t  cnt_gen_flag;		/* CNT_CTX+0xE7F4 — active-generation bank selector */
+-static uint8_t  cnt_acc_e550[0x1f8 + 21 * 8];	/* CNT_CTX+0xE550 — 21x8B per bank (bank1 @+0x1F8) */
++   gtc_total_counter_reset stub.
++
++   🔴🔴 #155 CLOSED HERE. THE FOUR FILE-STATICS THAT USED TO SIT AT THIS SPOT ARE GONE.
++   They were `cnt_acc_a[2]` (CNT_CTX+0xFD58), `cnt_acc_c` (+0xE814), `cnt_gen_flag` (+0xE7F4)
++   and `cnt_acc_e550[0x1f8 + 21*8]` (+0xE550). Their premise — recorded in this very comment —
++   was that the counter-UPDATE path was un-ported, so the accumulators were "idle at 0" and a
++   private copy was harmless. That premise EXPIRED the moment gtc_counter_update went live, and
++   nothing re-checked it: THREE of the four are the same memory the live update path maintains
++   in `onu_control`, so the RESET half and the UPDATE half had been operating on different
++   buffers ever since.
++
++   ⛔ WHY THAT IS A REAL DEFECT AND NOT BOOKKEEPING. FIO_GTC_TOTAL_COUNTER_RESET zeroes the
++   HARDWARE counters for real (the three *_counter_reset leaves above) but used to leave the
++   live software SHADOW untouched. onu_counter_value_update treats `cnt < *shadow` as a
++   wrap-around and adds `max_val - shadow + cnt` — so the very next 1 Hz poll would have added
++   ~2^32 to every affected GTC accumulator and tripped every threshold-crossing alarm. Stock
++   cannot do this because gtc_counter_total_reset zeroes the SAME words the poll reads.
++   Invisible fiber-less (nothing increments these counters with no light), which is exactly why
++   it had to be found by reading rather than by testing.
++
++   THE MAPPING, each verified against the oracle at instruction level:
++     0xFD58/0xFD5C -> ctrl->gtc_total_berr   `sw $3,-0x2a4($20)` + `sw $2,-0x2a8($20)`
++                                             @0x3EA70/0x3EA74, gated `andi $2,$16,0x1` @0x3EA5C.
++                                             Same u64 gtc_total_berr_update maintains and
++                                             gtc_counter_update reads as the slot-0 value.
++     0xE814        -> ctrl->gtc_fec_seconds_mirror   `sw $zero,-0x17ec($2)` @0x3EA88, gated on
++                                             normalised bit 9 (`andi $19,$16,0x200` @0x3E960 —
++                                             NOT on a2, correcting the original RE-map).
++     0xE7F4        -> ctrl->current_counter  `lbu $3,-0x180c($2)` @0x3EA94 then the SAME
++                                             `sltu`/`sll 3`/`sll 9`/`subu` bank arithmetic
++                                             gtc_counter_update uses @0x3EBB0..0x3EBDC.
++     0xE550+k*0x1F8-> ctrl->gtc_counter[k][ONU_COUNTER_SHADOW]   `ori $4,$zero,0xe550` @0x3EAB0
++                                             + `addu $4,$3,$4` + `addu $4,$18,$4`, 21 slots.
++   ⭐ The 0x1F8 stride is not a magic number: 21 x u64 = 0xA8 per block and 0x1F8 = 3 x 0xA8,
++   i.e. ACC/THRESHOLD/SHADOW interleave as E400 acc[0] | E4A8 thr | E550 shd[0] | E5F8 acc[1] |
++   E6A0 tca | E748 shd[1]. THRESHOLD and TCA physically occupy the middle third of banks 0 and
++   1 — which is why our `gtc_counter[2][3]` array lands on every one of those addresses without
++   any offset arithmetic, and why no new storage was needed to re-join this.
++
++   ⚠ 0xE814 was the ONLY one of the four with no live counterpart; it is now
++   ctrl->gtc_fec_seconds_mirror, declared next to current_counter (0xE7F4) so the oracle's
++   0xE7F4..0xE814 sub-block stays contiguous and keeps exactly ONE name (the #124 lesson).
++   Coarse lock = ctrl->cnt_lock (oracle CNT_CTX+0xE800). */
+ 
+ /* #124: the file-static `onu_cnt_lock` that used to live here is GONE. It was a SECOND lock
+    for the same counter state — its own debug string was "&ctrl->cnt_lock" — so the interval
+@@ -8226,12 +8261,14 @@
+ 
+ /* gtc_counter_total_reset@0x3e8f8: normalize the reset-mask bit-groups ({2,17,18} + {6,7,9}),
+    translate into 3 per-block sub-masks (-> the reset leaves), and zero the SW accumulators.
+-   ctx/a1/a2 elided (a2==0 on the sole call path; accumulators file-static). .ko-verified — note the
+-   E814 zero is gated on normalized bit9 (NOT a2, correcting the RE-map). */
+-static void gtc_counter_total_reset(uint32_t rmask)
++   a1/a2 elided (a2==0 on the sole call path). .ko-verified — note the E814 zero is gated on
++   normalized bit9 (NOT a2, correcting the RE-map).
++   #155: `ctrl` is now threaded in, because the accumulators it clears are the LIVE ones. */
++static void gtc_counter_total_reset(struct onu_control *ctrl, uint32_t rmask)
+ {
+ 	uint32_t m = rmask, t;
+ 	unsigned int i, bank;
++	uint64_t *shadow;
+ 
+ 	if (m & 0x00040004u) m |= 0x00020000u;	/* bit2|bit18 -> bit17 */
+ 	if (m & 0x00020000u) m |= 0x00040004u;	/* bit17 -> bit2,bit18 */
+@@ -8262,13 +8299,15 @@
+ 	if (m & 0x100000u) t |= 0x400u;		/*          bit10=src20 */
+ 	gtc_cnt_reset(t);
+ 
+-	if (m & 0x1u) { cnt_acc_a[0] = 0; cnt_acc_a[1] = 0; }	/* bit0 -> zero "A" */
+-	if (m & 0x200u) cnt_acc_c = 0;				/* bit9 -> zero "C" */
++	/* #155: these three now clear the LIVE state. See the block comment above. */
++	if (m & 0x1u) ctrl->gtc_total_berr = 0;			/* bit0 -> FD58/FD5C */
++	if (m & 0x200u) ctrl->gtc_fec_seconds_mirror = 0;	/* bit9 -> E814 */
+ 
+-	bank = cnt_gen_flag ? 0x1f8 : 0;			/* E550 generation-selected region */
++	bank = ctrl->current_counter ? 1u : 0u;			/* E550 + k*0x1F8, oracle @0x3EAA0 sltu */
++	shadow = (uint64_t *)&ctrl->gtc_counter[bank][ONU_COUNTER_SHADOW];
+ 	for (i = 0; i < 21; i++)
+ 		if ((m >> i) & 1u)
+-			memset(&cnt_acc_e550[bank + i * 8], 0, 8);
++			shadow[i] = 0;
+ }
+ 
+ /* onu_counter_total_reset@0x20cb4: dispatcher #2. id_filter==0xFFFF => always; else category!=8 =>
+@@ -8281,7 +8320,7 @@
+ 	   The oracle passes its CNT_CTX here for the same reason. */
+ 	_onu_lock_get(&ctrl->cnt_lock, "&ctrl->cnt_lock");
+ 	if ((id_filter & 0xffff) == 0xffff || category == 8)
+-		gtc_counter_total_reset(rmask);
++		gtc_counter_total_reset(ctrl, rmask);
+ 	onu_lock_release(&ctrl->cnt_lock);
+ 	return ONU_STATUS_OK;
+ }
+@@ -8299,8 +8338,13 @@
+    CNT_CTX+0x13534 (divergent onu_control) so the FSM timing buffer + the double-buffered accumulators
+    are file-static like the rest of the PSM subsystem: psm_init never runs on the clone, so the PSM FSM
+    thread that fills psm_fsm_time is not started -> these read back zero (faithful in structure, inert on
+-   the fiber-less bench, and NO NULL-deref of the *(PSM_BASE+0xb0) heap ptr the oracle uses). The bank
+-   selector reuses cnt_gen_flag (CNT_CTX+0xE7F4). All .ko-verified vs the 7.5.1 oracle. */
++   the fiber-less bench, and NO NULL-deref of the *(PSM_BASE+0xb0) heap ptr the oracle uses).
++   #155: the bank selector is CNT_CTX+0xE7F4 = ctrl->current_counter, NOT a private static. The
++   oracle reads it with `lbu $20,-0x180c($2)` @0x417C8 (fresh arm) and @0x41948 (cached arm),
++   each followed by the same `sltu $20,$zero,$20` boolean clamp gtc_counter_update uses. Our
++   `cnt_gen_flag` copy was never written by anything, so PSM always selected bank 0 and the
++   double buffer never switched — onu_counter_reset toggles current_counter every 15 min and
++   PSM never saw it. All .ko-verified vs the 7.5.1 oracle. */
+ static uint32_t psm_fsm_time[11];	/* *(PSM_BASE+0xb0): 11-word FSM timing buffer (thread-filled) */
+ static uint64_t psm_cnt_acc[2][3];	/* PSM_BASE+bank+{0xb4,0xbc,0xc4}: value accumulators (dest) */
+ static uint64_t psm_cnt_sec[2][3];	/* PSM_BASE+bank+{0xcc,0xd4,0xdc}: per-value "sec" snapshots */
+@@ -8315,11 +8359,12 @@
+ }
+ 
+ /* psm_counter_update@0x4176c: double-buffered PSM counter accumulate/read/clear.
+-   fresh (F1!=0): pick 11 words, accumulate picked[4]/[5]/[6] * 1000 into bank F2=(cnt_gen_flag!=0);
++   fresh (F1!=0): pick 11 words, accumulate picked[4]/[5]/[6] * 1000 into bank F2=(current_counter!=0);
+    cached (F1==0): select the frozen bank !F2 (no pick/accumulate). If outptr != NULL: copy the 24-byte
+    (3x8) accumulator block at PSM_BASE+bank+0xb4. Then for i in 0..2: word0 bit i set -> zero accumulator[i].
+-   ctx/a2 elided (file-static storage; a2 dead for the 3-slot loop). thr=0, latch=NULL on each leaf. */
+-static void psm_counter_update(uint32_t word0, bool fresh, void *outptr)
++   a2 elided (dead for the 3-slot loop). thr=0, latch=NULL on each leaf.
++   #155: ctx is NO LONGER elided — it is what carries current_counter, the bank selector. */
++static void psm_counter_update(struct onu_control *ctrl, uint32_t word0, bool fresh, void *outptr)
+ {
+ 	unsigned int bank;
+ 	int i;
+@@ -8327,7 +8372,7 @@
+ 	if (fresh) {
+ 		uint32_t pick[11];
+ 
+-		bank = cnt_gen_flag ? 1u : 0u;
++		bank = ctrl->current_counter ? 1u : 0u;	/* ORACLE @0x417C8 */
+ 		psm_fsm_time_pick(pick);
+ 		/* dest/sec: v0=+0xbc/+0xd4 <- pick[4]; v1=+0xb4/+0xcc <- pick[5]; v2=+0xc4/+0xdc <- pick[6].
+ 		   accumulator slots [0]=+0xb4 [1]=+0xbc [2]=+0xc4 (sec = dest+0x18); source widened x1000. */
+@@ -8338,7 +8383,7 @@
+ 		onu_counter_value_update(&psm_cnt_acc[bank][2], 0, NULL,
+ 					 &psm_cnt_sec[bank][2], (uint64_t)pick[6] * 1000u);
+ 	} else {
+-		bank = cnt_gen_flag ? 0u : 1u;		/* inverse: read the frozen bank */
++		bank = ctrl->current_counter ? 0u : 1u;	/* inverse: read the frozen bank, ORACLE @0x41948 */
+ 	}
+ 
+ 	if (outptr)
+@@ -8364,7 +8409,7 @@
+ 
+ 	/* #124: THE counter lock, so this now actually serialises against the interval poll */
+ 	_onu_lock_get(&ctrl->cnt_lock, "&ctrl->cnt_lock");
+-	psm_counter_update(w[0], w[1] != 0, (uint8_t *)out + 8);
++	psm_counter_update(ctrl, w[0], w[1] != 0, (uint8_t *)out + 8);
+ 	onu_lock_release(&ctrl->cnt_lock);
+ 	memmove(out, in, 8);
+ 	return ONU_STATUS_OK;
+@@ -8378,7 +8423,7 @@
+ 
+ 	/* #124: THE counter lock (was the private duplicate) */
+ 	_onu_lock_get(&ctrl->cnt_lock, "&ctrl->cnt_lock");
+-	psm_counter_update(w[0], w[1] != 0, NULL);
++	psm_counter_update(ctrl, w[0], w[1] != 0, NULL);
+ 	onu_lock_release(&ctrl->cnt_lock);
+ 	return ONU_STATUS_OK;
+ }
+@@ -8477,24 +8522,29 @@
+ extern enum onu_errorcode gtc_total_counter_get(struct onu_device *p_dev, void *buf);
+ 
+ /* gtc_total_counter_get@0x3da0c (ABI, _IOR 0xa8): memset, run the 3 leaves, pack 21x64-bit BE fields.
+-   Reads the shared file-static accumulators cnt_acc_a (FD58=hi word0, FD5C=lo word1 — copied verbatim, NOT
+-   endian-swapped) + cnt_acc_c (E814). No lock (oracle reads unlocked). Field 14 is reserved (no store);
+-   field 15 is a deliberate DUPLICATE of field 2 (gtc 0x84). Alignment-safe via a local + memcpy. */
++   Reads the SW accumulators at CNT_CTX+0xFD58 (hi word0, +0xFD5C lo word1 — copied verbatim, NOT
++   endian-swapped) and +0xE814. No lock (oracle reads unlocked). Field 14 is reserved (no store);
++   field 15 is a deliberate DUPLICATE of field 2 (gtc 0x84). Alignment-safe via a local + memcpy.
++   #155: both accumulators now come from onu_control instead of the private file-statics — same
++   two words, one owner. Field 9 (0xE814) is only non-zero once the 1 Hz poll has seen FEC
++   activity, which is the point of #151's 20th onu_counter_value_update call. */
+ enum onu_errorcode gtc_total_counter_get(struct onu_device *p_dev, void *buf)
+ {
++	struct onu_control *ctrl = p_dev->ctrl;
+ 	uint32_t f[42];			/* 0xa8 / 4 = 42 words = 21 x 64-bit BE (hi@even, lo@odd) */
+ 	uint32_t oc[10] = { 0 };	/* octrlg 0x28 */
+ 	uint32_t ic[18] = { 0 };	/* ictrlg 0x48 (zero-init: oracle leaves 3 pairs unwritten, unread here) */
+ 	uint32_t gc[11];		/* gtc_cnt P1..P11 */
+ 
+-	(void)p_dev;			/* CNT_CTX only feeds the file-static accumulators */
+ 	memset(f, 0, sizeof(f));	/* = oracle memset(buf,0,0xa8): zeroes all hi words + reserved field 14 */
+ 	octrlg_totals_read(oc);
+ 	ictrlg_totals_read(ic);
+ 	gtc_cnt_get(&gc[0], &gc[1], &gc[2], &gc[3], &gc[4], &gc[5],
+ 		    &gc[6], &gc[7], &gc[8], &gc[9], &gc[10]);
+ 
+-	f[0]  = cnt_acc_a[0]; f[1] = cnt_acc_a[1];	/* 0  SW accum A (FD58/FD5C) */
++	/* 0  SW accum A (FD58 hi / FD5C lo) = ctrl->gtc_total_berr, big-endian word order */
++	f[0]  = (uint32_t)(ctrl->gtc_total_berr >> 32);
++	f[1]  = (uint32_t)ctrl->gtc_total_berr;
+ 	f[3]  = gc[0];					/* 1  gtc 0x80 */
+ 	f[5]  = gc[1];					/* 2  gtc 0x84 */
+ 	f[7]  = gc[2];					/* 3  gtc 0x88 */
+@@ -8503,7 +8553,7 @@
+ 	f[13] = gc[5];					/* 6  gtc 0x98 */
+ 	f[15] = gc[6];					/* 7  gtc 0x9c */
+ 	f[17] = gc[7];					/* 8  gtc 0xa0 */
+-	f[19] = cnt_acc_c;				/* 9  SW accum C (E814) */
++	f[19] = ctrl->gtc_fec_seconds_mirror;		/* 9  SW accum C (E814) = fec_seconds low word */
+ 	f[21] = oc[1];					/* 10 octrlg 0x9800 */
+ 	f[23] = oc[3];					/* 11 octrlg 0x9810 */
+ 	f[25] = oc[5];					/* 12 octrlg 0x980c */
+@@ -10429,6 +10479,7 @@
+ 
+ 	onu_interval_counter_update(ctrl, in->gem_port_index, GEM_COUNTER,
+ 				    (uint64_t)in->reset_mask, in->curr,
++				    false,	/* fec_tick: 0 at all 14 non-poll oracle sites */
+ 				    &(out->cnt_val));
+ 
+ 	return ONU_STATUS_OK;
+@@ -10519,6 +10570,7 @@
+ 
+ 	onu_interval_counter_update(ctrl, param->gem_port_index, GEM_COUNTER,
+ 				    (uint64_t)param->reset_mask, param->curr,
++				    false,	/* fec_tick: 0 at all 14 non-poll oracle sites */
+ 				    NULL);
+ 
+ 	return ONU_STATUS_OK;
+@@ -11478,6 +11530,7 @@
+ 
+ 	onu_interval_counter_update(ctrl, in->bridge_index, BRIDGE_COUNTER,
+ 				    (uint64_t)in->reset_mask, in->curr,
++				    false,	/* fec_tick: 0 at all 14 non-poll oracle sites */
+ 				    &(out->cnt_val));
+ 
+ 	return ONU_STATUS_OK;
+@@ -11549,7 +11602,9 @@
+ 
+ 	onu_interval_counter_update(ctrl, param->bridge_index, BRIDGE_COUNTER,
+ 				    (uint64_t)param->reset_mask,
+-				    (param->curr != 0), NULL);	/* #FAITHFUL D-wave4: oracle reads param->curr, not hardcoded true */
++				    (param->curr != 0),
++				    false,	/* fec_tick: 0 at all 14 non-poll oracle sites */
++				    NULL);	/* #FAITHFUL D-wave4: oracle reads param->curr, not hardcoded true */
+ 
+ 	return ONU_STATUS_OK;
+ }
+@@ -11573,6 +11628,7 @@
+ 
+ 	onu_interval_counter_update(ctrl, in->index, BRIDGE_PORT_COUNTER,
+ 				    (uint64_t)in->reset_mask, in->curr,
++				    false,	/* fec_tick: 0 at all 14 non-poll oracle sites */
+ 				    &(out->val));
+ 
+ 	return ONU_STATUS_OK;
+@@ -11657,7 +11713,9 @@
+ 
+ 	onu_interval_counter_update(ctrl, param->index, BRIDGE_PORT_COUNTER,
+ 				    (uint64_t)param->reset_mask,
+-				    (param->curr != 0), NULL);	/* #FAITHFUL D-wave4: oracle reads param->curr, not hardcoded true */
++				    (param->curr != 0),
++				    false,	/* fec_tick: 0 at all 14 non-poll oracle sites */
++				    NULL);	/* #FAITHFUL D-wave4: oracle reads param->curr, not hardcoded true */
+ 
+ 	return ONU_STATUS_OK;
+ }

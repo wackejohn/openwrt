@@ -32,6 +32,20 @@ define KernelPackage/gpio-button-hotplug/description
  an overkill for OpenWrt simple needs.
 endef
 
+define Build/Prepare
+	$(call Build/Prepare/Default)
+	$(call Build/Prepare/OmniaNG)
+endef
+
+ifeq ($(CONFIG_TARGET_qualcommbe_ipq95xx_DEVICE_cznic_turris-omnia-ng),y)
+define Build/Prepare/OmniaNG
+	$(call PatchDir,$(PKG_BUILD_DIR),$(CURDIR)/patches-omnia-ng)
+endef
+else
+define Build/Prepare/OmniaNG
+endef
+endif
+
 define Build/Compile
 	$(KERNEL_MAKE) M="$(PKG_BUILD_DIR)" modules
 endef

@@ -1,0 +1,127 @@
+#250 / A4 — optic_ll_status_fuses_get accepted a fuse VERSION TAG that 7.5.1 refuses (-4021)
+
+The last of #250's two owed A4 rows. It closes the row and it also RETIRES the blocker that was
+recorded against it, which turned out to be already answered in our own source.
+
+THE ORACLE (optic_ll_status_fuses_get) — a tag test with no second format:
+
+    148a4  lw    $2, 0x10($sp)        ; fuse word 2
+    148a8  beqz  $2, 0x148f0          ; SEPARATE, EARLIER branch: word2 == 0 -> defaults, rc 0
+    148ac  addiu $3, $zero, 0x4       ; DELAY SLOT -- and the taken path CONSUMES it (see below)
+    148b0  srl   $4, $2, 0x1d         ; bits [31:29], LOGICAL shift, no mask needed
+    148b4  addiu $3, $zero, 0x1       ; the only accepted tag
+    148b8  bne   $4, $3, 0x149a8      ; anything else -> error block
+    149a8  addiu $2, $zero, -0xfb5    ; -4021, and the jr delay slot does not touch $2
+
+`goi_init_ctrl` converts it at 0x82ec (`addiu $2,$zero,-0xfa2` = -4002) with no bypass. So a part
+whose fuses stock cannot parse never finishes optic init. WE instead read every other tag as an
+"old fuse format" and continued with a SECOND set of bit positions — 4.5.0 scaffolding the oracle
+does not contain at all. Our return set for this function was `{0}` where stock's is `{0, -4021}`.
+
+⭐ THE RECORDED BLOCKER WAS ALREADY DISCHARGED IN OUR OWN TREE — the cheapest kind of finding and
+the one most often missed. #250 filed this row as "blocked on proving `status_r32(analog)` ==
+`ltq_sysctl_fuse_get(2)`", because the oracle calls a kernel API where we read a register. That
+proof has been sitting in `drv_optic_ll_status.c` since the accessor was written: index 0 -> fuse0
+(`ext $5,$2,0x14,0x6` = bits [25:20] = STATUS_FUSE0_VCALMM20 mask 0x03F00000 / offset 20), index 1
+-> fuse1 (the DCDC offset/gain group), index 2 -> analog (`srl 0x1d` then compare against 1 IS
+STATUS_ANALOG_FS mask 0xE0000000 / offset 29). Bit-for-bit, per index. METHOD 5: grep our own
+source before calling something unresolved.
+
+⭐ AND A SECOND, INDEPENDENT CORROBORATION arrived free with the oracle decode: 14 of our 16
+`OPTIC_DEFAULT_FUSE_*` values are byte-identical to the oracle's defaults block, including
+`tbgp = vbgp = 4` — which in the oracle is only visible as `addiu $3,$zero,0x4` in a branch DELAY
+SLOT and is stored to BOTH fields. The two that differ, `gain_dac_drive`/`gain_dac_bias`, are ours
+selecting 16 vs 8 on `is_falcon_chip_a2x()` where the oracle has a single 16; this hardware is A2x
+(the boot log requests `a2x/phy11g.bin`), so they agree HERE. A 14-of-16 exact match on values the
+two implementations reach by different routes is strong evidence the register mapping is right.
+
+⚠ THE TEST IS `!= 1`, NOT A RANGE. Tag 0 with a NON-ZERO word is refused too. Only a fully zero
+word 2 escapes, and it escapes at the earlier `reg != 0` branch — which is a separate branch in the
+oracle as well. So an UNFUSED part still gets defaults and rc 0; only a WRONGLY-fused one is
+refused. Getting this backwards would refuse every unfused part.
+⚠ THE PARTIAL WRITE IS FAITHFUL. On the reject path the four word-0 fields are already written and
+the other twelve are untouched — no memset, no rollback. The test therefore must NOT be hoisted
+above the word-0 block, however much tidier that would look.
+
+⭐ WHY THIS CANNOT FIRE ON THIS HARDWARE, ESTABLISHED WITHOUT A BOOT: stock 7.5.1 runs on this
+unit, and stock aborts optic init unless word 2 is absent or tagged 1. So this unit's word 2 is 0
+or tagged 1, and both take exactly the path they took before this patch.
+⚠ IT IS STILL CONSEQUENTIAL RATHER THAN COSMETIC, because #197 (patch 999a) already set run_mode to
+OPTIC_RUNMODE_STANDARD: `ignore_error` is false, so `goi_init_ctrl`'s
+`if (! ignore_error) return OPTIC_STATUS_INIT_FAIL` aborts for real, matching 0x82ec.
+
+⚠ WHAT THIS PATCH DELIBERATELY DOES NOT DO. The reject makes both `if (fuses->format == 1)` tests
+(the word-2 block and the word-1 block) always true, so their `else` arms — the old-format bit
+positions — are now UNREACHABLE. They are left in place: deleting them is a values-level change to
+analog trim, and the same decode that justifies the deletion (W7's 16-field expression table) is
+also the input to auditing our sixteen extractions field by field. That audit is its own pass with
+its own gate, not an add-on to a return-code fix. Filed, with the table, rather than half-done here.
+
+EVIDENCE: A4 row (`./ret_set.py --diff`: ORACLE-ONLY `const:-4021`), decoded by a starved oracle-RE
+agent reading only the oracle `.ko` — port_scoping/a4_specs/W7_STATUS_FUSES_GET.md item 2, marked
+`CONFIDENCE verified`, with three refute attempts recorded including a check that -0xfb5 cannot be
+clobbered in the `jr` delay slot. That spec also REFUTED the row's own premise that the function
+reads only word 2: it reads words 0, then 2, then 1.
+diff -urN a/src/drv_optic_ll_status.c b/src/drv_optic_ll_status.c
+--- a/src/drv_optic_ll_status.c	2026-08-18 23:00:03.056556169 +0100
++++ b/src/drv_optic_ll_status.c	2026-08-18 23:00:03.056822666 +0100
+@@ -75,6 +75,38 @@
+ 		fuses->format = ((reg & STATUS_ANALOG_FS_MASK) >>
+ 		     		        STATUS_ANALOG_FS_OFFSET);
+ 
++		/* #FAITHFUL-999zzy: 7.5.1 ABORTS here. Any tag other than 1 makes it return
++		   -4021, and goi_init_ctrl turns that into -4002 unconditionally, so a part
++		   whose fuses it cannot parse never finishes optic init. We instead treated
++		   every other tag as an OLD FUSE FORMAT and carried on with a second set of
++		   bit positions -- 4.5.0 scaffolding the oracle does not have.
++
++		   ⚠ THE TEST IS `!= 1`, NOT A RANGE: the oracle loads the literal 1 and
++		   branches away on inequality (bne), so tag 0 with a NON-ZERO word is refused
++		   too. Only a fully ZERO word 2 escapes, and it escapes EARLIER -- that is the
++		   `reg != 0` test above, which is a separate branch in the oracle as well
++		   (`148a8 beqz $2, 0x148f0` -> the defaults block, rc 0). So an unfused part
++		   still gets defaults and success; only a WRONGLY-fused one is refused.
++
++		   ⚠ THE PARTIAL WRITE IS FAITHFUL AND MUST STAY. On this path the four word-0
++		   fields (vcal_mm20/100/400, rcal_mm) have ALREADY been written and the other
++		   twelve are LEFT UNTOUCHED; the oracle neither zeroes nor rolls back. Do not
++		   add a memset, and do not hoist this test above the word-0 block to make it
++		   look tidier -- that would change the resulting optic_control state.
++
++		   ⭐ WHY THIS CANNOT FIRE ON THIS HARDWARE, established WITHOUT a boot: stock
++		   7.5.1 runs on this unit, and stock aborts optic init if the tag is neither
++		   absent nor 1. So this unit's fuse word 2 is either 0 or tagged 1, and both
++		   take the same path they took before this patch. The reject is a refusal we
++		   were missing, not a new failure mode we are inviting.
++
++		   ⚠ AND IT IS CONSEQUENTIAL, unlike an ignored return: #197 (patch 999a) made
++		   run_mode OPTIC_RUNMODE_STANDARD, so `ignore_error` is false and
++		   goi_init_ctrl's `if (! ignore_error) return OPTIC_STATUS_INIT_FAIL` now
++		   aborts for real -- which is exactly what the oracle does at 0x82ec. */
++		if (fuses->format != 1)
++			return OPTIC_STATUS_FUSE_FORMAT;
++
+ 		if (fuses->format == 1) {
+ 			fuses->temp_mm = (reg & STATUS_ANALOG_NEW_TEMPMM_MASK)
+ 					     >> STATUS_ANALOG_NEW_TEMPMM_OFFSET;
+diff -urN a/src/include/drv_optic_error.h b/src/include/drv_optic_error.h
+--- a/src/include/drv_optic_error.h	2026-08-18 23:00:03.056650524 +0100
++++ b/src/include/drv_optic_error.h	2026-08-18 23:00:03.056743307 +0100
+@@ -89,6 +89,17 @@
+ 	OPTIC_STATUS_INVAL_OCTHR = -4016,
+ 	/** No action was needed the calling function may continue */
+ 	OPTIC_STATUS_IGNORE = 4017,
++	/** The internal fusing structure carries a VERSION TAG this driver does not know,
++	    so none of the analog trim values in it can be trusted.
++	    ⚠ 7.5.1 literal -0xfb5 = -4021, from optic_ll_status_fuses_get:
++	        148b0  srl   $4, $2, 0x1d      fuse word 2, bits [31:29]
++	        148b4  addiu $3, $zero, 0x1    the ONLY tag this driver accepts
++	        148b8  bne   $4, $3, 0x149a8
++	        149a8  addiu $2, $zero, -0xfb5
++	      `name_source = inferred` — the oracle ships no string for this code, so the NAME is
++	      a hypothesis and the LITERAL is verified. Three independent sites agree the tag is
++	      bits [31:29] of fuse word 2 (also optic_ll_fuse_format_get @0x14830 and anon@0x150). */
++	OPTIC_STATUS_FUSE_FORMAT = -4021,
+ 	/** Laser enable REFUSED because the host has asserted the SFP TX_DISABLE pin.
+ 	    ⚠ 7.5.1 literal -0xfb8 = -4024, from optic_bosa_tx_enable @0xf5f0
+ 	      `addiu $2,$zero,-0xfb8`.  `name_source = inferred` — the oracle ships no string

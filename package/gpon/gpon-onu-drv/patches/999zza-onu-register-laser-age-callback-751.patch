@@ -1,0 +1,150 @@
+#108 — the LASER-AGE cross-module callback: both halves existed, nothing connected them.
+
+MEASURED FIRST (the import gap, re-derived rather than quoted):
+    readelf -sW <ko> | awk "\$7==\"UND\" && \$8 ~ /^optic_/" on both, then comm
+  oracle imports 15 optic_* symbols, we import 12, MISSING exactly three:
+  optic_register_laser_age_update · optic_register_los_pin_update · optic_tx_status_get
+  (0 ours-only). This wave closes the FIRST of the three.
+
+🔴 THE TASK RECORD WAS WRONG ABOUT WHAT WAS MISSING, IN BOTH DIRECTIONS.
+#108 filed these as "3 missing optic_* imports", which reads as "we have not written the code".
+Measured 2026-08-10:
+  * `octrlg_laser_ageupdate` — the CALLBACK BODY — has existed in mod_onu since the LL port
+    (drv_onu_ll_octrlg.c:520, declared in drv_onu_ll_octrlg.h:264).
+  * `optic_register_los_pin_update` — the sibling setter — is ALREADY defined AND
+    EXPORT_SYMBOL-ed on the optic side, and `optic_check_rx_alarm` ALREADY invokes it.
+  ⇒ An absent import can mean the CONSUMER is missing, not that the API was never mapped.
+    Two of the three "missing imports" were missing WIRING, not missing functions.
+
+WHAT THE ORACLE ACTUALLY DOES, decoded (`llvm-objdump -d -r`, never bare -d):
+  setter   @0x12da0, 12 B: `lui $2,HI16 optic_ctrl` / `jr $ra` / `sw $4,0x900($2)` (delay slot).
+           Exactly the sibling of optic_register_los_pin_update @0x12dac, which writes 0x904.
+  reader   optic_thread_measure @0x300, at .text+0x49c:
+               49c: lw   $2, 0x900($16)        ; the registered callback
+               4a0: beqz $2, 0x584             ; NULL => SKIP, there is no fallback
+               4a4: sb   $zero, 0x938(.bss)    ; DELAY SLOT => UNCONDITIONAL counter clear
+               4a8: jalr $2
+               4ac: addiu $4, $sp, 0x18        ; DELAY SLOT: a0 = &4-byte stack slot
+               4b8: lw   $3, 0x18($sp)         ; result read back as FOUR bytes
+  onu_init @0x450: `R_MIPS_LO16 octrlg_laser_ageupdate` -> a0, `jal ...register...`
+  onu_exit @0x30 : `jal ...register...` with `move $4,$zero` in the DELAY SLOT => a0 = NULL
+
+⭐ IT IS NOT A HOLLOW WRAPPER, AND THAT WAS CHECKED BEFORE WRITING A LINE. The reader was
+decoded first. Shipping a registration API whose reader is unported is the #96 shape that cost
+this project weeks, and it is exactly why a previous session DELIBERATELY withheld the sibling
+los_pin setter until patch 690 landed optic_check_rx_alarm (see the note in drv_optic_common.c).
+That note is now stale and is rewritten by this patch.
+
+🔴 THE BUG THIS WOULD HAVE INTRODUCED IF TRANSCRIBED VERBATIM: our 4.5.0 optic-local LL is
+`optic_ll_octrlg_ageupdate(uint8_t *)` and optic_increase_age passed `&sec` on a `uint8_t sec`.
+The 7.5.1 callback takes `uint32_t *` — proven by the oracle reading its result back with
+`lw $3,0x18($sp)`, a FOUR-byte load. Handing the callback a uint8_t address writes 3 bytes past
+it. The local is now `uint32_t`.
+
+⚠ ARCHITECTURAL POINT, and it is why the callback exists at all: on 7.5.1 the OCTRLG register
+block belongs to mod_onu, so mod_optic does not read the laser-age counter itself — it calls UP
+into mod_onu. Our port had mod_optic reading OCTRLG directly through its own LL. The LL function
+is left defined but now uncalled; deleting it is out of scope for this wave.
+
+⚠ NO FALLBACK TO THE LL, DELIBERATELY. The oracle `beqz`-skips on NULL. Adding a fallback would
+let a missing registration pass silently as "working" — the failure mode this project keeps
+paying for. If mod_onu has not registered, the age does not advance, which is what stock does.
+
+⚠ RELEVANCE NOW, not later: `optic_increase_age` is reached from the measure thread, and the
+measure thread only began running with patch 820 (#186) — before r140 `optic_mm_control` had
+never been called once. With temp_monitor_interval=1000 the age arm fires every 10th cycle, so
+this code path is executing for the first time in the project's history.
+
+🔴 AND THE LINKER FOUND A THIRD MISSING PIECE THAT REVIEW DID NOT: `octrlg_laser_ageupdate` was
+inside `#ifdef ONU_LIBRARY` — a 4.5.0 split-build guard (kernel module + a separate userspace
+"optic library"), and its own comment still reads "used by optic library". Not defined in our
+kernel build ⇒ modpost failed with `"octrlg_laser_ageupdate" ... undefined!`.
+⭐ A DECLARATION IN THE HEADER PLUS A DEFINITION IN THE .c FILE IS NOT A FUNCTION THAT IS
+COMPILED. I had confirmed both and called the callback body "present"; it was present and
+UNREACHABLE. Same trap static_audit exists to catch (a declaration is not an allocation), one
+layer up, and it is why the earlier grep-based check read as a pass.
+⇒ Ungated, with the reasoning in the source: on 7.5.1 the consumer is mod_optic's measure
+thread calling UP into mod_onu, so the KERNEL MODULE is the consumer and the body belongs in it.
+Confirmed in the oracle — `octrlg_laser_ageupdate` is present in mod_onu.ko at 152 B.
+⚠ The guard encloses ONLY this function (former lines 513-541), so nothing unrelated was ungated.
+
+--- a/src/drv_onu_linux.c
++++ b/src/drv_onu_linux.c
+@@ -120,6 +120,12 @@
+ #include "drv_onu_ll_fsqm.h"
+ #include "drv_onu_ll_iqm.h"
+ #include "drv_onu_ll_octrlg.h"
++
++/* mod_optic import (#108, patch 840). Declared locally, which is this tree's convention for
++   cross-module optic_* imports (cf. `void optic_rx_pma_rx_data_reset(void);` in
++   drv_onu_common.c). ⚠ The out-parameter is uint32_t* — see the note on the field in
++   drv_optic_common.h; a uint8_t* here would let mod_optic write 4 bytes into 1. */
++void optic_register_laser_age_update ( void (*cb)(uint32_t *seconds) );
+ #include "drv_onu_ll_octrll.h"
+ #include "drv_onu_ll_ictrlg.h"
+ #include "drv_onu_ll_ictrll.h"
+@@ -2373,6 +2379,18 @@
+ 
+ 	onu_hot_plug_state(0, 0);
+ 
++	/* #FAITHFUL-PORT 7.5.1 onu_init (#108, patch 840): hand mod_optic our OCTRLG laser-age
++	   reader. Oracle @0x450: `R_MIPS_LO16 octrlg_laser_ageupdate` into a0, then
++	   `jal optic_register_laser_age_update`.
++	   ⭐ THIS IS THE CONSUMER HALF OF A CROSS-MODULE API WE ALREADY HAD ON BOTH SIDES BUT NEVER
++	   CONNECTED. `octrlg_laser_ageupdate` has existed in drv_onu_ll_octrlg.c since the LL port;
++	   mod_optic exported nothing to receive it until patch 840. The import showed as one of
++	   #108's "3 missing optic_* imports" — but an absent import can mean the CONSUMER is
++	   missing, not that the API was never mapped.
++	   ⚠ Registered here and NOT in onu_hw_init, because the oracle registers from module init:
++	   mod_optic's measure thread can fire before any ONU hardware bring-up. */
++	optic_register_laser_age_update(octrlg_laser_ageupdate);
++
+ 	register_die_notifier(&onu_die_notifier);
+ 
+ 	return 0;
+@@ -2401,6 +2419,14 @@
+ 
+ 	unregister_die_notifier(&onu_die_notifier);
+ 
++	/* #FAITHFUL-PORT 7.5.1 onu_exit (#108, patch 840): drop the laser-age callback so
++	   mod_optic's measure thread cannot `jalr` into an unloading module.
++	   Oracle @0x30: `jal optic_register_laser_age_update` with `move $4, $zero` in the DELAY
++	   SLOT ⇒ the argument is NULL, and the delay slot lands it before the call. Placed here,
++	   immediately after unregister_die_notifier, because that is the oracle's order (0x28
++	   then 0x30). */
++	optic_register_laser_age_update(NULL);
++
+ 	onu_irq_mask_set(0);
+ 
+ 	for (i = 0; i < MAX_ONU_INSTANCES; i++)
+--- a/src/drv_onu_ll_octrlg.c
++++ b/src/drv_onu_ll_octrlg.c
+@@ -510,7 +510,18 @@
+ 	return (uint32_t)(val + 1);
+ }
+ 
+-#ifdef ONU_LIBRARY
++/* #FAITHFUL-PORT 7.5.1 (#108, patch 999zza): UNGATED from `#ifdef ONU_LIBRARY`.
++   ⭐ THE GUARD IS A 4.5.0-ISM AND IT WAS ACTIVELY WRONG FOR 7.5.1. 4.5.0 split the stack
++   into a kernel module plus a userspace "optic library", and this function was compiled
++   only into the library build — its own comment still says "used by optic library".
++   On 7.5.1 the consumer is mod_optic's measure thread, which calls UP into mod_onu through
++   the callback registered by optic_register_laser_age_update, so the KERNEL MODULE is the
++   consumer and the body must be in it. Confirmed in the oracle: `octrlg_laser_ageupdate`
++   is present in mod_onu.ko at 152 B.
++   🔴 FOUND BY THE LINKER, NOT BY REVIEW: with the guard in place modpost failed with
++   "octrlg_laser_ageupdate ... undefined!". A declaration in the header plus a definition
++   in the .c file is NOT the same as a function that is COMPILED — the same
++   declaration-is-not-an-allocation trap static_audit exists to catch, one layer up. */
+ /** Reads total transmitted bytes counter and recalculate
+     laser life time. 
+ 
+@@ -538,7 +549,7 @@
+ 		last -= 0x9450C00;
+ 	}
+ }
+-#endif
++/* (end of the former ONU_LIBRARY block — guard removed, see the note above) */
+ 
+ #ifdef INCLUDE_UNUSED_LL_FUNCTIONS
+ void octrlg_interrupt_mask_set(const uint32_t value)

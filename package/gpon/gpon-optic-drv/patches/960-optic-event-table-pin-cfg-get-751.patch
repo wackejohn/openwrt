@@ -1,0 +1,261 @@
+#192 / patch 960 — event_function_table: the ONE table that was missing entirely.
+
+HOW THIS WAS FOUND, because the method is the finding
+  `optic_wire_check` (6c) has reported `event_function_table` as MISSING — not short, missing
+  — for weeks, and nothing acted on it because nothing said what was in it. A 113 KB oracle
+  spec written earlier the same day, `port_scoping/BERT_MM_EVENT_ORACLE_SPEC_2026-08-11.md`
+  GROUP 3, says exactly what: five rows, magic 0xdc, and slots 3/4 are
+  `optic_pin_cfg_set`/`_get` — the WRITERS and READER for the three pin bytes patch 940 added.
+  🔴🔴 THAT SPEC HAD ZERO POINTERS FROM ANY FILE, and while it sat unread I hand-decoded from
+  the binary three things it already specifies. Two sibling cal specs (~100 KB) had zero
+  pointers too. `CLAUDE.md` §Docs-of-record now names all four.
+  🔴 AND IT CORRECTED A CLAIM I HAD ALREADY WRITTEN INTO PATCH 940: that header said these two
+  verbs are "in NO dispatch table in the oracle ... CLI-only". FALSE. The claim came from a
+  sweep `for t in optic bosa goi mm omu` — `event` was never in the list, so the search could
+  not have found them, and I read the empty result as absence. That is the documented
+  probe-hygiene failure, and an absence claim needs its FULL SCANNED SPAN stated.
+  `./optic_table_dump.py --list` prints all 14 tables. 940's header is corrected in place.
+
+WHAT LANDS
+  · `struct optic_pin_config { uint32_t tx_disable_pin; uint32_t tx_fault_pin; } __PACKED__`
+  · `FIO_OPTIC_PIN_CFG_SET` (NR 3, _IOW, 8 in) · `FIO_OPTIC_PIN_CFG_GET` (NR 4, _IOR, 8 out)
+  · `OPTIC_EVENT_MAX` = 5 · a `TEinline(id)` row macro
+  · `optic_pin_cfg_get` (oracle @0x12f04, 72 B)
+  · `event_function_table` — all five rows
+  · the `OPTIC_EVENT_MAGIC` arm in `optic_ioctl`
+
+⭐⭐ THIS IS THE BENCH PROBE PATCH 940 DID NOT HAVE
+  940 seeded tx_fault_pin / tx_disable_pin / tx_disable_irq to 0xFF in optic_ctrl_reset and
+  there was NO way to observe it: every reader early-returns on the sentinel, so the reset
+  value was gate-verified only. With slot 4 wired, `optic opticpcg` on a booted clone must
+  print `tx_disable_pin=255 tx_fault_pin=255`, read straight out of live ctrl.
+  ⇒ PRE-REGISTERED for the bundle boot: exactly 255/255. Any other pair means the seeding did
+    not take; 0/0 specifically means the fields were zero-initialised instead.
+
+ROWS 0/1/2 ARE id-ONLY BY DESIGN, NOT STUBS AND NOT HOLES
+  The oracle's rows 0/1/2 have all THREE function-pointer words as unrelocated zeros and both
+  sizes 0, even though their ids encode 16/4/4, because `optic_ioctl` services
+  FIO_OPTIC_EVENT_FIFO/_SET/_GET inline (@0x1b7a4..0x1b8e0) and never reaches the table for
+  them. We already do the same, in `drv_optic_devio.c` (#157). Verified in the oracle by a
+  relocation scan: the ONLY two `.rel.rodata` entries inside 0x1710..0x179b point at
+  optic_pin_cfg_set (+0x1778) and optic_pin_cfg_get (+0x1794), both at row offset +0x14.
+  🔴 IN STOCK A NULL SLOT SILENTLY SUCCEEDS — `optic_ll_copy`'s else-branch does nothing and
+    falls to the copy-out, leaving the caller's own errorcode in place. OUR optic_ll_copy has
+    an explicit rejecting else (patch 770 / #130). That pre-existing divergence is what makes
+    `TEinline` safe here and is why row 3 can carry an id with no handler.
+
+TWO ABI FACTS THAT ARE EASY TO GET BACKWARDS
+  1. The WIRE type is uint32_t and the ctrl STORAGE is uint8_t — the oracle's own narrowing.
+     optic_pin_cfg_set reads both words with `lwl/lwr` (unaligned ⇒ packed) and does
+     `andi …,0xff` before `sb`. uint8_t on the wire would be a defect; uint32_t in ctrl would
+     be the mirror one.
+  2. ORDER IS tx_disable FIRST. usage[] and optic_pin_cfg_get's own stores agree: ctrl+0x779
+     (tx_disable) → param+0, ctrl+0x778 (tx_fault) → param+4. The ctrl offsets are the reverse
+     of the wire order, which is exactly the kind of thing a positional guess gets wrong.
+
+⚠ THE 0xFF PRE-FILL IS DEAD AND IS REPRODUCED ANYWAY. Both `swl/swr` pairs overwrite all eight
+  bytes so no 0xFF survives, but it is what the oracle emits, it costs nothing, and it records
+  the intent. `lbu` not `lb`, so an unconfigured pin surfaces as 255, not -1.
+
+⬜ SLOT 3 IS DELIBERATELY id-ONLY. Its chain is three deep and the leaf is absent:
+   optic_pin_cfg_set (@0x12db8, 332 B) → optic_irq_tx_disable_init (@0x1aca0, 144 B, which
+   does request_threaded_irq(pin, optic_isr_tx_disable, NULL, flags=3 = BOTH EDGES, "…",
+   &optic_ctrl)) → optic_isr_tx_disable (88 B, ABSENT from our module). Data-first says the
+   leaf lands first, so that is the next patch — and it is the one that makes the pin bytes
+   WRITABLE. Landing slot 3 without the ISR would register nothing or register garbage.
+
+GATE: build_verify 2dg.
+diff -urN a/src/drv_optic_api.h b/src/drv_optic_api.h
+diff -urN a/src/drv_optic_api.h b/src/drv_optic_api.h
+diff -urN a/src/drv_optic_api.h b/src/drv_optic_api.h
+--- a/src/drv_optic_api.h	2026-08-11 16:56:13.477011041 +0100
++++ b/src/drv_optic_api.h	2026-08-11 16:56:13.478480990 +0100
+@@ -266,6 +266,8 @@
+ 					  struct optic_int_coeff *param );
+ enum optic_errorcode bosa_stable_get ( struct optic_device *p_dev,
+ 				       struct optic_stable *param );
++enum optic_errorcode optic_pin_cfg_get ( struct optic_device *p_dev,
++					 struct optic_pin_config *param );
+ enum optic_errorcode mm_laser_temperature_set ( struct optic_device *p_dev,
+ 						struct optic_temperature *param );
+ enum optic_errorcode bosa_tx_power_get ( struct optic_device *p_dev,
+diff -urN a/src/drv_optic_common.c b/src/drv_optic_common.c
+--- a/src/drv_optic_common.c	2026-08-11 16:56:13.476944693 +0100
++++ b/src/drv_optic_common.c	2026-08-11 16:56:13.478203164 +0100
+@@ -2443,6 +2443,69 @@
+ 	return OPTIC_STATUS_OK;
+ }
+ 
++/* #FAITHFUL-PORT 7.5.1 optic_pin_cfg_get @0x12f04 (72 B) — #192, patch 960.
++   Report the TX_DISABLE / TX_FAULT GPIO assignment. Event table slot 4, 0 in / 8 out.
++
++   Oracle body, all 18 instructions:
++       ctrl = p_dev->p_ctrl                       ; lw 0x1460($4)
++       memset ( param, 0xFF, 8 )                  ; sb $2(=-1) x8, param+0..7
++       param->tx_disable_pin = ctrl->tx_disable_pin  ; lbu 0x779, then swl/swr to param+0
++       param->tx_fault_pin   = ctrl->tx_fault_pin    ; lbu 0x778, then swl/swr to param+4
++       return 0                                   ; move $2,$zero @0x12f30
++   ⚠ THE 0xFF PRE-FILL IS DEAD and is reproduced anyway. Both `swl/swr` pairs overwrite all
++     eight bytes, so no 0xFF survives — but it is what the oracle emits (a defensive
++     `memset(param, 0xFF, sizeof)` GCC could not prove redundant), it costs nothing, and
++     removing it would be an unforced divergence. It also documents the intent: an
++     unconfigured pin should read as "no pin", and because the field is a uint8_t 0xFF that
++     surfaces on the wire as 255, not as -1.
++   ⚠ `lbu`, NOT `lb` — zero-extended. An unconfigured pin therefore reads back as 255 in a
++     uint32_t, which is OPTIC_PIN_UNUSED widened, not a negative number.
++   ⭐⭐ THIS IS THE BENCH PROBE PATCH 940 DID NOT HAVE. 940 seeded tx_fault_pin /
++     tx_disable_pin / tx_disable_irq to 0xFF in optic_ctrl_reset and had NO way to observe it
++     — every reader early-returns on the sentinel, so the reset value was gate-verified only.
++     With this row in, `optic opticpcg` on a booted clone must print
++     `tx_disable_pin=255 tx_fault_pin=255`, which reads 940's initialiser out of live ctrl.
++     ⇒ Pre-register exactly that for the bundle boot: any other pair means the reset seeding
++       did not take, and a 0/0 pair specifically means the fields were zero-initialised. */
++enum optic_errorcode optic_pin_cfg_get ( struct optic_device *p_dev,
++					 struct optic_pin_config *param )
++{
++	struct optic_control *p_ctrl = p_dev->p_ctrl;
++
++	memset ( param, 0xFF, sizeof(struct optic_pin_config) );
++
++	param->tx_disable_pin = (uint32_t) p_ctrl->tx_disable_pin;
++	param->tx_fault_pin   = (uint32_t) p_ctrl->tx_fault_pin;
++
++	return OPTIC_STATUS_OK;
++}
++
++/* #FAITHFUL-PORT 7.5.1 event_function_table @ .rodata+0x1710, 140 B = 5 rows — patch 960.
++   🔴 THIS TABLE WAS ABSENT FROM OUR MODULE ENTIRELY, the only one optic_wire_check (6c)
++   reported as MISSING rather than SHORT — and it took a spec nobody was pointing at to find
++   out why it mattered: it holds optic_pin_cfg_set/_get, i.e. the WRITERS and READER for the
++   three pin bytes patch 940 added. Patch 940's own header asserted these two verbs were "in
++   NO dispatch table ... CLI-only", which is FALSE; that claim came from a table sweep whose
++   list did not include `event`.
++   ⚠ ROWS 0/1/2 ARE id-ONLY BY DESIGN, matching the oracle byte-for-byte: FIO_OPTIC_EVENT_
++   FIFO/_SET/_GET are serviced inline in drv_optic_devio.c (as optic_ioctl does @0x1b7a4..
++   0x1b8e0), so the dispatcher never reaches these rows for them. Verified in the oracle by a
++   relocation scan: the ONLY two `.rel.rodata` entries inside 0x1710..0x179b point at
++   optic_pin_cfg_set (+0x1778) and optic_pin_cfg_get (+0x1794), both at row offset +0x14 =
++   p_entry1.
++   ⚠ optic_table_check does NOT validate this table (it walks ten tables and `event` and `ldo`
++   are not among them), so the _IOC_NR(id) == index invariant is not self-checked here. We
++   keep the numbering exact anyway, because our own optic_ioctl arm tests it. */
++const struct optic_entry event_function_table[OPTIC_EVENT_MAX] =
++{
++/*  0 */  TEinline (FIO_OPTIC_EVENT_FIFO),
++/*  1 */  TEinline (FIO_OPTIC_EVENT_SET),
++/*  2 */  TEinline (FIO_OPTIC_EVENT_GET),
++/*  3 */  TEinline (FIO_OPTIC_PIN_CFG_SET),
++/*  4 */  TE1out   (FIO_OPTIC_PIN_CFG_GET, sizeof(struct optic_pin_config),
++						optic_pin_cfg_get),
++};
++
+ enum optic_errorcode optic_ctrl_reset ( struct optic_control *p_ctrl,
+ 					const bool init )
+ {
+diff -urN a/src/drv_optic_common.h b/src/drv_optic_common.h
+--- a/src/drv_optic_common.h	2026-08-11 16:56:13.476886691 +0100
++++ b/src/drv_optic_common.h	2026-08-11 16:56:13.478405384 +0100
+@@ -1570,6 +1570,18 @@
+    {id, #id, 0, out_size, NULL, (optic_function1) f1, NULL}
+ #	define TE2(id, in_size, out_size, f2) \
+    {id, #id, in_size, out_size, NULL, NULL, (optic_function2) f2}
++/* A row whose verb is serviced BEFORE the table is consulted: id (and name) only, every
++   handler pointer NULL, both sizes 0. ⚠ NOT a stub and NOT a hole — the oracle's
++   event_function_table rows 0/1/2 are exactly this shape (all three function-pointer words
++   are unrelocated zeros and both sizes are 0 even though the ids encode 16/4/4), because
++   optic_ioctl handles FIO_OPTIC_EVENT_FIFO/_SET/_GET inline and never reaches the generic
++   dispatcher for them. Ours does the same, in drv_optic_devio.c.
++   🔴 IN THE ORACLE A NULL SLOT SILENTLY SUCCEEDS — optic_ll_copy's else-branch does nothing
++     and falls through to the copy-out, leaving the caller's own errorcode in place. OUR
++     optic_ll_copy has an explicit else (patch 770 / task #130) that REJECTS it, which is why
++     using this macro is safe here and would not have been in stock. */
++#	define TEinline(id) \
++   {id, #id, 0, 0, NULL, NULL, NULL}
+ #else
+ #	define TE0(id, f0) \
+    {id, 0, 0, (optic_function0) f0, NULL, NULL}
+@@ -1577,6 +1589,8 @@
+    {id, in_size, 0, NULL, (optic_function1) f1, NULL}
+ #	define TE1out(id, out_size, f1) \
+    {id, 0, out_size, NULL, (optic_function1) f1, NULL}
++#	define TEinline(id) \
++   {id, 0, 0, NULL, NULL, NULL}
+ #	define TE2(id, in_size, out_size, f2) \
+    {id, in_size, out_size, NULL, NULL, (optic_function2) f2}
+ #endif
+@@ -1594,6 +1608,7 @@
+ extern const struct optic_entry dcdc_core_function_table[OPTIC_DCDC_CORE_MAX];
+ extern const struct optic_entry dcdc_ddr_function_table[OPTIC_DCDC_DDR_MAX];
+ extern const struct optic_entry ldo_function_table[OPTIC_LDO_MAX];
++extern const struct optic_entry event_function_table[OPTIC_EVENT_MAX];
+ 
+ /* 7.5.1 NTR / DLL cross-module API — EXPORT_SYMBOL'd in drv_optic_linux.c and called
+    only from mod_onu (task #108). Oracle offsets in mod_optic.ko:
+diff -urN a/src/drv_optic_linux.c b/src/drv_optic_linux.c
+--- a/src/drv_optic_linux.c	2026-08-11 16:56:13.477053784 +0100
++++ b/src/drv_optic_linux.c	2026-08-11 16:56:13.478592686 +0100
+@@ -907,6 +907,17 @@
+ 		optic_ll_copy ( p_dev, ldo_function_table, p_exchange, nr,
+ 				buf );
+ 	} else
++	/* 7.5.1 event magic 0xdc. ⚠ Rows 0/1/2 never arrive here — drv_optic_devio.c services
++	   FIO_OPTIC_EVENT_FIFO/_SET/_GET inline first, exactly as the oracle's optic_ioctl does
++	   before it reaches its own dispatcher. What this arm exists for is slots 3 and 4, the
++	   pin-config verbs. Row 3's handler is not ported yet, and optic_ll_copy's else-branch
++	   rejects a handler-less row (patch 770 / #130) rather than silently succeeding, which
++	   is what the ORACLE does here. */
++	if ((type == OPTIC_EVENT_MAGIC) && (nr < OPTIC_EVENT_MAX) &&
++	    (nr == _IOC_NR(event_function_table[nr].id))) {
++		optic_ll_copy ( p_dev, event_function_table, p_exchange, nr,
++				buf );
++	} else
+ #ifdef INCLUDE_CLI_SUPPORT
+ 	if ((type == _IOC_TYPE(FIO_OPTIC_CLI)) &&
+ 	    (nr == _IOC_NR(FIO_OPTIC_CLI))) {
+diff -urN a/src/include/drv_optic_event_interface.h b/src/include/drv_optic_event_interface.h
+--- a/src/include/drv_optic_event_interface.h	2026-08-11 16:56:13.476806787 +0100
++++ b/src/include/drv_optic_event_interface.h	2026-08-11 16:56:13.477139620 +0100
+@@ -199,6 +199,43 @@
+ */
+ #define FIO_OPTIC_EVENT_GET  _IOR(OPTIC_EVENT_MAGIC, 2, enum optic_activation)
+ 
++/** TX_DISABLE / TX_FAULT GPIO assignment (7.5.1 event slots 3 and 4).
++    ⚠ THE WIRE TYPE IS uint32_t AND THE DRIVER STORAGE IS uint8_t, and that narrowing is the
++      ORACLE'S OWN: optic_pin_cfg_set reads both words with `lwl/lwr` (so the payload is
++      unaligned => packed) and then does `andi $19,$2,0xff` / `andi $18,$17,0xff` before
++      storing with `sb`. Declaring these uint8_t here would be a wire-ABI defect; declaring
++      the ctrl fields uint32_t would be the mirror one. See optic_control.tx_fault_pin.
++    ⚠ ORDER IS tx_disable FIRST. Both the oracle's usage[] text and optic_pin_cfg_get's own
++      stores agree: `swl/swr` of ctrl+0x779 (tx_disable) to param+0, then ctrl+0x778
++      (tx_fault) to param+4. */
++struct optic_pin_config {
++	/** TX_DISABLE GPIO number, or OPTIC_PIN_UNUSED (255) */
++	uint32_t tx_disable_pin;
++	/** TX_FAULT GPIO number, or OPTIC_PIN_UNUSED (255) */
++	uint32_t tx_fault_pin;
++} __PACKED__;
++
++/**
++   Assign the TX_DISABLE and TX_FAULT GPIOs.
++
++   \remarks 7.5.1 event slot 3, oracle id 0x8008dc03 => _IOW, 8 bytes in.
++   ⬜ THE HANDLER IS NOT PORTED YET, so this row carries id-only (see the table). Its chain is
++      three deep and the leaf is absent: optic_pin_cfg_set -> optic_irq_tx_disable_init
++      (@0x1aca0, 144 B) -> optic_isr_tx_disable (88 B, ABSENT from our module). Landing it is
++      the next patch; the ioctl number is defined here so slot 4 sits at index 4.
++*/
++#define FIO_OPTIC_PIN_CFG_SET _IOW(OPTIC_EVENT_MAGIC, 3, struct optic_pin_config)
++
++/**
++   Read back the TX_DISABLE and TX_FAULT GPIO assignment.
++
++   \remarks 7.5.1 event slot 4, oracle id 0x4008dc04 => _IOR, 8 bytes out.
++*/
++#define FIO_OPTIC_PIN_CFG_GET _IOR(OPTIC_EVENT_MAGIC, 4, struct optic_pin_config)
++
++/** 7.5.1 event_function_table row count (oracle: .rodata+0x1710, 140 B = 5 x 28). */
++#define OPTIC_EVENT_MAX 5
++
+ /*! @} */
+ 
+ /*! @} */

@@ -1,0 +1,342 @@
+#316 codeword split: use the oracle's two converters, not our open-coded Q11 arithmetic
+
+WHAT THE ORACLE DOES — optic_mpd_codeword_set @0xbd94 (272 B), re-derived here from
+port_scoping/oracle_751/ko/mod_optic.ko, not carried from a spec
+  bdac  lw   $3,0x558($4)          calibrate.powerlevel, masked `andi 0xff` @0xbdbc/0xbe04
+  bdb0  beqz $5,0xbe00             a1 != 0 -> the P0 arm (dac id 2); == 0 -> P1 (id 3)
+  bdb4  lw   $4,0x77c($4)          config.debug_mode selects the shadow cells
+    P0 debug   lh 0x536 / lh 0x538 / lhu 0x540      P0 indexed  lh 0x4fc / lh 0x502 / lhu 0x51a
+    P1 debug   lh 0x53a / lh 0x53c / lhu 0x542      P1 indexed  lh 0x508 / lh 0x50e / lhu 0x520
+  bdf4  lh   $17,0x5b0($2)         the stored LEVEL (0x5b2 on the P1 arm) — int16, sign-extended
+  be48  jal  optic_ll_mpd_cf_to_level (coarse, fine, cfratio, &sp+0x10)
+  be58  lhu  $2,0x10($sp) / be64 addu $4,$17,$2 / be68 seh $4,$4      level' = seh(base + off)
+  be6c  jal  optic_ll_mpd_level_to_cf (level', cfratio, &sp+0x14, &sp+0x12)
+  be84  jal  optic_ll_mpd_dac_set (id, coarse, fine)
+There is no divide, shift or multiply in the function. ./re_callees.py on the oracle gives the
+callee multiset {cf_to_level x1, level_to_cf x1, dac_set x1}; on ours it gave {level_set x2}.
+ZERO overlap — which is why ko_audit_baseline_optic.txt carries BOTH an OURS-EXTRA-CALLEE and a
+MISSING-CALLEE row for optic_mpd_codeword_set, plus MISSING-CALLEE optic_ll_mpd_dac_set.
+
+WHAT OURS DID, AND WHY THE FILED DESCRIPTION UNDERSTATED IT
+Task #316 and review/16 F2 describe a rounding difference: "floor vs round-half-away-from-zero,
+2592 differing cases, always exactly 1 fine DAC step". That is true of the REMAINDER FORMULA in
+isolation (7.94% of level x cfratio pairs differ, W250 s2.9, reproduced here) and it is NOT what
+this site was doing wrong. The old body worked in the codeword domain with shift = 11 - 4 = 7:
+       offset_codeword = coarse*ratio + (fine << 11)
+       digit_codeword  = digit_codeword_pN + (offset_codeword >> 7)
+       dac_coarse      = (digit_codeword << 7) / ratio           [clamped +-255]
+       dac_fine        = ((digit_codeword << 7) - coarse*ratio) >> 11   [no clamp]
+i.e. it divided the SAME stored cfratio by 2048 where both oracle converters divide it by 512.
+That is a FACTOR OF FOUR on `coarse`, not one LSB on `fine`:
+       ratio 2253, level 100  ->  oracle (22, 3)   ours (5, 0)
+       ratio 11674, level -7  ->  oracle (0, -7)   ours (0, -1)
+Modelled over 1,514,412 (coarse, fine, cfratio, base) tuples the old body differed from the
+oracle in 1,513,604 (99.9%), and 1,404,269 of those had a DIFFERENT COARSE CODE. It also read
+ratio_pN[powerlevel] on the debug arm where the oracle reads dbg_ratio_pN (lhu 0x540/0x542).
+
+WHY THIS IS FAITHFUL
+Our optic_ll_mpd_cf_to_level and optic_ll_mpd_level_to_cf are already byte-faithful ports of
+0x18834 and 0x186e4 (ORACLE_FAITHFUL headers, div_round_i32 verified at 0x41e8-0x41f8 for this
+patch). Calling them is therefore not a re-derivation: it is the oracle's own chain, and
+optic_mpd_p_calibration in the same file already ends with the identical sequence. Modelled
+against an exact model of the oracle's two bodies, the patched function matches on all
+1,514,412 tuples (0 mismatches), and the converters' inverse-pair identity
+cf_to_level(level_to_cf(L,r),r) == L holds on all 893,743 un-saturated (L,r) cases.
+The +-255 clamps move from this function into optic_ll_mpd_level_to_cf, where the oracle puts
+them and where BOTH fields are clamped (999zzzzzzzzzz6 clamped only coarse here).
+optic_mpd_p0_correct's increment loses its `<< OPTIC_FLOAT2INTSHIFT_DREF` because the oracle
+@0xc49c adds a bare 4 to the same field; leaving it would re-introduce a 16x error one level up.
+
+GATE CLAUSE PROPOSED (property on the EMITTED code, two-binary)
+  (a) the callee MULTISET of our optic_mpd_codeword_set, read with ./re_callees.py from the
+      UNSTRIPPED module, must equal the oracle's exactly:
+        {optic_ll_mpd_cf_to_level:1, optic_ll_mpd_level_to_cf:1, optic_ll_mpd_dac_set:1}
+      and must contain optic_ll_mpd_level_set ZERO times.
+  (b) no `div`, `divu`, `mult`, `multu`, `mul`, `sll`, `sra`, `srl` in our
+      optic_mpd_codeword_set's span (the oracle's span has none either) — bound the span with
+      readelf -sW st_value+st_size, never --disassemble-symbols.
+  (c) NEGATIVE CONTROL: mutate `>> 9` to `>> 11` inside optic_ll_mpd_level_to_cf's
+      div_round_i32 call site (or delete the `(int16_t)` on the digit_codeword read) and assert
+      the host model harness reports a non-zero mismatch count. Clause (a) alone would NOT fail
+      on that mutation, which is why the model check belongs in the gate too.
+
+BLAST RADIUS
+  ko_audit  : retires OURS-EXTRA-CALLEE optic_mpd_codeword_set and MISSING-CALLEE
+              optic_mpd_codeword_set; MISSING-CALLEE optic_ll_mpd_dac_set loses this
+              contributor. SIZE row expected on optic_mpd_codeword_set (ours 332 B -> smaller;
+              oracle 272 B) and possibly on optic_mpd_p0_correct.
+  caller_diff: two new EDGES appear on our side (codeword_set -> cf_to_level / dac_set) and one
+              disappears (-> level_set, x2). All three exist in the oracle's graph.
+  ret_set   : UNCHANGED in the value set. optic_mpd_codeword_set already returned only its
+              callees' codes and OPTIC_STATUS_OK; it now returns dac_set's set, which adds
+              -4001 / -4014 / -4307 -- all of them codes the oracle's own optic_mpd_codeword_set
+              can return (they are dac_set's, W250 s2.8), so a two-binary ret_set diff should
+              CLOSE rather than open. Worth a re-run.
+  reg_effect: optic_mpd_codeword_set does NO MMIO on either side, before or after -- the writes
+              live in the callee. The REGISTERS touched are the same p0level/p1level fields;
+              what changes is one 32-bit store instead of two masked read-modify-writes plus
+              the 4.5.0 refresh toggle. Expect reg_effect's per-function rows for
+              optic_mpd_codeword_set to stay empty; the toggle's disappearance from THIS path
+              is the behavioural delta and it is the oracle's.
+  RISK      : optic_ll_mpd_level_set keeps 4 other caller FUNCTIONS / 9 other jal sites
+              (./re_callees.py --callers on mod_optic.r487.ko: level_find_bfd 4x,
+              dac_level_search 3x, level_search 1x, ratio_measure 1x), so nothing is orphaned. The
+              4.5.0 cold-boot refresh toggle no longer runs on the codeword path; the adjudicated
+              copy inside optic_ll_mpd_dac_set still does, and drv_optic_ll_mpd.c's own comment
+              asks for exactly this adjudication "WITH the codeword rework".
+  ⚠ DRAFTED AGAINST THE FROZEN SNAPSHOT port_scoping/snapshots/src_r487 -- re-validate against
+    the live build_dir before landing.
+
+Full reconcile: port_scoping/a4_specs/W255_RECONCILE_CODEWORD_ROUNDING.md
+Stage-B decode:  port_scoping/a4_specs/W250_CODEWORD_FINE_REMAINDER_ROUNDING.md
+
+diff -urN a/src/drv_optic_mpd.c b/src/drv_optic_mpd.c
+--- a/src/drv_optic_mpd.c	2026-09-08 17:38:54.417518780 +0100
++++ b/src/drv_optic_mpd.c	2026-09-08 17:38:54.420279153 +0100
+@@ -2738,17 +2738,21 @@
+ 	/* 999o: ONE pair of locals now serves BOTH branches, mirroring the oracle, which uses
+ 	   the same two registers ($4/$5) on its P0 and P1 arms. */
+ 	int16_t dac_offset_delta_coarse, dac_offset_delta_fine;
+-	uint8_t type_c, type_f;
++	/* #FAITHFUL-999zzzzzzzzzze1 — THE ORACLE'S OWN LOCALS.  optic_mpd_codeword_set @0xbd94
++	   (272 B) keeps exactly four live values across its two arms: $16 = cfratio (`lhu`),
++	   $17 = the stored LEVEL (`lh 0x5b0` @0xbdf4 / `lh 0x5b2` @0xbe3c), $18 = the DAC id
++	   (`addiu $18,$zero,0x2` @0xbdfc / `0x3` @0xbe40), and the (coarse,fine) pair it spills
++	   to sp+0x14 / sp+0x12.  `type_c`/`type_f`, `offset_codeword`, `digit_codeword` and
++	   `shift` are gone with the open-coded split they served — see the block below. */
+ 	uint8_t powerlevel = p_ctrl->calibrate.powerlevel;
+-	int32_t offset_codeword, digit_codeword;
+ 	uint16_t ratio;
+-	int8_t shift = OPTIC_FLOAT2INTSHIFT_COARSEFINERATIO -
+-		       OPTIC_FLOAT2INTSHIFT_DREF;
++	enum optic_dac_type dac;
++	int16_t cw_off_level = 0, cw_base, cw_level;
+ 
+ 	if (p0 == true) {
+-		type_c = OPTIC_SEARCH_P0_COARSE;
+-		type_f = OPTIC_SEARCH_P0_FINE;
+-		ratio = p_ctrl->calibrate.ratio_p0[p_ctrl->calibrate.powerlevel];
++		dac = OPTIC_DAC_P0_LEVEL;	/* NOT 2 — see the numbering note in
++					   drv_optic_ll_mpd.h; our enum and the oracle's
++					   raw channel id differ by one. */
+ 
+ 		/* 🔴 999o / #204 — WAS `offset_codeword = 0`, i.e. THE P0 CODEWORD GOT NO DELTA
+ 		   CORRECTION AT ALL while the P1 branch below applied its own.  The oracle's two
+@@ -2763,23 +2767,25 @@
+ 						dbg_dac_offset_delta_p0_c;
+ 			dac_offset_delta_fine = p_ctrl->calibrate.
+ 						dbg_dac_offset_delta_p0_f;
++			/* #FAITHFUL-999zzzzzzzzzze1 `lhu $16,0x540($2)` @0xbdc8 — the DEBUG arm
++			   takes the DEBUG cfratio.  Ours read ratio_p0[powerlevel] on BOTH arms,
++			   so a debug_mode override of the ratio was silently ignored here while
++			   optic_mpd_p_calibration (same file) already honoured it. */
++			ratio = p_ctrl->calibrate.dbg_ratio_p0;
+ 		} else {
+ 			dac_offset_delta_coarse = p_ctrl->calibrate.
+ 					dac_offset_delta_p0_c[powerlevel];
+ 			dac_offset_delta_fine = p_ctrl->calibrate.
+ 					dac_offset_delta_p0_f[powerlevel];
++			ratio = p_ctrl->calibrate.ratio_p0[powerlevel];
+ 		}
+ 
+-		offset_codeword = dac_offset_delta_coarse * ratio;
+-		offset_codeword += (dac_offset_delta_fine <<
+-				    OPTIC_FLOAT2INTSHIFT_COARSEFINERATIO);
+-
+-		digit_codeword = p_ctrl->calibrate.digit_codeword_p0 +
+-						       (offset_codeword>>shift);
++		/* #FAITHFUL-999zzzzzzzzzze1 `lh $17,0x5b0($2)` @0xbdf4 — the oracle's storage is
++		   int16 and it reads it SIGN-EXTENDED.  Ours is still int32_t (task #194), so the
++		   cast is what makes this read byte-identical; cal_mpd_level_get already does it. */
++		cw_base = (int16_t) p_ctrl->calibrate.digit_codeword_p0;
+ 	} else {
+-		type_c = OPTIC_SEARCH_P1_COARSE;
+-		type_f = OPTIC_SEARCH_P1_FINE;
+-		ratio = p_ctrl->calibrate.ratio_p1[p_ctrl->calibrate.powerlevel];
++		dac = OPTIC_DAC_P1_LEVEL;	/* NOT 3 */
+ 
+ 		/* !! P1 offset !! */
+ 		if (p_ctrl->config.debug_mode == true) {
+@@ -2787,100 +2793,79 @@
+ 						dbg_dac_offset_delta_p1_c;
+ 			dac_offset_delta_fine = p_ctrl->calibrate.
+ 						dbg_dac_offset_delta_p1_f;
++			/* #FAITHFUL-999zzzzzzzzzze1 `lhu $16,0x542($2)` @0xbe10 — the mirror of the
++			   P0 arm above. */
++			ratio = p_ctrl->calibrate.dbg_ratio_p1;
+ 		} else {
+ 			dac_offset_delta_coarse = p_ctrl->calibrate.
+ 					dac_offset_delta_p1_c[powerlevel];
+ 			dac_offset_delta_fine = p_ctrl->calibrate.
+ 					dac_offset_delta_p1_f[powerlevel];
++			ratio = p_ctrl->calibrate.ratio_p1[powerlevel];
+ 		}
+ 
+-		/**
+-			offset = coarse * ratio + fine
+-			offset: << OPTIC_FLOAT2INTSHIFT_DREF
+-			ratio: << OPTIC_FLOAT2INTSHIFT_COARSEFINERATIO
+-			shift = OPTIC_FLOAT2INTSHIFT_COARSEFINERATIO - OPTIC_FLOAT2INTSHIFT_DREF;
+-
+-			offset = ((coarse * ratio) + (fine << OPTIC_FLOAT2INTSHIFT_COARSEFINERATIO)) >> shift
+-		*/
+-
+-
+-		offset_codeword = dac_offset_delta_coarse *
+-				  p_ctrl->calibrate.ratio_p1[p_ctrl->calibrate.powerlevel];
+-		offset_codeword += (dac_offset_delta_fine <<
+-				    OPTIC_FLOAT2INTSHIFT_COARSEFINERATIO);
+-
+-		digit_codeword = p_ctrl->calibrate.digit_codeword_p1 +
+-						       (offset_codeword>>shift);
++		/* #FAITHFUL-999zzzzzzzzzze1 `lh $17,0x5b2($2)` @0xbe3c. */
++		cw_base = (int16_t) p_ctrl->calibrate.digit_codeword_p1;
+ 
+ 	}
+ 
+-	/* calculate P0/1 coarse / fine */
+-	/**
+-	coarse = D / ratio;
+-	D: << OPTIC_FLOAT2INTSHIFT_DREF
+-	ratio: << OPTIC_FLOAT2INTSHIFT_COARSEFINERATIO
+-
+-	shift = OPTIC_FLOAT2INTSHIFT_COARSEFINERATIO - OPTIC_FLOAT2INTSHIFT_DREF;
+-	coarse = (D << shift) / ratio
+-	fine = ((D << shift) - (coarse * ratio)) >> OPTIC_FLOAT2INTSHIFT_COARSEFINERATIO
+-	*/
+-
+-	dac_coarse = (int16_t) ((digit_codeword << shift) / ratio);
+-
+-	/* 🔴 #FAITHFUL-PORT(999zzzzzzzzzz6) — W166 GAP 1a — THE TWO PLUS/MINUS 255 CLAMPS.
+-	   The oracle's `optic_ll_mpd_level_to_cf` clamps BOTH results to +/-255 (W166 §4); we had
+-	   no clamp at all, only the `(int16_t)` casts, so a saturating pair silently WRAPPED where
+-	   stock pins at the rail. The DAC fields are 8-bit magnitude + sign, so an unclamped 300
+-	   does not saturate — it lands inside the field and flips the sign bit, which is the same
+-	   mechanism 999zzzzzzzzzz4 just closed one level down in `optic_ll_mpd_dac_set`. Clamping
+-	   here is the oracle's own behaviour AND it makes that lower gate unreachable from this
+-	   path, which is the correct layering rather than a second line of defence. */
+-	if (dac_coarse > 255)
+-		dac_coarse = 255;
+-	else if (dac_coarse < -255)
+-		dac_coarse = -255;
+-
+-	dac_fine = (int16_t) (((digit_codeword << shift) - (dac_coarse * ratio))
+-			      >> OPTIC_FLOAT2INTSHIFT_COARSEFINERATIO);
+-
+-	/* ⬜⬜ W166 GAP 1b — THE FINE REMAINDER'S ROUNDING IS STILL OURS, AND IT IS A STATED
+-	   INCOMPLETENESS RATHER THAN AN OVERSIGHT. The oracle computes
+-	       fine = level - optic_div_round_i32(cfratio * coarse, 512)
+-	   i.e. ROUND-HALF-AWAY-FROM-ZERO on the product, in the LEVEL domain. Ours computes
+-	       fine = ((D << shift) - coarse * ratio) >> OPTIC_FLOAT2INTSHIFT_COARSEFINERATIO
+-	   an arithmetic shift, which is FLOOR — so ours is `level - ceil(x)` where the oracle is
+-	   `level - round_away(x)`, differing whenever `frac(x)` falls in (0, 0.5).
+-	   ⚠ MEASURED, not estimated: over integer levels in [-40,40], coarse in [-8,8] and five
+-	     representative ratios, the two forms differ in **2592** cases, always by exactly 1 fine
+-	     DAC step.
+-	   ⛔ WHY IT IS NOT FIXED HERE, and this is the part worth keeping: **the two formulations
+-	     are not related by a scaling, so a mechanical translation would be a GUESS.** Our level
+-	     is Q4 with a Q11 cfratio; the oracle's is Q0 with a Q9 cfratio. W166 verified that pair
+-	     is self-consistent on both sides — proven at the shared caller, where our
+-	     `optic_mpd_p0_correct` adds `OPTIC_DUALLOOP_ZERO_P0INC << 4` to a Q4 delta while the
+-	     oracle adds a bare 4 to its Q0 one, the same 4 DAC steps — so the Q difference is NOT
+-	     the defect. But it means our Q4 domain can represent levels the oracle cannot (D = 17
+-	     is level 1.0625), and `round(level - x) != level - round_away(x)` in general, so the
+-	     oracle's expression cannot simply be re-scaled into ours. Doing it properly needs the
+-	     level kept in Q0 through this computation, which is a change to the surrounding
+-	     dual-loop arithmetic and not to this line.
+-	   ⇒ Filed with the measurement above. The clamp landed because it is unambiguous and can
+-	     only prevent a wrap; the rounding did not, because a wrong laser DAC value is worse
+-	     than a documented 1-LSB divergence. */
+-
+-	/* set coarse / fine level DAC */
+-
+-	/* store level DAC (coarse) */
+-	ret = optic_ll_mpd_level_set ( type_c, dac_coarse );
++	/* 🔴🔴 #FAITHFUL-999zzzzzzzzzze1 — TASK #316.  THIS FUNCTION NO LONGER DOES ITS OWN
++	   COARSE/FINE ARITHMETIC.  The oracle's optic_mpd_codeword_set @0xbd94 contains NO
++	   divide, NO shift and NO multiply: its whole callee multiset is
++	       {optic_ll_mpd_cf_to_level ×1 @0xbe48, optic_ll_mpd_level_to_cf ×1 @0xbe6c,
++	        optic_ll_mpd_dac_set ×1 @0xbe84}
++	   (./re_callees.py --ko port_scoping/oracle_751/ko/mod_optic.ko optic_mpd_codeword_set).
++	   Ours was {optic_ll_mpd_level_set ×2} — ZERO overlap, which is why ko_audit carried
++	   both an OURS-EXTRA-CALLEE and a MISSING-CALLEE row on this name.
++
++	   WHAT WAS WRONG, AND IT IS NOT THE 1-LSB ROUNDING THE TASK DESCRIBED.  The old body
++	   built the level in the CODEWORD domain and divided by the cfratio as if it were
++	   Q11:  coarse = (digit_codeword << 7) / ratio,  fine = (rem) >> 11.  The oracle's two
++	   converters divide by 512, i.e. they read the SAME stored cfratio as Q9
++	   (optic_ll_mpd_cf_to_level @0x18834 `div_round_i32(·,512)` @0x18908;
++	   optic_ll_mpd_level_to_cf @0x186e4 `shift_i32(level,9)` @0x18718).  So ours came out
++	   a FACTOR OF FOUR off on `coarse`, not one fine step off:
++	       ratio 2253, level 100 → oracle (22, 3), ours (5, 0)
++	   Modelled over 1,514,412 (coarse,fine,ratio,base) tuples: the old body differed from
++	   the oracle in 1,513,604 of them (99.9%), and 1,404,269 of those had a DIFFERENT
++	   COARSE code.  The remainder-rounding (floor vs round-half-away-from-zero) is real and
++	   is worth 7.94% on its own, but it was never the dominant term here.
++
++	   ⭐ THE FIX IS TO CALL THE TWO CONVERTERS WE ALREADY HAVE, WHICH ARE ALREADY THE
++	     ORACLE'S.  optic_mpd_p_calibration in this file already ends with exactly this
++	     chain (cf_to_level → seh(base + level) → level_to_cf → dac_set), so this makes the
++	     two siblings agree instead of inventing anything.  With it, our (coarse,fine) is
++	     identical to the oracle's on every one of the 1,514,412 modelled tuples, and the
++	     converters' inverse-pair identity — cf_to_level(level_to_cf(L,r),r) == L — holds on
++	     all 893,743 un-saturated (L,r) cases.
++
++	   ⚠ THE ±255 CLAMPS MOVE INTO optic_ll_mpd_level_to_cf, WHICH IS WHERE THE ORACLE PUTS
++	     THEM.  999zzzzzzzzzz6 had added a coarse clamp here and none on fine; the converter
++	     clamps BOTH (0x1874c/0x18774 silent, 0x187b4/0x187e4 with a WRN), so this is
++	     strictly more faithful, not a removal.
++	   ⚠ optic_ll_mpd_level_set IS NOT ORPHANED — 4 other callers / 9 jal sites keep it, and
++	     its own header comment asks for this adjudication "WITH the codeword rework".
++	     Its 4.5.0 refresh-toggle has no oracle counterpart (no such FUNC symbol exists in
++	     mod_optic.ko at all); optic_ll_mpd_dac_set is the oracle's single-`sw` writer and
++	     keeps its own adjudicated toggle. */
++	ret = optic_ll_mpd_cf_to_level ( dac_offset_delta_coarse,
++					 dac_offset_delta_fine, ratio,
++					 &cw_off_level );
+ 	if (ret != OPTIC_STATUS_OK)
+ 		return ret;
+ 
+-	/* store level DAC (fine) */
+-	ret = optic_ll_mpd_level_set ( type_f, dac_fine );
++	/* `lhu $2,0x10($sp)` @0xbe58 / `addu $4,$17,$2` @0xbe64 / `seh $4,$4` @0xbe68 — the
++	   sum is taken on the UNSIGNED 16-bit level and then sign-extended, so a wrap is the
++	   oracle's own behaviour.  Same idiom as optic_mpd_p_calibration's tail. */
++	cw_level = (int16_t) (cw_base + (uint16_t) cw_off_level);
++
++	ret = optic_ll_mpd_level_to_cf ( cw_level, ratio, &dac_coarse, &dac_fine );
+ 	if (ret != OPTIC_STATUS_OK)
+ 		return ret;
+ 
+-	return ret;
++	/* set coarse / fine level DAC — ONE 32-bit store, `sw $3,0x0($16)` @0x1654c inside
++	   optic_ll_mpd_dac_set, not two read-modify-write field writes. */
++	return optic_ll_mpd_dac_set ( dac, dac_coarse, dac_fine );
+ }
+ 
+ enum optic_errorcode optic_mpd_biasmod_average ( struct optic_control *p_ctrl,
+@@ -3461,8 +3446,22 @@
+ 	if (IFXOS_MutexGet(&p_ctrl->access.dac_lock) != IFX_SUCCESS)
+ 		return OPTIC_STATUS_ERR;
+ 
+-	p_ctrl->calibrate.digit_codeword_p0 +=
+-			(OPTIC_DUALLOOP_ZERO_P0INC << OPTIC_FLOAT2INTSHIFT_DREF);
++	/* #FAITHFUL-999zzzzzzzzzze1 — THE UNIT, and it is coupled to the rework above.
++	   The oracle's optic_mpd_p0_correct @0xc46c adds a BARE 4:
++	       c494  lhu   $2, 0x5b0($16)
++	       c49c  addiu $2, $2, 0x4
++	       c4a4  sh    $2, 0x5b0($16)      (delay slot of the codeword_set call)
++	   ctrl+0x5b0 is a LEVEL in fine-DAC steps — optic_mpd_codeword_set now adds it to
++	   optic_ll_mpd_cf_to_level's output, which is Q0 by construction — so the old
++	   `<< OPTIC_FLOAT2INTSHIFT_DREF` made this correction SIXTEEN TIMES the oracle's.
++	   It was consistent with the Q4 reading the open-coded split assumed; that reading is
++	   gone, and leaving the shift here would re-introduce the divergence one level up.
++	   ⚠ RESIDUAL, stated not hidden: the oracle's field is int16 and wraps at the `sh`;
++	     ours is int32_t and does not.  optic_mpd_codeword_set truncates with (int16_t) on
++	     the READ, so the programmed (coarse,fine) still matches for every value the field
++	     can hold; only an accumulator driven past 32767 by ~8192 uninterrupted corrections
++	     would diverge.  That width is task #194, not this patch. */
++	p_ctrl->calibrate.digit_codeword_p0 += OPTIC_DUALLOOP_ZERO_P0INC;
+ 	ret = optic_mpd_codeword_set ( p_ctrl, true);
+ 
+ 	/* 🔴🔴 #FAITHFUL-PORT(999zzzzzzzzzz3): DAC_LOCK LEAK ON THE FAILURE PATH — A PERMANENT

@@ -1,0 +1,280 @@
+Register the three 7.5.1 CLI verbs `opticpcs`, `opticpcg` and `bosatpg`
+
+TASK #356 (CLI verb parity, mod_optic). W265 §2 rows 1-3. All three are WRAPPER-ONLY-MISSING:
+the ioctl-layer function is already ours, only the `cli_*` wrapper and the registration were
+absent.
+
+WHAT THE ORACLE DOES (port_scoping/oracle_751/ko/mod_optic.ko)
+  optic_cli_autogen_register @0x21e5c registers, by relocation:
+      @0x22d04  ("opticpcs", "optic_pin_cfg_set", handler @0x1c2a8, 204 B)
+      @0x22d20  ("opticpcg", "optic_pin_cfg_get", handler @0x1c22c, 124 B)
+      @0x22690  ("bosatpg",  "bosa_tx_power_get", handler @0x1ecdc, 116 B)
+  Each handler's callee set (./re_callees.py --ko <oracle> 0x<addr>):
+      0x1c2a8 -> optic_cli_check_help x2, optic_cli_sscanf, optic_pin_cfg_set, sprintf
+      0x1c22c -> optic_cli_check_help, optic_pin_cfg_get, sprintf
+      0x1ecdc -> optic_cli_check_help, bosa_tx_power_get, sprintf
+  Literals (./fn_literals.py) give the usage[] text and the reply formats verbatim:
+      'errorcode=%d tx_disable_pin=%u tx_fault_pin=%u %s'   (opticpcg)
+      'errorcode=%d %s'                                      (opticpcs)
+      'errorcode=%d power_val=%u %s'                         (bosatpg)
+  The trailing `%s` is the oracle spelling of OPTIC_CRLF passed as an argument; our 141 existing
+  wrappers all inline it as `"errorcode=%d " OPTIC_CRLF`, which emits the SAME BYTES. This patch
+  follows OUR established spelling rather than introducing a third convention.
+
+WHAT OURS DID
+  Nothing: `grep -c cli_optic_pin_cfg_get drv_optic_cli.c` -> 0, likewise the other two, and the
+  registration list had no entry for any of the three (snapshot src_r490).
+
+WHY THIS IS FAITHFUL
+  * The `%u %u` format and its `== 2` conversion check are read off the emission, not assumed:
+    `addiu $3,$zero,0x2` @0x1c304 followed by `beq $2,$3,0x1c32c`, and the failure arm is
+    `optic_cli_check_help("-h", usage, ...)` @0x1c31c -- the same shape our other setters use.
+  * Both `optic_pin_config` members are uint32_t, so `%u` (optic_cli_sscanf mode 32) is the
+    matching store width and gate 6y (cli_fmt_check) resolves 2 new pairs with 0 mismatch.
+  * NO pre-clear in either getter: the oracle passes the bare stack slot. optic_pin_cfg_get
+    memsets 0xFF itself (ours does too, drv_optic_common.c:3517); bosa_tx_power_get writes its
+    out-param unconditionally.
+  * drv_optic_cli.c gains `#include "drv_optic_event_interface.h"`. struct optic_pin_config is
+    declared there and NOWHERE this file already reached -- cli.c includes neither that header nor
+    drv_optic_common.h, and api.h only NAMES the struct in the optic_pin_cfg_get prototype, which
+    is an incomplete type at the point of use. Without the include the two wrapper bodies would
+    not compile; with it nothing else changes (the header is include-guarded and already reached
+    by drv_optic_common.h on every other path).
+  * `optic_pin_cfg_set` loses its `static`. In 7.5.1 EVERY optic function is LOCAL, so no
+    linkage choice here can match the oracle while the other 8 backends in this patch's family
+    are GLOBAL; task B9 already records symbol binding as an unmeasured, 33/33-divergent axis.
+    This makes us internally consistent and changes no behaviour.
+
+GATE CLAUSE PROPOSED (build_verify, two-binary)
+  For each of "opticpcs", "opticpcg", "bosatpg": the string appears in OUR .rodata AND the
+  registration reaches optic_cli_command_add -- assert on the EMITTED registration, i.e. the
+  short-form string set extracted from `optic_cli_autogen_register`'s relocations must be a
+  SUPERSET of the oracle's. Concretely, extend gate 2fd: oracle-only ceiling 10 -> 7.
+
+BLAST RADIUS
+  string_diff (6ao): +3 usage[] blocks, all of them text the ORACLE ALSO HAS -> divergence falls.
+  ko_audit (6ab/byte_account): 3 new functions named `cli_optic_pin_cfg_set`,
+    `cli_optic_pin_cfg_get`, `cli_bosa_tx_power_get`. The oracle carries NO `cli_*` FUNC symbols
+    (readelf -sW -> 0), so these pair by ADDRESS/section, not by name; expect 3 new ours-only
+    rows on any name-keyed axis until the baseline is refreshed.
+  Symbol-keyed axes: optic_pin_cfg_set LOCAL -> GLOBAL (1 row).
+  reg_effect (6t): unchanged -- no MMIO in a CLI wrapper.
+  cli_fmt_check (6y): 228 -> 230 optic pairs, 0 mismatch expected.
+
+RISKS
+  * A wrapper that reads a getter's payload before the getter wrote it would print stack
+    garbage. Both getters here write every field they print (verified in our own bodies:
+    drv_optic_common.c:3511 and drv_optic_bosa.c:1966).
+  * `optic_pin_cfg_set` becoming GLOBAL could collide with another module's symbol. `grep` over
+    the other four oracle modules: mod_onu/mod_onu_netdev/mod_sfp_i2c/mod_onu_led_trigger export
+    no `optic_*`, so there is no collision surface.
+
+diff -urN a/src/drv_optic_api.h b/src/drv_optic_api.h
+--- a/src/drv_optic_api.h	2026-09-08 23:01:58.208981033 +0100
++++ b/src/drv_optic_api.h	2026-09-08 23:01:58.210134301 +0100
+@@ -286,6 +286,10 @@
+ 				     struct optic_bert_mode *param );
+ enum optic_errorcode optic_pin_cfg_get ( struct optic_device *p_dev,
+ 					 struct optic_pin_config *param );
++/* #FAITHFUL-999zzzzzzzzzzf0: reachable from the CLI in 7.5.1 (verb `opticpcs`, wrapper
++   @0x1c2a8), so it needs a prototype here exactly like its `_get` twin. */
++enum optic_errorcode optic_pin_cfg_set ( struct optic_device *p_dev,
++					 const struct optic_pin_config *param );
+ enum optic_errorcode mm_laser_temperature_set ( struct optic_device *p_dev,
+ 						struct optic_temperature *param );
+ enum optic_errorcode bosa_tx_power_get ( struct optic_device *p_dev,
+diff -urN a/src/drv_optic_cli.c b/src/drv_optic_cli.c
+--- a/src/drv_optic_cli.c	2026-09-08 23:01:58.208585429 +0100
++++ b/src/drv_optic_cli.c	2026-09-08 23:01:58.224760940 +0100
+@@ -16,6 +16,9 @@
+ #include "drv_optic_dcdc_core_interface.h"
+ #include "drv_optic_dcdc_ddr_interface.h"
+ #include "drv_optic_ldo_interface.h"
++/* #FAITHFUL-999zzzzzzzzzzf0: struct optic_pin_config, the payload of the opticpcs/opticpcg
++   verbs, is declared here and nowhere else this file already reaches. */
++#include "drv_optic_event_interface.h"
+ 
+ #ifdef INCLUDE_CLI_SUPPORT
+ 
+@@ -3357,6 +3360,48 @@
+    \param[in] p_cmd     Input commands
+    \param[in] p_out     Output FD
+ */
++/** #FAITHFUL-999zzzzzzzzzzf0 -- 7.5.1 CLI verb `bosatpg`, oracle handler @0x1ecdc (116 B),
++   registered @0x22690 as ("bosatpg", "bosa_tx_power_get").  The ioctl-layer function takes a
++   bare `uint32_t *`, not a struct: the oracle passes `addiu $5,$sp,0x18` @0x1ed14 and reads the
++   same slot back for the reply (`lw $7,0x18($sp)` @0x1ed1c).  No pre-clear.
++
++   \param[in] p_dev     OPTIC device pointer
++   \param[in] p_cmd     Input commands
++   \param[in] bufsize_max Output buffer size
++   \param[out] p_out    Output FD
++*/
++static int cli_bosa_tx_power_get(
++	struct optic_device *p_dev,
++	const char *p_cmd,
++	const uint32_t bufsize_max,
++	char *p_out)
++{
++	int ret = 0;
++	enum optic_errorcode fct_ret = (enum optic_errorcode) 0;
++	uint32_t power_val;
++
++#ifndef OPTIC_DEBUG_DISABLE
++	static const char usage[] =
++		"Long Form: bosa_tx_power_get" OPTIC_CRLF
++		"Short Form: bosatpg" OPTIC_CRLF
++		OPTIC_CRLF
++		"Output Parameter" OPTIC_CRLF
++		"- enum optic_errorcode errorcode" OPTIC_CRLF
++		"- uint32_t power_val" OPTIC_CRLF
++		OPTIC_CRLF;
++#else
++#undef usage
++#define usage ""
++#endif
++
++	if ((ret = optic_cli_check_help(p_cmd, usage, bufsize_max, p_out)) >= 0) {
++		return ret;
++	}
++	fct_ret = bosa_tx_power_get(p_dev, &power_val);
++	return sprintf(p_out, "errorcode=%d power_val=%u " OPTIC_CRLF,
++		       (int)fct_ret, power_val);
++}
++
+ static int cli_cal_debug_enable(
+ 	struct optic_device *p_dev,
+ 	const char *p_cmd,
+@@ -6262,6 +6307,98 @@
+    \param[in] p_cmd     Input commands
+    \param[in] p_out     Output FD
+ */
++/** #FAITHFUL-999zzzzzzzzzzf0 -- 7.5.1 CLI verb `opticpcs`, oracle handler @0x1c2a8 (204 B),
++   registered by optic_cli_autogen_register @0x22d04 as ("opticpcs", "optic_pin_cfg_set").
++   Format `%u %u` and the `== 2` conversion check are the oracle's own (`addiu $3,$zero,0x2`
++   @0x1c304 then `beq $2,$3`); both members are uint32_t so %u (mode 32) is the matching width.
++
++   \param[in] p_dev     OPTIC device pointer
++   \param[in] p_cmd     Input commands
++   \param[in] bufsize_max Output buffer size
++   \param[out] p_out    Output FD
++*/
++static int cli_optic_pin_cfg_set(
++	struct optic_device *p_dev,
++	const char *p_cmd,
++	const uint32_t bufsize_max,
++	char *p_out)
++{
++	int ret = 0;
++	enum optic_errorcode fct_ret = (enum optic_errorcode) 0;
++	struct optic_pin_config param;
++
++#ifndef OPTIC_DEBUG_DISABLE
++	static const char usage[] =
++		"Long Form: optic_pin_cfg_set" OPTIC_CRLF
++		"Short Form: opticpcs" OPTIC_CRLF
++		OPTIC_CRLF
++		"Input Parameter" OPTIC_CRLF
++		"- uint32_t tx_disable_pin" OPTIC_CRLF
++		"- uint32_t tx_fault_pin" OPTIC_CRLF
++		OPTIC_CRLF
++		"Output Parameter" OPTIC_CRLF
++		"- enum optic_errorcode errorcode" OPTIC_CRLF
++		OPTIC_CRLF;
++#else
++#undef usage
++#define usage ""
++#endif
++
++	if ((ret = optic_cli_check_help(p_cmd, usage, bufsize_max, p_out)) >= 0) {
++		return ret;
++	}
++	ret = optic_cli_sscanf(p_cmd, "%u %u", &param.tx_disable_pin, &param.tx_fault_pin);
++	if (ret != 2) {
++		return optic_cli_check_help("-h", usage, bufsize_max, p_out);
++	}
++	fct_ret = optic_pin_cfg_set(p_dev, &param);
++	return sprintf(p_out, "errorcode=%d " OPTIC_CRLF, (int)fct_ret);
++}
++
++/** #FAITHFUL-999zzzzzzzzzzf0 -- 7.5.1 CLI verb `opticpcg`, oracle handler @0x1c22c (124 B),
++   registered @0x22d20 as ("opticpcg", "optic_pin_cfg_get").  A GETTER: no optic_cli_sscanf and
++   NO local pre-clear -- the oracle passes the bare stack slot (`addiu $5,$sp,0x18` @0x1c264)
++   because optic_pin_cfg_get itself memsets the payload to 0xFF.  Reply field order is
++   tx_disable_pin then tx_fault_pin, matching `lw $7,0x18($sp)` / `lw $3,0x1c($sp)` @0x1c26c.
++
++   \param[in] p_dev     OPTIC device pointer
++   \param[in] p_cmd     Input commands
++   \param[in] bufsize_max Output buffer size
++   \param[out] p_out    Output FD
++*/
++static int cli_optic_pin_cfg_get(
++	struct optic_device *p_dev,
++	const char *p_cmd,
++	const uint32_t bufsize_max,
++	char *p_out)
++{
++	int ret = 0;
++	enum optic_errorcode fct_ret = (enum optic_errorcode) 0;
++	struct optic_pin_config param;
++
++#ifndef OPTIC_DEBUG_DISABLE
++	static const char usage[] =
++		"Long Form: optic_pin_cfg_get" OPTIC_CRLF
++		"Short Form: opticpcg" OPTIC_CRLF
++		OPTIC_CRLF
++		"Output Parameter" OPTIC_CRLF
++		"- enum optic_errorcode errorcode" OPTIC_CRLF
++		"- uint32_t tx_disable_pin" OPTIC_CRLF
++		"- uint32_t tx_fault_pin" OPTIC_CRLF
++		OPTIC_CRLF;
++#else
++#undef usage
++#define usage ""
++#endif
++
++	if ((ret = optic_cli_check_help(p_cmd, usage, bufsize_max, p_out)) >= 0) {
++		return ret;
++	}
++	fct_ret = optic_pin_cfg_get(p_dev, &param);
++	return sprintf(p_out, "errorcode=%d tx_disable_pin=%u tx_fault_pin=%u " OPTIC_CRLF,
++		       (int)fct_ret, param.tx_disable_pin, param.tx_fault_pin);
++}
++
+ static int cli_cal_mpd_trimming_get(
+ 	struct optic_device *p_dev,
+ 	const char *p_cmd,
+@@ -6763,6 +6900,7 @@
+ optic_cli_command_add("bosaasc", "bosa_alarm_status_clear", cli_bosa_alarm_status_clear);
+ optic_cli_command_add("bosaicg", "bosa_int_coeff_get", cli_bosa_int_coeff_get);
+ optic_cli_command_add("bosasg", "bosa_stable_get", cli_bosa_stable_get);
++optic_cli_command_add("bosatpg", "bosa_tx_power_get", cli_bosa_tx_power_get);
+ optic_cli_command_add("calde", "cal_debug_enable", cli_cal_debug_enable);
+ optic_cli_command_add("caldd", "cal_debug_disable", cli_cal_debug_disable);
+ optic_cli_command_add("calme", "cal_mm_enable", cli_cal_mm_enable);
+@@ -6812,6 +6950,8 @@
+ /* 999zb — the ten verbs 999y/999z added handlers for. Short forms are the oracle's. */
+ optic_cli_command_add("calmts", "cal_mpd_trimming_set", cli_cal_mpd_trimming_set);
+ optic_cli_command_add("calmtg", "cal_mpd_trimming_get", cli_cal_mpd_trimming_get);
++optic_cli_command_add("opticpcs", "optic_pin_cfg_set", cli_optic_pin_cfg_set);
++optic_cli_command_add("opticpcg", "optic_pin_cfg_get", cli_optic_pin_cfg_get);
+ optic_cli_command_add("callas", "cal_laser_age_set", cli_cal_laser_age_set);
+ optic_cli_command_add("caltlf", "cal_target_level_find", cli_cal_target_level_find);
+ optic_cli_command_add("calgcs", "cal_gain_correction_set", cli_cal_gain_correction_set);
+diff -urN a/src/drv_optic_common.c b/src/drv_optic_common.c
+--- a/src/drv_optic_common.c	2026-09-08 23:01:58.208833336 +0100
++++ b/src/drv_optic_common.c	2026-09-08 23:01:58.209875234 +0100
+@@ -3457,7 +3457,12 @@
+    RETURNS: 0, or optic_gpio_init's value verbatim. Reachable literals are -4018 and -4020;
+    -4019 is unreachable because both call sites pass as_output = 0.
+ */
+-static enum optic_errorcode optic_pin_cfg_set ( struct optic_device *p_dev,
++/* #FAITHFUL-999zzzzzzzzzzf0: the `static` is dropped because 7.5.1's CLI wrapper @0x1c2a8
++   calls this directly (`jal optic_pin_cfg_set` @0x1c330).  In the oracle EVERY optic function
++   is LOCAL -- including the 8 siblings that are GLOBAL here -- so this makes us consistent
++   with our own tree, not divergent from it (task B9: symbol binding is 33/33 divergent and
++   unmeasured).  Behaviour is unchanged; only linkage moves. */
++enum optic_errorcode optic_pin_cfg_set ( struct optic_device *p_dev,
+ 					 const struct optic_pin_config *param )
+ {
+ 	struct optic_control *p_ctrl = p_dev->p_ctrl;

@@ -1,0 +1,163 @@
+mod_onu_netdev: the LAN/lct carrier is never dropped once open -- USER-SANCTIONED DEVIATION #369
+
+#FAITHFUL-DEVIATION(user: lan-link-always)  #369  999zzzzn8
+
+THE USER'S DECISION, 2026-09-09, quoted verbatim (TASKS.md #369, DEVIATIONS.md §H RX_LOS row):
+  "we should always have link on the lan and be able to reach the gpon irrespective of the state
+   of the fiber"
+It is a debuggability requirement, and it is a DEVIATION from 7.5.1, not a port of it.  It must NOT
+be implemented by forcing GPIO5/RX_LOS -- the live site needs real LOS.
+
+WHAT THE ORACLE DOES (all addresses re-derived from port_scoping/oracle_751/ko/*.ko for this patch;
+full decode in port_scoping/a4_specs/W276_LAN_LINK_INDEPENDENT_OF_PON.md §2).
+
+  mod_onu_netdev.ko onu_netdev_link_set @.text+0x690 (156 B) is the ONE generic carrier setter for
+  all eight netdev ports.  It compares netif_carrier_ok() -- `lw $2,0x2c($4)` + `ext $2,$2,0x2,0x1`
+  on net_device+0x2c (3.10 dev->state, bit 2 = __LINK_STATE_NOCARRIER) @0x6a4/0x6d8/0x70c -- with
+  the new link argument and, on a mismatch, does exactly one of:
+      up   @0x6b8-0x6c8 : net_rx_enable(dev->[+0x3c4], 1) ; netif_carrier_on(dev)
+      down @0x6ec-0x6fc : net_rx_enable(dev->[+0x3c4], 0) ; netif_carrier_off(dev)
+  It is installed as slot +4 of the two-word net_cb_ops at .rodata+0x16c (.rel.rodata: +0x16c ->
+  .text+0x7e0 = onu_netdev_rx, +0x170 -> .text+0x690 = this function), which onu_netdev_open
+  @0x72c registers with net_cb_list_register(dev->[+0x3c4], {dev, ops}) @0x764.
+
+  In mod_onu.ko the callback is invoked from exactly two places, both found by scanning every
+  `jalr $R` whose $R was loaded by `lw $R,0x4(...)`:
+      onu_net_status_ani @0x68008 -- walks the 8-entry port descriptor table at .rodata+0x1E2A4
+        (stride 0x20) and fires link_set(dev, link) for every entry whose +0x04 == 2 (ANI).
+      onu_net_status_uni @0x6809c -- same walk, fires for +0x04 == 1 (UNI) AND +0x08 == the uni
+        index argument.
+  Descriptor +0x04 by index, read out of .rodata: {0:2, 1:1, 2:1, 3:1, 4:1, 5:0, 6:0, 7:2}, and
+  the 8 port-name pointers at netdev .rodata+0x174..+0x190 name them
+  host / lct0 / lct1 / lct2 / lct3 / exc / dbg / dbc.
+  => IN THE ORACLE, THE PON LINK REACHES ONLY "host" (0) AND "dbc" (7).  lct0-3 are UNI and follow
+  onu_mac_link_status_get; exc/dbg are type 0 and are never notified at all.  net_is_port_up
+  @0x67b44 agrees: port 0 and port 7 -> onu_gpon_link_status_get, ports 1..4 -> the descriptor
+  guards + onu_mac_link_status_get, ports <0/5/6 -> literal 1.
+
+  SO WHERE DOES THE FIBRE GET IN?  One level up.  onu_lan_status_update @0x485f4 reads the
+  per-port admin flag at ctrl+0xFDF0+uni*292 (`lbu $7,0x0($18)` @0x48664, `bnez $7,0x48684`
+  @0x48670) and, when it is clear, SKIPS the poll, zeroes the 12-byte link status
+  (`sw $zero,0x78($18)` @0x48678 -- +0x78 relative to 0xFDF0 is exactly the word
+  onu_mac_link_status_get @0x4d900 reads back, ctrl+0xFE68+idx*292) and calls
+  onu_net_status_uni(port, 0) @0x486a4.  That flag is uni_port_en, and in our tree it is written
+  ONLY by lan_port_enable / lan_port_disable / lan_port_cfg_set (drv_onu_lan.c:2701, :2732,
+  :2615) -- i.e. by omcid, i.e. by the OMCI session, i.e. by the fibre.  A fibre loss that makes
+  omcid lock the UNI therefore arrives at THIS callback as link_up == false and takes lct0 off the
+  network.  That is the path the user has ruled out, and this hunk is the one place it can be cut
+  without touching hardware or the datapath.
+
+WHAT OURS DID.  netdev/drv_onu_netdev.c onu_netdev_lan_link_status()'s down-arm ran
+`net_rx_enable(priv->port_number, false)` then `netif_carrier_off(dev)` -- the oracle's 0x6ec arm.
+
+WHAT THIS PATCH DOES.  On the LAN/lct netdevs ONLY, that arm becomes a no-op (the
+lan_port_status_mask bookkeeping above it is unchanged, so a later up is still a true 0->1).
+onu_netdev_wan_link_status ("host", port 0) and onu_netdev_exc_link_status ("exc", port 5) are
+UNTOUCHED and stay oracle-exact, so the PON-side carrier still tracks GPON state O5
+(onu_gpon_link_status_get @0x4d8b0 = `lw $2,-0x1660(onu_control)` / `xori $2,$2,0x5` /
+`sltiu $2,$2,0x1`).  onu_netdev_if_stop still performs the full teardown, so `ip link set lct0
+down` is unaffected.
+
+WHY THIS SITE AND NOT ANOTHER (three alternatives measured and rejected, W276 §3):
+  - drv_onu_common.c onu_lan_status_update's uni_port_en gate: that is #FAITHFUL-530, and dropping
+    it re-opens the r31 regression (carrier stuck at 1 across a disable/enable, so the link-up
+    status commit never re-activates the muxed GMAC: carrier up, ingress dead).
+  - drv_onu_lan.c sgmii_phy_status_update's uni_port_en gate (:1772): removing it makes the SerDes
+    re-kick (sys_eth deactivate/activate + eim_sgmii_init) run against an administratively
+    disabled MAC -- new hardware writes in a state stock never enters.
+  - forcing GPIO5/RX_LOS: explicitly excluded by the user.
+
+NOT A HARDWARE CHANGE, AND HOW I KNOW.  mod_onu_netdev performs no MMIO on either side: W273 §2.4
+ran two independent probes over every SHF_EXECINSTR section (io accessor imports; any `lui` whose
+immediate lands in 0x8000..0xbfff) and got 0/0, with the instrument positive-controlled against
+mod_optic (__ioremap + 16 lui) and mod_sfp_i2c (1 lui).  `reg_effect --diff` cannot move.  No
+mod_onu function is edited, so `caller_diff` (mod_onu edges), `ko_audit`/`static_audit` rows and
+`ret_set` are all unmoved; the netdev module's own callee SET is unchanged (netif_carrier_off and
+net_rx_enable both survive in onu_netdev_if_stop and in the wan/exc arms) -- only the per-function
+counts inside onu_netdev_lan_link_status change, which is what the gate below pins.
+Ratchet: gate 2c holds mod_onu_netdev.ko byte-identical, so the md5 at build_verify.sh:238 must be
+re-pinned in the same bundle (that is the ONLY baseline this patch moves).
+
+GATE (proposed, clause 2fm; two-binary, read-only):
+  ORACLE (invariant, so a failure here means the probe broke, not the code):
+    _rc_sum mod_onu_netdev.ko 0x690+0x9c '^netif_carrier_on$'  == 1
+    _rc_sum mod_onu_netdev.ko 0x690+0x9c '^netif_carrier_off$' == 1
+      -- the single generic setter has BOTH arms; this is the behaviour being overridden.
+  OURS (the deviation, asserted on the EMITTED mod_onu_netdev.ko):
+    _rc_sum onu_netdev_lan_link_status '^netif_carrier_on$'  >= 1
+    _rc_sum onu_netdev_lan_link_status '^netif_carrier_off$' == 0     <- the deviation
+    _rc_sum onu_netdev_lan_link_status '^net_rx_enable$'     >= 1     (the up arm only)
+  AND the sites the oracle still needs it for MUST keep it:
+    _rc_sum onu_netdev_wan_link_status '^netif_carrier_off$' >= 1
+    _rc_sum onu_netdev_exc_link_status '^netif_carrier_off$' >= 1
+    _rc_sum onu_netdev_if_stop         '^netif_carrier_off$' >= 1
+  AND, USE-keyed on the source (not a bare-token grep), the lct/lan path must not consult the PON:
+    the body of onu_netdev_lan_link_status contains no `onu_gpon_link_status_get(`
+    while onu_netdev_if_open's WAN arm still does.
+  ⚠ GCC tail-duplicates epilogues (W273 §2.3), so every OURS clause above is stated as a floor or
+  as an exact ZERO -- never as an exact positive count.
+  ⚠ If any of the three wan/exc/stop clauses ever reads 0, the deviation has silently widened past
+  what the user sanctioned; that is the failure this gate exists to catch, not a passing curiosity.
+
+diff -urN a/netdev/drv_onu_netdev.c b/netdev/drv_onu_netdev.c
+--- a/netdev/drv_onu_netdev.c	2026-09-09 12:25:35.175076546 +0100
++++ b/netdev/drv_onu_netdev.c	2026-09-09 12:25:35.175314053 +0100
+@@ -400,9 +400,55 @@
+ 		netif_carrier_on((struct net_device*)handle);
+ 	} else if (!priv->lan_port_status_mask &&
+ 				netif_carrier_ok((struct net_device*)handle)){
+-		SW_DBG("lan%u down\n", lan_port);
+-		net_rx_enable(priv->port_number, false);
+-		netif_carrier_off((struct net_device*)handle);
++		/* #FAITHFUL-DEVIATION(user: lan-link-always) #369 999zzzzn8 --
++		   THE LAN/lct CARRIER IS NEVER DROPPED ONCE THE INTERFACE IS OPEN.
++		   USER DECISION 2026-09-09, quoted verbatim: "we should always have
++		   link on the lan and be able to reach the gpon irrespective of the
++		   state of the fiber".
++		   WHAT THE ORACLE DOES HERE.  mod_onu_netdev.ko onu_netdev_link_set
++		   @.text+0x690 (156 B) is the single generic carrier setter for all
++		   eight ports; its link==0 arm @0x6ec-0x6fc is
++		     lw  $4,0x3c4($16) ; jal net_rx_enable ; move $5,$zero  (@0x6ec-0x6f4)
++		     jal netif_carrier_off ; move $4,$16                    (@0x6f8-0x6fc)
++		   i.e. RX off then carrier off, taken whenever netif_carrier_ok() and
++		   the new link state disagree (the NOCARRIER bit is `ext $2,$2,0x2,0x1'
++		   on net_device+0x2c @0x6a4/0x6d8/0x70c).  Ours is the ARCH split of
++		   that one setter into three typed ones (W273 3.1 row 15); this is the
++		   LAN/lct arm of it.
++		   WHY THE PON STATE CAN REACH THIS ARM AT ALL, decoded in W276 2.1-2.3:
++		   the caller chain is onu_lan_status_update -> onu_net_status_uni
++		   (oracle @0x6809c) -> ops->link_set.  onu_lan_status_update
++		   (@0x485f4) force-zeroes the stored link status when the per-port
++		   admin flag at ctrl+0xFDF0+uni*292 is clear (`lbu $7,0x0($18)'
++		   @0x48664 / `bnez $7,0x48684' @0x48670 / `sw $zero,0x78($18)'
++		   @0x48678), and that flag is uni_port_en -- set and cleared ONLY by
++		   lan_port_enable / lan_port_disable / lan_port_cfg_set, i.e. by
++		   omcid, i.e. by the OMCI session, i.e. by the fibre.  So a fibre loss
++		   that makes omcid lock the UNI arrives here as link_up == false and
++		   takes the box off the network.  That is the behaviour the user has
++		   ruled out.
++		   WHAT WE DO INSTEAD.  Nothing: no netif_carrier_off, no
++		   net_rx_enable(false).  The mask bookkeeping above still runs, so a
++		   later link-up is still a real 0->1 for anything that reads the mask,
++		   and onu_netdev_if_stop still performs the full teardown on ifdown
++		   (netif_stop_queue / net_rx_enable(false) / netif_carrier_off /
++		   net_cb_list_register(empty)) -- an administrative `ip link set
++		   lct0 down' is unaffected.
++		   SCOPE.  LAN/lct ONLY.  onu_netdev_wan_link_status ("host", netdev
++		   port 0) and onu_netdev_exc_link_status ("exc", port 5) are
++		   UNCHANGED and stay oracle-exact, so the PON-side carrier still
++		   tracks GPON state O5 (onu_gpon_link_status_get @0x4d8b0:
++		   `lw $2,-0x1660(onu_control)' ; `xori $2,$2,0x5' ; `sltiu $2,$2,0x1').
++		   NOT A HARDWARE CHANGE.  mod_onu_netdev performs no MMIO at all
++		   (W273 2.4: 0 io accessor imports and 0 KSEG lui in every executable
++		   section, instrument positive-controlled on mod_optic), and the
++		   status-commit that re-applies the SGMII rate and clock-activates the
++		   muxed GMAC lives in sgmii_phy_status_update's own
++		   port_sts_prev != sts.up block, upstream of this callback -- so
++		   #FAITHFUL-530's transition semantics are untouched by this hunk. */
++		SW_DBG("lan%u down (carrier held up: lan-link-always #369)\n",
++		       lan_port);
++		return 0;
+ 	} else {
+ 		return 0;
+ 	}

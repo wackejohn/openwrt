@@ -1,0 +1,389 @@
+--- a/netdev/drv_onu_netdev.c
++++ b/netdev/drv_onu_netdev.c
+@@ -67,6 +67,55 @@
+ 
+ #endif
+ 
++/**
++   Strip one 802.1Q tag that sits immediately after the MAC header.
++
++   #FAITHFUL-600: port of mod_onu_netdev.ko netdev_util_remove_vlan_tag @0x7b8
++   (a NAMED static in the oracle, so this is its real name):
++
++	for (i = 11; i >= 0; i--)		; 0x7b8-0x7d4, counts 11 -> 0
++		p[i + 4] = p[i];		;   p = skb->data (skb+0xa8)
++	skb_pull(skb, 4);			; 0x7d8/0x7dc
++
++   i.e. shift the 12-byte destination+source MAC forward over the tag, then drop
++   4 bytes off the front. The oracle re-reads skb->data every iteration and
++   copies byte-by-byte backwards; memmove() is the same operation for a forward
++   overlapping copy. */
++STATIC void netdev_util_remove_vlan_tag(struct sk_buff *skb)
++{
++	memmove(skb->data + 4, skb->data, 12);
++	skb_pull(skb, 4);
++}
++
++/**
++   #FAITHFUL-600: the oracle's IP-alignment reserve.
++
++   mod_onu_netdev.ko .text+0x53c, relocation-verified:
++
++	if (!len)  return -1;			; 0x54c bnez $4
++	if (!buf)  return -1;			; 0x55c beqz $5
++	skb = __netdev_alloc_skb(NULL, len + 2, 0x20 / GFP_ATOMIC);
++						; 0x568 addiu $5,$17,2 / 0x56c
++	if (!skb)  return -1;			; 0x574 beqz $2
++	skb->data += 2;  skb->tail += 2;	; 0x588-0x594  == skb_reserve(skb, 2)
++	buf->skb  = skb;			; 0x598  +0x00
++	buf->len  = len;			; 0x5a0  +0x08  (the ORIGINAL len)
++	buf->off  = 0;				; 0x5a4  +0x0c
++	buf->data = skb->data;			; 0x5a8  +0x04  (re-read after the +2)
++	return 0;
++
++   (skb+0xa8 is ->data and skb+0x9c is ->tail in this 3.10 layout; proven by
++   netdev_util_remove_vlan_tag @0x7b8, which memmoves the 12-byte MAC header
++   from skb+0xa8.)
++
++   The +2 is NET_IP_ALIGN: the punted frame starts with a 14-byte Ethernet
++   header, so a 2-byte head reserve is what leaves the IP header 4-byte aligned
++   after eth_type_trans(). Without it every punted IP packet is misaligned on
++   MIPS, costing an unaligned-access fixup per header field. The oracle hard-codes
++   2 rather than using the NET_IP_ALIGN macro (which some configs define to 0),
++   so we hard-code it too. */
++#define ONU_NETDEV_IP_ALIGN	2
++
+ STATIC int onu_netdev_buf_alloc(const uint32_t len, struct net_buf *buf)
+ {
+ 	struct sk_buff *skb;
+@@ -74,17 +123,47 @@
+ 	if (!len || !buf)
+ 		return -1;
+ 
+-	skb = dev_alloc_skb(len);
++	skb = dev_alloc_skb(len + ONU_NETDEV_IP_ALIGN);
+ 	if (skb == NULL)
+ 		return -1;
+ 
++	skb_reserve(skb, ONU_NETDEV_IP_ALIGN);
++
+ 	buf->skb = (void*)skb;
+-	buf->data = (uint8_t*)skb->data;
+ 	buf->len = len;
++	buf->off = 0;
++	buf->data = (uint8_t*)skb->data;
+ 
+ 	return 0;
+ }
+ 
++/**
++   #FAITHFUL-600: the buffer-free op the port was missing entirely.
++
++   mod_onu_netdev.ko .text+0x154, relocation-verified:
++
++	skb = buf->skb;				; 0x164  +0x00
++	if (!skb) return;			; 0x168 beqz
++	dev_kfree_skb_any(skb);			; 0x170
++	buf->skb = NULL;			; 0x178  makes a double free a no-op
++
++   dev_kfree_skb_any() (not dev_kfree_skb) because the punt path can run in
++   hard-IRQ context; it dispatches to dev_kfree_skb_irq() when in_hardirq(). */
++STATIC void onu_netdev_buf_free(struct net_buf *buf)
++{
++	struct sk_buff *skb;
++
++	if (!buf)
++		return;
++
++	skb = (struct sk_buff *)buf->skb;
++	if (skb == NULL)
++		return;
++
++	dev_kfree_skb_any(skb);
++	buf->skb = NULL;
++}
++
+ STATIC int onu_netdev_rx(struct net_device *dev, struct net_buf *buf)
+ {
+ 	struct sk_buff *skb;
+@@ -107,7 +186,16 @@
+ 	}
+ 
+ 	if (buf->len == 0) {
+-		dev_kfree_skb(skb);
++		/* #FAITHFUL-600: dev_kfree_skb_any(), matching the oracle
++		   (mod_onu_netdev.ko 0x860) -- this can run in hard-IRQ context.
++		   DIVERGENCE (deliberate, documented): the oracle does NOT clear
++		   buf->skb here, so its caller's free op (which returns early only
++		   on a NULL ->skb) would free the same skb a second time. That path
++		   is unreachable in both drivers -- the allocator rejects len==0 and
++		   the strip is guarded by `strip < len` -- so this is a latent oracle
++		   bug on dead code, not behaviour to reproduce. We NULL it. */
++		dev_kfree_skb_any(skb);
++		buf->skb = NULL;
+ 		dev->stats.rx_errors++;
+ 		dev->stats.rx_length_errors++;
+ 		if (0)		/** \todo add crc errors */
+@@ -116,28 +204,57 @@
+ 	}
+ 
+ 	if (skb) {
+-		/* #FAITHFUL-590: HONOUR THE PAYLOAD OFFSET the driver set.
+-		   onu_gpe_lan_exception_handle() strips the 8-byte GPE exception header by
+-		   ADVANCING net_buf->data (and shrinking ->len) — the oracle likewise carries a
+-		   payload offset rather than memmoving. But nothing ever consumed that offset
+-		   here: skb->data was still the allocation start, so skb_put(buf->len) produced
+-		   [8-B exception header][frame truncated by 8], eth_type_trans() parsed the
+-		   exception header as the Ethernet header, skb->protocol came out garbage, no
+-		   ptype handler matched and the CORE dropped every frame
+-		   (rx_dropped == rx_packets, rx_nohandler == 0 — measured on r37).
+-		   skb_reserve() is the correct primitive: the skb is still empty (nothing put
+-		   yet), so it moves data+tail forward without touching the payload that
+-		   net_pdu_read() already wrote at the original offset.
+-		   Offset is 0 for the WAN port and for the SPECTAG/exc path (both return before
+-		   the strip), so this is a no-op there. */
+-		if ((uint8_t *)buf->data > skb->data)
+-			skb_reserve(skb, (int)((uint8_t *)buf->data - skb->data));
+-		skb_put(skb, buf->len);
++		/* #FAITHFUL-600: consume the payload offset EXACTLY as the oracle
++		   does. mod_onu_netdev.ko 0x888-0x8cc, relocation-verified:
++
++			skb_put(skb, buf->len + buf->off);	; 0x888/0x890
++			p = skb->data;				; 0x894 (skb+0xa8)
++			if (p[12] == 0x81 && p[13] == 0x00)	; 0x89c-0x8ac
++				netdev_util_remove_vlan_tag(skb);	; 0x8b4
++			if (buf->off)				; 0x8bc
++				skb_pull(skb, buf->off);	; 0x8c8
++
++		   This SUPERSEDES the r41 patch-590 mechanism. 590 diagnosed the bug
++		   correctly -- the 8-byte GPE exception header was being handed to
++		   eth_type_trans() as if it were the Ethernet header, so skb->protocol
++		   came out garbage and the kernel core dropped every frame
++		   (rx_dropped == rx_packets, rx_nohandler == 0, measured on r37) -- but
++		   it fixed it with skb_reserve() over an already-advanced buf->data.
++		   Geometrically that is identical to the oracle's put/pull pair, so r41
++		   worked; it is replaced here only so the ONE observable difference goes
++		   away, namely WHERE the 802.1Q probe below reads.
++
++		   ON THE PROBE LOCATION -- this is deliberate, not an oversight:
++		   the probe runs BEFORE skb_pull(off), so on any path that set off != 0
++		   (the ordinary LAN punt, strip = 8) skb->data still points at the
++		   exception header and p[12]/p[13] are bytes 4 and 5 of the DESTINATION
++		   MAC, not a TPID. The probe is therefore effectively inert on the LAN
++		   punt path and only meaningful where off == 0 -- the WAN port and the
++		   oracle's memmove-based strip at mod_onu.ko 0x68420. It also means a
++		   frame whose destination MAC ends in ...:81:00 gets a spurious 4-byte
++		   strip. That is what stock does, on the same path, with the same
++		   consequence, so it is reproduced rather than "corrected": diverging
++		   here would put us off-parity on the datapath we are trying to match.
++		   Recorded as an oracle quirk in PUNT_RX_DELIVERY_SPEC.md. */
++		skb_put(skb, buf->len + buf->off);
++
++		if (skb->data[12] == 0x81 && skb->data[13] == 0x00)
++			netdev_util_remove_vlan_tag(skb);
++
++		if (buf->off)
++			skb_pull(skb, buf->off);
++
+ 		skb->dev = dev;
+ 		skb->protocol = eth_type_trans(skb, dev);
+ 		skb->ip_summed = CHECKSUM_NONE;
++		/* The oracle picks netif_rx() vs netif_rx_ni() on in_interrupt()
++		   (0x8f4-0x918). Since 5.18 netif_rx() handles both contexts itself
++		   and netif_rx_ni() no longer exists, so the single call IS the
++		   faithful equivalent on 6.12. */
+ 		netif_rx(skb);
+ 		dev->stats.rx_packets++;
++		/* oracle 0x93c: rx_bytes += buf->len -- the POST-strip length, not
++		   len+off. */
+ 		dev->stats.rx_bytes += buf->len;
+ 	}
+ 
+@@ -524,7 +641,11 @@
+ STATIC int __init onu_netdev_mod_init(void)
+ {
+ 	int ret;
+-	struct net_dev dev  = { onu_netdev_buf_alloc };
++	/* #FAITHFUL-600: register BOTH ops. The oracle's init_module builds
++	   {alloc = .text+0x53c, free = .text+0x154} and passes it to
++	   net_buf_ops_register(); only alloc was ever ported, so every
++	   non-delivery path in the punt handler leaked its skb. */
++	struct net_dev dev  = { onu_netdev_buf_alloc, onu_netdev_buf_free };
+ 
+ 	pr_info(ONU_NETDEV_DESC ", Version " ONU_NETDEV_VERSION
+ 		" (c) Copyright 2011, Lantiq Deutschland GmbH\n");
+--- a/src/drv_onu_lan_api_intern.h
++++ b/src/drv_onu_lan_api_intern.h
+@@ -65,10 +65,31 @@
+ 	void *cb[ONU_NET_MAX_CB_NUM];
+ };
+ 
++/**
++   Receive buffer descriptor.
++
++   #FAITHFUL-600: the 7.5.1 oracle's net_buf is FOUR words, not three. Verified
++   against mod_onu.ko onu_gpe_egress_cpu_port_handle (0x681a8), whose stack
++   net_buf lives at $sp+0x48:
++       $sp+0x48 -> skb   (+0x00)
++       $sp+0x4c -> data  (+0x04)
++       $sp+0x50 -> len   (+0x08)
++       $sp+0x54 -> off   (+0x0c)   <-- was MISSING here
++   and against mod_onu_netdev.ko's allocator (.text+0x53c), which writes
++   +0x00/+0x08/+0x0c/+0x04 in that order and zeroes +0x0c.
++
++   The oracle NEVER advances ->data. Header stripping is expressed as
++       len -= strip;  off += strip;
++   (mod_onu.ko 0x68504-0x68514) and the netdev RX side then consumes it as
++       skb_put(skb, len + off);  ...  if (off) skb_pull(skb, off);
++   (mod_onu_netdev.ko 0x888 / 0x8bc). Carrying `off` instead of moving `data`
++   is what makes the oracle's unconditional 802.1Q probe land where it does --
++   see the comment in onu_netdev_rx(). */
+ struct net_buf {
+ 	void *skb;
+ 	uint8_t *data;
+ 	uint32_t len;
++	uint32_t off;
+ };
+ 
+ typedef int (*onu_net_rx_cb_t) (void *handle, struct net_buf *buf);
+@@ -77,9 +98,21 @@
+ 				    const bool link_up);
+ 
+ typedef int (*onu_net_buf_alloc_t) (const uint32_t len, struct net_buf *buf);
++typedef void (*onu_net_buf_free_t) (struct net_buf *buf);
++
++/**
++   Buffer operations the netdev module registers with the ONU driver.
+ 
++   #FAITHFUL-600: the oracle registers TWO ops, not one. mod_onu_netdev.ko
++   init_module builds a two-word struct on the stack --
++       $sp+0x10 = .text+0x53c  (alloc)
++       $sp+0x14 = .text+0x154  (free)
++   -- and passes it to net_buf_ops_register(); cleanup_module calls
++   net_buf_ops_register(NULL). Only `alloc` was ever ported, so EVERY
++   non-delivery path in onu_gpe_egress_cpu_port_handle() leaked an skb. */
+ struct net_dev {
+ 	onu_net_buf_alloc_t onu_net_buf_alloc;
++	onu_net_buf_free_t onu_net_buf_free;
+ };
+ 
+ /**
+--- a/src/drv_onu_gpe.c
++++ b/src/drv_onu_gpe.c
+@@ -9250,15 +9250,26 @@
+ 	if (netdev_port < 0)
+ 		return -1;
+ 
+-	/* Strip the full 8-byte exception header (raw.m[4] + raw.e[4]). The
+-	 * 7.5.1 driver advances a payload offset rather than memmoving; for our
+-	 * net_buf the equivalent is to advance data and shrink len. (A further
+-	 * 4-byte inner-VLAN strip - 12 total - happens only when a per-UNI VLAN
+-	 * config matches; that config table is not reproduced here.) */
+-	if (net_buf->len <= hdr_len)
+-		return -1;
+-	net_buf->data += hdr_len;
+-	net_buf->len  -= hdr_len;
++	/* Strip the full 8-byte exception header (raw.m[4] + raw.e[4]).
++	 *
++	 * #FAITHFUL-600: expressed the oracle's way -- grow ->off, shrink ->len,
++	 * and NEVER touch ->data. mod_onu.ko 0x684f8-0x68518:
++	 *      if (strip < len) {            ; 0x684f8 sltu / 0x684fc beqz
++	 *              len -= strip;         ; 0x68508/0x6850c
++	 *              off += strip;         ; 0x68510/0x68514
++	 *      }
++	 * Note the guard is `strip < len`, and on failure the oracle does NOT
++	 * drop the frame -- it delivers it unstripped. Previously we advanced
++	 * ->data here and returned -1 on a runt; both are now oracle-exact.
++	 * The netdev RX side consumes ->off via skb_put(len+off)/skb_pull(off).
++	 *
++	 * (A further 4-byte inner-VLAN strip - 12 total - happens only when a
++	 * per-UNI VLAN config matches; that config table is not reproduced here.
++	 * See PUNT_RX_DELIVERY_SPEC.md open item "the 12-byte inner-VLAN path".) */
++	if (hdr_len < net_buf->len) {
++		net_buf->len -= hdr_len;
++		net_buf->off += hdr_len;
++	}
+ 
+ 	return netdev_port;
+ }
+@@ -9273,12 +9284,24 @@
+    \return ONU_STATUS_ERR on error
+ 
+ */
++/** #FAITHFUL-600: release a punt buffer. The oracle reloads the free op from
++    $sp+0x60 and calls it unconditionally; we tolerate a NULL op so that a
++    netdev module registering only `alloc` degrades to the pre-600 leak rather
++    than a NULL-pointer dereference in IRQ context. */
++#define ONU_NET_BUF_PUT(pbuf) \
++	do { if (net_buf_put) net_buf_put(pbuf); } while (0)
++
+ int onu_gpe_egress_cpu_port_handle(struct onu_control *ctrl,
+ 				   const uint32_t irnicr)
+ {
+ 	int port;
+ 	uint32_t mask = TMU_IRNCR_EPFC0;
+ 	onu_net_buf_alloc_t net_buf_get = ctrl->net_dev.onu_net_buf_alloc;
++	/* #FAITHFUL-600: the oracle keeps the free op in a register across the
++	   whole loop ($sp+0x60, reloaded before each of its NINE call sites) and
++	   invokes it as free(&net_buf) at 0x68558. Without it every path below
++	   that does not hand the buffer to a callback leaks an skb. */
++	onu_net_buf_free_t net_buf_put = ctrl->net_dev.onu_net_buf_free;
+ 
+ 	/*
+ 	 * 7.5.1-faithful cpu-egress reader (oracle onu_gpe_egress_cpu_port_handle).
+@@ -9321,8 +9344,20 @@
+ 			continue;
+ 		}
+ 
+-		if (net_pdu_read(&info, net_buf.data) < 0)
++		/* #FAITHFUL-600: from here on the buffer is OWNED by this
++		   iteration -- every exit must either hand it to a callback that
++		   accepts it (return >= 0) or release it via net_buf_put().
++		   The oracle's ownership contract, from mod_onu.ko 0x6862c:
++		       cb(handle, &net_buf) >= 0  ->  callback consumed the skb
++		       cb(handle, &net_buf) <  0  ->  THIS function frees it
++		   plus free() on each of the eight non-delivery branches
++		   (0x682b0 read error, 0x6849c/0x684b8 VLAN-cfg mismatch,
++		    0x6851c bad netdev index, 0x68534/0x68540 no callback,
++		    0x68588 cpu-egress port 1 or 3, 0x68618 LCT consume). */
++		if (net_pdu_read(&info, net_buf.data) < 0) {
++			ONU_NET_BUF_PUT(&net_buf);
+ 			continue;
++		}
+ 
+ 		if (port == 0) {
+ 			/* WAN: no exception header, delivered as received */
+@@ -9330,18 +9365,29 @@
+ 		} else if (port == 2) {
+ 			/* LAN / LCT / exception punt path */
+ 			netdev_port = onu_gpe_lan_exception_handle(ctrl, &net_buf);
+-			if (netdev_port < 0)
++			if (netdev_port < 0) {
++				ONU_NET_BUF_PUT(&net_buf);
+ 				continue;
++			}
+ 		} else {
+-			/* ports 1 and 3 carry no datapath in the 7.5.1 model */
++			/* ports 1 and 3 carry no datapath in the 7.5.1 model.
++			   The oracle still drains the FIFO into a buffer and then
++			   frees it (0x68588 -> 0x68558), which is why the alloc
++			   above is not skipped for these ports. */
++			ONU_NET_BUF_PUT(&net_buf);
+ 			continue;
+ 		}
+ 
+ 		cb = ctrl->net_cb_list[netdev_port].cb[NET_CB_RX];
+ 		netdev_handle = ctrl->net_cb_list[netdev_port].net_dev;
+ 
+-		if (cb)
+-			cb(netdev_handle, &net_buf);
++		if (cb == NULL || netdev_handle == NULL) {
++			ONU_NET_BUF_PUT(&net_buf);
++			continue;
++		}
++
++		if (cb(netdev_handle, &net_buf) < 0)
++			ONU_NET_BUF_PUT(&net_buf);
+ 	}
+ 
+ 	return ONU_STATUS_OK;

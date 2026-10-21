@@ -1,0 +1,62 @@
+#108 Step 6 — onu_init registers the DIE NOTIFIER before the laser-age callback, not after
+
+The oracle's order, read from bytes (`llvm-objdump-18 -d -r --disassemble-symbols=onu_init` on
+port_scoping/oracle_751/ko/mod_onu.ko):
+
+    .init.text+0x43c  lui   $4, %hi(.data)
+    .init.text+0x440  jal   register_die_notifier
+    .init.text+0x444  addiu $4, $4, 0x10                  <- DELAY SLOT: a0 = &onu_die_notifier
+    .init.text+0x448  lui   $4, %hi(octrlg_laser_ageupdate)
+    .init.text+0x44c  jal   optic_register_laser_age_update
+    .init.text+0x450  addiu $4, $4, 0x0                   <- DELAY SLOT: a0 = octrlg_laser_ageupdate
+
+Ours called them in the opposite order. This swaps the two adjacent statements; the arguments,
+the conditions (both unconditional) and everything around them are unchanged.
+
+⚠ SEVERITY IS NULL IN PRACTICE AND THIS PATCH DOES NOT PRETEND OTHERWISE. A kernel panic/die
+notifier and a callback pointer read by mod_optic's measurement thread are unrelated subsystems, and
+no realistic interleaving between two adjacent unconditional calls distinguishes them. It is landed
+because binding rule 2 is faithfulness to the oracle, and because init ORDER is FINISH_PLAN §0
+row 6 — the one observable that EVERY gate we have is blind to, since `ko_audit` compares callee
+SETS and a set has no order. A3 (`reg_effect --diff --calls --init-only`) is the instrument that can
+see it; this is one of the rows it exists to catch.
+
+⚠ `onu_exit` was ALREADY in the oracle's order (unregister_die_notifier, then
+`optic_register_laser_age_update(NULL)` — verified when patch 840 landed) and is NOT touched. Do not
+"make init symmetric with exit": they are different orders in the oracle too.
+
+VERIFICATION: static, and the property is stated before the build — our built mod_onu's
+`onu_init` must call `register_die_notifier` BEFORE `optic_register_laser_age_update` in address
+order, which is the same test applied to the oracle above. No boot is owed for this: it is precisely
+the kind of question the binaries answer.
+diff -urN a/src/drv_onu_linux.c b/src/drv_onu_linux.c
+--- a/src/drv_onu_linux.c	2026-08-18 16:09:09.788089244 +0100
++++ b/src/drv_onu_linux.c	2026-08-18 16:09:09.788385721 +0100
+@@ -2397,10 +2397,25 @@
+ 	   missing, not that the API was never mapped.
+ 	   ⚠ Registered here and NOT in onu_hw_init, because the oracle registers from module init:
+ 	   mod_optic's measure thread can fire before any ONU hardware bring-up. */
+-	optic_register_laser_age_update(octrlg_laser_ageupdate);
+-
++	/* ⭐ ORDER IS THE ORACLE'S, AND IT IS THE OPPOSITE OF WHAT WE HAD (#108 Step 6, patch
++	   999zzm-onu). Verified from bytes in oracle mod_onu `onu_init`:
++	     .init.text+0x440  jal register_die_notifier          (a0 = .data+0x10 in the DELAY SLOT
++	                                                           at +0x444, i.e. &onu_die_notifier)
++	     .init.text+0x44c  jal optic_register_laser_age_update (a0 = octrlg_laser_ageupdate+0 in
++	                                                           the DELAY SLOT at +0x450)
++	   So the die notifier goes in FIRST. We had the two statements the other way round.
++	   ⚠ SEVERITY, STATED HONESTLY: practically null. Both calls are unconditional and touch
++	   unrelated subsystems (a kernel panic/die notifier vs. a callback pointer read by
++	   mod_optic's measure thread), and no realistic interleaving distinguishes them. This is
++	   binding-rule-2 faithfulness on an init ORDER — exactly the observable FINISH_PLAN §0
++	   row 6 exists for, and the row every gate we have is blind to, because `ko_audit`
++	   compares callee SETS and sets have no order.
++	   ⚠ onu_exit's order was ALREADY correct (unregister_die_notifier, then
++	   optic_register_laser_age_update(NULL)) — do not "make it symmetric" with this change. */
+ 	register_die_notifier(&onu_die_notifier);
+ 
++	optic_register_laser_age_update(octrlg_laser_ageupdate);
++
+ 	/* #FAITHFUL-PORT (#223): the oracle runs this GPIO5 stuck-pin probe at the very TAIL of
+ 	   onu_device_init, immediately before its `return 0` (@0x2053c-0x205c0), and stores the
+ 	   result in ctrl+0x1364C. Our onu_device_init is merged into this function, so the tail

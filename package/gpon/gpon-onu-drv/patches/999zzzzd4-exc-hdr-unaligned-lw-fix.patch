@@ -1,0 +1,69 @@
+Fix the AdEL kernel oops in net_pdu_write: read the exception header through an
+aligned copy instead of casting skb->data to a bitfield union.
+
+7 identical oopses on the first boot from flash; the oracle reads that header with
+lbu only (W182) and its downstream frame reads use lwl/lwr, so it never assumes
+4-byte alignment. Full reasoning is in the in-code comment.
+
+diff -urN a/src/drv_onu_lan.c b/src/drv_onu_lan.c
+--- a/src/drv_onu_lan.c	2026-09-03 20:55:25.502855991 +0100
++++ b/src/drv_onu_lan.c	2026-09-03 20:55:25.504330604 +0100
+@@ -4317,6 +4317,8 @@
+ 	ssb_write_t ssb_write;
+ 	uint8_t qid, pix = 0xFF;
+ 	union u_onu_exception_pkt_hdr *hdr;
++	/* aligned landing pad for the exception header — see the #FAITHFUL-FIX below */
++	union u_onu_exception_pkt_hdr hdr_aligned;
+ 	const uint8_t *pkt = data;
+ 	uint32_t len = plen, hdr_len;
+ 
+@@ -4348,7 +4350,48 @@
+ 			break;
+ 		}
+ 
+-		hdr = (union u_onu_exception_pkt_hdr *)pkt;
++		/* 🔴 #FAITHFUL-FIX(exc hdr unaligned, 2026-09-03): READ THE HEADER THROUGH AN
++		   ALIGNED COPY. The old code cast `pkt` (a const uint8_t* straight from
++		   skb->data) to this union and read BITFIELDS from it — and a bitfield read
++		   compiles to a 32-bit `lw`, which on MIPS requires 4-byte alignment.
++		   An Ethernet skb->data sits at 2 mod 4, so this FAULTED.
++		   MEASURED on the first boot from flash: 7 identical kernel oopses,
++		     epc net_pdu_write+0xf0/0x194 [mod_onu]
++		     Cause 00800010 = ExcCode 04 (AdEL, address error on LOAD)
++		     BadVA 828ea002 / 81c9c002 — every one 2 mod 4
++		     faulting insn <8e250000> = lw $5,0($17), $17 = 0x828ea002
++		   Triggered by IPv6 stack transmits on the exc netdev (addrconf_dad_work,
++		   mld_ifc_work, mld_dad_work) right after `exc: entered promiscuous mode`.
++		   ⚠ NO RAM BOOT EVER SHOWED IT — the exc netdev only comes up on this path.
++
++		   ⭐ THE ORACLE NEVER ASSUMES ALIGNMENT, established by decode (W182):
++		     · net_pdu_write @0x67bd8 dereferences `data` EXACTLY FOUR TIMES and every
++		       one is an `lbu` at offset 0..3 — 0x67dc0 lbu +3, 0x67dec lbu +0,
++		       0x67e3c lbu +1, 0x67e4c lbu +2. It NEVER uses `lw` on `data` at all.
++		     · Downstream, anon@0x5e844 (reached via ssb_{i,e}queue_write ->
++		       ssb_data_write) reads the frame with the UNALIGNED pair:
++		       5e8fc lwl $5,0x0($19) / 5e908 lwr $5,0x3($19), and so on for +4 and +8.
++		     · The CALLER passes skb->data UNMODIFIED — mod_onu_netdev 0x250
++		       `lw $6,0xa8($16)` in the jal's delay slot: no +2, no &~3.
++		   ⛔ SO DO NOT "FIX" THIS BY REALIGNING THE SKB IN THE CALLER. The oracle's
++		     skb_copy_expand(skb,2,pad) is gated on `len < 64` (1ac sltiu $3,$2,0x40 /
++		     1b0 beqz $3,0x220) — it is RUNT PADDING, not an alignment step, and for
++		     every frame >= 64 B the oracle hands over a 2-mod-4 pointer and copes.
++		     That prescription was written and withdrawn the same hour; see TASKS.md B1.
++
++		   WHY A COPY RATHER THAN FOUR BYTE READS: our byte mapping already matches the
++		   oracle's (`egress_qid`=byte 0, `ingress_info`=byte 1 with LAN-port-index in
++		   bits 7:6 exactly as the oracle's `ext $5,$5,0x6,0x2` reads it, `gpix`=byte 2,
++		   the ext/dir/side flags in byte 3), so the FIELD SEMANTICS are already right
++		   and only the ACCESS was wrong. memcpy into a stack union is alignment-safe on
++		   the source, 4-byte aligned on the destination, and leaves every field
++		   expression below byte-for-byte identical — whereas re-deriving four hand-rolled
++		   byte extractions would risk a mapping error for no behavioural gain.
++		   ⚠ IN-BOUNDS BY THE EXISTING GUARD: the `plen <= sizeof(...)` early-out above
++		     (the oracle's own `sltiu $2,$18,0x9` @0x67db4 = plen <= 8 -> -1) guarantees
++		     plen > sizeof(hdr_aligned) before we copy sizeof(hdr_aligned) bytes. */
++		memcpy(&hdr_aligned, pkt, sizeof(hdr_aligned));
++		hdr = &hdr_aligned;
+ 
+ 		hdr_len = hdr->ext.ext_bytes ?
+ 				sizeof(*hdr) :

@@ -1,0 +1,117 @@
+Faithful 7.5.1: the GAIN_GS* arm does no FCSI work at all — delete the chip test and both
+CBIAS_CTRL1 transactions, KEEP the IREFVAL conditional
+
+⭐ THE ORACLE'S WHOLE types 0-5 ARM IS FIVE INSTRUCTIONS WITH ZERO CALLS. `movz $3,$4,$6`
+@0x161a4 selects 0x80c when `gain >= 5` and 0x804 otherwise, and 0x8 IS PMA_M_SET_IREFVAL.
+The entire 296-byte optic_ll_mm_prepare contains ONE `jal`, on the error path
+(`re_callees` returns a single callee, optic_debug_print).
+
+⛔ THE ORACLE DOES THE CBIAS/MCAL WORK **NOWHERE**, AND THAT IS ESTABLISHED POSITIVELY — the
+alternative shape ("stock does it elsewhere, or at a different time") is EXCLUDED, not merely
+unobserved. That distinction is the whole value of this spec:
+  · all **47** optic_ll_fcsi_read/write relocations live in `.rel.text` — none in any table, and
+    the table-pusher's address is never taken, so there is no indirect path;
+  · only **TWO** internal sites pass FCSI address 0x15, both inside optic_ll_fcsi_fuses_set,
+    whose clear mask **0x0F77 = UICT|BGPT|BGPV PRESERVES bit 7**;
+  · all **three** optic_ll_fcsi_init tables write CBIAS_CTRL1 = **0x0000**;
+  · the only other writer is optic_register_write, whose sole oracle caller is the USERLAND verb
+    optic_register_set.
+  ⇒ MCAL (`cb_prog_300u`, 300 uA) is **ZERO for the entire life of a stock system.** Ours is a
+    4.5.0 addition that 7.5.1 never performs on this silicon.
+
+🔴 THREE OF THE FOUR PREMISES I HANDED THIS INVESTIGATION WERE WRONG. Recorded because the
+  pattern matters more than the patch:
+  · I said the oracle arm is `(gain < 5) ? 0x80c : 0x804`. **REFUTED — I inverted the `movz`.**
+    `sltiu $6,$5,0x5` makes $6 = (gain < 5), and `movz $3,$4,$6` moves when $6 == 0, i.e. when
+    `gain >= 5`. ⇒ the oracle is `(gain >= 5) ? 0x80c : 0x804`, **our conditional is FAITHFUL**,
+    and W31 §1.4 was right. ⚠ I had read the same `movz` idiom CORRECTLY for type 15 in patch
+    999zzzt and still got it backwards here, because here `$6` is RECOMPUTED by the `sltiu` and
+    is no longer the incoming `mode`. **The idiom is not the trap; the register's provenance is.**
+  · I suggested ours and the oracle "may genuinely differ in sense". REFUTED, same reason.
+  · I said patch `999zu` might fold `is_falcon_chip_a1x()` to a constant here, citing the
+    `general_add` precedent. **REFUTED for mod_optic: 999zu patches `gpon-onu-drv`'s
+    drv_onu_api.h — the ONU package.** The optic build takes drv_optic_common.h's both-defined
+    fallback, so the emitted function carries 2 live `chip_version` relocations, and
+    `optic_ll_status_chip_get` maps **0xA22 -> OPTIC_CHIP_A21**, so the predicate is FALSE and
+    the FCSI block genuinely EXECUTES on our A22 board.
+    ⭐ And the method note that makes that trustworthy: `chip_version` is written via
+    `&chip_version`, which is INVISIBLE to a `var =` grep — a 70-vs-0 count that would have
+    looked like a clean absence. Same blind spot ctx_access has, caught deliberately.
+
+⚠ SAFETY, stated rather than assumed: this IS a measurement-accuracy change — the recurring
+  optic_mm_control_run GS0-2 samples feed reported RX power — but it is **NOT on the laser
+  servo**: MCAL is the measurement module's bias prog, not TXBOSA/TXOMU/mpd. The direction is
+  the safe one: we STOP writing and leave the value stock always holds. Both FCSI return codes
+  were DISCARDED (`grep "= *optic_ll_fcsi"` returns nothing), so this cannot hand userland a
+  return code stock would not — no ABI risk, and gate 6u is unaffected.
+
+DELETED, precisely: the `is_falcon_chip_a1x()` test and its `break`, the "additional 300 uA"
+comment, optic_ll_fcsi_read(FCSI_CBIAS_CTRL1), the whole `gain_selector < 3` MCAL set/clear,
+optic_ll_fcsi_write(FCSI_CBIAS_CTRL1), and the now-unused `uint32_t fcsi` local (measured: it
+had exactly 3 uses, all inside the deleted block).
+KEPT: `reg |= PMA_M_SET_ROP1490N | PMA_M_SET_IREF`, the `gain >= 5 -> IREFVAL` conditional, and
+the `drv_optic_ll_fcsi.h` include (removing it is unrelated cleanup for zero fidelity gain).
+
+PRE-REGISTERED AS RELOCATION COUNTS IN optic_ll_mm_prepare, deliberately NOT as a size (ours
+keeps an out-of-line optic_register_write tail, so size is the wrong instrument):
+    optic_ll_fcsi_read   2 -> 0
+    optic_ll_fcsi_write  1 -> 0
+    chip_version         2 -> 0
+⚠ The `2` reads are branch duplication — one read + one write execute per pass.
+
+⚠ FILED SEPARATELY, NOT TOUCHED HERE: our optic_register_write holds
+`spin_lock_irqsave(&reg_lock)` and, for form == 16 with an address in the FCSI range, calls
+optic_ll_fcsi_write, which calls optic_register_read/write and **re-acquires the same
+non-recursive reg_lock with IRQs off** — a self-deadlock. No driver path reaches it (0 live uses
+of the FCSI *_w16/*_r16 accessors in our .c files) but **optic_register_set is an ioctl/CLI verb,
+so userland can.** Neither introduced nor fixed by this patch.
+diff -urN a/src/drv_optic_ll_mm.c b/src/drv_optic_ll_mm.c
+--- a/src/drv_optic_ll_mm.c	2026-08-21 10:35:02.256045565 +0100
++++ b/src/drv_optic_ll_mm.c	2026-08-21 10:35:02.258170269 +0100
+@@ -65,7 +65,6 @@
+ 					   const uint8_t end )
+ {
+ 	uint32_t reg = OPTIC_MM_M_SET_RESET;
+-	uint32_t fcsi;
+ 	uint8_t i;
+ 
+ 	switch (type) {
+@@ -80,18 +79,26 @@
+ 
+ 		if (gain_selector >= 5)
+ 			reg |= PMA_M_SET_IREFVAL;                    /* 20 uA */
+-
+-		if (is_falcon_chip_a1x())
+-			break;
+-
+-		/* additional 300 uA via FCSI */
+-		optic_ll_fcsi_read (FCSI_CBIAS_CTRL1, &fcsi );
+-		if (gain_selector < 3) {
+-			fcsi |= CBIAS_CTRL1_MCAL;
+-		} else {
+-			fcsi &= ~CBIAS_CTRL1_MCAL;
+-		}
+-		optic_ll_fcsi_write (FCSI_CBIAS_CTRL1, fcsi );
++		/* #FAITHFUL-NO-MCAL (W44): the chip test and the two FCSI transactions that used to
++		   follow are DELETED. 7.5.1's whole types 0-5 arm is FIVE instructions with ZERO
++		   calls -- `movz $3,$4,$6' @0x161a4 selecting 0x80c when gain >= 5 and 0x804
++		   otherwise, where 0x8 IS PMA_M_SET_IREFVAL, i.e. exactly the conditional kept
++		   above. The 296-byte function has ONE `jal' in total and it is on the error path.
++		   ⛔ THE ORACLE DOES THE CBIAS/MCAL WORK **NOWHERE**, and that was established
++		   POSITIVELY rather than by not finding it: all 47 optic_ll_fcsi_read/write
++		   relocations live in .rel.text (none in any table, and the table-pusher's address
++		   is never taken); only TWO internal sites pass FCSI address 0x15, both inside
++		   optic_ll_fcsi_fuses_set, whose clear mask 0x0F77 = UICT|BGPT|BGPV PRESERVES bit 7;
++		   and all three optic_ll_fcsi_init tables write CBIAS_CTRL1 = 0x0000. The only other
++		   writer is optic_register_write, whose sole oracle caller is the userland verb
++		   optic_register_set. ⇒ MCAL (cb_prog_300u, 300 uA) is ZERO for the entire life of a
++		   stock system, so "the oracle does it elsewhere or at a different time" is EXCLUDED,
++		   not merely unobserved.
++		   ⚠ This IS a measurement-accuracy change -- the recurring optic_mm_control_run
++		   GS0-2 samples feed reported RX power -- but it is NOT on the laser servo: MCAL is
++		   the measurement module's bias prog, not TXBOSA/TXOMU/mpd. The direction is the safe
++		   one: we stop writing, leaving the value stock always holds. Both FCSI return codes
++		   were DISCARDED, so this cannot hand userland a code stock would not. */
+ 		break;
+ 	case OPTIC_MEASURE_OFFSET_GS0:
+ 	case OPTIC_MEASURE_OFFSET_GS1:

@@ -1,0 +1,150 @@
+mod_optic: clear RSSI autolevel at both power-level setters, as stock does
+
+The oracle writes `config.measurement.RSSI_autolevel := 0` at EXACTLY TWO addresses in the whole
+module — `sw $zero,0x67c($4)` at bosa_powerlevel_set+0x4 (@0xfd90) and optic_powerlevel_set+0x18
+(@0xfdbc, in the tail j delay slot). Both of ours instead ran GPONSW-998 ("save the level into
+calibrate.auto_powerlevel") and left autolevel ON.
+
+GPONSW-998 is NOT in 7.5.1, established from behaviour rather than a tag: the oracle shadow field
+has exactly two writers, neither entry point has any conditional, and its powerlevel_get is 36 B
+with one branch where ours is 60 B with two. The blocks are byte-identical in the pristine 4.5.0
+tree, trailing-space typo included.
+
+⭐ The feature was unreachable anyway, which is what makes deleting the producer safe: the shadow
+fields only reader is inside optic_powerlevel_get, and NOTHING CALLS THAT FUNCTION in either
+module. The consumer is deleted in this same patch — leaving it would be the shape that cost four
+images when the FCSI injection was removed and its consumer kept computing from it.
+
+⚠ LATENT, not active: RSSI_autolevel defaults to 0 in stock and in our shipped config, so today
+the oracle writes 0 over 0 and our branch never fires. One config edit springs it. What it then
+prevents: on an OLT Change_Power_Level, stock kills the servo; we would leave it running and it
+could override the OLT-commanded TX level on the next tick.
+
+⛔ calibrate.auto_powerlevel is deliberately left DECLARED though now dead: it sits immediately
+before calibrate.temperature_ext, the load-bearing goi_init seed. Removing 4 bytes shifts that
+seed for zero gain. Field removal is a separate later patch.
+
+diff -urN a/src/drv_optic_bosa.c b/src/drv_optic_bosa.c
+--- a/src/drv_optic_bosa.c	2026-09-01 22:49:18.005295969 +0100
++++ b/src/drv_optic_bosa.c	2026-09-01 22:49:18.008567892 +0100
+@@ -286,12 +286,42 @@
+ 	struct optic_control *p_ctrl = p_dev->p_ctrl;
+ 
+ 	/* GPONSW-998: automatic smooth power scaling
+-	 * save the old powerlevel, this powerlevel will be
+-	 * returned to PLOAM state machine during powerlevel_get call
+-	 * if autolevel is switched on
+-	 */
+-	if(p_ctrl->config.measurement.RSSI_autolevel == true)
+-		p_ctrl->calibrate.auto_powerlevel = param->powerlevel ;
++	/* 🔴 #FAITHFUL-PORT(999zzzzzzzz6): STOCK CLEARS RSSI AUTOLEVEL HERE. WE LEFT IT ON.
++	   The oracle writes `config.measurement.RSSI_autolevel := 0` — `sw $zero,0x67c($4)` — at
++	   EXACTLY TWO addresses in the whole module, and both are power-level entry points:
++	   `bosa_powerlevel_set+0x4` @0xfd90 and `optic_powerlevel_set+0x18` @0xfdbc (the latter in
++	   the tail `j`'s DELAY SLOT, so it executes). Census method: a raw-byte scan over all 38,245
++	   instructions, 100% of the AX bytes, agreeing site-for-site with llvm-objdump; 8 sites
++	   touch +0x67c, exactly 2 are `sw $zero`. Positive control: `ctx_access` returns 4
++	   ARG-PASSED for 0x1408 and 0 here, so the detector was live.
++	   ⛔ THE CLEAR IS UNCONDITIONAL AND PRECEDES THE WORKER CALL, so even a level the worker
++	   rejects with -4014 still leaves autolevel disabled. Keep that order.
++
++	   WHAT THIS REPLACES: a GPONSW-998 block that saved the level into
++	   `calibrate.auto_powerlevel` when autolevel was ON. **GPONSW-998 IS NOT IN 7.5.1**,
++	   established from BEHAVIOUR rather than from a tag: the oracle's shadow field at +0x558 has
++	   exactly two writers (`optic_bosa_powerlevel_set`, `optic_ctrl_reset`), neither entry point
++	   contains ANY conditional, and its `optic_powerlevel_get` is 36 B / 9 instructions with ONE
++	   branch (the NULL guard) where ours is 60 B with two. The three blocks are byte-identical
++	   in the pristine 4.5.0 tree, trailing-space `powerlevel ;` typo included.
++	   ⭐ AND THE FEATURE WAS UNREACHABLE ANYWAY, which is why deleting the producer is safe:
++	   the shadow field's ONLY reader is inside `optic_powerlevel_get`, and NOTHING CALLS THAT
++	   FUNCTION — 7.5.1's `mod_onu` imports `optic_powerlevel_set` and not `_get` (positive
++	   control: 12+ other UND `optic_*`), ours matches, and zero `R_MIPS_26` target it in either
++	   `mod_optic`. Its own comment said the value is "returned to PLOAM state machine during
++	   powerlevel_get call"; that call never happens.
++	   ⚠ LATENT, NOT ACTIVE, and said plainly: `RSSI_autolevel` defaults to "0" in stock's
++	   `goi_defaults:144` and in our shipped copy, nothing in bring-up issues `mmcs`, so today
++	   the oracle writes 0 over 0 and our branch never fires. This is a correctness fix; one
++	   config edit springs it. What it then prevents: on an OLT Change_Power_Level, stock kills
++	   the servo and we would leave it running, so the servo could override the OLT's commanded
++	   TX level on the next tick and re-run `optic_mpd_ota_calibration`.
++	   ⛔ `calibrate.auto_powerlevel` IS DELIBERATELY LEFT DECLARED even though it is now dead:
++	   it sits at +0x74c, immediately before `calibrate.temperature_ext` at +0x75c — the
++	   load-bearing `goi_init` seed whose deletion bricks the whole optic half. Removing 4 bytes
++	   shifts it for zero behavioural gain and makes a bisect ambiguous. Field removal is a
++	   separate, later patch. */
++	p_ctrl->config.measurement.RSSI_autolevel = 0;
+ 
+ 	return optic_bosa_powerlevel_set ( p_ctrl, param->powerlevel );
+ }
+@@ -1601,12 +1631,42 @@
+ 	pl = (enum optic_powerlevel) powerlevel;
+ 
+ 	/* GPONSW-998: automatic smooth power scaling
+-	 * save the old powerlevel, this powerlevel will be
+-	 * returned to PLOAM state machine during powerlevel_get call
+-	 * if autolevel is switched on
+-	 */
+-	if(p_ctrl->config.measurement.RSSI_autolevel == true)
+-		p_ctrl->calibrate.auto_powerlevel = powerlevel ;
++	/* 🔴 #FAITHFUL-PORT(999zzzzzzzz6): STOCK CLEARS RSSI AUTOLEVEL HERE. WE LEFT IT ON.
++	   The oracle writes `config.measurement.RSSI_autolevel := 0` — `sw $zero,0x67c($4)` — at
++	   EXACTLY TWO addresses in the whole module, and both are power-level entry points:
++	   `bosa_powerlevel_set+0x4` @0xfd90 and `optic_powerlevel_set+0x18` @0xfdbc (the latter in
++	   the tail `j`'s DELAY SLOT, so it executes). Census method: a raw-byte scan over all 38,245
++	   instructions, 100% of the AX bytes, agreeing site-for-site with llvm-objdump; 8 sites
++	   touch +0x67c, exactly 2 are `sw $zero`. Positive control: `ctx_access` returns 4
++	   ARG-PASSED for 0x1408 and 0 here, so the detector was live.
++	   ⛔ THE CLEAR IS UNCONDITIONAL AND PRECEDES THE WORKER CALL, so even a level the worker
++	   rejects with -4014 still leaves autolevel disabled. Keep that order.
++
++	   WHAT THIS REPLACES: a GPONSW-998 block that saved the level into
++	   `calibrate.auto_powerlevel` when autolevel was ON. **GPONSW-998 IS NOT IN 7.5.1**,
++	   established from BEHAVIOUR rather than from a tag: the oracle's shadow field at +0x558 has
++	   exactly two writers (`optic_bosa_powerlevel_set`, `optic_ctrl_reset`), neither entry point
++	   contains ANY conditional, and its `optic_powerlevel_get` is 36 B / 9 instructions with ONE
++	   branch (the NULL guard) where ours is 60 B with two. The three blocks are byte-identical
++	   in the pristine 4.5.0 tree, trailing-space `powerlevel ;` typo included.
++	   ⭐ AND THE FEATURE WAS UNREACHABLE ANYWAY, which is why deleting the producer is safe:
++	   the shadow field's ONLY reader is inside `optic_powerlevel_get`, and NOTHING CALLS THAT
++	   FUNCTION — 7.5.1's `mod_onu` imports `optic_powerlevel_set` and not `_get` (positive
++	   control: 12+ other UND `optic_*`), ours matches, and zero `R_MIPS_26` target it in either
++	   `mod_optic`. Its own comment said the value is "returned to PLOAM state machine during
++	   powerlevel_get call"; that call never happens.
++	   ⚠ LATENT, NOT ACTIVE, and said plainly: `RSSI_autolevel` defaults to "0" in stock's
++	   `goi_defaults:144` and in our shipped copy, nothing in bring-up issues `mmcs`, so today
++	   the oracle writes 0 over 0 and our branch never fires. This is a correctness fix; one
++	   config edit springs it. What it then prevents: on an OLT Change_Power_Level, stock kills
++	   the servo and we would leave it running, so the servo could override the OLT's commanded
++	   TX level on the next tick and re-run `optic_mpd_ota_calibration`.
++	   ⛔ `calibrate.auto_powerlevel` IS DELIBERATELY LEFT DECLARED even though it is now dead:
++	   it sits at +0x74c, immediately before `calibrate.temperature_ext` at +0x75c — the
++	   load-bearing `goi_init` seed whose deletion bricks the whole optic half. Removing 4 bytes
++	   shifts it for zero behavioural gain and makes a bisect ambiguous. Field removal is a
++	   separate, later patch. */
++	p_ctrl->config.measurement.RSSI_autolevel = 0;
+ 
+ 	return optic_bosa_powerlevel_set ( p_ctrl, pl );
+ }
+@@ -1633,12 +1693,16 @@
+ 	*powerlevel = (uint8_t) pl;
+ 
+ 	/* GPONSW-998: automatic smooth power scaling
+-	 * save the old powerlevel, this powerlevel will be
+-	 * returned to PLOAM state machine during powerlevel_get call
+-	 * if autolevel is switched on
+-	 */
+-	if(p_ctrl->config.measurement.RSSI_autolevel == true)
+-		*powerlevel = p_ctrl->calibrate.auto_powerlevel;
++	/* 🔴 #FAITHFUL-PORT(999zzzzzzzz6): THE AUTOLEVEL OVERRIDE IS DELETED — the oracle's
++	   `optic_powerlevel_get` @0xebf8 is 36 B / 9 instructions with exactly ONE branch (its NULL
++	   guard) and ONE field read. Ours was 60 B with two branches, the extra one being the
++	   GPONSW-998 override that returned `calibrate.auto_powerlevel` instead of the real level.
++	   ⇒ This is the CONSUMER of the producer removed at the two setters above, and it goes in
++	   the SAME patch on purpose: a faithfulness fix that deletes a producer and leaves its
++	   consumer reading a field nobody writes any more is the shape that cost four images when
++	   the FCSI +300 uA injection was removed and `optic_mm_calibrate` kept computing from it.
++	   ⚠ Nothing calls this function in either module, so the deletion is unobservable today —
++	   that is a fact about reachability, not a reason to leave the divergence in. */
+ 
+ 
+ 	return ret;

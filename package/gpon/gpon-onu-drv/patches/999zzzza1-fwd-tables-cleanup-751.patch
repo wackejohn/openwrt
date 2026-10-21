@@ -1,0 +1,195 @@
+# 999zzzza1-fwd-tables-cleanup-751
+#
+# gpe_fwd_tables_cleanup was a STUB returning OK and doing nothing. It is ioctl nr 49
+# (FIO_GPE_FWD_TABLES_CLEANUP, _IO, no payload) — a LIVE, stock-issued ioctl. This ports it.
+#
+# It is also the EIGHTEENTH gpe_fwd_lock acquire site — the one 999zzzy8/999zzzy9 could not take
+# because the function was a stub. With this, our acquire count matches the oracle's 18.
+#
+# DECODED TWICE, INDEPENDENTLY: port_scoping/a4_specs/W147_FWD_TABLES_CLEANUP.md and
+# a4_specs/W149_FWD_TABLES_CLEANUP_DECODE.md. W149 was commissioned without knowing W147 existed;
+# the two AGREE on every comparable claim and W149 looked specifically for a divergence and found
+# none. The old stub comment said to port it "once @0x32020 is pinned" — both specs pinned the whole
+# function, so nothing was left to pin.
+#
+# THE ALGORITHM (ORACLE @0x3571c, 0x234 = 564 B), in its own order:
+#   lock    _onu_lock_get(&ctrl->gpe_fwd_lock) — return DISCARDED by stock
+#   STEP 1  quiesce all bridge ports. 88 == pe_tbl_cfg[1].w2 == ONU_GPE_BRIDGE_PORT_TABLE_SIZE.
+#           Read PE table 0x41, instance 0x3f, index i; `valid` is BIT 31 of data[0]. Record which
+#           were valid in a 12-BYTE (96-bit) STACK bitmap, THEN clear them.
+#   STEP 2  wipe seven COP tables IN THIS ORDER: { 9, 10, 26, 27, 2, 1, 34 }, via
+#           cop_table_init(id, id) with BOTH ARGS EQUAL — `move $5,$4` sits in the jal's DELAY SLOT
+#           @0x35834.
+#   STEP 3  clear the learning-limitation table. 128 == cop_tbl_cfg[11].w2. COP table 11,
+#           instance 1, read cmd 3, data[0] &= ~0xFFFF, write cmd 4.
+#   STEP 4  re-add the default FID: an all-zero entry through gpe_fid_add; if it succeeds but the
+#           index is not 0, the result is -3099.
+#   restore put the recorded ports back; ABORT the remainder on the first failure.
+#   return  `movn $22,$17,$17` @0x35924 — the early error if there was one, else the late one.
+#
+# ⛔ rc == 8 IS SUCCESS for cop_table_init, and rc == 0 is a SILENT EARLY EXIT that leaves err = 0.
+# Treating 8 as a failure aborts the wipe half-done and leaves the forwarding tables in a state
+# neither stock nor we ever produce. Every other value is err = -4000 - rc.
+#
+# ⛔ THE BITMAP IS RECORDED BEFORE THE CLEAR. A port that clears first and reads back to decide what
+# to restore restores NOTHING, because by then every port reads invalid. That ordering is the whole
+# reason the oracle carries a stack bitmap at all.
+#
+# ⚠ THE INSTANCE IS 0x3f, NOT 1. Both the read and the write use ONU_GPE_ALL_PE_MASK, matching
+# `addiu $2,$zero,0x3f` @0x3b9ac — the same constant patch 999zzzy3 (r301) fixed in
+# gpe_bridge_port_valid, where we had been using 1.
+#
+# ⚠ WE KEEP THE ORACLE'S DISCARDED LOCK RETURN. `_onu_lock_get` tail-jumps to down_interruptible and
+# stock ignores the result, so a signal leaves the body running unlocked. That is faithful, and it is
+# recorded here as a known hazard rather than silently "fixed" — changing it would be an ours-only
+# divergence on a path stock has run for years.
+#
+# ⚠ BEHAVIOUR CHANGE: a stock-issued ioctl that previously did nothing now wipes and rebuilds the
+# forwarding tables. That is the point — it is what stock does — but it is a real state change on a
+# live ioctl, not a no-op made faithful on paper.
+#
+# ⚠ NOT claimed: bench validation. This ioctl is issued at driver de-init/reset and nothing on this
+# bench drives it; the PON side is unexercised. The evidence is two independent oracle decodes.
+#
+diff -urN a/src/drv_onu_abi751_stubs.c b/src/drv_onu_abi751_stubs.c
+--- a/src/drv_onu_abi751_stubs.c	2026-08-29 18:21:31.650428053 +0100
++++ b/src/drv_onu_abi751_stubs.c	2026-08-29 18:21:31.650809720 +0100
+@@ -45,13 +45,10 @@
+ 	return ONU_STATUS_OK;
+ }
+ 
+-/* gpe_fwd_tables_cleanup: REAL oracle fn @0x3571c (564B), NOT a no-op — a de-init cleanup that
+- * iterates 88 entries over table-ids {9,0xa,0x1a,0x1b,2,1,0x22} under _onu_lock_get via a table-op
+- * helper @0x32020 (near gpe_ext_vlan_get; needs precise symbol-size RE). DEFERRED: invoked only at
+- * driver de-init/reset, never during clone bring-up, so the no-op is benign; port once @0x32020 is
+- * pinned. (Triaged 2026-07-21, task #71.) */
+-enum onu_errorcode gpe_fwd_tables_cleanup(struct onu_device *p_dev)
+-{ return onu_abi751_stub_void(p_dev); }
++/* gpe_fwd_tables_cleanup: PORTED 2026-08-29 (#FAITHFUL D-wave8i) into drv_onu_gpe_tables.c,
++ * beside the table helpers it needs — stub removed. The old triage said "port once @0x32020 is
++ * pinned"; a4_specs/W147 and W149 pinned the whole function independently and AGREE on every
++ * comparable claim, so nothing was left to pin. */
+ /* lan_netdev_os_init: oracle @0x4d9a0 (856B) = Linux MDIO-bus glue (mdiobus_alloc_size + 3.10
+  * mdiobus API, external-PHY management). INTENTIONAL no-op (deliberate divergence, cf. D22): the
+  * MA5671A is an SFP with no external LAN PHYs, and our 6.12 netdev module (mod_onu_netdev) owns
+diff -urN a/src/drv_onu_gpe_tables.c b/src/drv_onu_gpe_tables.c
+--- a/src/drv_onu_gpe_tables.c	2026-08-29 18:21:31.650526899 +0100
++++ b/src/drv_onu_gpe_tables.c	2026-08-29 18:21:31.651404538 +0100
+@@ -2029,6 +2029,117 @@
+     The FID table is not microcode supported.
+    	See hardware coprocessor microcode documentation.
+ */
++/** #FAITHFUL D-wave8i: gpe_fwd_tables_cleanup — ORACLE @0x3571c, 0x234 (564 B), ioctl nr 49
++    (FIO_GPE_FWD_TABLES_CLEANUP, _IO, no payload). Decoded TWICE and independently, by
++    a4_specs/W147 and a4_specs/W149, which agree on every comparable claim.
++
++    THE ALGORITHM, in the oracle's own order:
++      lock                                    _onu_lock_get(&ctrl->gpe_fwd_lock) — return DISCARDED
++      STEP 1  quiesce all bridge ports        88 == pe_tbl_cfg[1].w2 == ONU_GPE_BRIDGE_PORT_TABLE_SIZE
++              read PE table 0x41, inst 0x3f, index i; bit 31 of data[0] is `valid`
++              record which were valid in a 12-BYTE (96-bit) STACK bitmap, THEN clear
++      STEP 2  wipe seven COP tables IN THIS ORDER   { 9, 10, 26, 27, 2, 1, 34 }
++              cop_table_init(id, id) — BOTH ARGS EQUAL (`move $5,$4` in the jal's DELAY SLOT
++              @0x35834). rc == 8 IS SUCCESS; rc == 0 is a SILENT early exit leaving err = 0;
++              anything else is err = -4000 - rc
++      STEP 3  clear the learning-limitation table  128 == cop_tbl_cfg[11].w2, COP table 11, inst 1
++              read cmd 3, data[0] &= ~0xFFFF, write cmd 4
++      STEP 4  re-add the default FID          all-zero entry; if rc == 0 and index != 0 -> -3099
++      restore put the recorded bridge ports back; ABORTS the remainder on first failure
++      return  `movn $22,$17,$17` @0x35924 == early error if any, else the late (restore) error
++
++    ⛔ rc == 8 IS SUCCESS. Treating cop_table_init's 8 as a failure aborts the wipe half-done and
++       leaves the forwarding tables in a state neither stock nor we ever produce.
++    ⛔ THE BITMAP IS RECORDED BEFORE THE CLEAR, not after: a port that clears first and reads back
++       restores nothing, because every port then reads invalid.
++    ⚠ The oracle DISCARDS _onu_lock_get's return (W149 §7). We keep that — a signal leaves the body
++       running unlocked, which is faithful; it is recorded as a hazard rather than silently fixed.
++    ⚠ This is the EIGHTEENTH gpe_fwd_lock acquire site, the one 999zzzy8/999zzzy9 could not take
++       because this function was still a stub. With it, we match the oracle's 18. */
++enum onu_errorcode gpe_fwd_tables_cleanup(struct onu_device *p_dev)
++{
++	struct onu_control *ctrl = (struct onu_control *)p_dev->ctrl;
++	struct gpe_table_entry entry;
++	uint32_t bitmap[3] = { 0, 0, 0 };	/* 96 bits, oracle: 12 B on the stack */
++	enum onu_errorcode err = ONU_STATUS_OK;
++	enum onu_errorcode late = ONU_STATUS_OK;
++	enum onu_errorcode ret;
++	uint32_t i;
++	static const uint32_t cop_ids[7] = { 9, 10, 26, 27, 2, 1, 34 };
++
++	_onu_lock_get(&ctrl->gpe_fwd_lock, "&ctrl->gpe_fwd_lock");
++
++	/* STEP 1 — record, then quiesce. */
++	for (i = 0; i < ONU_GPE_BRIDGE_PORT_TABLE_SIZE; i++) {
++		memset(&entry, 0, sizeof(entry));
++		entry.id = ONU_GPE_BRIDGE_PORT_TABLE_ID;
++		entry.instance = ONU_GPE_ALL_PE_MASK;	/* 0x3f, oracle @0x3b9ac */
++		entry.index = i;
++		ret = TABLE_GET(ctrl, &entry);
++		if (ret) { err = ret; goto restore; }
++
++		if (entry.data.bridge_port.valid) {
++			bitmap[i >> 5] |= 1u << (i & 31);
++			entry.data.bridge_port.valid = 0;
++			ret = gpe_table_entry_set(p_dev, &entry);
++			if (ret) { err = ret; goto restore; }
++		}
++	}
++
++	/* STEP 2 — wipe the seven forwarding COP tables, in the oracle's order. */
++	for (i = 0; i < 7; i++) {
++		enum cop_errorcode crc = cop_table_init(cop_ids[i], cop_ids[i]);
++
++		if (crc == 8)			/* 8 IS SUCCESS */
++			continue;
++		if (crc == 0)			/* silent early exit, err stays OK */
++			goto restore;
++		err = (enum onu_errorcode)(-4000 - (int)crc);
++		goto restore;
++	}
++
++	/* STEP 3 — clear the learning-limitation table. */
++	for (i = 0; i < ONU_GPE_LEARNING_LIMITATION_TABLE_SIZE; i++) {
++		memset(&entry, 0, sizeof(entry));
++		entry.id = ONU_GPE_LEARNING_LIMITATION_TABLE_ID;	/* 11 */
++		entry.instance = 1;
++		entry.index = i;
++		ret = TABLE_READ(ctrl, &entry);			/* cmd 3 */
++		if (ret) { err = ret; goto restore; }
++
++		entry.data.message.data[0] &= ~0xFFFFu;
++		ret = gpe_table_entry_write(p_dev, &entry);	/* cmd 4 */
++		if (ret) { err = ret; goto restore; }
++	}
++
++	/* STEP 4 — re-add the default FID; it MUST land at index 0. */
++	memset(&entry, 0, sizeof(entry));
++	ret = gpe_fid_add(p_dev, &entry);
++	if (ret == ONU_STATUS_OK && entry.index != 0)
++		ret = (enum onu_errorcode)(-3099);
++	if (ret) {
++		ONU_DEBUG_ERR("Default FID add failed, ret=%d", ret);
++		err = ret;
++	}
++
++restore:
++	for (i = 0; i < ONU_GPE_BRIDGE_PORT_TABLE_SIZE; i++) {
++		if (!(bitmap[i >> 5] & (1u << (i & 31))))
++			continue;
++		memset(&entry, 0, sizeof(entry));
++		entry.id = ONU_GPE_BRIDGE_PORT_TABLE_ID;
++		entry.instance = ONU_GPE_ALL_PE_MASK;
++		entry.index = i;
++		if (TABLE_GET(ctrl, &entry)) { late = ONU_STATUS_ERR; break; }
++		entry.data.bridge_port.valid = 1;
++		ret = gpe_table_entry_set(p_dev, &entry);
++		if (ret) { late = ret; break; }		/* ABORTS the rest, as the oracle does */
++	}
++
++	onu_lock_release(&ctrl->gpe_fwd_lock);
++	return err ? err : late;
++}
++
+ enum onu_errorcode gpe_fid_add(	struct onu_device *p_dev,
+ 				struct gpe_table_entry *in)
+ {

@@ -1,0 +1,232 @@
+# #152 BUNDLE A -- the NOTIFICATION FIFO model: a size argument, a heap buffer, and the PLOAM
+# FIFO at the depth stock gives it. All three oracle sites read myself in the .ko.
+#
+# 1. 🔴 THE PLOAM NOTIFICATION FIFO IS HALF STOCK'S DEPTH.
+#    ORACLE ploam_context_init @0x699B0 calls onu_fifo_init with `addiu $6,$zero,0x2000` in the
+#    jal's delay slot -- 8192. Ours had no size argument at all and used the single compile-time
+#    ONU_FIFO_SIZE, which resolves to 8*512 = 4096 (INCLUDE_CLI_DUMP_SUPPORT is undefined -- the
+#    16*8*512 branch is dead in our build). That FIFO carries the PLOAM and alarm notifications
+#    omcid consumes; at half depth an event burst overflows and each dropped record is counted in
+#    fifo->lost and thrown away. Fiber-less it never fills, which is precisely why this had to be
+#    read off the binary instead of measured.
+#
+# 2. onu_fifo_init GAINS ITS THIRD ARGUMENT AND A HEAP BUFFER. The oracle's whole struct is 0x4C
+#    bytes (`IFXOS_MemAlloc(0x4c)` @0x210C4 for the per-FD copy), with the buffer pointer at
+#    +0x3C from `IFXOS_MemAlloc(size + 4)` @0x1F6C4/@0x1F6CC. Ours embedded a fixed array, which
+#    is what forced one size on both FIFOs -- and inflated struct onu_control and every
+#    struct onu_device by 4 KB.
+#
+# 3. ⭐⭐ THE `+ 4` IS NOT PADDING. IT GUARDS A REAL OUT-OF-BOUNDS READ INSIDE IFXOS, and I only
+#    found it by asking why the oracle over-allocates. In ifx_fifo.c:
+#      - writeElement treats pEnd as EXCLUSIVE and wraps on `pWrite == pEnd`, so writes are safe;
+#      - readElement advances `pRead += SIZE_HEADER + SIZE_TRAILER + elSizeUL` and then range-
+#        checks with `pRead > pEnd` -- `>`, NOT `>=` -- so pRead can come to rest exactly ON pEnd;
+#      - the next peekElement/readElement evaluates `pPeekRead[0] == ~0` BEFORE the
+#        `(pEnd - pPeekRead) <= HEADER+TRAILER` term, and C short-circuits left to right, so it
+#        DEREFERENCES pEnd.
+#    Stock's extra word absorbs that read. Our embedded array had no slack, so it fell into
+#    whatever followed buf[] in the struct. Keep the + 4.
+#
+# 4. The FIFO name is "irq", not "ploam" -- $LC49 @0x699A0, resolved by SYMBOL INDEX rather than
+#    by label text, because $LC names repeat once per translation unit and there are several
+#    $LC49s in this module. The name reaches onu_spin_lock_init and every FIFO error message.
+#
+# ⚠ ONE DELIBERATE DIVERGENCE, ours-context and not oracle-preference: on an IFX_Var_Fifo_Init
+# failure the oracle does NOT free the buffer -- it leaves it for onu_fifo_delete, which is safe
+# THERE because its caller owns a heap fifo struct it frees. Our two callers return an error
+# WITHOUT calling onu_fifo_delete, so a literal transcription would leak. The path requires
+# kmalloc to hand back a misaligned pointer, i.e. it is effectively unreachable; freeing removes
+# the question at no cost.
+#
+# ⚠ AND ONE ADDITION THAT IS LOAD-BEARING RATHER THAN COSMETIC: onu_fifo_delete now clears the
+# IFX_VFIFO descriptor. The oracle's fifo struct is heap-allocated and its caller NULLs the owning
+# pointer immediately after freeing (@0x210A8-0x210B0), so a stale descriptor is unreachable
+# there. Ours is EMBEDDED in onu_control / onu_device and outlives the buffer, and
+# onu_fifo_write() does not consult fifo->mask before calling IFX_Var_Fifo_writeElement -- so
+# without the memset a post-delete write would go through pStart/pWrite into freed memory.
+# Zeroed, writeElement's `pWrite >= pEnd` entry check rejects it (0 >= 0) and it fails safe.
+# Introducing a use-after-free while fixing a depth is not a trade worth making.
+#
+# ⬜ SPLIT OUT DELIBERATELY -> TASK #157: the per-FD event FIFO. Stock's onu_event_enable_set
+# (@0x21054, ~300 B) tears down and RE-CREATES it on every enable, under ctrl+0xE94C, sizing it
+# from the requested mask (@0x210E4-0x21114: bit12 -> 0x4000, bit4 -> 0x2000, bit15 -> 0x1000,
+# bit19 -> 0x80, else 0x200), and heap-allocates the fifo struct itself. Ours is created once at
+# open and onu_event_enable_set is two lines that store the mask. That is a whole mechanism, it
+# lives in the event/device layer rather than ploam.c, and omcid exercises it on EVERY boot --
+# so it is bench-testable and earns its own patch and its own boot. 999d passes ONU_FIFO_SIZE at
+# that call site explicitly, preserving today's behaviour exactly.
+#
+# ⛔ NO IN-BAND TEST FOR THE PLOAM DEPTH ITSELF: the "irq" FIFO only fills with PLOAM traffic.
+# The device FIFO half IS exercised by omcid at boot, which is why this patch wants r94's boot.
+# Acceptance is gate 2al plus the oracle reads cited above.
+#
+# ⚠ FILENAME `999d-`, not `1001-`: OpenWrt applies patches in LEXICAL order. See the 999a header.
+#
+diff -ru a/src/drv_onu_api.h b/src/drv_onu_api.h
+--- a/src/drv_onu_api.h
++++ b/src/drv_onu_api.h
+@@ -129,6 +129,13 @@
+ /** size of the notification FIFO */
+ #  define ONU_FIFO_SIZE                  8*512
+ #endif
++/** #FAITHFUL-PORT (patch 999d): size of the PLOAM/IRQ notification FIFO.
++    ORACLE ploam_context_init @0x699B0 passes `addiu $6,$zero,0x2000` — 8192, TWICE the
++    4096 our single ONU_FIFO_SIZE gave it. That FIFO carries the PLOAM and alarm
++    notifications omcid consumes; at half depth an event burst overflows it and every
++    dropped record is counted in fifo->lost and silently discarded. Fiber-less it never
++    fills, which is exactly why this had to come off the binary rather than a bench run. */
++#define ONU_FIFO_SIZE_IRQ                8192
+ 
+ #define ONU_VER_FW_MIN_MAJOR  0
+ #define ONU_VER_FW_MIN_MINOR  3
+@@ -160,9 +167,13 @@
+ 	/**
+ 	FIFO overhead */
+ 	IFX_VFIFO data;
+-	/**
+-	FIFO buffer by itself */
+-	uint8_t buf[ONU_FIFO_SIZE];
++	/** #FAITHFUL-PORT (patch 999d): THE FIFO BUFFER IS HEAP-ALLOCATED, NOT EMBEDDED.
++	    ORACLE onu_fifo_init @0x1F69C: `IFXOS_MemAlloc(size + 4)` @0x1F6C4/@0x1F6CC with the
++	    result stored at fifo+0x3C, and the whole oracle struct is 0x4C bytes (its per-FD
++	    copy is `IFXOS_MemAlloc(0x4c)` @0x210C4/@0x210C8) — far too small to hold a buffer.
++	    Ours embedded a fixed ONU_FIFO_SIZE array, which forced ONE compile-time size on
++	    both FIFOs and inflated struct onu_control and every struct onu_device by 4 KB. */
++	uint8_t *buf;
+ 	/**
+ 	number of lost elements */
+ 	uint32_t lost;
+@@ -890,8 +901,11 @@
+ /** execute Command Line instruction */
+ enum onu_errorcode onu_cli(struct onu_device *p_dev, char *param);
+ 
+-/** initialization of overhead resources (lock) */
+-enum onu_errorcode onu_fifo_init(struct onu_fifo *fifo, const char *p_name);
++/** initialization of overhead resources (buffer + lock).
++    ORACLE onu_fifo_init @0x1F69C takes the buffer size as a THIRD argument (a2), which is
++    how stock gives its two FIFOs different depths from one function. */
++enum onu_errorcode onu_fifo_init(struct onu_fifo *fifo, const char *p_name,
++				 const uint32_t size);
+ 
+ /** delete / free of overhead resources (lock) */
+ enum onu_errorcode onu_fifo_delete(struct onu_fifo *fifo);
+diff -ru a/src/drv_onu_common.c b/src/drv_onu_common.c
+--- a/src/drv_onu_common.c
++++ b/src/drv_onu_common.c
+@@ -150,18 +150,51 @@
+ /** chip version */
+ enum gpe_chip gpe_chip_version = GPE_CHIP_UNKNOWN;
+ 
+-enum onu_errorcode onu_fifo_init(struct onu_fifo *fifo, const char *p_name)
++/* #FAITHFUL-PORT (patch 999d): ORACLE onu_fifo_init @0x1F69C, 188 B, transcribed.
++     fifo->name (+0x48) = p_name; mask (+0x18) = 0; lost (+0x40) = 0; overflow (+0x44) = 0
++     buf (+0x3C) = IFXOS_MemAlloc(size + 4)          @0x1F6C4 `addiu $4,$6,0x4`
++     if (!buf) { onu_debug_print(2, ...); return -2; }               (ONU_STATUS_ALLOC_ERR)
++     IFX_Var_Fifo_Init(&fifo->data (+0x1C), buf, buf + size, size)   @0x1F6F8-0x1F708
++     if (that failed) { onu_debug_print(2, ...); return -1; }
++     return onu_spin_lock_init(fifo, p_name) ? -1 : 0
++
++   ⭐⭐ THE `+ 4` IS NOT PADDING — IT GUARDS A REAL OUT-OF-BOUNDS READ INSIDE IFXOS.
++   IFX_Var_Fifo_writeElement treats pEnd as EXCLUSIVE and wraps on `pWrite == pEnd`, so the
++   write path never touches it. The READ path does not: readElement advances with
++   `pRead += SIZE_HEADER + SIZE_TRAILER + elSizeUL` and then range-checks with
++   `pRead > pEnd` — `>`, not `>=` — so pRead can come to rest exactly ON pEnd. The next
++   peekElement/readElement then evaluates `pPeekRead[0] == ~0` BEFORE the
++   `(pEnd - pPeekRead) <= HEADER+TRAILER` term (C short-circuits left to right), i.e. it
++   dereferences pEnd. Stock's extra word absorbs that; our embedded array had no slack, so
++   the read fell into whatever followed buf[] in the struct. Keep the + 4.
++
++   ⚠ ONE DELIBERATE DIVERGENCE, and it is ours-context not oracle-preference: the oracle
++   does NOT free the buffer when IFX_Var_Fifo_Init fails — it leaves it for onu_fifo_delete,
++   which is safe THERE because its caller (onu_event_enable_set) owns a heap fifo struct it
++   frees. Our two callers return an error WITHOUT calling onu_fifo_delete, so a literal
++   transcription would leak. The path needs kmalloc to return a misaligned pointer, so it is
++   effectively unreachable; freeing costs nothing and removes the question. */
++enum onu_errorcode onu_fifo_init(struct onu_fifo *fifo, const char *p_name,
++				 const uint32_t size)
+ {
+ 	fifo->name = p_name;
+ 	fifo->mask = 0;
+ 	fifo->overflow = 0;
+ 	fifo->lost = 0;
+ 
++	fifo->buf = IFXOS_MemAlloc(size + 4);
++	if (fifo->buf == NULL) {
++		ONU_DEBUG_ERR("Can't allocate fifo %s.", p_name);
++		return ONU_STATUS_ALLOC_ERR;
++	}
++
+ 	if (IFX_Var_Fifo_Init(&fifo->data,
+ 			      (ulong_t *) &fifo->buf[0],
+-			      (ulong_t *) &(fifo->buf[ONU_FIFO_SIZE]),
+-			      ONU_FIFO_SIZE) != IFX_SUCCESS) {
++			      (ulong_t *) &(fifo->buf[size]),
++			      size) != IFX_SUCCESS) {
+ 		ONU_DEBUG_ERR("Can't initialize fifo %s.", p_name);
++		IFXOS_MemFree(fifo->buf);
++		fifo->buf = NULL;
+ 		return ONU_STATUS_ERR;
+ 	}
+ 
+@@ -173,9 +206,26 @@
+ 
+ enum onu_errorcode onu_fifo_delete(struct onu_fifo *fifo)
+ {
++	enum onu_errorcode ret = ONU_STATUS_OK;
++
+ 	if (onu_spin_lock_delete(&fifo->lock) != 0)
+-		return ONU_STATUS_ERR;
+-	return ONU_STATUS_OK;
++		ret = ONU_STATUS_ERR;
++
++	/* #FAITHFUL-PORT (patch 999d): free the buffer patch 999d started allocating.
++	   ⚠ CLEARING THE DESCRIPTOR IS OURS AND IT IS LOAD-BEARING. The oracle's struct onu_fifo
++	   is itself heap-allocated and its caller NULLs the owning pointer right after the free
++	   (@0x210A8-0x210B0), so a stale IFX_VFIFO is unreachable there. Ours is EMBEDDED in
++	   struct onu_control / struct onu_device and outlives the buffer, and onu_fifo_write()
++	   does not consult fifo->mask before calling IFX_Var_Fifo_writeElement — so without this
++	   memset a post-delete write would go through pStart/pWrite into freed memory. Zeroed,
++	   writeElement's `pWrite >= pEnd` entry check rejects it (0 >= 0) and it fails safe. */
++	if (fifo->buf != NULL) {
++		IFXOS_MemFree(fifo->buf);
++		fifo->buf = NULL;
++	}
++	memset(&fifo->data, 0, sizeof(fifo->data));
++
++	return ret;
+ }
+ 
+ STATIC enum onu_errorcode onu_fifo_clone_entry(struct onu_fifo *fifo,
+@@ -750,7 +800,14 @@
+ 
+ 	memset(p_dev, 0x00, sizeof(struct onu_device));
+ 
+-	if (onu_fifo_init(&p_dev->nfc_fifo, "device") != ONU_STATUS_OK)
++	/* ⬜ NOT the oracle's size, and deliberately left alone by patch 999d. Stock derives it
++	   from the requested event mask in onu_event_enable_set (@0x210E4-0x21114:
++	   bit12 -> 0x4000, bit4 -> 0x2000, bit15 -> 0x1000, bit19 -> 0x80, else 0x200) and
++	   re-creates the FIFO on every enable, under ctrl+0xE94C. Ours is created once at open
++	   with a fixed size and onu_event_enable_set only stores the mask. That is a separate,
++	   BENCH-EXERCISABLE divergence (omcid calls the ioctl every boot) and it gets its own
++	   patch — see task #157. 999d only lands the signature and the PLOAM depth. */
++	if (onu_fifo_init(&p_dev->nfc_fifo, "device", ONU_FIFO_SIZE) != ONU_STATUS_OK)
+ 		return ONU_STATUS_ERR;
+ 
+ #ifndef ONU_LIBRARY
+diff -ru a/src/drv_onu_ploam.c b/src/drv_onu_ploam.c
+--- a/src/drv_onu_ploam.c
++++ b/src/drv_onu_ploam.c
+@@ -2710,7 +2710,12 @@
+ 	ctrl->ploam_ctx.ctrl = ctrl;
+ 
+ 
+-	if (onu_fifo_init(&ctrl->nfc_fifo, "ploam") != 0)
++	/* #FAITHFUL-PORT (patch 999d): 8192, and the name is "irq".
++	   ORACLE @0x699A0-0x699B4: a0 = ploam_ctx_base + 0xF0DC, a1 = $LC49 = "irq" (resolved by
++	   SYMBOL INDEX, not by name — $LC labels repeat once per translation unit), a2 =
++	   `addiu $6,$zero,0x2000`. Ours passed the shared 4096 ONU_FIFO_SIZE and called it
++	   "ploam"; the name reaches onu_spin_lock_init and every FIFO error message. */
++	if (onu_fifo_init(&ctrl->nfc_fifo, "irq", ONU_FIFO_SIZE_IRQ) != 0)
+ 		return -1;
+ 
+ 	ctrl->nfc_fifo.mask = 0xFFFFFFFF;

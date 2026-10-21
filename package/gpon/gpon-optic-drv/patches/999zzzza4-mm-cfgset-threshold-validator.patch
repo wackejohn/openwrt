@@ -1,0 +1,111 @@
+🔴🔴 CORRECTED BY 999zzzzb3 — THE SHIFT IN THIS PATCH IS WRONG. It uses
+`OPTIC_FLOAT2INTSHIFT_POWER` (14); the oracle uses a literal **17** at both `mm_cfg_set` sites
+(`addiu $5,$zero,0x11` at 0x86e0 and 0x87f0), and `mm_cfg_get` divides by 2^17 = 131072 to match.
+⇒ Any statement below about the reject threshold is off by 8x: `optic_shift_u32(x, 17)` overflows at
+x >= 32768, whereas the shift 14 shipped here only rejects at x >= 262144. So as written this
+validator accepted an 8x WIDER range than stock. The formula direction and the call sequence were
+right; only the amount was wrong.
+⚠ It was invisible because the GET side used the SAME wrong constant, so a set-then-get round trip
+returned the correct number — consistently wrong cancels. Only comparing each side against the
+ORACLE separately exposes it, which is W54's inverse-pair self-test. Read 999zzzzb3 before this file.
+
+Faithful 7.5.1: mm_cfg_set's RSSI thresholds go through the CHECKED shift, which is a HARD INPUT
+VALIDATOR — we silently accepted values stock rejects with -4707
+
+🔴 A USERLAND-VISIBLE ABI DIVERGENCE ON AN IOCTL HANDLER, which is the class that matters (gate 6u /
+FINISH_PLAN §0 row 3). Our return set was {OPTIC_STATUS_ERR, OPTIC_STATUS_OK}; the oracle's is
+{0, -1, **-4707**}. `optic_shift_u32(threshold, 17, &err)` REJECTS any value **>= 32768** with
+OPTIC_STATUS_SHIFT_OVERFLOW. W56 established the accept set as EXACTLY 0..32767 by EXECUTING the
+decoded `sllv/addiu/srlv/addiu/srl/beq` round-trip over 0..200000 — a measured domain, not a bound
+inferred from a width. ⇒ A host sending 40000 uW got a silently truncated threshold from us and a
+clean error from stock, and the RSSI auto-levelling loop then regulates against a wrong bound.
+
+⛔ TWO THINGS THAT MUST STAY CALLS, both the same trap one level apart:
+· **Do not hoist the rounding term.** The only additive term in the whole function is one `+1` at
+  .text+0x4350 INSIDE `optic_div_round_u32`, applied iff `2*(a%b) >= b`. Its portable form is
+  "+500 between the <<17 and the /1000" — but calling the helper IS how you get it; writing it out
+  as well would double it.
+· **Do not inline `optic_shift_u32`'s own `-1`/`+1`** (0x3e24/0x3e2c). They sit BETWEEN its `sllv`
+  and its `beq` and are the OVERFLOW ROUND-TRIP CHECK, not the value. Folding them into the result
+  computes `x` instead of `x << 17` — the 999zzzz9 shape, inside the helper this time.
+
+⚠ NON-ATOMICITY IS FAITHFUL AND IS PRESERVED. W56 measured the oracle storing wire fields 1-14
+(ctrl+0x658..0x67c) at 0x86d4..0x87b4 — BEFORE the first helper call — so a rejected threshold still
+commits 14 of 19 fields. Our field copies sit above this block for the same reason. ⛔ Do not "fix"
+this by moving validation to the top of the function; that would be a real behaviour change.
+
+⚠ The divide's error is propagated even though it is unobservable in practice (b is the literal 1000;
+W56 proves the -4703 arm algebraically dead for unsigned inputs, since `a - a%b == q*b <= a < 2^32`).
+Gate 6u measures the return SET, not the reachable subset.
+diff -urN a/src/drv_optic_mm.c b/src/drv_optic_mm.c
+--- a/src/drv_optic_mm.c	2026-08-22 00:38:30.081252819 +0100
++++ b/src/drv_optic_mm.c	2026-08-22 00:38:30.082301119 +0100
+@@ -58,6 +58,8 @@
+ {
+ 	struct optic_control *p_ctrl = p_dev->p_ctrl;
+ 	struct optic_config_measurement *cm = &(p_ctrl->config.measurement);
++	enum optic_errorcode ret = OPTIC_STATUS_OK;
++	uint32_t temp;
+ 
+ 	if (param == NULL)
+ 		return OPTIC_STATUS_ERR;
+@@ -80,15 +82,50 @@
+ 	cm->meas_dark_current_1490_rssi = param->rssi_1490_dark_ref;
+ 
+ 	cm->RSSI_autolevel = param->RSSI_autolevel;
+-	/* uW -> mW and scaling to integer power values */
+-	cm->RSSI_1490threshold_low =
+-		optic_uint_div_rounded(
+-			param->RSSI_1490threshold_low <<
+-			OPTIC_FLOAT2INTSHIFT_POWER, 1000);
+-	cm->RSSI_1490threshold_high =
+-			optic_uint_div_rounded(
+-			param->RSSI_1490threshold_high <<
+-			OPTIC_FLOAT2INTSHIFT_POWER, 1000);
++	/* uW -> mW and scaling to integer power values.
++	   🔴🔴 #FAITHFUL (W56 THRESHOLD VALIDATOR): `optic_shift_u32' IS A HARD INPUT VALIDATOR
++	   HERE, AND THE PLAIN `<<' WAS SILENTLY ACCEPTING WHAT STOCK REJECTS. This is an ioctl
++	   handler, so the divergence is userland-visible: our return set was
++	   {OPTIC_STATUS_ERR, OPTIC_STATUS_OK} and the oracle's is {0, -1, **-4707**}.
++	     ORACLE mm_cfg_set @0x86a0 -- four checked calls, shift/div/shift/div:
++	       the shift is optic_shift_u32(threshold, 17, &err) and it REJECTS with
++	       OPTIC_STATUS_SHIFT_OVERFLOW (-4707) for any value >= 32768. W56 established the
++	       accept set as EXACTLY 0..32767 by executing the decoded
++	       `sllv/addiu/srlv/addiu/srl/beq' round-trip over 0..200000 -- a measured domain, not
++	       an inferred bound.
++	   ⇒ A host sending 40000 uW got a silently truncated threshold from us and a clean -4707
++	   from stock. The RSSI auto-levelling loop then regulates against a wrong bound.
++	   ⚠ THE ROUNDING TERM IS INSIDE THE HELPER, NOT A SEPARATE STEP. W56: the only additive
++	   term in this whole function is one `+1' at .text+0x4350 inside optic_div_round_u32,
++	   applied iff `2*(a%b) >= b' (round-half-up). Its portable form is `+500 between the <<17
++	   and the /1000'. ⛔ Do NOT hoist that +500 into this expression -- calling the helper IS
++	   how you get it, and writing it out as well would double it.
++	   ⛔ AND DO NOT INLINE optic_shift_u32's OWN `-1'/`+1' (0x3e24/0x3e2c). They sit BETWEEN
++	   its `sllv' and its `beq' and are the OVERFLOW ROUND-TRIP CHECK, not the value -- folding
++	   them into the result computes `x' instead of `x << 17'. That is the same shape as the
++	   999zzzz9 incident, one level down, and it is why the shift must stay a CALL.
++	   ⚠ NON-ATOMICITY IS FAITHFUL AND IS PRESERVED: W56 measured the oracle storing wire
++	   fields 1-14 (ctrl+0x658..0x67c) at 0x86d4..0x87b4, i.e. BEFORE the first helper call, so
++	   a rejected threshold still commits 14 of 19 fields. Our field copies are likewise above
++	   this block. Do not "fix" that by moving validation to the top of the function.
++	   ⚠ The divide's own error is unobservable in practice (b is the literal 1000, and W56
++	   proves the -4703 arm algebraically dead for unsigned inputs), but it is propagated
++	   anyway because gate 6u measures the return SET, not the reachable subset. */
++	temp = optic_shift_u32 ( param->RSSI_1490threshold_low,
++				 OPTIC_FLOAT2INTSHIFT_POWER, &ret );
++	if (ret != OPTIC_STATUS_OK)
++		return ret;
++	cm->RSSI_1490threshold_low = optic_div_round_u32 ( temp, 1000, &ret );
++	if (ret != OPTIC_STATUS_OK)
++		return ret;
++
++	temp = optic_shift_u32 ( param->RSSI_1490threshold_high,
++				 OPTIC_FLOAT2INTSHIFT_POWER, &ret );
++	if (ret != OPTIC_STATUS_OK)
++		return ret;
++	cm->RSSI_1490threshold_high = optic_div_round_u32 ( temp, 1000, &ret );
++	if (ret != OPTIC_STATUS_OK)
++		return ret;
+ 
+ 	/* 7.5.1 wire fields 16-18 (patch 830, #186) -- temperature-sensor references stock
+ 	   supplies and we used to drop. Stored verbatim; no scaling applies. */

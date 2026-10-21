@@ -1,0 +1,163 @@
+Rewrite gpearb_dump against 7.5.1
+
+Ours printed a two-line CSV -- a header of "cntr" plus pid00..pid15, then one
+row of values -- and nothing else.  The oracle (@0x54a3c, 820 B) prints a Mode
+line, eight named scalars, the sixteen pids one per line, and a graphical
+timeslot map.
+
+SIX REGISTERS WERE NOT BEING READ AT ALL: dscntctrl +0x44, dstcnt +0x48,
+dscnt +0x4C, uscntctrl +0x50, ustcnt +0x54, uscnt +0x58.  Every one is already
+in our drv_onu_reg_gpearb.h at exactly that offset, so this is a missing
+printer, not a missing register map.
+
+The Mode line is NOT a register.  7.5.1 selects its string from `arbiter_mode`,
+an int at .data+0x8d8 initialised to 0xFFFFFFFF and loaded once @0x54a8c; the
+branch chain @0x54a90-0x54ad0 gives 1 -> "2.5 Gbit/s", 0 -> "Default",
+-1 -> "n/a", anything else -> "unknown".  Our own `arbiter_mode` IS that
+variable: enum gpe_arb_mode with ARB_MODE_NA = -1, ARB_MODE_DEFAULT = 0,
+ARB_MODE_GIG2_5 = 1 (include/drv_onu_gpe_interface.h:321-327).  The mapping is
+the oracle's own values.
+
+One decode worth recording because reading it backwards inverts the output: the
+pid padding comes from `sltiu $3,$3,0xa` @0x54b34 followed by `movz $17,$2,$3`
+in the jal DELAY SLOT @0x54b48.  MIPS movz assigns when rt == 0, so i < 10 takes
+the single space and i >= 10 takes the empty string.
+
+The timeslot map walks ts = 4*w + j over 0..63 across the SAME sixteen pid
+registers (byte lane j of pid[w]), bounded by ts <= (cntr & 0xFF) -- the low
+byte of the cntr register printed above, not a separate one
+(`andi $23,$2,0xff` @0x54ca4; `slt`/`beqz` @0x54cd8/@0x54cf0).  The marker
+column is idx = (2*lane + 1) & 0xFF, stored as '*' in the jal delay slot
+@0x54d18 (so before the print) and restored to ' ' afterwards @0x54d20.  The
+template is 13 '|' separated by single spaces then twelve trailing spaces, 37
+chars, lining up with the 12 module-ID slots of the "TS|0|..|B|" header.
+
+#FAITHFUL-DEVIATION(gpearb ts_row bound), ONE SITE, and it is the only place
+this patch departs from the oracle.  7.5.1 bounds idx only by `& 0xFF` against
+that 37-byte template in .data, with no check anywhere in its 820-byte span, so
+a lane byte >= 18 writes past the template's NUL and a lane byte in {20,21,22}
+lands on `arbiter_mode` itself at template+0x28.  Ours keeps the template on the
+STACK, where the same overrun is a frame smash rather than a neighbouring-global
+write -- strictly worse for us than for stock -- so we skip a row whose idx
+would leave the buffer.  IN-RANGE BEHAVIOUR IS BYTE-IDENTICAL: the header
+advertises module IDs 0..B, and every idx for a lane byte <= 11 is <= 23.  Do
+NOT remove this to match stock.
+
+Display-only: no register write, no ioctl, no datapath.
+
+diff -urN a/src/drv_onu_ll_gpearb.c b/src/drv_onu_ll_gpearb.c
+--- a/src/drv_onu_ll_gpearb.c	2026-09-05 22:50:14.550763144 +0100
++++ b/src/drv_onu_ll_gpearb.c	2026-09-05 22:50:14.550885264 +0100
+@@ -96,21 +96,105 @@
+ 
+ #if defined(INCLUDE_DUMP)
+ 
++/* #FAITHFUL-999zzzzgf: rewritten against 7.5.1's gpearb_dump @0x54a3c (820 B).
++   Ours printed a two-line CSV of cntr + pid0..15 and nothing else; the oracle
++   prints a Mode line, EIGHT named scalars, the sixteen pids, and a graphical
++   timeslot map.  Six registers were not being read at all -- dscntctrl +0x44,
++   dstcnt +0x48, dscnt +0x4C, uscntctrl +0x50, ustcnt +0x54, uscnt +0x58 -- and
++   every one of them is already in our drv_onu_reg_gpearb.h at exactly that
++   offset, so this is a missing printer, not a missing register map.
++
++   THE Mode LINE IS NOT A REGISTER.  7.5.1 selects its string from
++   `arbiter_mode`, an int at .data+0x8d8 initialised to 0xFFFFFFFF, loaded once
++   @0x54a8c; the branch chain @0x54a90-0x54ad0 is 1 -> "2.5 Gbit/s",
++   0 -> "Default", -1 -> "n/a", anything else -> "unknown".  Our own
++   `arbiter_mode` is that variable -- enum gpe_arb_mode, ARB_MODE_NA = -1,
++   ARB_MODE_DEFAULT = 0, ARB_MODE_GIG2_5 = 1 -- so the mapping is the oracle's
++   values, not a re-derivation.
++
++   pid padding: `sltiu $3,$3,0xa` @0x54b34 then `movz $17,$2,$3` in the jal
++   DELAY SLOT @0x54b48.  MIPS movz assigns when rt == 0, so i < 10 takes the
++   single space and i >= 10 takes the empty string -- column alignment for one-
++   vs two-digit indices.  Reading movz the other way inverts the padding.
++
++   The timeslot map walks ts = 4*w + j over 0..63 across the SAME sixteen pid
++   registers (byte lane j of pid[w]), bounded by ts <= (cntr & 0xFF)
++   (`andi $23,$2,0xff` @0x54ca4, `slt`/`beqz` @0x54cd8/@0x54cf0) -- i.e. the low
++   byte of the cntr register printed above, not a separate one.  The marker
++   column is idx = (2*lane + 1) & 0xFF, written as '*' in the jal delay slot
++   @0x54d18 and restored to ' ' afterwards @0x54d20.  The template is 13 '|'
++   separated by single spaces then twelve trailing spaces (37 chars), matching
++   the 12 module-ID slots of the "TS|0|..|B|" header.
++
++   #FAITHFUL-DEVIATION(gpearb ts_row bound), ONE SITE.  The oracle's idx is
++   bounded only by `& 0xFF` against a 37-byte template held in .data, so a lane
++   byte >= 18 writes past its NUL and a lane byte in {20,21,22} lands on
++   `arbiter_mode` itself at template+0x28.  There is no bound check anywhere in
++   its 820-byte span.  Ours keeps the template on the STACK, where the same
++   overrun would be a frame smash rather than a neighbouring-global write, so
++   the unbounded form is strictly worse for us than for stock.  We skip the row
++   when idx would leave the buffer.  IN-RANGE BEHAVIOUR IS BYTE-IDENTICAL: the
++   header advertises module IDs 0..B, and every idx for a lane byte <= 11 is
++   <= 23.  Do NOT remove this to "match stock". */
+ void gpearb_dump(struct seq_file *s)
+ {
+-	uint8_t i;
++	char ts_row[] = "| | | | | | | | | | | | |            ";
++	const char *mode_name;
++	uint32_t ts_max, val, idx;
++	uint8_t i, w, j;
++	int ts;
+ 
+ 	if (sys_gpe_hw_is_activated(SYS_GPE_ACT_ARB_SET) == 0) {
+ 		seq_printf(s, "gpearb not activated\n");
+ 		return;
+ 	}
+-	seq_printf(s, "    cntr");
+-	for (i = 0; i < 16; i++)
+-		seq_printf(s, ",   pid%02d", i);
+-	seq_printf(s, "\n");
+-	seq_printf(s, "%08x", gpearb_r32(cntr));
++
++	switch (arbiter_mode) {
++	case ARB_MODE_GIG2_5:
++		mode_name = "2.5 Gbit/s";
++		break;
++	case ARB_MODE_DEFAULT:
++		mode_name = "Default";
++		break;
++	case ARB_MODE_NA:
++		mode_name = "n/a";
++		break;
++	default:
++		mode_name = "unknown";
++		break;
++	}
++	seq_printf(s, "Mode      = %d (%s)\n\n", arbiter_mode, mode_name);
++
++	seq_printf(s, "%-9s = 0x%08x\n", "cntr", gpearb_r32(cntr));
+ 	for (i = 0; i < 16; i++)
+-		seq_printf(s, ",%08x", gpearb_r32(pid[i]));
++		seq_printf(s, "pid%d%s     = 0x%08x\n", i,
++			   i < 10 ? " " : "", gpearb_r32(pid[i]));
++	seq_printf(s, "%-9s = 0x%08x\n", "dscntctrl", gpearb_r32(dscntctrl));
++	seq_printf(s, "%-9s = 0x%08x\n", "dstcnt", gpearb_r32(dstcnt));
++	seq_printf(s, "%-9s = 0x%08x\n", "dscnt", gpearb_r32(dscnt));
++	seq_printf(s, "%-9s = 0x%08x\n", "uscntctrl", gpearb_r32(uscntctrl));
++	seq_printf(s, "%-9s = 0x%08x\n", "ustcnt", gpearb_r32(ustcnt));
++	seq_printf(s, "%-9s = 0x%08x\n", "uscnt", gpearb_r32(uscnt));
++
++	seq_printf(s, "\n\n");
++	seq_printf(s, "Graphical display of Timeslots\n");
++	seq_printf(s, "TS|0|1|2|3|4|5|6|7|8|9|A|B| (Module-ID)\n");
++
++	ts_max = gpearb_r32(cntr) & 0xff;
++	for (w = 0; w < 16; w++) {
++		val = gpearb_r32(pid[w]);
++		for (j = 0; j < 4; j++) {
++			ts = 4 * w + j;
++			if ((uint32_t)ts > ts_max)
++				break;
++			idx = (2 * (val >> (8 * j)) + 1) & 0xff;
++			if (idx >= sizeof(ts_row) - 1)
++				continue;
++			ts_row[idx] = '*';
++			seq_printf(s, "%2d%s\n", ts, ts_row);
++			ts_row[idx] = ' ';
++		}
++	}
+ 	seq_printf(s, "\n");
+ }
+ 

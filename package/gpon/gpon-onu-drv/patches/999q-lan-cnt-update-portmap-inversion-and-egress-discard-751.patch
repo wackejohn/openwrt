@@ -1,0 +1,207 @@
+#161 lan_cnt_update: the logical->physical portmap indirection + the ABSENT 5th counter block
+=============================================================================================
+ORACLE lan_cnt_update @0x49838, 1604 B (ours before this patch: 1124 B).
+
+CONFIRMED ON HARDWARE FIRST, then decoded. `./port_scoping/probe_161_lanblock.sh` on the r99
+clone: 60 pings moved octrll tx3 +196 and ictrll rx3 +204 while blocks 0/1/2 stayed at 0, with
+the address map validated independently via OCTRLL[N].CFG.EPN = 64/65/66/67. So lct0's traffic
+is PHYSICALLY on lane 3 -- which is CORRECT (EPN 67 = 0x43 is the egress port our TX chain
+targets, task #88). Meanwhile `lan_counter_get 0 0 1` reported 0 frames and
+`lan_counter_get 3 0 1` reported 547 rx / 533 tx, where stock reports the traffic on index 0.
+`lantcg 0` -- which goes through lan_total_counter_get and DOES indirect+invert -- correctly
+reported 847 rx. Three instruments, one conclusion: lan_cnt_update was reading the wrong lane.
+
+WHAT THE ORACLE ACTUALLY DOES (every claim below re-verified against the .ko by hand)
+------------------------------------------------------------------------------------
+  L = *(u8*)(ctrl + 0xFDDA + index)            lbu $3,-0x226($3)   @0x49884
+
+  getter                            jal        $a0/$a1        verdict
+  octrll_counter_get                0x49908    3 - L          indirect + INVERT (unmasked)
+  ictrll_counter_get                0x49a38    (3 - L)&0xff   indirect + INVERT
+  eim_mac_cnt_get                   0x49c04    (3 - L)&0xff   indirect + INVERT
+  iqm_iqueue_discard_counter_get    0x49a48    L              indirect, NO invert
+  sce_lan_cnt_get                   0x49b20    index          RAW
+  anon @0x452b8 (= our
+    lan_egress_discard_total)       0x49cd8    L              indirect, NO invert   <-- 6th
+
+The split is not arbitrary: the three per-port REGISTER-BLOCK getters address hardware whose
+block number IS the physical lane (octrll/ictrll via port_offset[], eim via (a0+0x3e)*4+4);
+the others index software/GPE tables keyed logically. Destinations are ALL raw `index`
+(ctrl + K + index*0x170 [+ bank*0x1140]); the only three `subu` against literal 3 in the whole
+401-instruction span are the three getter args, and there is no `xori ...,0x3` anywhere.
+
+THE FIX IS THREE THINGS
+-----------------------
+ 1. the portmap indirection + inversion on octrll / ictrll / eim_mac  (3 call sites)
+ 2. the portmap indirection WITHOUT inversion on the iqm getter       (1 call site)
+ 3. the ENTIRE 5th block: lan_egress_discard_total -> tx_drop_events, with the 5th
+    onu_counter_value_update the oracle makes and we did not (5 vs 4 -- the same shape as
+    #151's 20-vs-19, and invisible to ko_audit because it compares callee SETS, not
+    multisets; see #163).
+sce_lan_cnt_get and every destination are LEFT ALONE -- they were already right.
+
+⛔ WHY THIS IS NOT "SPRAY `3 -` ON EVERY GETTER". Two of the six must NOT be inverted and one
+must not be touched at all. That is the 999p lesson restated: the identical edit was a real bug
+in lan_cnt_update and provably inert in gtc_counter_update. A five-site inversion spray here
+would have been the same mistake with a different constant. The per-getter split was
+pre-registered in port_scoping/r161_lan_cnt_update_prediction_2026-08-06.txt BEFORE the decode,
+derived from lan_total_counter_get, and scored 5/7: P1-P4 and P6 held, P5 was a partial miss
+(I predicted RAW index for the iqm getter; it is map[index]), and the 6th getter plus the whole
+5th block were NOT predicted at all.
+
+⚠ NOT bench-testable in one direction: tx_drop_events needs TMU egress discards, which need
+congestion. A 0 read on the bench is not a pass for item 3. Items 1/2 ARE bench-testable and
+that is what the boot probe must assert: `lan_counter_get 0 0 1` must track lct0 and
+`lan_counter_get 3 0 1` must stop growing -- BOTH halves, or the probe is vacuous.
+
+--- a/src/drv_onu_gpe.c
++++ b/src/drv_onu_gpe.c
+@@ -8577,7 +8577,11 @@
+    Our struct gpe_table_entry has a 3-word header (id/instance/index, data@0x0c) that matches the oracle's
+    (id@+0, instance@+4=0x3f, index@+8), so the oracle's absolute entry+0x10 / +0x22 byte reads port verbatim.
+    The oracle's masked loop counter can over-iterate for q0>247 (a latent HW-data edge); bounded to 8 here. */
+-static enum onu_errorcode lan_egress_discard_total(struct onu_control *ctrl, uint8_t uni, void *out8)
++/* #FAITHFUL-999q (task #161): NO LONGER static. The ORACLE calls this same body (anon
++   @0x452b8) from BOTH lan_total_counter_get (jal @0x454c4) and lan_cnt_update
++   (jal @0x49cd8) -- it is one function reached from two translation units, so ours
++   must be global too. Kept in this file because the body is GPE table work. */
++enum onu_errorcode lan_egress_discard_total(struct onu_control *ctrl, uint8_t uni, void *out8)
+ {
+ 	struct gpe_table_entry entry;
+ 	const uint8_t *eb = (const uint8_t *)&entry;
+--- a/src/drv_onu_lan.c
++++ b/src/drv_onu_lan.c
+@@ -2562,6 +2562,23 @@
+ 	return ONU_STATUS_OK;
+ }
+ 
++/* #FAITHFUL-999q (task #161) -- the LOGICAL->PHYSICAL LAN port map, and the 6th getter.
++   ORACLE lan_cnt_update @0x49838 (1604 B): `0x49884 lbu $3,-0x226($3)` with the base biased
++   `lui $2,0x1` + `addu` reads *(u8*)(ctrl + 0xFDDA + index) -- the portmap array. It is
++   stored to sp+0x190 in the DELAY SLOT of `beqz $4,0x49940` @0x49890, i.e. UNCONDITIONALLY
++   on both arms of the curr branch, which is why we compute it before the curr test.
++   ctrl+0xFDD9 is a u8 count (clamped to 11 by onu_portmap_set @0x1f318) and ctrl+0xFDDA[]
++   the 11-entry map -- the 12-byte FIO_ONU_PORTMAP_GET/_SET blob. Our port models that with
++   the file-static onu_lport2pport (drv_onu_abi751_stubs.c), default {cnt=4, 0,1,2,3} taken
++   from the live unit's own `onu onupg`, which is the identity map.
++   ⚠ THE ORACLE INDIRECTS, IT DOES NOT SUBTRACT FROM THE RAW INDEX. `3 - map[index]` and
++   `3 - index` coincide ONLY under the identity map and diverge after any PORTMAP_SET, so the
++   indirection is ported literally rather than folded to `3 - index`. */
++struct onu_portmap { uint8_t cnt_lport; uint8_t map[11]; };
++extern struct onu_portmap onu_lport2pport;
++extern enum onu_errorcode lan_egress_discard_total(struct onu_control *ctrl, uint8_t uni,
++						   void *out8);
++
+ enum onu_errorcode lan_cnt_update(struct onu_control *ctrl,
+ 				  const uint8_t index,
+ 				  const uint64_t reset_mask,
+@@ -2575,11 +2592,27 @@
+ 	struct lan_cnt_val *lan_data = (struct lan_cnt_val *)p_data;
+ 	uint64_t *dest, *threshold, *shadow, *tca;
+ 	uint64_t *src;
++	uint64_t egr_disc = 0;
+ 	uint8_t i, k, ret = 0;
++	uint8_t lport, phys;
+ 
+ 	if (index >= ONU_GPE_MAX_ETH_UNI)
+ 		return ONU751_VALUE_RANGE_ERR;
+ 
++	/* #FAITHFUL-999q: ORACLE @0x49884 / @0x49894 -- resolve the physical lane BEFORE the
++	   curr branch (the oracle's store sits in that branch's delay slot, so it is
++	   unconditional). `phys` feeds ONLY the three per-port REGISTER-BLOCK getters; `lport`
++	   feeds the two TABLE getters; the raw `index` feeds every DESTINATION. See the split
++	   table above each call site.
++	   ⚠ The oracle leaves the octrll arg UNMASKED (`subu $4,$4,$3` @0x498fc, no andi), so a
++	   map entry > 3 yields a negative $a0 that octrll_counter_get's own `sltiu $2,$4,0x4`
++	   rejects with -1. Ours is a uint8_t, so the same input wraps to 0xFC..0xFF and is
++	   rejected by the same `>= ONU_GPE_MAX_ETH_UNI` bound -> identical outcome (src=shadow),
++	   reached differently. ictrll/eim ARE masked in the oracle (`andi $4,$4,0xff` @0x49a24,
++	   @0x49bf0), which a uint8_t gives us for free. */
++	lport = onu_lport2pport.map[index];
++	phys  = (uint8_t)(3u - lport);
++
+ 	if (curr)
+ 		k = ctrl->current_counter ? 1 : 0;
+ 	else
+@@ -2594,7 +2627,8 @@
+ 				lan_cnt[1][ONU_COUNTER_THRESHOLD][index].tx;
+ 		shadow = (uint64_t *) &ctrl->
+ 				lan_cnt[k][ONU_COUNTER_SHADOW][index].tx;
+-		src = octrll_counter_get(index, &octrll_cnt) != 0 ?
++		/* ORACLE @0x49908: $a0 = 3 - map[index]  (`subu $4,$4,$3` @0x498fc) */
++		src = octrll_counter_get(phys, &octrll_cnt) != 0 ?
+ 				shadow : (uint64_t *) &octrll_cnt;
+ 		for (i = 0; i < sizeof(octrll_cnt) / sizeof(uint64_t); i++) {
+ 			ret |= onu_counter_value_update(&dest[i], threshold[i],
+@@ -2609,10 +2643,17 @@
+ 				lan_cnt[1][ONU_COUNTER_THRESHOLD][index].rx;
+ 		shadow = (uint64_t *) &ctrl->
+ 				lan_cnt[k][ONU_COUNTER_SHADOW][index].rx;
+-		ictrll_counter_get(index, &ictrll_cnt);
++		/* ORACLE @0x49a38: $a0 = (3 - map[index]) & 0xff */
++		ictrll_counter_get(phys, &ictrll_cnt);
++		/* ORACLE @0x49a48: $a0 = map[index] RAW -- the portmap indirection WITHOUT
++		   the inversion (`lbu $4,0x190($sp)` @0x49a40, no subu follows; both delay-slot
++		   and next-insn writes target $23/$21, not $4). This is an IQM QUEUE number
++		   (callee: iqm + (a0<<5) + 0x2c), not a port, so it is not inverted.
++		   ⚠ AND IT DIFFERS FROM lan_total_counter_get, which passes the RAW ioctl index
++		   here (`lw $4,0x0($17)` @0x45484, itself a delay slot). Two sibling functions,
++		   two spellings; both ported as the oracle writes them, not unified. */
+ 		ictrll_cnt.buffer_overflow =
+-			(uint64_t)iqm_iqueue_discard_counter_get((uint32_t)
+-									index);
++			(uint64_t)iqm_iqueue_discard_counter_get((uint32_t)lport);
+ 		src = (uint64_t *) &ictrll_cnt;
+ 		for (i = 0; i < sizeof(ictrll_cnt) / sizeof(uint64_t); i++) {
+ 			ret |= onu_counter_value_update(&dest[i], threshold[i],
+@@ -2642,16 +2683,48 @@
+ 				lan_cnt[1][ONU_COUNTER_THRESHOLD][index].mac;
+ 		shadow = (uint64_t *) &ctrl->
+ 				lan_cnt[k][ONU_COUNTER_SHADOW][index].mac;
+-		eim_mac_cnt_get(index, &mac_cnt);
++		/* ORACLE @0x49c04: $a0 = (3 - map[index]) & 0xff */
++		eim_mac_cnt_get(phys, &mac_cnt);
+ 		src = (uint64_t *) &mac_cnt;
+ 		for (i = 0; i < sizeof(mac_cnt) / sizeof(uint64_t); i++) {
+ 			ret |= onu_counter_value_update(&dest[i], threshold[i],
+ 							&tca[i], &shadow[i],
+ 							src[i]);
+ 		}
++		/* 🔴 #FAITHFUL-999q -- THE ENTIRE 5th COUNTER BLOCK, ABSENT BEFORE THIS PATCH.
++		   The oracle makes **5** onu_counter_value_update calls here (0x499ac, 0x49a94,
++		   0x49b6c, 0x49c4c, **0x49d0c**); we made 4. The 5th accumulates ONE slot fed by
++		   a 6th getter -- the anon @0x452b8 that our tree already implements as
++		   lan_egress_discard_total (same jal target as lan_total_counter_get's @0x454c4).
++		   ⭐ The storage ALREADY EXISTED and was never filled: struct lan_cnt_val's last
++		   member `tx_drop_events` sits at +0x168, and 14+7+9+15+1 = 46 u64 = 0x170 =
++		   exactly the oracle's per-port stride (`addiu $7,$zero,0x2e` @0x49dec = 46 reset
++		   slots; memcpy len 0x170). Our lan_cnt[2][3][4] therefore already lands on every
++		   oracle address -- ACC 0xC000, THRESHOLD 0xC5C0, SHADOW 0xCB80, bank +0x1140.
++		   Same shape as #155: no new storage needed, only the missing write.
++		   ⚠ `movn $18,$19,$2` @0x49cec moves WHEN $2 IS NONZERO, so a FAILED getter
++		   selects the shadow -- identical to the octrll arm above. (movn, not movz: the
++		   sense is the opposite of the movz trap recorded in CLAUDE.md.)
++		   a1 = map[index] (`lbu $5,0x190($sp)` @0x49c94), the table index, not inverted. */
++		dest = (uint64_t *) &ctrl->
++				lan_cnt[k][ONU_COUNTER_ACC][index].tx_drop_events;
++		threshold = (uint64_t *) &ctrl->
++				lan_cnt[0][ONU_COUNTER_THRESHOLD][index].tx_drop_events;
++		tca = (uint64_t *) &ctrl->
++				lan_cnt[1][ONU_COUNTER_THRESHOLD][index].tx_drop_events;
++		shadow = (uint64_t *) &ctrl->
++				lan_cnt[k][ONU_COUNTER_SHADOW][index].tx_drop_events;
++		src = lan_egress_discard_total(ctrl, lport, &egr_disc) != ONU_STATUS_OK ?
++				shadow : &egr_disc;
++		ret |= onu_counter_value_update(&dest[0], threshold[0], &tca[0],
++						&shadow[0], src[0]);
++
++		/* #FAITHFUL-999q: ORACLE @0x49d2c passes `addiu $6,$sp,0x190` = the MAPPED byte
++		   (a3 = 1 byte, `addiu $7,$zero,0x1` @0x49d30 is that jal's delay slot), NOT the
++		   raw index. Identical under the identity map; correct under any other. */
+ 		if (ret)
+ 			event_add(ctrl, ONU_EVENT_LAN_TCA,
+-				  &index, sizeof(index));
++				  &lport, sizeof(lport));
+ 	}
+ 	if (p_data) {
+ 		memcpy(lan_data, &ctrl->lan_cnt[k][ONU_COUNTER_ACC][index],

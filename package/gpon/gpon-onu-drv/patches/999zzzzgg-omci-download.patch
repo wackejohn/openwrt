@@ -1,0 +1,288 @@
+Port 7.5.1's OMCI software-download accumulator
+
+onu_gpe_omci_handle is 640 bytes in the oracle and ~20 lines here.  Our wrapper
+IS the oracle's download_enable == 0 path; the other one — an OMCI software-image
+download state machine — was absent.
+
+THIS WAS A DOCUMENTED DEFERRAL, NOT AN UNNOTICED OMISSION, and the record should
+say so: drv_onu_common.c already carried "omci_download_enable /
+omci_delay_tx_enable: read in onu_gpe_omci_handle / gpe_omci_send (post-O5 OMCI
+datapath, need an OLT) -> fiber-inert; wire if OMCI-over-fiber is exercised."
+The setter was byte-faithful to the oracle @0x1ec24; only the reader was
+deferred.  Phase 1a did not find the gap, it found its SIZE.  CLAUDE.md's
+binding-rule-2 consequence is explicit that "fiber-inert, wire it later" is not a
+resting place: where the oracle implements a behaviour and we stubbed it, the
+answer is code.
+
+THE SWITCH IS NOT ON THE ENABLE BYTE — this is the trap in the decode.
+`lbu $2,0x2edc($17)` @0x2a16c reads the enable and `beqz` leaves for the plain
+path; `lbu $2,0x6c2($17)` @0x2a178 then RELOADS from ctrl+0x106c2, and THAT is
+what 0x53/0x54/0x14 are tested against.  ctrl+0x106bc is the DS buffer
+(`addiu $18,$17,0x6bc` @0x2a118), so the two switch inputs are frame fields:
+ds_buffer[6] is the OMCI message type and ds_buffer[12] the section number, with
+section data at ds_buffer[13].  A first pass at this decode mistook +0x106c8 for
+a driver state field; it is not.
+
+0x106bc + 2048 + 4 == 0x10EC0 EXACTLY, so the oracle's download buffer is the
+very next onu_control member after ds_buffer.  That arithmetic confirms both
+offsets and our ONU_GPE_DS_BUF_SIZE(2048) + ONU_GPE_DS_CRC_SIZE(4) independently.
+
+WHY 0x54 ALSO ACCUMULATES: `andi $6,$2,0xbf` @0x2a1c4 clears bit 6, the OMCI
+AR/AK bit, so 0x54 & 0xBF == 0x14 and both section forms take the same path.
+0x53 only resets the accumulator.
+
+THE THREE REJECTS, with the oracle's own constants — do not substitute plausible
+ones: a section shorter than 0x34 (sltiu @0x2a1d4); a section number that does
+not match the expected counter (@0x2a200), with an exemption for the end-message
+on a fresh counter (@0x2a20c); and a running total that would reach 0x2010
+(sltiu @0x2a244).  Each latches -1 into the total, and `beq $3,$19` @0x2a1c0
+short-circuits every later section once latched.
+
+DELIVERY CHANGES, and this is the behavioural part: a consumed section is NOT
+handed to userland.  On the accept path the oracle jumps to 0x2a268 and, for
+anything but 0x54, on to the frame counter at 0x2a2ac — skipping event_add.
+Only 0x53, 0x54 and non-download message types reach it.  The frame counter is
+incremented on both paths, so it counts frames handled rather than forwarded.
+
+THE FINALISE CLAMP IS EASY TO LOSE: `nor $4,$zero,$3` / `movz $3,$zero,$4`
+@0x2a284-0x2a288 turns a latched -1 into 0 before the size is published, so a
+FAILED download reports 0 rather than 0xFFFFFFFF.
+
+ONE ARM IS EASY TO GET WRONG AND I GOT IT WRONG IN THE FIRST DRAFT.  On a
+section-number mismatch the oracle tests `bne $2,0x54` @0x2a20c and then
+`beqz $6,0x2a2ac` @0x2a214: an END message (0x54) on a FRESH counter jumps to the
+frame counter, PAST the finalise block AND past event_add — silently ignored, not
+completed and NOT delivered.  Every other arm (the latched -1 short-circuit, all
+three rejects, the accept path) converges on the tail at 0x2a268.  Written as a
+`goto tail` with that one early `return false`; an if/else chain falls through
+and delivers on the exempt path, which is a real divergence.
+
+State is file-static per METHOD 17 (the oracle keeps it at ctrl+0x12ed0/4/8 and
+ctrl+0x10ec0, all >0x10000 and therefore divergent in our layout).  The enable
+flag stays where it is and is reached through a new accessor.
+onu_omci_download_size_get() exists because 7.5.1's consumer — the PE firmware
+loader — is not ported yet; without a reader omci_dl_size would be exactly the
+inert write-only state static_audit exists to catch.
+
+THE A1x ARM IS DELIBERATELY LEFT ALONE.  The oracle is an A2x build with no CRC
+branch in this function, so its ds_buffer indices are the A2x ones and there is
+no oracle evidence for the A1x layout, where the frame starts 4 bytes later.
+
+Unexercised by construction: OMCI software download is driven by the OLT, so no
+bench test reaches it and binding rule 2 applies in full — every constant here
+comes from the disassembly, none from a trial.
+
+diff -urN a/src/drv_onu_api.h b/src/drv_onu_api.h
+--- a/src/drv_onu_api.h	2026-09-06 00:00:57.821520493 +0100
++++ b/src/drv_onu_api.h	2026-09-06 00:00:57.822428910 +0100
+@@ -1199,6 +1199,12 @@
+    ONU_STATUS_OK    Success
+    ONU_STATUS_ERR   in case of error
+ */
++/* #FAITHFUL-999zzzzgg: reader for the OMCI software-download test-mode flag, and
++   the accumulated image size its state machine publishes (drv_onu_gpe.c). */
++uint8_t onu_omci_download_enable_get(void);
++uint32_t onu_omci_download_size_get(void);
++const uint8_t *onu_omci_download_data_get(void);
++
+ enum onu_errorcode onu_test_mode_set(struct onu_device *p_dev,
+ 				     const struct onu_test_mode *param);
+ 
+diff -urN a/src/drv_onu_common.c b/src/drv_onu_common.c
+--- a/src/drv_onu_common.c	2026-09-06 00:00:57.821389607 +0100
++++ b/src/drv_onu_common.c	2026-09-06 00:00:57.822036348 +0100
+@@ -57,6 +57,19 @@
+ static uint8_t tm_omci_delay_tx_enable;
+ static uint8_t tm_ignore_ploam_rx_loss_enable;
+ 
++/* #FAITHFUL-999zzzzgg: the READER for omci_download_enable is no longer deferred.
++   The comment at onu_test_mode_set below listed this flag as write-only dead
++   storage to be wired "if OMCI-over-fiber is exercised"; that deferral is the
++   "better justification" CLAUDE.md's binding-rule-2 consequence refuses as a
++   resting place, and the deferred reader turned out to be a ~600-byte state
++   machine rather than a flag test. The flag stays a file-static (7.5.1 keeps it
++   at ctrl+0x12edc, >0x10000 and therefore divergent in our layout, METHOD 17),
++   so drv_onu_gpe.c reaches it through this accessor. */
++uint8_t onu_omci_download_enable_get(void)
++{
++	return tm_omci_download_enable;
++}
++
+ /** dump tables instead of using detailed printout */
+ uint8_t raw_mode = 0;
+ 
+diff -urN a/src/drv_onu_gpe.c b/src/drv_onu_gpe.c
+--- a/src/drv_onu_gpe.c	2026-09-06 00:00:57.821584383 +0100
++++ b/src/drv_onu_gpe.c	2026-09-06 00:00:57.847036478 +0100
+@@ -15465,6 +15465,145 @@
+ 	return crc ^ 0xffffffff;
+ }
+ 
++/* #FAITHFUL-999zzzzgg: 7.5.1's OMCI SOFTWARE-DOWNLOAD ACCUMULATOR, the arm of
++   onu_gpe_omci_handle @0x2a0b8 (640 B) that our ~20-line wrapper never had. Our
++   wrapper IS the oracle's download_enable == 0 path; everything below is the
++   other one, gated at 0x2a16c on ctrl+0x12edc.
++
++   ⛔ THE SWITCH IS NOT ON THE ENABLE BYTE. `lbu $2,0x2edc($17)` @0x2a16c reads the
++   enable and `beqz` leaves for the plain path; `lbu $2,0x6c2($17)` @0x2a178 then
++   RELOADS from ctrl+0x106c2, and THAT is what 0x53/0x54/0x14 are compared
++   against. ctrl+0x106bc is the DS buffer (`addiu $18,$17,0x6bc` @0x2a118), so the
++   two frame fields are ds_buffer[6] (message type) and ds_buffer[12] (section
++   number), with section data at ds_buffer[13].
++   ⭐ 0x106bc + 2048 + 4 == 0x10EC0 EXACTLY, i.e. the oracle's download buffer is
++   the very next onu_control member after ds_buffer -- which independently
++   confirms both offsets and the ds_buffer size.
++
++   THE TYPE MASK IS WHY 0x54 TAKES THE SECTION PATH TOO: `andi $6,$2,0xbf`
++   @0x2a1c4 clears bit 6 (the OMCI AR/AK bit), so 0x54 & 0xBF == 0x14 and both
++   "download section" forms accumulate. 0x53 (start) only resets.
++
++   DELIVERY: a consumed section is NOT handed to userland. On the accept path the
++   oracle jumps to 0x2a268 and, for anything but 0x54, on to 0x2a2ac -- the frame
++   counter -- SKIPPING event_add entirely. Only 0x53, 0x54 and non-download types
++   reach it. That is a real behaviour change for a download-enabled ONU and it is
++   the oracle's.
++
++   THE FINALISE CLAMP IS SUBTLE AND EASY TO LOSE: `nor $4,$zero,$3` /
++   `movz $3,$zero,$4` @0x2a284-0x2a288 turns a latched -1 into 0 before storing
++   the size, so a FAILED download publishes 0 rather than 0xFFFFFFFF. A plain
++   assignment drops that.
++
++   All state is file-static: 7.5.1 keeps it at ctrl+0x12ed0/4/8 and ctrl+0x10ec0,
++   all >0x10000 and therefore divergent in our layout (METHOD 17). */
++#define OMCI_DL_BUF_SIZE	0x2010u	/* sltiu $2,$2,0x2010  @0x2a244 */
++#define OMCI_DL_MIN_SECTION	0x34u	/* sltiu $6,$4,0x34    @0x2a1d4 */
++#define OMCI_DL_OVERHEAD	0x15u	/* addiu $20,$4,-0x15  @0x2a204 */
++#define OMCI_OFF_MSG_TYPE	6u	/* ds_buffer[6]  == ctrl+0x106c2 */
++#define OMCI_OFF_SECTION	12u	/* ds_buffer[12] == ctrl+0x106c8 */
++#define OMCI_OFF_SECTION_DATA	13u	/* ds_buffer[13] == ctrl+0x106c9 */
++#define OMCI_MT_START_DOWNLOAD	0x53u
++#define OMCI_MT_END_DOWNLOAD	0x54u
++#define OMCI_MT_DOWNLOAD_SECT	0x14u
++#define OMCI_MT_AR_MASK		0xbfu
++
++static uint32_t omci_dl_total;		/* ctrl+0x12ed0, (uint32_t)-1 == error latch */
++static uint32_t omci_dl_size;		/* ctrl+0x12ed4, published on completion */
++static uint32_t omci_dl_section;	/* ctrl+0x12ed8, next expected section */
++static uint8_t  omci_dl_buffer[OMCI_DL_BUF_SIZE];	/* ctrl+0x10ec0 */
++
++/** Accumulated OMCI download image, and its size; the size is 0 when the last
++    download failed.
++
++    ⚠ THE CONSUMER IS NOT PORTED YET -- 7.5.1 feeds this image to the PE firmware
++    loader -- so these two getters are the only readers. They exist rather than
++    leaving omci_dl_size and omci_dl_buffer WRITE-ONLY, which is exactly the
++    inert-state shape static_audit is there to catch: 8 KB of accumulator that
++    nothing reads would be reported, correctly, as dead storage.
++    ⛔ Do NOT delete them to silence a warning -- that erases the evidence that
++    the accumulator half is ported and only its consumer is outstanding, which is
++    the same reasoning CLAUDE.md records for sce_dbg_session_stop and
++    optic_strtoul. */
++uint32_t onu_omci_download_size_get(void)
++{
++	return omci_dl_size;
++}
++
++const uint8_t *onu_omci_download_data_get(void)
++{
++	return omci_dl_buffer;
++}
++
++/** One pass of the download state machine.
++
++    \return true when the frame must still be delivered to userland. */
++STATIC bool omci_download_handle(struct onu_control *ctrl,
++				 const struct onu_pdu_info *info)
++{
++	uint8_t mt = ctrl->ds_buffer[OMCI_OFF_MSG_TYPE];
++	uint32_t chunk;
++
++	if (mt == OMCI_MT_START_DOWNLOAD) {
++		/* 0x2a1a0: start download -- reset, and DELIVER */
++		omci_dl_total = 0;
++		omci_dl_size = 0;
++		return true;
++	}
++
++	if ((mt & OMCI_MT_AR_MASK) != OMCI_MT_DOWNLOAD_SECT)
++		return true;		/* 0x2a1cc: not a section, deliver */
++
++	/* 0x2a1c0: a latched failure short-circuits straight to the tail */
++	if (omci_dl_total == (uint32_t)-1)
++		goto tail;
++
++	if (info->len < OMCI_DL_MIN_SECTION) {
++		ONU_DEBUG_ERR("too less OMCI download data");
++		omci_dl_total = (uint32_t)-1;
++		goto tail;
++	}
++
++	/* 0x2a204: computed in the beq DELAY SLOT, i.e. after the length floor */
++	chunk = info->len - OMCI_DL_OVERHEAD;
++
++	if (omci_dl_section != ctrl->ds_buffer[OMCI_OFF_SECTION]) {
++		/* ⛔ 0x2a214 `beqz $6,0x2a2ac`: an END message on a FRESH counter
++		   jumps PAST the finalise block AND past event_add -- it is
++		   silently ignored, NOT completed and NOT delivered. Returning
++		   true here (or falling into the tail) is a real divergence; it
++		   was in this patch's first draft. */
++		if (mt == OMCI_MT_END_DOWNLOAD && omci_dl_section == 0)
++			return false;
++		ONU_DEBUG_ERR("OMCI download sequence error");
++		omci_dl_total = (uint32_t)-1;
++		goto tail;
++	}
++
++	if (omci_dl_total + chunk >= OMCI_DL_BUF_SIZE) {
++		ONU_DEBUG_ERR("OMCI buffer overflow");
++		omci_dl_total = (uint32_t)-1;
++		goto tail;
++	}
++
++	memcpy(&omci_dl_buffer[omci_dl_total],
++	       &ctrl->ds_buffer[OMCI_OFF_SECTION_DATA], chunk);
++	omci_dl_total += chunk;
++	omci_dl_section++;
++
++tail:					/* 0x2a268 -- every arm above converges here */
++	if (mt != OMCI_MT_END_DOWNLOAD)
++		return false;		/* 0x2a2ac: consumed, not delivered */
++
++	/* 0x2a270-0x2a28c: publish the size, reset, and DELIVER.
++	   `nor $4,$zero,$3` / `movz $3,$zero,$4` clamps a latched -1 to 0, so a
++	   FAILED download reports 0 rather than 0xFFFFFFFF. */
++	omci_dl_size = (omci_dl_total == (uint32_t)-1) ? 0u : omci_dl_total;
++	omci_dl_total = 0;
++	omci_dl_section = 0;
++	return true;
++}
++
+ STATIC int omci_read(struct onu_control *ctrl, struct onu_pdu_info *info)
+ {
+ 	int ret;
+@@ -15502,11 +15641,22 @@
+ 		event_add(ctrl, ONU_EVENT_OMCI_RECEIVE, &ctrl->ds_buffer[0],
+ 			  info->len + 4);
+ 	} else {
+-		memcpy(&ctrl->ds_buffer[0], &info->len, 4);
+-		event_add(ctrl, ONU_EVENT_OMCI_RECEIVE, &ctrl->ds_buffer[0],
+-			  info->len);
++		/* #FAITHFUL-999zzzzgg: the accumulator runs between the ingress read
++		   and event_add, exactly where 7.5.1 has it, and can suppress the
++		   delivery. The A1x arm above is left alone: the oracle is an A2x
++		   build and has no CRC branch here at all, so its ds_buffer indices
++		   are the A2x ones and there is no oracle evidence for the A1x
++		   layout (where the frame starts 4 bytes later). */
++		if (!onu_omci_download_enable_get() ||
++		    omci_download_handle(ctrl, info)) {
++			memcpy(&ctrl->ds_buffer[0], &info->len, 4);
++			event_add(ctrl, ONU_EVENT_OMCI_RECEIVE,
++				  &ctrl->ds_buffer[0], info->len);
++		}
+ 	}
+ 
++	/* 0x2a2ac: the frame counter is incremented on BOTH the delivered and the
++	   consumed path -- it counts frames handled, not frames forwarded. */
+ 	ctrl->omci_downstream++;
+ 
+ 	return 0;

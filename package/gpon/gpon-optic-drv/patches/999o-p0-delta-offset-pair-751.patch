@@ -1,0 +1,275 @@
+The P0 delta offset pair, END TO END — our P0 codeword had NO delta correction (#204)
+
+optic_mpd_codeword_set's P1 branch reads its delta pair and folds it into the codeword.  The P0
+branch did this:
+
+    offset_codeword = 0;
+    digit_codeword  = p_ctrl->calibrate.digit_codeword_p0;
+
+THE ORACLE'S TWO ARMS ARE PERFECTLY SYMMETRIC — decoded at optic_mpd_codeword_set @0xbdb0:
+    P0 arm @0xbde0:  lh $4,0x4fc($3)   lh $5,0x502($3)   lhu $16,0x51a($3)
+    P1 arm @0xbe28:  lh $4,0x508($3)   lh $5,0x50e($3)   lhu $16,0x520($3)
+The same three loads at the P0 offsets, all four delta loads `lh` (SIGNED).  We had no storage for
+ctrl+0x4fc/0x502 at all — `struct optic_calibrate` carried tia_c/tia_f/delta_p1_c/delta_p1_f, four
+arrays where the oracle has six.
+
+⭐⭐ WHY THIS PATCH IS FOUR CHANGES AND NOT ONE, AND IT IS THE WHOLE POINT: adding the READ alone
+would have been VACUOUS.  Nothing on our side writes that field, so the "fix" would have loaded a
+permanent 0 and reproduced the exact behaviour it was meant to correct — the #202 class (a READ IS
+NOT A VALUE) and the same trap that made #198 cost a boot.  So the patch lands the whole chain:
+  · STORAGE      dac_offset_delta_p0_c/f[] + the two debug shadows
+  · WIRE IN      the four cal payloads that carry it (slots 34, 35, 36, 37)
+  · SEED         cal_debug_enable copies the P0 pair into its shadows like it already does for P1
+  · CONSUMER     optic_mpd_codeword_set's P0 branch
+Only with the writer present is the read worth anything.
+
+ALSO A WIRE-ABI FIX, four slots at once.  The payloads were 12/8/8/8 bytes where the oracle
+declares 16/12/12/12, so every one of these ioctls had an _IOC_SIZE that differed from stock's and
+there was NO WAY for userland to deliver or read a P0 delta.  Field ORDER is load-bearing: the
+oracle's layout is coarse · fine · P0coarse · P0fine · P1coarse · P1fine, so the new pair is
+INSERTED before the P1 pair, never appended.  Evidence per slot in
+CAL_TABLE_34_67_WIRE_LAYOUT_2026-08-13.md; the debug block is independently confirmed as a
+contiguous int16_t[6] at ctrl+0x532..0x53d, whose order fixes where the shadows belong.
+
+⭐ IT ALSO RESOLVES THE BLOCKER I FILED UNDER #204.  I had recorded that the oracle indexes these
+arrays by POWERLEVEL while our cal_* handlers index by GAINBANK, and called it "different index
+spaces".  MEASURED: OPTIC_GAINBANK_{PL0,PL1,PL2} are numerically 0,1,2 — identical to
+OPTIC_POWERLEVEL_{0,1,2} — so over the whole range the oracle uses, the two indices COINCIDE.  The
+only real asymmetry is our 4th slot (GAINBANK_GLOBAL), which the oracle has no counterpart for and
+which nothing here writes.  The new arrays are therefore declared [OPTIC_GAINBANK_MAX] to match
+their P1 twins, and codeword_set indexes them by powerlevel exactly as our P1 code already did.
+⇒ The worry was real to raise and smaller than filed.  Recorded rather than quietly dropped.
+
+WHAT IS DELIBERATELY *NOT* IN THIS PATCH — #204's second half stays open.  The oracle's
+codeword_set calls optic_ll_mpd_cf_to_level(delta_c, delta_f, ratio, &out) @0xbe48 where ours
+open-codes the same conversion inline.  ⭐ That call is why optic_ll_mpd_cf_to_level has had ZERO
+CALLERS in our tree for weeks — three reconcile docs recorded the dangling leaf without finding its
+caller.  The arithmetic our P1 branch open-codes IS that conversion, and it is the version proven
+on our bench, so this patch reuses it for P0 rather than swapping both arms onto a helper whose
+surrounding context (ctrl+0x5b0/0x5b2 mpd_target, and what the oracle does with the returned level)
+is not yet decoded.  One change per gate.
+
+Task #204 (first half).  Storage evidence: ctx_access 0x4fc/0x502 — writers cal_mpd_offset_set and
+optic_mpd_p_calibration, readers optic_mpd_codeword_set / optic_target_level_find / cal_mpd_offset_get.
+diff -urN a/src/drv_optic_cal.c b/src/drv_optic_cal.c
+--- a/src/drv_optic_cal.c	2026-08-13 11:36:33.372680106 +0100
++++ b/src/drv_optic_cal.c	2026-08-13 11:36:33.374838401 +0100
+@@ -85,6 +85,11 @@
+ 	/* GPONSW-818 */
+ 	cal->dbg_dac_offset_tia_c = cal->dac_offset_tia_c[gainbank_active];
+ 	cal->dbg_dac_offset_tia_f = cal->dac_offset_tia_f[gainbank_active];
++	/* 999o — seed the P0 shadows too.  Without this the P0 debug pair would read 0 while
++	   the P1 pair carried a live value, so entering debug mode would SILENTLY ZERO the P0
++	   delta — the same asymmetry this patch exists to remove, reintroduced one layer up. */
++	cal->dbg_dac_offset_delta_p0_c = cal->dac_offset_delta_p0_c[gainbank_active];
++	cal->dbg_dac_offset_delta_p0_f = cal->dac_offset_delta_p0_f[gainbank_active];
+ 	cal->dbg_dac_offset_delta_p1_c = cal->dac_offset_delta_p1_c[gainbank_active];
+ 	cal->dbg_dac_offset_delta_p1_f = cal->dac_offset_delta_p1_f[gainbank_active];
+ 	/* GPONSW-818 end */
+@@ -1208,6 +1213,10 @@
+ 
+ 	cal->dac_offset_tia_c[gainbank] =      param->tia_offset_coarse;
+ 	cal->dac_offset_tia_f[gainbank] =      param->tia_offset_fine;
++	/* 999o — the P0 delta.  THIS IS THE WRITER THAT MAKES THE READ IN
++	   optic_mpd_codeword_set NON-VACUOUS; see the patch header. */
++	cal->dac_offset_delta_p0_c[gainbank] = param->tia_offset_p0_coarse;
++	cal->dac_offset_delta_p0_f[gainbank] = param->tia_offset_p0_fine;
+ 	cal->dac_offset_delta_p1_c[gainbank] = param->tia_offset_p1_coarse;
+ 	cal->dac_offset_delta_p1_f[gainbank] = param->tia_offset_p1_fine;
+ 
+@@ -1249,6 +1258,8 @@
+ 
+ 	param_out->tia_offset_coarse =    cal->dac_offset_tia_c[gainbank];
+ 	param_out->tia_offset_fine =      cal->dac_offset_tia_f[gainbank];
++	param_out->tia_offset_p0_coarse = cal->dac_offset_delta_p0_c[gainbank];
++	param_out->tia_offset_p0_fine =   cal->dac_offset_delta_p0_f[gainbank];
+ 	param_out->tia_offset_p1_coarse = cal->dac_offset_delta_p1_c[gainbank];
+ 	param_out->tia_offset_p1_fine =   cal->dac_offset_delta_p1_f[gainbank];
+ 
+@@ -1274,6 +1285,8 @@
+ 
+ 	cal->dbg_dac_offset_tia_c =      param->tia_offset_coarse;
+ 	cal->dbg_dac_offset_tia_f =      param->tia_offset_fine;
++	cal->dbg_dac_offset_delta_p0_c = param->tia_offset_p0_coarse;
++	cal->dbg_dac_offset_delta_p0_f = param->tia_offset_p0_fine;
+ 	cal->dbg_dac_offset_delta_p1_c = param->tia_offset_p1_coarse;
+ 	cal->dbg_dac_offset_delta_p1_f = param->tia_offset_p1_fine;
+ 
+@@ -1309,6 +1322,8 @@
+ 
+ 	param->tia_offset_coarse =    cal->dbg_dac_offset_tia_c;
+ 	param->tia_offset_fine =      cal->dbg_dac_offset_tia_f;
++	param->tia_offset_p0_coarse = cal->dbg_dac_offset_delta_p0_c;
++	param->tia_offset_p0_fine =   cal->dbg_dac_offset_delta_p0_f;
+ 	param->tia_offset_p1_coarse = cal->dbg_dac_offset_delta_p1_c;
+ 	param->tia_offset_p1_fine =   cal->dbg_dac_offset_delta_p1_f;
+ 
+diff -urN a/src/drv_optic_common.h b/src/drv_optic_common.h
+--- a/src/drv_optic_common.h	2026-08-13 11:36:33.372608742 +0100
++++ b/src/drv_optic_common.h	2026-08-13 11:36:33.373781370 +0100
+@@ -489,6 +489,20 @@
+ 	/** fine offset (offset DAC) */
+ 	int16_t dac_offset_tia_f[OPTIC_GAINBANK_MAX];
+ 	/** coarse offset (level 1 DAC delta) */
++	/** 999o / #204 — the P0 level-DAC delta, coarse.  7.5.1 ctrl+0x4fc, an int16_t[3]
++	    indexed by POWERLEVEL (stride 6 = 3 x 2 B, proven from cal_mpd_offset_set's
++	    `sll $2,$3,0x1` + `addu $2,$4,$2` destination arithmetic).
++	    ⚠ DECLARED [OPTIC_GAINBANK_MAX] = 4 to match its P1 twin below, not [3].  That is
++	      SAFE and deliberate: OPTIC_GAINBANK_{PL0,PL1,PL2} are numerically 0,1,2 — the same
++	      values as OPTIC_POWERLEVEL_{0,1,2} — so a powerlevel index and a gainbank index
++	      coincide over the whole range the oracle uses.  The 4th slot (GAINBANK_GLOBAL) is a
++	      4.5.0 addition the oracle has no counterpart for; nothing here writes it.
++	    ⭐ THIS RESOLVES THE "different index spaces" WORRY FILED IN #204 — they are not
++	      different over 0..2.  The remaining asymmetry is only that our cal_* handlers reach
++	      the GLOBAL slot and the oracle cannot. */
++	int16_t dac_offset_delta_p0_c[OPTIC_GAINBANK_MAX];
++	/** 999o — the P0 level-DAC delta, fine.  7.5.1 ctrl+0x502. */
++	int16_t dac_offset_delta_p0_f[OPTIC_GAINBANK_MAX];
+ 	int16_t dac_offset_delta_p1_c[OPTIC_GAINBANK_MAX];
+ 	/** fine offset (level 1 DAC delta) */
+ 	int16_t dac_offset_delta_p1_f[OPTIC_GAINBANK_MAX];
+@@ -502,6 +516,15 @@
+ 	/** fine offset (offset DAC) */
+ 	int16_t dbg_dac_offset_tia_f;
+ 	/** coarse offset (level 1 DAC delta) */
++	/** 999o / #204 — the P0 delta DEBUG shadow, coarse.  7.5.1 ctrl+0x536.
++	    ⭐ THE ORACLE'S DEBUG BLOCK IS A CONTIGUOUS int16_t[6] AT ctrl+0x532..0x53d, and its
++	      order fixes where these two belong: 0x532 coarse · 0x534 fine · 0x536 P0 coarse ·
++	      0x538 P0 fine · 0x53a P1 coarse · 0x53c P1 fine (CAL_TABLE_34_67_WIRE_LAYOUT slots
++	      36/37).  So the P0 pair sits BETWEEN the plain offsets and the P1 pair — inserting
++	      it anywhere else would still compile and would silently mis-order the payload. */
++	int16_t dbg_dac_offset_delta_p0_c;
++	/** 999o — the P0 delta DEBUG shadow, fine.  7.5.1 ctrl+0x538. */
++	int16_t dbg_dac_offset_delta_p0_f;
+ 	int16_t dbg_dac_offset_delta_p1_c;
+ 	/** fine offset (level 1 DAC delta) */
+ 	int16_t dbg_dac_offset_delta_p1_f;
+diff -urN a/src/drv_optic_mpd.c b/src/drv_optic_mpd.c
+--- a/src/drv_optic_mpd.c	2026-08-13 11:36:33.372745078 +0100
++++ b/src/drv_optic_mpd.c	2026-08-13 11:36:33.375459645 +0100
+@@ -1334,7 +1334,9 @@
+ {
+ 	enum optic_errorcode ret;
+ 	int16_t dac_coarse, dac_fine;
+-	int16_t dac_offset_delta_p1_coarse, dac_offset_delta_p1_fine;
++	/* 999o: ONE pair of locals now serves BOTH branches, mirroring the oracle, which uses
++	   the same two registers ($4/$5) on its P0 and P1 arms. */
++	int16_t dac_offset_delta_coarse, dac_offset_delta_fine;
+ 	uint8_t type_c, type_f;
+ 	uint8_t powerlevel = p_ctrl->calibrate.powerlevel;
+ 	int32_t offset_codeword, digit_codeword;
+@@ -1346,8 +1348,33 @@
+ 		type_c = OPTIC_SEARCH_P0_COARSE;
+ 		type_f = OPTIC_SEARCH_P0_FINE;
+ 		ratio = p_ctrl->calibrate.ratio_p0;
+-		offset_codeword = 0;
+-		digit_codeword = p_ctrl->calibrate.digit_codeword_p0;
++
++		/* 🔴 999o / #204 — WAS `offset_codeword = 0`, i.e. THE P0 CODEWORD GOT NO DELTA
++		   CORRECTION AT ALL while the P1 branch below applied its own.  The oracle's two
++		   arms are PERFECTLY SYMMETRIC — decoded at optic_mpd_codeword_set @0xbdb0:
++		     P0 arm @0xbde0:  lh $4,0x4fc($3)  lh $5,0x502($3)  lhu $16,0x51a($3)
++		     P1 arm @0xbe28:  lh $4,0x508($3)  lh $5,0x50e($3)  lhu $16,0x520($3)
++		   — the same three loads at the P0 offsets, and all four delta loads are `lh`
++		   (SIGNED).  Ours simply had no storage for ctrl+0x4fc/0x502; 999o adds it and the
++		   ioctl fields that fill it. */
++		if (p_ctrl->config.debug_mode == true) {
++			dac_offset_delta_coarse = p_ctrl->calibrate.
++						dbg_dac_offset_delta_p0_c;
++			dac_offset_delta_fine = p_ctrl->calibrate.
++						dbg_dac_offset_delta_p0_f;
++		} else {
++			dac_offset_delta_coarse = p_ctrl->calibrate.
++					dac_offset_delta_p0_c[powerlevel];
++			dac_offset_delta_fine = p_ctrl->calibrate.
++					dac_offset_delta_p0_f[powerlevel];
++		}
++
++		offset_codeword = dac_offset_delta_coarse * ratio;
++		offset_codeword += (dac_offset_delta_fine <<
++				    OPTIC_FLOAT2INTSHIFT_COARSEFINERATIO);
++
++		digit_codeword = p_ctrl->calibrate.digit_codeword_p0 +
++						       (offset_codeword>>shift);
+ 	} else {
+ 		type_c = OPTIC_SEARCH_P1_COARSE;
+ 		type_f = OPTIC_SEARCH_P1_FINE;
+@@ -1355,14 +1382,14 @@
+ 
+ 		/* !! P1 offset !! */
+ 		if (p_ctrl->config.debug_mode == true) {
+-			dac_offset_delta_p1_coarse = p_ctrl->calibrate.
++			dac_offset_delta_coarse = p_ctrl->calibrate.
+ 						dbg_dac_offset_delta_p1_c;
+-			dac_offset_delta_p1_fine = p_ctrl->calibrate.
++			dac_offset_delta_fine = p_ctrl->calibrate.
+ 						dbg_dac_offset_delta_p1_f;
+ 		} else {
+-			dac_offset_delta_p1_coarse = p_ctrl->calibrate.
++			dac_offset_delta_coarse = p_ctrl->calibrate.
+ 					dac_offset_delta_p1_c[powerlevel];
+-			dac_offset_delta_p1_fine = p_ctrl->calibrate.
++			dac_offset_delta_fine = p_ctrl->calibrate.
+ 					dac_offset_delta_p1_f[powerlevel];
+ 		}
+ 
+@@ -1376,9 +1403,9 @@
+ 		*/
+ 
+ 
+-		offset_codeword = dac_offset_delta_p1_coarse *
++		offset_codeword = dac_offset_delta_coarse *
+ 				  p_ctrl->calibrate.ratio_p1;
+-		offset_codeword += (dac_offset_delta_p1_fine <<
++		offset_codeword += (dac_offset_delta_fine <<
+ 				    OPTIC_FLOAT2INTSHIFT_COARSEFINERATIO);
+ 
+ 		digit_codeword = p_ctrl->calibrate.digit_codeword_p1 +
+diff -urN a/src/include/drv_optic_cal_interface.h b/src/include/drv_optic_cal_interface.h
+--- a/src/include/drv_optic_cal_interface.h	2026-08-13 11:36:33.372505329 +0100
++++ b/src/include/drv_optic_cal_interface.h	2026-08-13 11:36:33.374101600 +0100
+@@ -439,6 +439,14 @@
+ 	int16_t tia_offset_coarse;
+ 	/** Fine offset (offset DAC) */
+ 	int16_t tia_offset_fine;
++	/** 999o / #204 — +0x08 the P0 level-DAC delta pair.  ⚠ THESE TWO WERE ABSENT AND THE
++	    PAYLOAD WAS 12 BYTES WHERE THE ORACLE DECLARES 16, so this ioctl's _IOC_SIZE differed
++	    from stock's and there was NO WAY for userland to deliver a P0 delta at all.
++	    The oracle's field order is coarse · fine · P0coarse · P0fine · P1coarse · P1fine,
++	    so the pair goes HERE — before the P1 pair, not appended.
++	    Evidence: CAL_TABLE_34_67_WIRE_LAYOUT_2026-08-13.md slot 34. */
++	int16_t tia_offset_p0_coarse;
++	int16_t tia_offset_p0_fine;
+ 	/** Coarse offset (level 1 DAC delta) */
+ 	int16_t tia_offset_p1_coarse;
+ 	/** Fine offset (level 1 DAC delta) */
+@@ -457,6 +465,14 @@
+ 	int16_t tia_offset_coarse;
+ 	/** Fine offset (offset DAC) */
+ 	int16_t tia_offset_fine;
++	/** 999o / #204 — +0x04 the P0 level-DAC delta pair.  ⚠ THESE TWO WERE ABSENT AND THE
++	    PAYLOAD WAS 8 BYTES WHERE THE ORACLE DECLARES 12, so this ioctl's _IOC_SIZE differed
++	    from stock's and there was NO WAY for userland to deliver a P0 delta at all.
++	    The oracle's field order is coarse · fine · P0coarse · P0fine · P1coarse · P1fine,
++	    so the pair goes HERE — before the P1 pair, not appended.
++	    Evidence: CAL_TABLE_34_67_WIRE_LAYOUT_2026-08-13.md slot 35. */
++	int16_t tia_offset_p0_coarse;
++	int16_t tia_offset_p0_fine;
+ 	/** Coarse offset (level 1 DAC delta) */
+ 	int16_t tia_offset_p1_coarse;
+ 	/** Fine offset (level 1 DAC delta) */
+@@ -478,6 +494,14 @@
+ 	int16_t tia_offset_coarse;
+ 	/** Fine offset (offset DAC) */
+ 	int16_t tia_offset_fine;
++	/** 999o / #204 — +0x04 the P0 level-DAC delta pair.  ⚠ THESE TWO WERE ABSENT AND THE
++	    PAYLOAD WAS 8 BYTES WHERE THE ORACLE DECLARES 12, so this ioctl's _IOC_SIZE differed
++	    from stock's and there was NO WAY for userland to deliver a P0 delta at all.
++	    The oracle's field order is coarse · fine · P0coarse · P0fine · P1coarse · P1fine,
++	    so the pair goes HERE — before the P1 pair, not appended.
++	    Evidence: CAL_TABLE_34_67_WIRE_LAYOUT_2026-08-13.md slot 36 and 37 (one struct serves both). */
++	int16_t tia_offset_p0_coarse;
++	int16_t tia_offset_p0_fine;
+ 	/** Coarse offset (level 1 DAC delta) */
+ 	int16_t tia_offset_p1_coarse;
+ 	/** Fine offset (level 1 DAC delta) */

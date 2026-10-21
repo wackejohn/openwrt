@@ -1,0 +1,91 @@
+# #159 -- onu_round_div computed its numerator in 32 BITS where the oracle uses 64, and the C
+# source hid it. One token changes; 31% of the reachable TOD nanosecond domain stops being wrong.
+#
+# 🔴 HOW IT WAS FOUND, because the method is the transferable part: NOT by reading the C. The
+# ko_audit SIZE axis showed oracle 96 B vs ours 24 B on a two-line rounding-division helper. A 4x
+# delta on something that trivial is worth one dump, and the dump showed the oracle doing a
+# 64-bit multiply-accumulate we were not doing. SIZE RANKS, IT NEVER PROVES -- but it pointed here.
+#
+# ORACLE onu_round_div @0x21F04, 96 B:
+#     21f08  mtlo $6 / 21f14 mthi $2($2==0)   ; HI:LO seeded with y
+#     21f1c  sll  $6, $6, 0x1                 ; divisor = 2y  (32-bit -- ours already matches)
+#     21f20  maddu $4, $5                     ; HI:LO += (u64)x * 2   <<< THE 64-BIT PART
+#     21f34  bnez $4  -> 21f4c jal __div64_32(&{HI,LO}, 2y)   ; HI != 0: full 64/32
+#              else   -> 21f3c divu $zero, $5, $6             ; HI == 0: 32/32 fast path
+#   numerator = (u64)y + (u64)x*2.
+#   ⚠ `maddu` read from the raw encoding 0x70850001 (op 0x1C SPECIAL2, funct 0x01), not from the
+#   mnemonic -- yesterday an `addiu $5,$zero,-0x2` was nearly read as ~0x2 off a neighbouring
+#   register label when it is ~0x1. Match the operand.
+#
+# OURS, before:  z = (uint64_t)(2*x + y);
+#   x is uint32_t, so `2*x` is evaluated in 32-bit unsigned and WRAPS; the cast then widens an
+#   already-truncated value. GCC proved the numerator 32-bit, folded the 64-bit path away, and
+#   emitted 24 bytes containing a bare `divu` and NO __div64_32 relocation.
+#   ⇒ THE SOURCE LOOKED 64-BIT AND THE BINARY WAS NOT. Same shape as the static_audit lesson:
+#   a declaration is not an allocation, and here a cast is not a promotion.
+#
+# ⚠⚠ REACHABLE, MEASURED OVER THE WHOLE DOMAIN RATHER THAN SPOT-CHECKED.
+# drv_onu_ll_tod.c:181 passes x = nsec_l_val * TOD_RLDNS_LO_FREQ(31104) where
+# nsec_l_val = nsec % TOD_RLDNS_HI_STEP(100000), so x reaches 3,110,368,896:
+#     first overflowing input          nsec_l_val = 69041
+#     diverging inputs                 30,959 / 100,000   (31.0%)
+#     nsec_l_val = 99999               oracle 31104  vs  ours 9629     (3.2x)
+#     nsec_l_val = 69042               oracle 21475  vs  ours 0
+# The fix reproduces the oracle on ALL 100,000 inputs.
+#
+# ⚠ THE DIVISOR IS LEFT 32-BIT DELIBERATELY. The oracle's `sll $6,$6,1` wraps too, so `2 * y` as
+# written is faithful. Only the numerator was defective -- do not "fix" both.
+# ⚠ NO CALLER NEEDS CHANGING. 99999*31104 and (31-gtc_ds_delay)*100000 both fit in 32 bits, so the
+# truncation was entirely inside this helper. The 4 gpe_tables callers (aging-time prescale) have
+# small operands and were never affected; their results are unchanged by this patch.
+#
+# VERIFY: build_verify gate 2av -- the emitted body must now carry a __div64_32 relocation
+# (it carried none before) AND must still be reached by its 6 callers.
+--- a/src/drv_onu_common.c	2026-08-06 09:37:24.777139806 +0100
++++ b/src/drv_onu_common.c	2026-08-06 09:37:24.787596329 +0100
+@@ -1525,11 +1525,44 @@
+ 	return ret;
+ }
+ 
++/* #FAITHFUL-PORT (patch 999i, #159): THE CAST WAS ONE TOKEN TOO LATE AND THE NUMERATOR WAS
++   COMPUTED IN 32 BITS. ORACLE onu_round_div @0x21F04, 96 B:
++       21f08  mtlo $6              ; \ HI:LO seeded with y
++       21f14  mthi $2  ($2 == 0)   ; /
++       21f1c  sll  $6, $6, 0x1     ; divisor = 2y, deliberately 32-bit -- ours matches
++       21f20  maddu $4, $5         ; HI:LO += (u64)x * 2   <<< 64-BIT MULTIPLY-ACCUMULATE
++       21f34  bnez $4, ...         ; HI != 0 ?
++       21f4c    jal __div64_32(&{HI,LO}, 2y)      ; yes -> full 64/32
++       21f3c    divu $zero, $5, $6                ; no  -> 32/32 fast path
++   i.e. the numerator is genuinely (u64)y + (u64)x*2.
++   (`maddu` confirmed from the raw encoding 0x70850001 -- op 0x1C SPECIAL2, funct 0x01 -- not
++   from the mnemonic. This project has been burned reading operands off labels.)
++
++   🔴 WHAT WE HAD: `z = (uint64_t)(2*x + y);`. With x a uint32_t, `2*x` is evaluated in 32-bit
++   unsigned arithmetic and WRAPS; the cast then widens an already-truncated value. GCC proved the
++   whole numerator was 32-bit, folded the 64-bit path away entirely, and emitted a 24-BYTE body
++   with a bare `divu` and NO __div64_32 relocation. THE SOURCE READ AS IF IT WERE 64-BIT AND THE
++   BINARY SAID OTHERWISE -- which is why this was found by the ko_audit SIZE axis (96 B vs 24 B)
++   and not by reading the C.
++
++   ⚠⚠ REACHABLE, AND NOT MARGINALLY. drv_onu_ll_tod.c:181 calls this with
++   x = nsec_l_val * TOD_RLDNS_LO_FREQ(31104), nsec_l_val = nsec % TOD_RLDNS_HI_STEP(100000),
++   so x reaches 3,110,368,896 and `2x + y` overflows for nsec_l_val >= 69041. Measured across the
++   FULL reachable domain, not spot-checked:
++       30,959 of 100,000 inputs diverge  (31.0% of the nanosecond range)
++       nsec_l_val = 99999  ->  oracle 31104, ours 9629   (3.2x)
++       nsec_l_val = 69042  ->  oracle 21475, ours 0
++   The one-token fix below reproduces the oracle on all 100,000 inputs.
++
++   ⚠ THE DIVISOR STAYS 32-BIT ON PURPOSE: the oracle's `sll $6,$6,1` wraps too, so `2 * y` is
++   faithful as written. Only the NUMERATOR was wrong. Do not "fix" the divisor as well.
++   ⚠ The two TOD call sites need no change -- 99999*31104 and (31-dsdly)*100000 both fit in 32
++   bits, so the truncation was entirely inside this helper. */
+ uint32_t onu_round_div(const uint32_t x, const uint32_t y)
+ {
+ 	uint64_t z;
+ 
+-	z = (uint64_t)(2*x + y);
++	z = (uint64_t)2*x + y;
+ 	do_div(z, 2 * y);
+ 
+ 	return (uint32_t)z;

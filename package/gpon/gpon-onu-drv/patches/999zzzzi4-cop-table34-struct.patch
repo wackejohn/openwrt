@@ -1,0 +1,203 @@
+COP table 34: model DS_MC_IP_SOURCE_FILTER as the 128-bit wire struct (task #317)
+
+Takes gate 6at from `PAIRED-OK 27 / UNPAIRED 3' to `PAIRED-OK 28 / UNPAIRED 2'.  Tables 36
+and 44 CANNOT be modelled from the oracle and get a written LEDGER verdict instead — see
+the companion note `cop_size_check-ledger-36-44.txt' in this drafts directory; the
+orchestrator lands that separately because it edits a GATED tool.
+
+WHY A STRUCT AND NOT A PRINTER FIX.  #304: the struct IS the wire format.  Every user of
+this table memcpys raw words, so an unmodelled table is a coverage gap.  cop_tbl_cfg[34] in
+drv_onu_tse_config.c reads {ONU_GPE_COP_LIST, base 512, 512 rows, entry_width 128,
+key_len 64} and our tree had no `struct gpe_ds_mc_ip_source_filter_table' at all — the
+mechanical name rule was already pointing at it, so no OVERRIDE entry is needed.
+The new struct sums to exactly 128 (verified with cop_size_check's OWN parser against the
+patched header, alongside three controls: ipv4_source_filter 64, ds_gem_port 128,
+learning_limitation 32).
+
+DERIVATION.  The project's three-derivation rule is UNREACHABLE AS WRITTEN for this table:
+derivation (i), the oracle's proc decoder, DOES NOT EXIST — `gpe_table_dsmcipv4' @0x3d2c4
+is `addiu $5,$zero,0x22 ; j 0x39dcc ; move $6,$zero', i.e. a NULL per-entry callback in the
+jump's delay slot, and the shared helper anon@0x39dcc guards both `jalr $19' sites on
+`beqz $19', so /proc prints raw hex words.  (Positive control for that read:
+`gpe_table_shortfwdipv4mc' @0x3d26c passes a REAL callback, `lui $6,0x3' +
+`addiu $6,$6,-0x1a98' = anon@0x2e568.)
+
+So the layout comes from THREE writer/reader sites that agree, which is a stronger form of
+the same idea — three different extraction paths that cannot share a mistake:
+  · anon@0x36298, the PACKER and the table's only field-level writer (2 call sites, both
+    *_mc_filter_add): entry.id := 0x22 @0x36328, instance := 1 @0x36334, index := base+i
+    @0x3632c, then data[0] @0x36470, `ins $7,$19,0x0,0x3' @0x3634c = data[1] bits 2..0,
+    `ins $3,$2,0x0,0x4' @0x36360 = data[2] bits 3..0, `ins $2,$20,0x1f,0x1' @0x36344 =
+    data[3] bit 31, `ins $2,$8,0x1e,0x1' @0x36348 = data[3] bit 30.
+  · anon@0x3769c, the RELEASER, reads back exactly those bits: `lbu $2,0x2c($sp)' +
+    `and 0xFFFFFF80' @0x37728/2c (data[3] b31); `lbu $2,0x27($sp)' + `andi 0x7' @0x37738/3c
+    (data[1] b2..0, compared against its `mode' argument); `lw $2,0x20($sp)' @0x37744
+    (data[0], used as a table-27 index).
+  · anon@0x32434, the ALLOCATOR, strides 0, 8, … 0x200 (`addiu $20,$zero,0x200' @0x32478 —
+    exactly cop_tbl_cfg[34].rows) testing `lbu $3,0x2c($sp)' + `and 0xFFFFFF80' @0x3249c/a0
+    (data[3] b31 again), and returns -0xbc3 = -3011 when full @0x324c0.
+87 of the 128 bits are provably written ZERO by the only packer.
+
+NAMES vs POSITIONS.  The POSITIONS are DATA.  The NAMES are carried from the two 4.5.0
+predecessor structs this one merges (`gpe_ds_mc_ipv4_source_filter_table' 64 bits and
+`gpe_ds_mc_ipv6_source_filter_table' 256 bits), which between them contain exactly one
+4-bit field — `port_map', "Filter port map", one bit per UNI port — and the same
+`valid'/`end' pair.  ⚠ W242 §4.2 labelled the nibble "filter mode" instead.  Nothing in
+mod_onu.ko prints it, so the ROLE (a 4-bit per-source value taken from the ioctl list
+element's word-0 low nibble) is settled and the NAME is an inference; the doc comment says
+so at the field.  `key_code' is the better-founded name: it is the same 3-bit value the
+releaser compares against its mode argument and the same {0 MAC, 4 IPv4, 6 IPv6}
+vocabulary the forwarding row's own `key_code' uses (W210 §1.6).
+
+WHAT THIS PATCH DELIBERATELY DOES **NOT** DO.  It does not convert
+find_free_mc_filter_channel / write_mc_filter_channel / release_mc_filter_channel in
+drv_onu_gpe.c from raw `data.message.data[N]' words to the named fields.  Those three
+bodies are already .ko-verified word-for-word and the conversion is a readability change
+with a real big-endian bitfield-ordering risk and zero behavioural gain — it belongs in its
+own patch, with the word-to-field map that the union member's comment now records.  Filed,
+not forgotten.
+
+PROPOSED GATE CLAUSE.  `cop_size_check.py' must read `PAIRED-OK 28 · MISMATCH 0 ·
+UNPAIRED 2', and its MAX_UNPAIRED_DEFAULT must be lowered from 3 to 2 IN THE SAME LANDING —
+otherwise the ratchet keeps a slot free for a table nobody modelled, which is the "bucket
+that cannot fail" shape this project already has six instances of.  Clause 7 of that tool's
+own selftest asserts the ceiling is not below the live count, so it will fail loudly if the
+two are landed out of order.
+
+BLAST RADIUS.  Header only.  `union gpe_table_data' gains a 16-byte member; its largest
+existing member is 32 bytes (gpe_acl_filter_table, gpe_ds_mc_ipv6_source_filter_table), so
+the union's size is unchanged and the two `_Static_assert's at the bottom of this header
+(`sizeof(struct gpe_table) == 48', `sizeof(struct gpe_table_entry) == 84') still hold —
+they are the mechanical guard for exactly this.  No code changes, so no symbol-keyed axis
+moves, no MMIO, no locks, and mod_onu.ko's .text is untouched.
+
+RISK.  Effectively none at build time (a `_Static_assert' catches the only way this could
+go wrong).  The residual risk is semantic and stated: if `port_map' is really W242's
+"filter mode", the NAME is wrong while the POSITION and WIDTH stay right, so nothing that
+reads or writes the table misbehaves — a future decode of the ioctl's list element (or an
+OMCI capture) settles it.
+
+diff -urN a/src/include/drv_onu_gpe_tables.h b/src/include/drv_onu_gpe_tables.h
+--- a/src/include/drv_onu_gpe_tables.h	2026-09-08 10:09:52.657594034 +0100
++++ b/src/include/drv_onu_gpe_tables.h	2026-09-08 10:09:52.659003969 +0100
+@@ -3362,6 +3362,102 @@
+ #endif
+ } __PACKED__;
+ 
++/** ONU_GPE_DS_MC_IP_SOURCE_FILTER_TABLE structure definition (COP table id 34).
++   7.5.1 MERGED the two 4.5.0 tables above into ONE 128-bit entry that serves both
++   IGMPv3 and MLDv2; `cop_tbl_cfg[34]` in drv_onu_tse_config.c is
++   {ONU_GPE_COP_LIST, base 512, 512 rows, entry_width 128, key_len 64}.  The
++   channel allocator strides by 8, so the table is 64 channels x 8 source rows and a
++   `source_filter_pointer' (9 bits, 0..511) is a ROW index, not a channel number.
++
++   ⚠ THE STRUCT IS THE WIRE FORMAT (#304): every user memcpys raw table words, so a
++   field in the wrong place is a hardware-layout defect, not a printer defect.
++
++   DERIVED 2026-09-08 (task #317) from THREE independent oracle sites that agree,
++   because derivation (i) — the proc decoder — DOES NOT EXIST for this table
++   (`gpe_table_dsmcipv4' @0x3d2c4 passes a NULL callback, `move $6,$zero' in its own
++   delay slot, so /proc prints raw words):
++     · the PACKER anon@0x36298, the only writer, 2 call sites (both *_mc_filter_add):
++         36328  entry.id := 0x22 = 34 · 36334 instance := 1 · 3632c index := base+i
++         36470  sw $3,0x74($sp)      data[0] := IPv4 SA (mode 4) or the table-27
++                                     (IPV6_REDUCTION) row index (mode 6)
++         3634c  ins $7,$19,0x0,0x3   data[1] bits 2..0 := key_code (4 or 6)
++         36360  ins $3,$2,0x0,0x4    data[2] bits 3..0 := the wire nibble
++         36344  ins $2,$20,0x1f,0x1  data[3] bit 31 := valid (1 for i < count)
++         36348  ins $2,$8,0x1e,0x1   data[3] bit 30 := last-in-list (i == count-1)
++       rows i >= count are written ALL ZERO (`beqz $2,0x36474' @0x36330).
++     · the RELEASER anon@0x3769c reads back exactly those bits: `lbu $2,0x2c($sp)' +
++       `and 0xFFFFFF80' @0x37728/2c = data[3] bit 31; `lbu $2,0x27($sp)' + `andi 0x7'
++       @0x37738/3c = data[1] bits 2..0 compared against mode; `lw $2,0x20($sp)'
++       @0x37744 = data[0] used as the table-27 index.
++     · the ALLOCATOR anon@0x32434 scans 0, 8, … 0x200 (`addiu $20,$zero,0x200'
++       @0x32478 — exactly cop_tbl_cfg[34].rows) testing `lbu $3,0x2c($sp)' +
++       `and 0xFFFFFF80' @0x3249c/a0 = data[3] bit 31 again.
++   87 of the 128 bits are provably written ZERO by the only packer.
++
++   FIELD NAMES: the POSITIONS above are DATA; the names are carried over from the two
++   4.5.0 predecessors, which between them contain exactly one 4-bit field
++   (`port_map', "Filter port map", one bit per UNI port) and the same `valid'/`end'
++   pair.  W242 §4.2 labelled the nibble "filter mode" instead — it is read from
++   sa_list[i] word 0's low nibble and nothing in mod_onu.ko prints it, so the ROLE is
++   settled and the NAME is an inference.  `key_code' is abi_string-grade: the same
++   3-bit value the releaser compares against its `mode' argument, and the same
++   {0 = MAC-MC, 4 = IPv4-MC, 6 = IPv6-MC} vocabulary the forwarding row's own
++   `key_code' uses (W210 §1.6).
++*/
++struct gpe_ds_mc_ip_source_filter_table {
++#if __BYTE_ORDER == __BIG_ENDIAN
++	/** IPv4 source address (key_code 4), or the ONU_GPE_IPV6_REDUCTION_TABLE row
++	    index that stands in for the 128-bit IPv6 source address (key_code 6). */
++	uint32_t ip_address:32;
++	/** Unused data field, set to 0. */
++	uint32_t unused1:29;
++	/** Key type of the entry this filter row belongs to.
++	    - 4: IPv4 multicast (IGMPv3)
++	    - 6: IPv6 multicast (MLDv2)
++	    The releaser refuses to touch a row whose key_code does not match the mode
++	    it was called with. */
++	uint32_t key_code:3;
++	/** Unused data field, set to 0. */
++	uint32_t unused2:28;
++	/** Filter port map. The bit positions are related to the configuration of
++	    egress_bridge_port_index0 to egress_bridge_port_index3 in the
++	    ONU_GPE_BRIDGE_TABLE. Taken from the low nibble of the ioctl's
++	    per-source list element word 0. */
++	uint32_t port_map:4;
++	/** Entry validity.
++	    - 0: This table entry is void.
++	    - 1: This table entry is valid.
++	*/
++	uint32_t valid:1;
++	/** End indication, marks if this is the last entry of a sequence of entries
++	    that are sequentially searched.
++	    - 0: This is not the last entry.
++	    - 1: This is the last entry.
++	*/
++	uint32_t end:1;
++	/** Unused data field, set to 0. */
++	uint32_t unused3:30;
++#else
++	/** IPv4 source address (key_code 4), or the ONU_GPE_IPV6_REDUCTION_TABLE row
++	    index that stands in for the 128-bit IPv6 source address (key_code 6). */
++	uint32_t ip_address:32;
++	/** Key type of the entry this filter row belongs to. */
++	uint32_t key_code:3;
++	/** Unused data field, set to 0. */
++	uint32_t unused1:29;
++	/** Filter port map, see the big-endian arm. */
++	uint32_t port_map:4;
++	/** Unused data field, set to 0. */
++	uint32_t unused2:28;
++	/** Unused data field, set to 0. */
++	uint32_t unused3:30;
++	/** End indication, marks if this is the last entry of a sequence. */
++	uint32_t end:1;
++	/** Entry validity. */
++	uint32_t valid:1;
++#endif
++} __PACKED__;
++
+ /** ONU_GPE_LEARNING_LIMITATION_TABLE structure definition.
+    This table holds the MAC address learning limits per bridge port.
+ The index used to access this table is the bridge_port_index.
+@@ -5005,7 +5101,16 @@
+ 	 The table instance value shall be set to 1.
+ 	 */
+ 	struct gpe_ds_mc_ipv6_source_filter_table ds_mc_ipv6_source_filter;
+-	/** ONU_GPE_LEARNING_LIMITATION_TABLE structure definition.
++	/** ONU_GPE_DS_MC_IP_SOURCE_FILTER_TABLE structure definition (COP id 34).
++	 The 7.5.1 MERGE of the two entries above: one 128-bit row serving both
++	 IGMPv3 and MLDv2. This is the table find_free_mc_filter_channel /
++	 write_mc_filter_channel / release_mc_filter_channel in drv_onu_gpe.c
++	 address; they still use raw data[] words, and the word-to-field map is
++	 data[0] = ip_address, data[1] = key_code, data[2] = port_map,
++	 data[3] = valid/end.
++	 The table instance value shall be set to 1.
++	 */
++	struct gpe_ds_mc_ip_source_filter_table ds_mc_ip_source_filter;	/** ONU_GPE_LEARNING_LIMITATION_TABLE structure definition.
+ 	 This table holds the MAC address learning limits per bridge port.
+ 	 The index used to access this table is the bridge_port_index.
+ 	 The table instance value shall be set to 1.

@@ -1,0 +1,91 @@
+diff -urN a/src/drv_optic_common.c b/src/drv_optic_common.c
+--- a/src/drv_optic_common.c	2026-08-26 18:06:32.199143467 +0100
++++ b/src/drv_optic_common.c	2026-08-26 18:06:32.201871863 +0100
+@@ -3012,17 +3012,59 @@
+ {
+ 	enum optic_errorcode ret;
+ 	struct optic_control *p_ctrl = p_dev->p_ctrl;
++	bool mode_was_unset;
+ #ifdef INCLUDE_DEBUG_SUPPORT
+ 	enum optic_debug_levels temp = optic_debug_level;
+ #endif/* INCLUDE_DEBUG_SUPPORT */
+ 
++	/* ⭐⭐ 999zzzzzzz4 — decoded from the oracle `optic_mode_set' @0x2144 (276 B).
++	   (G) THE STATE-GUARD MESSAGE IS **TWO** PRINTS, AND THE FIRST ENDS IN A COLON.
++	     @0x2174 prints $LC26 = "optic driver not in switchable mode:" and @0x2184 prints
++	     $LC27 = "-OPTIC_STATE_RUN-", both at level 2, sequentially -- two dmesg lines. We
++	     emitted ONE concatenated line with a SPACE where the oracle has a colon. The strings
++	     were resolved through the relocation SYMBOL VALUES (0x268 / 0x290 in
++	     .rodata.str1.4), not by name: `$LC26'/`$LC27' are reused local labels.
++	   ⚠ The return code was ALREADY right: `addiu $2,$zero,-0xfad' @0x2190 is -4013 =
++	     OPTIC_STATUS_MODESET_FAIL, and it lives in the DELAY SLOT of `j 0x2244'. The guarded
++	     states are BOOT(0) @0x215c and RUN(9) @0x2168 -- also already ours. */
+ 	if ((p_ctrl->state.current_state != OPTIC_STATE_BOOT) &&
+ 	    (p_ctrl->state.current_state != OPTIC_STATE_RUN)) {
+-		OPTIC_DEBUG_ERR("optic driver not in switchable mode "
+-				"-OPTIC_STATE_RUN-");
++		OPTIC_DEBUG_ERR("optic driver not in switchable mode:");
++		OPTIC_DEBUG_ERR("-OPTIC_STATE_RUN-");
+ 		return OPTIC_STATUS_MODESET_FAIL;
+ 	}
+ 
++	/* (E) ONLY OMU AND BOSA MAY BE SET; EVERYTHING ELSE IS -4000, SILENTLY. @0x2194:
++	       2194  lwl/lwr $6, param->mode      (unaligned -- it is a wire field)
++	       219c  addiu   $2, $6, -0x1
++	       21a0  sltiu   $2, $2, 0x2          (unsigned)(mode-1) < 2  ==  mode in {1,2}
++	       21a4  beqz    $2, 0x2244           reject -> epilogue
++	       21a8  addiu   $2, $zero, -0xfa0    DELAY SLOT: -4000 = NOT_IMPLEMENTED
++	     There is NO debug print on the reject path, so the refusal is silent.
++	   🔴 WE HAD NO VALIDATION AT ALL: a NOMODE or BOSA_2 request fell straight through to
++	     optic_ctrl_reset, tearing the controller down for a mode stock refuses outright.
++	   ⚠⚠ THE -4000 IS IN A DELAY SLOT AND I FIRST READ THIS FUNCTION AS RETURNING **OK**
++	     here -- reading the `beqz' and the epilogue at 0x2244 without the instruction
++	     between them. The slot ALWAYS executes, so it sets the return value. That is
++	     METHOD 10, and it inverts the verdict from "silent no-op" to "hard refusal". */
++	if ((param->mode != OPTIC_OMU) && (param->mode != OPTIC_BOSA))
++		return OPTIC_STATUS_NOT_IMPLEMENTED;
++
++	/* (F) ctrl_reset's 2nd argument is (OLD config.mode == NOMODE), NOT a constant. @0x21ac:
++	       21ac  lw    $2, 0x5fc($17)     the mode ALREADY in config
++	       21b0  bnez  $2, 0x21c8         already set -> reset(ctrl, 0)
++	       21b8  jal   optic_ctrl_reset   not set   -> reset(ctrl, 1)
++	       21bc  addiu $5, $zero, 0x1     DELAY SLOT = the 1
++	       21c8  jal   optic_ctrl_reset
++	       21cc  move  $5, $zero          DELAY SLOT = the 0
++	     We passed a hardcoded `false', so the FIRST mode set of a boot -- the bring-up path,
++	     where config.mode is still NOMODE -- called ctrl_reset with 0 where stock passes 1.
++	   ⚠⚠ ORDER IS LOAD-BEARING: the oracle reads 0x5fc BEFORE any store, and loads
++	     `param->mode' only later @0x21d8. We assign `config.mode = param->mode' up front, so
++	     testing config.mode after that point would test the NEW mode and always be false.
++	     The old value has to be captured first -- hence the flag. */
++	mode_was_unset = (p_ctrl->config.mode == OPTIC_NOMODE) ? true : false;
++
+ 	p_ctrl->config.mode = param->mode;
+ 
+ #ifdef INCLUDE_DEBUG_SUPPORT
+@@ -3036,12 +3078,24 @@
+ 	optic_debug_level = temp;
+ #endif/* INCLUDE_DEBUG_SUPPORT */
+ 
+-	ret = optic_ctrl_reset ( p_ctrl, false );
++	ret = optic_ctrl_reset ( p_ctrl, mode_was_unset );
+ 	if (ret != OPTIC_STATUS_OK)
+ 		return ret;
+ 
+ 	if (p_ctrl->state.current_state != OPTIC_STATE_BOOT) {
++		/* (I) NO_STATECHANGE IS SUCCESS HERE, NOT AN ERROR. @0x2224:
++		       221c  jal   optic_state_set
++		       2220  addiu $5, $zero, 0x7        DELAY SLOT: MODECHANGE
++		       2224  addiu $3, $zero, 0xfa5      +4005 = OPTIC_STATUS_NO_STATECHANGE
++		       2228  beq   $2, $3, 0x2214        equal -> return 0
++		     `optic_state_set' reporting "already in that state" is benign, and the oracle
++		     converts it to OK rather than handing it to userland. We returned it verbatim.
++		   ⚠ +4005 is POSITIVE, so a caller testing `< 0' never noticed; a caller testing
++		     `!= OPTIC_STATUS_OK' -- which is what this driver does everywhere -- treats it
++		     as a hard failure and aborts the mode change. */
+ 		ret = optic_state_set ( p_ctrl, OPTIC_STATE_MODECHANGE );
++		if (ret == OPTIC_STATUS_NO_STATECHANGE)
++			return OPTIC_STATUS_OK;
+ 		if (ret != OPTIC_STATUS_OK)
+ 			return ret;
+ 

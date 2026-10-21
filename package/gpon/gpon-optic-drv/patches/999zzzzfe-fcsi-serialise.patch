@@ -1,0 +1,169 @@
+# #FAITHFUL-PORT — SERIALISE THE FCSI BUS. 7.5.1 locks every FCSI transaction; we locked nothing.
+# 
+# **DATA, both sides via `re_callees`:** the oracle's `optic_ll_fcsi_read` (@`0x13cd0`, 212 B) and
+# `optic_ll_fcsi_write` (@`0x13da4`, 328 B) each take `optic_spinlock_get`/`optic_spinlock_release` on a
+# named global **`optic_reg_lock`** (`R_MIPS_HI16`/`LO16` @`0x13cd8`/`0x13ce8`). **Ours took neither.**
+# 
+# ⚠ IT WAS A TOTAL ABSENCE, NOT FINER GRANULARITY — the obvious alternative hypothesis, checked and
+# rejected before writing anything: `optic_reg_lock` did not exist anywhere in our tree; our
+# `optic_register_read`/`write` take no lock; **and neither does the oracle's** (`re_callees` on the
+# oracle's `optic_register_read`: zero spinlock calls). So 7.5.1 serialises at the FCSI-**transaction**
+# level and we serialised **nowhere**. FCSI is the laser/analog control bus and a transaction is a
+# multi-register handshake — poll STAT, write CMD, write DATA, poll STAT, read DATA — reachable from the
+# measurement thread, the ioctl handlers and the ISR path. Two concurrent transactions interleave their
+# register writes.
+# 
+# SCOPE: all **seven** `optic_reg_lock` relocations lie in `0x13cd8`..`0x13eb4`, i.e. inside exactly
+# these two functions, so despite the generic name the lock is FCSI-local and a file static is correct.
+# The oracle's other four `optic_spinlock_get` callers are `optic_fifo_*` and use a different, per-fifo
+# lock — which our `p_fifo->lock` already matches.
+# 
+# STATIC INIT, because the oracle does the same: **none of the seven relocations is an init call**, so
+# 7.5.1 relies on static initialisation. Initialising in `optic_ll_fcsi_init()` would RE-INITIALISE it,
+# since that function is called twice (`drv_optic_common.c:3365` with `OPTIC_NOMODE`, then `:3380` with
+# the real mode) — re-initialising a lock another thread might hold is its own defect. Hence
+# `DEFINE_SPINLOCK` under `__KERNEL__`.
+# 
+# ⚠ WHAT THE PRIMITIVE ACTUALLY IS, checked rather than assumed — this tree has TWO implementations and
+# they are not the same thing. `drv_optic_devio.c`'s `optic_spinlock_get` is an **IFXOS mutex that
+# ignores `flags`**; `drv_optic_linux.c`'s is **`spin_lock_irqsave`**. Under `__KERNEL__`, `optic_lock`
+# is `spinlock_t` and the Linux one is what we get: a real IRQ-safe, **NON-RECURSIVE** spinlock. (Same
+# family as CLAUDE.md's note that the oracle's `onu_spin_lock_get` is not a spinlock — never infer these
+# from the name.)
+# 
+# 🔴🔴 THE RELEASE ORDERING IN `optic_ll_fcsi_write` IS WHY THIS DOES NOT DEADLOCK THE LASER BUS, and it
+# is the whole reason this patch waited for a decode. That function calls `optic_ll_fcsi_read`, which now
+# takes the SAME non-recursive lock — holding it across the call self-deadlocks with interrupts off. The
+# oracle's order settles it:
+# ```
+# 0x13e08  optic_spinlock_get       <- taken
+# 0x13e14..0x13e74                  <- the transaction
+# 0x13e8c  optic_spinlock_release   <- RELEASED
+# 0x13e94  jal optic_ll_fcsi_read   <- the nested read, OUTSIDE the lock; it re-acquires itself
+# 0x13eb0  optic_spinlock_release   <- the second exit path
+# ```
+# ⇒ the lock is taken **per retry iteration** and dropped before the verify read. ⛔ Do not "simplify"
+# this by hoisting the lock out of the `while (cycle)` loop.
+# ⚠ Every early return inside a locked region now releases first — the two read timeouts and the write
+# timeout were bare `return`s.
+# 
+# PRE-REGISTERED EFFECT: the two `MISSING-CALLEE optic_ll_fcsi_read`/`_write` baseline rows should go
+# quiet (their callee sets gain `optic_spinlock_get`/`release`, matching the oracle). ⚠ Check
+# `lock_audit` and `irq_ctx` after this: a new IRQ-disabling lock on a path with bounded MMIO poll loops
+# is exactly what those gates exist to judge, and the poll loops are `cnt = 100` register reads, i.e.
+# bounded but not free.
+
+diff -urN a/src/drv_optic_ll_fcsi.c b/src/drv_optic_ll_fcsi.c
+--- a/src/drv_optic_ll_fcsi.c	2026-08-25 12:10:56.703551607 +0100
++++ b/src/drv_optic_ll_fcsi.c	2026-08-25 12:10:56.717048074 +0100
+@@ -58,6 +58,33 @@
+ 	- OPTIC_STATUS_OK - success,
+ 	- FCSIC_INIT_FAIL - initialization failed
+ */
++/* #FAITHFUL-999zzzzfe -- THE FCSI BUS WAS UNSERIALISED IN OUR TREE.
++   7.5.1's optic_ll_fcsi_read (@0x13cd0) and optic_ll_fcsi_write (@0x13da4) each take a spinlock
++   on a named global `optic_reg_lock' (R_MIPS_HI16/LO16 @0x13cd8/0x13ce8); ours took nothing.
++   ⚠ IT WAS A TOTAL ABSENCE, NOT FINER GRANULARITY -- the obvious alternative was checked and
++   rejected: `optic_reg_lock' did not exist anywhere in our tree, our optic_register_read/write
++   take no lock, AND NEITHER DOES THE ORACLE'S (re_callees on the oracle's optic_register_read:
++   zero spinlock calls). So 7.5.1 serialises at the FCSI-TRANSACTION level and we serialised
++   nowhere. FCSI is the laser/analog control bus and a transaction is a multi-register handshake
++   (poll STAT, write CMD, write DATA, poll STAT, read DATA) reachable from the measurement
++   thread, the ioctl handlers and the ISR path, so two concurrent transactions interleave.
++   SCOPE: all SEVEN optic_reg_lock relocations lie in 0x13cd8..0x13eb4, i.e. inside exactly these
++   two functions -- so despite the generic name it is FCSI-local, and a file static is right.
++   (The oracle's four optic_fifo_* callers of optic_spinlock_get use a different, per-fifo lock,
++   which is what our p_fifo->lock already matches.)
++   STATIC INIT, because the oracle does the same: it never calls a spinlock-init on this object --
++   there is no such relocation among the seven -- so it relies on static initialisation. Doing it
++   in optic_ll_fcsi_init() would RE-INITIALISE it, since optic_ll_fcsi_init is called twice
++   (drv_optic_common.c:3365 with OPTIC_NOMODE, then :3380 with the real mode).
++   ⚠ Under __KERNEL__ optic_lock IS spinlock_t and optic_spinlock_get is spin_lock_irqsave
++   (drv_optic_linux.c), so this is a real IRQ-safe, NON-RECURSIVE spinlock -- which is exactly
++   why the release ordering in optic_ll_fcsi_write below is load-bearing. */
++#ifdef __KERNEL__
++static DEFINE_SPINLOCK(fcsi_reg_lock);
++#else
++static optic_lock fcsi_reg_lock;
++#endif
++
+ enum optic_errorcode optic_ll_fcsi_init ( const enum optic_manage_mode mode )
+ {
+ 	/* !!! changing this setting/order can cause hardware damage !!! */
+@@ -548,6 +575,7 @@
+ 	uint32_t cnt = 100, data_;
+ 	uint8_t cycle = 4;
+ 	ulong_t reg = (ulong_t) addr;
++	ulong_t flags;
+ 
+ #if ((OPTIC_DEBUG == ACTIVE) && (OPTIC_DEBUG_PRINTOUT_DUMP == ACTIVE))
+ 	OPTIC_DEBUG_MSG("FCSI #%d: w 0x%04X", reg, data);
+@@ -557,6 +585,16 @@
+ #endif
+ 
+ 	while (cycle) {
++		/* #FAITHFUL-999zzzzfe: the lock is taken PER ITERATION and dropped again before the
++		   verify read, mirroring the oracle exactly (get @0x13e08, release @0x13e8c, then
++		   `jal optic_ll_fcsi_read' @0x13e94, plus the second release @0x13eb0 for the other
++		   exit path).
++		   🔴 THIS ORDERING IS NOT COSMETIC -- IT IS WHY THE PORT DOES NOT DEADLOCK. This
++		   function calls optic_ll_fcsi_read, which now takes the SAME non-recursive
++		   spin_lock_irqsave. Holding it across that call self-deadlocks the laser control bus
++		   with interrupts off. The oracle releases first and lets the nested read re-acquire;
++		   so do we. ⛔ Do not 'simplify' this by hoisting the lock out of the loop. */
++		optic_spinlock_get ( &fcsi_reg_lock, &flags );
+ 		/* wait until command fifo is empty and transmitter ready */
+ 		while ((cnt) && (( fcsic_r32 (stat) &
+ 		       (FCSIC_STAT_XR | FCSIC_STAT_XE)) !=
+@@ -573,8 +611,13 @@
+ 			fcsic_w32 ( (data << FCSIC_DATA_DATA_OFFSET) &
+ 					     FCSIC_DATA_DATA_MASK, data );
+ 
+-		} else
++		} else {
++			optic_spinlock_release ( &fcsi_reg_lock, flags );
+ 			return OPTIC_STATUS_FCSI_WRITETIMEOUT;
++		}
++
++		/* released BEFORE the nested read -- see the note above */
++		optic_spinlock_release ( &fcsi_reg_lock, flags );
+ 
+ 		/* double check written value */
+ 		ret = optic_ll_fcsi_read ( addr, &data_ );
+@@ -607,9 +650,15 @@
+ {
+ 	uint32_t cnt = 100;
+ 	ulong_t reg = (ulong_t) addr;
++	ulong_t flags;
+ 
+ 	if (data == NULL)
+-		return OPTIC_STATUS_ERR;
++		return OPTIC_STATUS_ERR;		/* before the lock: no hardware touched */
++
++	/* #FAITHFUL-999zzzzfe: the oracle brackets the WHOLE transaction (get @0x13cf0,
++	   releases @0x13d50 and @0x13d74 -- one per exit path). Every early return below
++	   must release, which is why the timeouts are no longer bare returns. */
++	optic_spinlock_get ( &fcsi_reg_lock, &flags );
+ 
+ 	/* wait until command fifo is empty and transmitter ready */
+ 	while ((cnt) && (( fcsic_r32 (stat) &
+@@ -623,6 +672,7 @@
+ 			    ((reg << FCSIC_CMD_ADDR_OFFSET) &
+ 				     FCSIC_CMD_ADDR_MASK), cmd );
+ 	} else {
++		optic_spinlock_release ( &fcsi_reg_lock, flags );
+ 		return OPTIC_STATUS_FCSI_READTIMEOUT;
+ 	}
+ 
+@@ -636,9 +686,11 @@
+ 		*data = ( fcsic_r32 (data) &
+ 			  FCSIC_DATA_DATA_MASK ) >> FCSIC_DATA_DATA_OFFSET;
+ 	} else {
++		optic_spinlock_release ( &fcsi_reg_lock, flags );
+ 		return OPTIC_STATUS_FCSI_READTIMEOUT;
+ 	}
+ 
++	optic_spinlock_release ( &fcsi_reg_lock, flags );
+ 
+ #if ((OPTIC_DEBUG == ACTIVE) && (OPTIC_DEBUG_PRINTOUT_DUMP == ACTIVE))
+ 	OPTIC_DEBUG_WRN("FCSI #%d: r 0x%04X", reg, *data);

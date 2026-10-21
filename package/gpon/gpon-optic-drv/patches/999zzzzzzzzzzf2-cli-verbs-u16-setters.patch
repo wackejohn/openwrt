@@ -1,0 +1,240 @@
+Register the three 7.5.1 single-u16 CLI verbs `fcsitgs`, `mmlts` and `mpdps`
+
+TASK #356 (CLI verb parity, mod_optic). W265 §2 rows 7-9. All three are WRAPPER-ONLY-MISSING.
+
+WHAT THE ORACLE DOES (port_scoping/oracle_751/ko/mod_optic.ko)
+  optic_cli_autogen_register @0x21e5c registers, by relocation:
+      @0x22118  ("fcsitgs", "fcsi_tia_gain_set",        handler @0x20b54, 200 B)
+      @0x22284  ("mmlts",   "mm_laser_temperature_set", handler @0x203ec, 200 B)
+      @0x2239c  ("mpdps",   "mpd_param_set",            handler @0x1fd28, 200 B)
+  Callee set of each (./re_callees.py): optic_cli_check_help x2, optic_cli_sscanf,
+  <the ioctl-layer function>, sprintf. Literals (./fn_literals.py): format '%hu', help key '-h',
+  reply 'errorcode=%d %s'.
+  The conversion check is read off the emission, not assumed: `addiu $3,$zero,0x1` @0x1fd80
+  followed by `beq $2,$3,0x1fda8`, and the not-taken arm calls optic_cli_check_help("-h", ...)
+  @0x1fd98 before the ioctl call @0x1fdac.
+
+WHAT OURS DID
+  Nothing. All three ioctl-layer functions exist and are BUILT (mod_optic.r490.ko:
+  fcsi_tia_gain_set @0x8860 104 B, mm_laser_temperature_set @0x9500 272 B, mpd_param_set
+  @0xa730 32 B), each with ZERO callers -- the signature of a missing CLI wrapper.
+
+WHY THIS IS FAITHFUL, AND WHY GATE 6y STAYS GREEN
+  Each payload struct is a single uint16_t:
+      struct optic_fcsi_tia_gain { uint16_t gvs; }        (drv_optic_fcsi_interface.h:103)
+      struct optic_temperature   { uint16_t temperature; } (drv_optic_mm_interface.h:127)
+      struct optic_mpd_param     { uint16_t comp_reads; }  (drv_optic_mpd_interface.h:221)
+  drv_optic_cli_core.c's mini-sscanf makes the SPECIFIER the store width: %hu == 16 bits. So
+  the oracle's own %hu is also the correct width here, and cli_fmt_check resolves 3 new pairs
+  with 0 mismatch. ⚠ Using %u (mode 32) would scribble two bytes past a 2-byte member, and on
+  big-endian %bu would land the value in the HIGH byte -- the exact defect class 6y exists for.
+
+GATE CLAUSE PROPOSED
+  Extend gate 2fd: oracle-only ceiling 4 -> 1 after this patch (only `goidea` remains, f3).
+
+BLAST RADIUS
+  string_diff (6ao): +3 usage[] blocks, all present in the oracle -> divergence falls.
+  cli_fmt_check (6y): 228 -> 231 optic pairs after f0+f2 (2 from f0, 3 here), 0 mismatch.
+  caller_diff (6af): the three backends each gain their one oracle-matching caller. IMPROVES.
+  Name-keyed axes: 3 new ours-only `cli_*` names (the oracle has 0 cli_* FUNC symbols).
+  reg_effect (6t): the WRAPPERS touch no MMIO; the backends they call are unchanged, so the
+    register-effect union is unchanged. Only their REACHABILITY from userland changes.
+
+RISKS
+  * `mm_laser_temperature_set` overrides the measured laser temperature and feeds the MPD/BOSA
+    servo. It is a stock-reachable verb (that is the point of this patch), but a bench operator
+    can now mis-set it; the DEVIATIONS note about the `goi_init temperature_ext` seed is
+    UNAFFECTED -- this writes a different consumer path and does not touch the seed.
+  * `mpd_param_set` performs no range check in either build; the oracle returns literal 0
+    unconditionally (drv_optic_mpd_interface.h:227 records this). Do not add a bound: it would
+    return an error where stock returns 0.
+
+diff -urN a/src/drv_optic_cli.c b/src/drv_optic_cli.c
+--- a/src/drv_optic_cli.c	2026-09-08 22:51:04.128003917 +0100
++++ b/src/drv_optic_cli.c	2026-09-08 22:51:04.132773092 +0100
+@@ -1113,6 +1113,53 @@
+    \param[in] p_cmd     Input commands
+    \param[in] p_out     Output FD
+ */
++/** #FAITHFUL-999zzzzzzzzzzf2 -- 7.5.1 CLI verb `fcsitgs`, oracle handler @0x20b54 (200 B).
++   One 16-bit input.  The `%hu` specifier and the `== 1` conversion check are the oracle's own
++   emission (`addiu $3,$zero,0x1` then `beq $2,$3`); `gvs` is uint16_t, so %hu
++   (optic_cli_sscanf mode 16) is the matching store width -- gate 6y checks exactly this.
++
++   \param[in] p_dev     OPTIC device pointer
++   \param[in] p_cmd     Input commands
++   \param[in] bufsize_max Output buffer size
++   \param[out] p_out    Output FD
++*/
++static int cli_fcsi_tia_gain_set(
++	struct optic_device *p_dev,
++	const char *p_cmd,
++	const uint32_t bufsize_max,
++	char *p_out)
++{
++	int ret = 0;
++	enum optic_errorcode fct_ret = (enum optic_errorcode) 0;
++	struct optic_fcsi_tia_gain param;
++
++#ifndef OPTIC_DEBUG_DISABLE
++	static const char usage[] =
++		"Long Form: fcsi_tia_gain_set" OPTIC_CRLF
++		"Short Form: fcsitgs" OPTIC_CRLF
++		OPTIC_CRLF
++		"Input Parameter" OPTIC_CRLF
++		"- uint16_t gvs" OPTIC_CRLF
++		OPTIC_CRLF
++		"Output Parameter" OPTIC_CRLF
++		"- enum optic_errorcode errorcode" OPTIC_CRLF
++		OPTIC_CRLF;
++#else
++#undef usage
++#define usage ""
++#endif
++
++	if ((ret = optic_cli_check_help(p_cmd, usage, bufsize_max, p_out)) >= 0) {
++		return ret;
++	}
++	ret = optic_cli_sscanf(p_cmd, "%hu", &param.gvs);
++	if (ret != 1) {
++		return optic_cli_check_help("-h", usage, bufsize_max, p_out);
++	}
++	fct_ret = fcsi_tia_gain_set(p_dev, &param);
++	return sprintf(p_out, "errorcode=%d " OPTIC_CRLF, (int)fct_ret);
++}
++
+ static int cli_dcdc_apd_cfg_set(
+ 	struct optic_device *p_dev,
+ 	const char *p_cmd,
+@@ -1680,6 +1727,53 @@
+    \param[in] p_cmd     Input commands
+    \param[in] p_out     Output FD
+ */
++/** #FAITHFUL-999zzzzzzzzzzf2 -- 7.5.1 CLI verb `mmlts`, oracle handler @0x203ec (200 B).
++   One 16-bit input.  The `%hu` specifier and the `== 1` conversion check are the oracle's own
++   emission (`addiu $3,$zero,0x1` then `beq $2,$3`); `temperature` is uint16_t, so %hu
++   (optic_cli_sscanf mode 16) is the matching store width -- gate 6y checks exactly this.
++
++   \param[in] p_dev     OPTIC device pointer
++   \param[in] p_cmd     Input commands
++   \param[in] bufsize_max Output buffer size
++   \param[out] p_out    Output FD
++*/
++static int cli_mm_laser_temperature_set(
++	struct optic_device *p_dev,
++	const char *p_cmd,
++	const uint32_t bufsize_max,
++	char *p_out)
++{
++	int ret = 0;
++	enum optic_errorcode fct_ret = (enum optic_errorcode) 0;
++	struct optic_temperature param;
++
++#ifndef OPTIC_DEBUG_DISABLE
++	static const char usage[] =
++		"Long Form: mm_laser_temperature_set" OPTIC_CRLF
++		"Short Form: mmlts" OPTIC_CRLF
++		OPTIC_CRLF
++		"Input Parameter" OPTIC_CRLF
++		"- uint16_t temperature" OPTIC_CRLF
++		OPTIC_CRLF
++		"Output Parameter" OPTIC_CRLF
++		"- enum optic_errorcode errorcode" OPTIC_CRLF
++		OPTIC_CRLF;
++#else
++#undef usage
++#define usage ""
++#endif
++
++	if ((ret = optic_cli_check_help(p_cmd, usage, bufsize_max, p_out)) >= 0) {
++		return ret;
++	}
++	ret = optic_cli_sscanf(p_cmd, "%hu", &param.temperature);
++	if (ret != 1) {
++		return optic_cli_check_help("-h", usage, bufsize_max, p_out);
++	}
++	fct_ret = mm_laser_temperature_set(p_dev, &param);
++	return sprintf(p_out, "errorcode=%d " OPTIC_CRLF, (int)fct_ret);
++}
++
+ static int cli_mm_1490_optical_voltage_get(
+ 	struct optic_device *p_dev,
+ 	const char *p_cmd,
+@@ -2069,6 +2163,53 @@
+    \param[in] p_cmd     Input commands
+    \param[in] p_out     Output FD
+ */
++/** #FAITHFUL-999zzzzzzzzzzf2 -- 7.5.1 CLI verb `mpdps`, oracle handler @0x1fd28 (200 B).
++   One 16-bit input.  The `%hu` specifier and the `== 1` conversion check are the oracle's own
++   emission (`addiu $3,$zero,0x1` then `beq $2,$3`); `comp_reads` is uint16_t, so %hu
++   (optic_cli_sscanf mode 16) is the matching store width -- gate 6y checks exactly this.
++
++   \param[in] p_dev     OPTIC device pointer
++   \param[in] p_cmd     Input commands
++   \param[in] bufsize_max Output buffer size
++   \param[out] p_out    Output FD
++*/
++static int cli_mpd_param_set(
++	struct optic_device *p_dev,
++	const char *p_cmd,
++	const uint32_t bufsize_max,
++	char *p_out)
++{
++	int ret = 0;
++	enum optic_errorcode fct_ret = (enum optic_errorcode) 0;
++	struct optic_mpd_param param;
++
++#ifndef OPTIC_DEBUG_DISABLE
++	static const char usage[] =
++		"Long Form: mpd_param_set" OPTIC_CRLF
++		"Short Form: mpdps" OPTIC_CRLF
++		OPTIC_CRLF
++		"Input Parameter" OPTIC_CRLF
++		"- uint16_t comp_reads" OPTIC_CRLF
++		OPTIC_CRLF
++		"Output Parameter" OPTIC_CRLF
++		"- enum optic_errorcode errorcode" OPTIC_CRLF
++		OPTIC_CRLF;
++#else
++#undef usage
++#define usage ""
++#endif
++
++	if ((ret = optic_cli_check_help(p_cmd, usage, bufsize_max, p_out)) >= 0) {
++		return ret;
++	}
++	ret = optic_cli_sscanf(p_cmd, "%hu", &param.comp_reads);
++	if (ret != 1) {
++		return optic_cli_check_help("-h", usage, bufsize_max, p_out);
++	}
++	fct_ret = mpd_param_set(p_dev, &param);
++	return sprintf(p_out, "errorcode=%d " OPTIC_CRLF, (int)fct_ret);
++}
++
+ static int cli_bert_enable(
+ 	struct optic_device *p_dev,
+ 	const char *p_cmd,
+@@ -6692,6 +6833,7 @@
+ optic_cli_command_add("goirg", "goi_ranges_get", cli_goi_ranges_get);
+ optic_cli_command_add("fcsics", "fcsi_cfg_set", cli_fcsi_cfg_set);
+ optic_cli_command_add("fcsicg", "fcsi_cfg_get", cli_fcsi_cfg_get);
++optic_cli_command_add("fcsitgs", "fcsi_tia_gain_set", cli_fcsi_tia_gain_set);
+ optic_cli_command_add("dcdcacs", "dcdc_apd_cfg_set", cli_dcdc_apd_cfg_set);
+ optic_cli_command_add("dcdcacg", "dcdc_apd_cfg_get", cli_dcdc_apd_cfg_get);
+ optic_cli_command_add("dcdcae", "dcdc_apd_enable", cli_dcdc_apd_enable);
+@@ -6722,6 +6864,7 @@
+ optic_cli_command_add("mmcg", "mm_cfg_get", cli_mm_cfg_get);
+ optic_cli_command_add("mmdtg", "mm_die_temperature_get", cli_mm_die_temperature_get);
+ optic_cli_command_add("mmltg", "mm_laser_temperature_get", cli_mm_laser_temperature_get);
++optic_cli_command_add("mmlts", "mm_laser_temperature_set", cli_mm_laser_temperature_set);
+ optic_cli_command_add("mm1490ovg", "mm_1490_optical_voltage_get", cli_mm_1490_optical_voltage_get);
+ optic_cli_command_add("mm1490ocg", "mm_1490_optical_current_get", cli_mm_1490_optical_current_get);
+ optic_cli_command_add("mm1490opg", "mm_1490_optical_power_get", cli_mm_1490_optical_power_get);
+@@ -6731,6 +6874,7 @@
+ optic_cli_command_add("mpdcs", "mpd_cfg_set", cli_mpd_cfg_set);
+ optic_cli_command_add("mpdcg", "mpd_cfg_get", cli_mpd_cfg_get);
+ optic_cli_command_add("mpdtg", "mpd_trace_get", cli_mpd_trace_get);
++optic_cli_command_add("mpdps", "mpd_param_set", cli_mpd_param_set);
+ optic_cli_command_add("berte", "bert_enable", cli_bert_enable);
+ optic_cli_command_add("bertd", "bert_disable", cli_bert_disable);
+ optic_cli_command_add("berts", "bert_synchronize", cli_bert_synchronize);

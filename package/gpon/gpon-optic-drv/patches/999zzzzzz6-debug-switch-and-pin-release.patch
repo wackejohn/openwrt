@@ -1,0 +1,87 @@
+diff -urN a/src/drv_optic_bosa.c b/src/drv_optic_bosa.c
+--- a/src/drv_optic_bosa.c	2026-08-26 15:06:24.371112554 +0100
++++ b/src/drv_optic_bosa.c	2026-08-26 15:06:24.371507021 +0100
+@@ -1580,8 +1580,35 @@
+ 		if (cal->powerlevel != powerlevel) {
+ 			cal->powerlevel = powerlevel;
+ 
+-			if (p_ctrl->config.debug_mode == true)
++			/* ⭐⭐ 999zzzzzz6 (a) — W66 EDIT ROW MA-8, WHICH NEVER LANDED: THE 19 DEBUG
++			   SHADOWS DESCRIBED THE OLD POWER LEVEL. The oracle refreshes them here.
++			   ORACLE, `optic_bosa_powerlevel_set' @0xfc74:
++			       fca4  beq   $3, $2, 0xfcc4   ctrl->u32@0x77c == 1 -> the debug arm
++			       fca8  sw    $5, 0x558($16)   DELAY SLOT: the powerlevel store, BOTH paths
++			       fcc4  jal   optic_debug_switch
++			       fcc8  addiu $5, $zero, 0x1   DELAY SLOT: a1 = the LITERAL 1
++			       fccc  beqz  $2, 0xfcac       success -> rejoin
++			       fcd0  move  $18, $2          failure -> returned VERBATIM
++			   ⇒ our store already precedes the test, so this is exactly the one-liner W66 §7.4
++			     specified, and MA-3 applies: pass the LITERAL 1, exact equality.
++			   ⚠⚠ W66'S ONE-LINER WAS `return optic_debug_switch(p_ctrl, 1);' AND THAT IS WRONG
++			     — decoded here rather than trusted. `beqz $2, 0xfcac' means the oracle
++			     CONTINUES on success; a bare `return' of the callee would discard the rest.
++			     Only its FAILURE is returned, and verbatim.
++			   🔴 THE RESIDUAL, STATED RATHER THAN SMUGGLED: we keep the short-circuit on
++			     SUCCESS. The oracle rejoins at `0xfcac', which is ITS mode check
++			     (`lw $3,0x5fc' / `bne $3,2' / `+4017' in the delay slot) — NOT our
++			     gainbank/predriver/mutex chain. "Continue" means different work on the two
++			     sides, so falling through would run laser-path code in debug mode that we have
++			     never run there. That is W66 §10 residual 1 and stays open; this closes the
++			     missing CALL EDGE and the stale-shadow defect without gambling on the
++			     surrounding structure. */
++			if (p_ctrl->config.debug_mode == true) {
++				ret = optic_debug_switch ( p_ctrl, 1 );
++				if (ret != OPTIC_STATUS_OK)
++					return ret;	/* VERBATIM, oracle @0xfcd0 */
+ 				return OPTIC_STATUS_OK;
++			}
+ 
+ 			ret = optic_powerlevel2gainbank ( powerlevel,
+ 							  &gainbank );
+diff -urN a/src/drv_optic_common.c b/src/drv_optic_common.c
+--- a/src/drv_optic_common.c	2026-08-26 15:06:24.371221030 +0100
++++ b/src/drv_optic_common.c	2026-08-26 15:06:24.371908310 +0100
+@@ -3724,6 +3724,43 @@
+ 	if (p_ctrl->config.omu.signal_detect_avail == true)
+ 		optic_ll_gpio_exit ( p_ctrl->config.omu.signal_detect_port );
+ 
++	/* 🔴 999zzzzzz6 (b) — THE TX_DISABLE IRQ AND THE TX_DISABLE/TX_FAULT GPIOs WERE NEVER
++	   RELEASED AT TEARDOWN. `optic_pin_cfg_set' is the ONLY thing in either module that frees
++	   them, and we called it from nowhere but ioctl slot 3; this teardown released only the OMU
++	   signal-detect pin above.
++	   ORACLE, `optic_context_free' @0x2638 — the call and BOTH its arguments:
++	       2638  lui   $3, %hi(.rodata)  / 263c addiu $2, $3, 0xd0
++	       2640  lwl   $5, 0x4($2)       / 2664 lwr $5, 0x7($2)
++	       2644  lwl   $6, 0xd0($3)      / 2660 lwr $6, 0x3($2)
++	       2670  sw    $6, 0x18($sp)     / 2674 sw $5, 0x1c($sp)   the param, ON THE STACK
++	       2678  beqz  $2, 0x2688        ctrl->u32@0x724 == 0 -> skip the OMU gpio_free
++	       267c  lw    $16, 0x10($4)     DELAY SLOT, so it runs on BOTH paths
++	       268c  jal   optic_pin_cfg_set
++	       2690  move  $4, $16           DELAY SLOT: a0
++	   ⭐ BOTH ARGUMENTS ARE NOW DATA, WHICH IS WHAT UNBLOCKED THIS ROW:
++	     · a1 is a SYNTHESISED `{UNUSED, UNUSED}' release — `.rodata+0xd0' reads
++	       `00 00 00 ff 00 00 00 ff', i.e. two big-endian u32 `OPTIC_PIN_UNUSED' (255), read
++	       through `lwl`/`lwr` because `struct optic_pin_config' is `__PACKED__'.
++	     · a0 is `ctrl->p_dev_head' (`lw 0x10($4)'), and `p_dev_head' sits at offset 0x10 in OUR
++	       `optic_control' too — checked against our own DWARF, not assumed.
++	   ⚠ ORDER IS LOAD-BEARING AND THIS IS THE ORACLE'S: gpio_free (conditional) →
++	     pin_cfg_set → `optic_ll_int_all_set' → `optic_irq_set'. Inside `optic_pin_cfg_set' the
++	     REMOVE path frees the IRQ BEFORE its GPIO on purpose; the reverse order leaves a live IRQ
++	     on a freed GPIO.
++	   ⚠ ONE DELIBERATE DEVIATION — the NULL guard. The oracle passes `p_dev_head' unconditionally
++	     and would dereference NULL if the device list were already empty at teardown. We check.
++	     Every non-NULL case is byte-identical.
++	   ⚠ Latent rather than live TODAY (both pins stay 0xFF until userland issues
++	     FIO_OPTIC_PIN_CFG_SET) — but it is the same class as the MEASURED mod_sfp_i2c GPIO-34
++	     leak that makes a second `insmod' fail, and that one was latent right up until it wasn't. */
++	if (p_ctrl->p_dev_head != NULL) {
++		struct optic_pin_config release;
++
++		release.tx_disable_pin = OPTIC_PIN_UNUSED;
++		release.tx_fault_pin   = OPTIC_PIN_UNUSED;
++		(void) optic_pin_cfg_set ( p_ctrl->p_dev_head, &release );
++	}
++
+ 	optic_ll_int_all_set ( OPTIC_DISABLE );
+ 
+ 	optic_irq_set ( p_ctrl->config.mode, OPTIC_DISABLE );

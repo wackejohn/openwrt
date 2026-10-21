@@ -1,0 +1,94 @@
+--- a/src/drv_onu_common.c
++++ b/src/drv_onu_common.c
+@@ -393,6 +393,51 @@
+ 	event_add(&onu_control[0], id, data, size);
+ }
+ 
++/* #FAITHFUL-PORT (#156 fallout, patch 999zq) — the PSM events raised on every PLOAM
++   O5 boundary. ORACLE: the name-stripped static @0x21480 (196 B), which is what
++   `onu_ploam_state_change` corresponds to. Called from exactly two places, both of
++   which we already have as NAMED functions: `ploam_ds_insert` and `onu_gtc_ds_handle`
++   (measured: `./re_callees.py --ko mod_onu --callers 0x21480`).
++
++   *** WHY THIS WAS INVISIBLE TO EVERY GATED TOOL. The oracle's function carries no
++   FUNC symbol, so ko_audit has no same-name row to compare against, and BOTH our callers
++   INLINE it — so their callee sets show a bare `event_add` where the oracle shows a call
++   to @0x21480. Nothing was flagged. Found only by decoding the 196 bytes by hand; this is
++   the #81/#156 blind region producing a real divergence.
++
++   The oracle body, delay slots resolved (EVERY argument here is set in a `jal` delay
++   slot, so reading the calls as plain sequential code gets the masks wrong):
++       @0x214b4  event_add(ctrl, 3, {arg1, arg2, arg3}, 12)   <- we already do this
++       @0x214c0  if (arg1 == 5)                goto CURR5
++       @0x214c8  if (arg2 != 5)                return
++       @0x2151c  curr!=5 && prev==5: onu_net_status_ani(0); psm_event_set(0x1000)
++       @0x214f0  CURR5:              onu_net_status_ani(1); psm_event_set(0x800)
++       @0x2150c                      if (arg2 == arg1) psm_event_set(0x1000)
++   arg1/arg2 are curr/previous: the oracle stores arg1 at payload word 0, and word 0 of
++   `struct ploam_state_data_get` is `curr_state` (drv_onu_ploam_interface.h:1184).
++   Independently corroborated: our pre-existing wan-status callback already passes
++   `curr_state == PLOAM_STATE_O5`, i.e. TRUE in exactly the arm where the oracle passes 1
++   to onu_net_status_ani. Two unrelated derivations, same mapping.
++
++   onu_net_status_ani itself is NOT ported and that is deliberate, already LEDGERED under
++   #171 (ko_audit LEDGER "ORACLE-ONLY-CALLED onu_net_status_ani"): it walks an 8-entry ANI
++   descriptor table while our net_cb_list[] has 6 slots, so a verbatim port would read past
++   the end of the array and `jalr` whatever it found. Our equivalent is the WAN-status
++   callback below. This patch does NOT re-open that.
++
++   The masks go in bare because our psm_event_set() takes the mask ALONE — the oracle
++   passes a PSM context (ctrl + 0x13534) and we have exactly one context
++   (MAX_ONU_INSTANCES == 1). Identical, already-accepted shape to patch 750's
++   psm_event_set(0x10) and patch 992's Sleep_Allow events. Do NOT invent a context pointer
++   to "match" the oracle — that is #124's mistake.
++
++   NOT BENCH-OBSERVABLE, in two independent ways, so a clean boot is not evidence: PSM is
++   state-only (#122 — psm_event_set ORs into a file-static and writes NO hardware
++   register), and fiber-less the PLOAM FSM never reaches O5, so neither arm executes. The
++   evidence is the disassembly plus build_verify gate 2bs. */
++#define PSM_EVENT_PLOAM_O5_ENTER            0x800
++#define PSM_EVENT_PLOAM_O5_LEAVE            0x1000
++
+ void onu_ploam_state_change(struct onu_control *ctrl,
+ 				const enum ploam_state curr_state,
+ 				const enum ploam_state previous_state,
+@@ -410,10 +455,35 @@
+ 
+ 	cb = ctrl->net_cb_list[ONU_NET_NETDEV_WAN_PORT].
+ 						cb[NET_CB_WAN_STATUS];
+-	if (cb != NULL)
+-		cb(ctrl->net_cb_list[ONU_NET_NETDEV_WAN_PORT].net_dev,
+-		   curr_state == PLOAM_STATE_O5 ?
+-			true : false);
++
++	/* oracle @0x214c0/@0x214c8: everything below happens ONLY on an O5 boundary. A
++	   transition that neither enters nor leaves O5 (say O1 -> O2) falls straight
++	   through to the epilogue @0x2152c. We previously called the WAN-status callback
++	   on EVERY state change, which is a (currently unobservable) divergence: nothing
++	   in our tree registers NET_CB_WAN_STATUS today, so `cb` is always NULL. Gated
++	   anyway — an unregistered callback is not a licence to keep the wrong shape. */
++	if (curr_state == PLOAM_STATE_O5) {
++		/* oracle @0x214f0: onu_net_status_ani(1) — see the #171 note above */
++		if (cb != NULL)
++			cb(ctrl->net_cb_list[ONU_NET_NETDEV_WAN_PORT].net_dev,
++			   true);
++
++		/* oracle @0x21504, mask in the delay slot @0x21508 */
++		(void)psm_event_set(PSM_EVENT_PLOAM_O5_ENTER);
++
++		/* oracle @0x2150c `bne $17,$16` — the SECOND event fires only when the
++		   previous state was ALSO O5 (a re-entry, e.g. re-ranging in O5). */
++		if (previous_state == curr_state)
++			(void)psm_event_set(PSM_EVENT_PLOAM_O5_LEAVE);
++	} else if (previous_state == PLOAM_STATE_O5) {
++		/* oracle @0x2151c: onu_net_status_ani(0), status 0 in the delay slot */
++		if (cb != NULL)
++			cb(ctrl->net_cb_list[ONU_NET_NETDEV_WAN_PORT].net_dev,
++			   false);
++
++		/* oracle @0x214e0, mask 0x1000 in the delay slot @0x214e4 */
++		(void)psm_event_set(PSM_EVENT_PLOAM_O5_LEAVE);
++	}
+ }
+ 
+ /* #FAITHFUL-PORT (#110 D7, patch 999v) — prologue for onu_gtc_ds_handle.

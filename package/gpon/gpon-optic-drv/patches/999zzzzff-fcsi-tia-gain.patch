@@ -1,0 +1,79 @@
+# #FAITHFUL-PORT — `fcsi_cfg_set` NEVER PROGRAMMED THE FCSI TIA GAIN. Real functional gap on the analog
+# receive front-end.
+# 
+# We stored `param->gvs` into `config.fcsi.gvs` at the top of the function and stopped. The oracle also
+# writes it to the hardware. So `FIO_FCSI_CFG_SET` reported success while the TIA gain stayed at
+# whatever the previous writer left it at.
+# 
+# ORACLE `fcsi_cfg_set` @`0x84d4` (164 B) — the tail is three calls, in this order:
+#     `8544  jal optic_ll_fcsi_tia_gain_set`
+#     `8550  jal optic_init_mpdcf`   (a1 = 3 in the delay slot @`0x8554`)
+#     `855c  jal optic_state_set`    (a1 = 2 in the delay slot @`0x8560`)
+# Ours had the last two and not the first — which is exactly what `ko_audit` reported as
+# `MISSING-CALLEE fcsi_cfg_set: oracle @0x84d4 calls ['optic_ll_fcsi_tia_gain_set']; we do not`.
+# 
+# ⭐ THE ARGUMENT IS JUST `param->gvs`, AND THAT DECODE IS THE INTERESTING PART — it looks like
+# bit-packing and it is not:
+# ```
+# 8538  lbu $2,0x0($5)     ; high byte
+# 853c  lbu $4,0x1($5)     ; low byte
+# 8540  sll $2,$2,0x8
+# 8548  or  $4,$4,$2       ; the jal's DELAY SLOT — a0 is complete BEFORE the callee runs
+# ```
+# That is a byte-by-byte reassembly of ONE big-endian `uint16_t`, i.e. how GCC loads a
+# possibly-unaligned member of a `__PACKED__` struct. `struct optic_fcsi_config` is
+# `{ uint16_t gvs; uint16_t ctrl0; } __PACKED__`, so `param[0..1]` **is** `gvs` — and our setter's
+# signature is already `optic_ll_fcsi_tia_gain_set(const uint16_t gain)`. Reading those four
+# instructions as a shift-and-mask computation would have invented an argument that does not exist.
+# ⚠ And the `or` is in the `jal`'s delay slot, which executes BEFORE the callee — METHOD 10. A decoder
+# that stops at the `jal` sees an incomplete `a0`.
+# 
+# ⚠ PLACEMENT IS AFTER `config_read[OPTIC_CONFIGTYPE_FCSI] = true` AND BEFORE `optic_init_mpdcf`,
+# matching the oracle (the flag store is `sw $2,0x7d8($16)` @`0x8534`, four instructions earlier). The
+# existing comment in this function already records why the flag must precede `optic_init_mpdcf` — it
+# gates on it and returns `-4802` otherwise — and this call sits inside that same window.
+# ⚠ rc DISCARDED, faithfully: the oracle does not test `$2` after `0x8544`; the next two instructions
+# are `optic_init_mpdcf`'s argument setup. Same convention as the `(void) optic_init_mpdcf(...)` below
+# it, and adding propagation would diverge.
+# 
+# PRE-REGISTERED EFFECT: the `MISSING-CALLEE fcsi_cfg_set` baseline row goes quiet, and the callee sets
+# become identical on both sides (`optic_init_mpdcf`, `optic_ll_fcsi_tia_gain_set`, `optic_state_set`).
+# No table, size or wire gate is touched.
+
+diff -urN a/src/drv_optic_fcsi.c b/src/drv_optic_fcsi.c
+--- a/src/drv_optic_fcsi.c	2026-08-25 12:51:03.373171933 +0100
++++ b/src/drv_optic_fcsi.c	2026-08-25 12:51:03.373334179 +0100
+@@ -98,6 +98,33 @@
+ 
+ 	/* ready to read tables & read configs */
+ 	p_ctrl->state.config_read[OPTIC_CONFIGTYPE_FCSI] = true;
++
++	/* #FAITHFUL-999zzzzff -- WE NEVER PROGRAMMED THE FCSI TIA GAIN. We stored param->gvs into
++	   config.fcsi.gvs (top of this function) and stopped; the oracle ALSO writes it to the
++	   hardware here. That is the analog receive front-end gain, so the config verb appeared to
++	   succeed while the TIA stayed at whatever the last writer left.
++	   ORACLE (fcsi_cfg_set @0x84d4, 164 B) -- the tail is three calls in this order:
++	       8544  jal optic_ll_fcsi_tia_gain_set
++	       8550  jal optic_init_mpdcf          (a1 = 3 in the delay slot @0x8554)
++	       855c  jal optic_state_set           (a1 = 2 in the delay slot @0x8560)
++	   ⭐ THE ARGUMENT IS JUST `param->gvs', and the decode is worth recording because it looks
++	   like bit-packing and is not. The oracle emits
++	       8538  lbu $2,0x0($5)      ; high byte
++	       853c  lbu $4,0x1($5)      ; low byte
++	       8540  sll $2,$2,0x8
++	       8548  or  $4,$4,$2        ; the jal's DELAY SLOT, so a0 is complete before the call
++	   i.e. a byte-by-byte reassembly of ONE big-endian uint16_t -- which is how GCC loads a
++	   possibly-unaligned member of a __PACKED__ struct. `struct optic_fcsi_config' is
++	   `{ uint16_t gvs; uint16_t ctrl0; } __PACKED__', so param[0..1] IS gvs, and our setter's
++	   signature is already `optic_ll_fcsi_tia_gain_set(const uint16_t gain)'. Reading those four
++	   instructions as a shift-and-mask computation would have invented an argument.
++	   ⚠ PLACEMENT IS AFTER config_read[FCSI] AND BEFORE optic_init_mpdcf, matching the oracle
++	   (the flag store is @0x8534, four instructions earlier). The existing note below explains
++	   why the flag must precede optic_init_mpdcf; this call sits inside that same window.
++	   ⚠ rc DISCARDED, faithfully: the oracle does not test $2 after 0x8544 -- the next two
++	   instructions are the argument setup for optic_init_mpdcf. Same convention as the
++	   optic_init_mpdcf call below. */
++	(void) optic_ll_fcsi_tia_gain_set ( param->gvs );
+ 	/* 7.5.1 fcsi_cfg_set @0x84d4: `jal optic_init_mpdcf` @0x8550 with
+ 	   `addiu $5,$zero,0x3` in the delay slot => mode 3 == OPTIC_POWERLEVEL_MAX, i.e.
+ 	   refresh the coarse/fine ratio for ALL power levels. #192, patch 998.

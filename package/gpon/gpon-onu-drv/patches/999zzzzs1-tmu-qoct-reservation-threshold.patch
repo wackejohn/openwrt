@@ -1,0 +1,77 @@
+Subject: [999zzzzs1] tmu_init: seed QOCT0.QRTH = 40 segments per queue, not 0 (#382, W313 row 1)
+
+7.5.1's tmu_init passes a reservation threshold of 40 to tmu_qoct_write for all 256 egress queues
+(`addiu $6,$zero,0x28` @0x655f4 before `jal tmu_qoct_write` @0x65600); we carried 4.5.0's "no
+reservation" and emitted `move $6,$zero` @0x5f750 before `jal tmu_qoct_write` @0x5f758. Every other
+argument already matched. The packing is identical on both sides (oracle `sll $5,$5,0x10` @0x62204,
+`and` 0x000F0000 @0x6222c, `andi $2,$6,0xfff` @0x62218, `or` @0x62244, onu_register_write(tmu+0x240)
+@0x6225c), so the word written at init is 0x000A0028 on 7.5.1 and was 0x000A0000 on ours.
+
+tmu+0x240 is QOCT0 (drv_onu_reg_tmu.h, "Queue Occupancy Table Register 0"): WQ [19:16]
+(TMU_QOCT0_WQ_MASK 0x000F0000) and QRTH [11:0] (TMU_QOCT0_QRTH_MASK 0x00000FFF). QRTH is the queue's
+RESERVED segment count in the shared FSQM segment pool.
+
+Decoded twice: W221 ROW 1 (#269 wave, 2026-09-05) classed it DIFFERENT-AND-MATTERS and it was banked
+in arg_diff.py's LEDGER as "decoded" without ever being patched -- it was not one of the four #270
+defects. reg_effect surfaced it again once W311 fixed the union value view.
+
+BLAST RADIUS: one argument (0 -> 40) at one call site in one function. No control flow, no call, no
+struct, no ioctl surface. The runtime path (tmu_qoct_write(qid, thx->wq, thx->qrth, ...) from
+tmu_equeue_drop_params_set) is untouched, so anything omcid programs still overrides the seed.
+OBSERVABLE: congestion-only. With QRTH = 0 every egress queue has no guaranteed buffer floor in the
+FSQM segment pool; invisible on an idle, fibre-less bench and to all eight static axes.
+EXPECTED reg_effect EFFECT: `./reg_effect.py --diff --root tmu_init` drops the
+`WEAK VALUE-UNRESOLVED write 0xbd404240` row entirely (both sides become ['#0xa0028','?','?','?']),
+so --root tmu_init goes STRONG 11 / WEAK 6 -> STRONG 11 / WEAK 5. STRONG is unchanged by design: its
+11 rows are the tmu_create_flat_egress_path dead-arm artefact (10) plus the LPI packing artefact (1),
+both of which are W313 verdicts, not defects. Whole-module `--diff --union` is unaffected and CANNOT
+see this row at all: the value arrives as tmu_qoct_write's $a2, and --union analyses every function
+under its own symbol, so 0xbd404240 renders ['?'] on both sides. Measured: grep 0xbd404240 on the
+r509 union diff returns nothing. Only --root propagates arguments (W313 §6, proposed TOOLS.md (1f)).
+diff -urN a/src/drv_onu_ll_tmu.c b/src/drv_onu_ll_tmu.c
+--- a/src/drv_onu_ll_tmu.c	2026-09-10 09:14:49.023383474 +0100
++++ b/src/drv_onu_ll_tmu.c	2026-09-10 09:14:49.023696893 +0100
+@@ -501,11 +501,41 @@
+ 
+ 		/*  write QOCT table */
+ 		/* Weight, used for WRED average calc: 2**(-WQ)
+-		   queue reservation threshold: no reservation */
++		   queue reservation threshold: 40 segments.
++		   #FAITHFUL-999zzzzs1 (#382, W313 row 1) -- 4.5.0 seeded every
++		   queue with "no reservation" (0) and we carried it; 7.5.1
++		   seeds 40. ORACLE, two-binary: tmu_init @0x65348 sets
++		   `addiu $6,$zero,0x28' @0x655f4 immediately before
++		   `jal tmu_qoct_write' @0x65600 (the delay slot @0x65604 is
++		   `sw $zero,0x10($sp)', i.e. qavg = 0), inside the same
++		   256-iteration queue loop; ours emitted `move $6,$zero'
++		   @0x5f750 before `jal tmu_qoct_write' @0x5f758. Every other
++		   argument already matched: $a1 = 10 (oracle @0x655fc, ours in
++		   the delay slot @0x5f75c), $a3 = 0, arg5 = 0.
++		   THE REGISTER: tmu+0x240 is QOCT0 (drv_onu_reg_tmu.h:
++		   `unsigned int qoct0; / * 0x00000240 * /', "Queue Occupancy
++		   Table Register 0 ... Queue Occupancy Status and
++		   Configuration"), fields WQ [19:16] (TMU_QOCT0_WQ_MASK
++		   0x000F0000) and QRTH [11:0] (TMU_QOCT0_QRTH_MASK 0x00000FFF).
++		   The oracle packs it exactly as we do -- `sll $5,$5,0x10'
++		   @0x62204, `and' with 0x000F0000 @0x6222c, `andi $2,$6,0xfff'
++		   @0x62218, `or' @0x62244, then onu_register_write(tmu+0x240)
++		   @0x6225c -- so the written word is 0x000A0028 on 7.5.1 and
++		   was 0x000A0000 on ours. QRTH is the per-queue RESERVED
++		   segment count in the shared FSQM segment pool: with 0 every
++		   egress queue competes for segments with no floor, which is
++		   only observable under congestion (invisible on an idle
++		   fibre-less bench).
++		   Prior art: W221 ROW 1 decoded this in the #269 wave and
++		   classed it DIFFERENT-AND-MATTERS; it was banked in
++		   arg_diff.py's LEDGER as "decoded" and never patched, and was
++		   NOT one of the four #270 defects. reg_effect surfaced it
++		   again as `write 0xbd404240' oracle #0xa0028 vs ours #0xa0000
++		   under `--diff --root tmu_init'. */
+ 		/* queue occupancy, in units of segments, initially empty */
+ 		/* queue average fill level of WRED, in units of segments,
+ 		   initially empty */
+-		tmu_qoct_write(i, 10, 0, 0, 0);
++		tmu_qoct_write(i, 10, 40, 0, 0);
+ 
+ 		/*  write QDCT table */
+ 		/* queue discard counter for color 0/1/2/3, counts PDUs,

@@ -1,0 +1,128 @@
+Subject: [999zzzzq0] the class-2 RX arm — `dbc` receives on cb slot 7 (#372)
+
+DEPENDS ON 999zzzzp5 + 999zzzzp6 (p5 supplies the descriptor and the FE port's TX arm; p6 registers the netdev that
+owns cb slot 7). Sorts after both.
+ORACLE: `onu_gpe_egress_cpu_port_handle`'s port-2 classification has THREE outcomes, not two. Ours implements the
+SPECTAG arm (slot 5) and the LAN arm (slots 1..4) and DROPS the third. The third is 0x683ec-0x68450:
+  gate  `bnez $2,0x68454` @0x683ec with $2 = pdu[3] & 0x1f (@0x68318) — must be 0
+        `lbu $3,0x2($21)` @0x683f4 + `bne $3,$2(=0xfe),0x68454` @0x683f8 — pdu[2] (gpix byte) == 0xFE
+        `lbu $2,0x4($21)` @0x68400 + `andi 0x80` + `beqz 0x68454` @0x68408
+  strip `memmove(base, base+8, len-8)` @0x68410-0x68420, `len -= 8` @0x6841c
+  hl    `lbu $21,0x7($21)` @0x68424 — the jal's DELAY SLOT, so pdu[7] is read BEFORE the strip
+  splice`memmove(base+12, base+hl, len+12-hl)` @0x68428-0x68444, `len = len+12-hl` @0x68448
+  slot  `j 0x68524` @0x6844c with `addiu $3,$zero,0x7` @0x68450 in the delay slot -> cb_list[7]
+`off` (sp+0x54) is never stored on this arm, so `data` stays put and only `len` is rewritten — unlike the LAN arm's
+`len -= strip / off += strip` at 0x684f8-0x68518.
+OURS: `onu_gpe_lan_exception_handle` (`drv_onu_gpe.c:16553`) returns only `ONU_NET_NETDEV_EXC_PORT` or a LAN port
+from `net_port_get`, so a class-2 frame falls into the LAN classification and is dropped or misdelivered.
+⭐ THE DISPATCHER ITSELF IS ALREADY 8-WIDE and needed no change — `ctrl->net_cb_list[netdev_port]` with
+`net_cb_list[ONU_NET_MAX_CB_SLOT]` (= 8 since 999zz, matching the oracle's `slti $2,$4,0x8` @0x679c8). The gap was
+purely that nothing ever produced the index 7.
+WHAT IT MEANS: this is the exact inverse of our own `dbc` TX — `net_pdu_write` inserts a 4-byte 0x81000000 tag at
+frame offset 12 for row 7, and this arm keeps DA+SA and splices out [12, hl); with the shipped tag hl is 16.
+🔴 #FAITHFUL-DEVIATION(dbc splice bound) — TWO GUARDS ON A WIRE-REACHABLE INDEX, the only ones in the driver whose
+attacker is the far end of the fibre rather than a local ioctl. `hl` is a byte off an OLT-sent frame and the oracle
+uses it unchecked: `hl > len-8` makes `len+12-hl` underflow to a ~4 GB memmove count; `hl < 12` makes the count
+exceed the remaining data with `dst > src`, expanding past the allocation. We reject both with the function's OWN
+existing rejection (`return -1`, freed by the caller — the same exit the two LCT-VLAN drops at 0x6849c/0x684b8 use),
+so no new error path and no new print. In-range behaviour is identical. ⛔ Do not remove them to "match stock".
+⚠ A THIRD, SMALLER DEVIATION, and it is provably invisible: the oracle passes `len+12-hl` as BOTH the new length AND
+the memmove count, copying 12 bytes more than the output holds and reading to `base+len+12` — 12 past the valid data
+(survivable only because `__netdev_alloc_skb(NULL, len+2, …)` leaves tailroom). The output's meaningful span is
+`12 + (len-hl)` = exactly `len+12-hl`, so a count of `len-hl` fills the declared frame COMPLETELY: the delivered
+bytes are byte-for-byte identical and only the over-read/over-write past the end are gone. The LENGTH stays the
+oracle's expression verbatim.
+GATE (proposed 2fu): (a) source — `onu_gpe_lan_exception_handle` has exactly THREE `return` values that are netdev
+ports, and `ONU_NET_NETDEV_FE_PORT` occurs exactly once in it; (b) two-binary — the oracle's span 0x683ec..0x68450
+contains exactly 2 `memmove` R_MIPS_26 relocations and ours contains 2 in the corresponding block (`re_callees` on
+both sides, oracle as the positive control); (c) constant clause — the literal `0xfe` and the literal `12` both
+appear in our emitted arm, and the `0x1f`/`0x80` gates survive. ⚠ Do NOT gate on the memmove COUNT ARGUMENT matching
+the oracle's expression — it deliberately does not (the third deviation above), and a clause written from the
+oracle's emission would fail on correct code.
+BLAST RADIUS: one new arm in one static function; no struct, no ABI, no ioctl, no MMIO — `reg_effect`,
+`wire_layout`, `ioc_size_check` unchanged. `byte_account`/`ko_audit` move on `onu_gpe_lan_exception_handle` (and on
+its caller if GCC re-inlines). ⚠ REACHABILITY: the arm cannot fire on this bench — it needs a punted frame from the
+OLT with `pdu[3]&0x1f == 0`, `pdu[2] == 0xFE` and `pdu[4] & 0x80`, and the whole PON side is unrun. It is landed so
+that `dbc` is complete in both directions rather than TX-only.
+⚠ NOT FIXED HERE, found while placing this arm: our SPECTAG test is `ex_idx == 21` where the oracle's is
+`(pdu[3] & 0x1d) == 0x15`, i.e. bit 1 is DON'T CARE and 0x17 also takes the SPECTAG path. Ours sends 0x17 to the LAN
+classification. That is a pre-existing divergence, it is NOT made worse by this patch (0x17 fails this arm's
+`ex_idx == 0` gate either way), and it needs its own decode of what bit 1 denotes before anyone changes it.
+
+diff -urN a/src/drv_onu_gpe.c b/src/drv_onu_gpe.c
+--- a/src/drv_onu_gpe.c	2026-09-09 17:33:07.045560397 +0100
++++ b/src/drv_onu_gpe.c	2026-09-09 17:33:07.046813297 +0100
+@@ -16629,6 +16629,73 @@
+ 		return ONU_NET_NETDEV_EXC_PORT;
+ 	}
+ 
++	/* #FAITHFUL-999zzzzq0 (#372): THE CLASS-2 ARM — the GPON DEBUG CHANNEL's RX half,
++	   delivering on cb slot 7 (`dbc`). It sits HERE, between the SPECTAG arm and the LAN
++	   classification, because that is where the oracle puts it: `bne $3,$4(=0x15),0x683ec`
++	   @0x68314 leaves the SPECTAG test, and 0x683ec is this arm's first instruction.
++
++	   ORACLE gate, three tests in this order (0x683ec-0x68408):
++	     0x683ec  bnez $2, 0x68454        ; $2 = pdu[3] & 0x1f (@0x68318) -> non-zero means
++	                                        an ordinary LAN exception, skip to classification
++	     0x683f4  lbu  $3, 0x2($21)       ; pdu[2] == the gpix byte
++	     0x683f8  bne  $3, $2(=0xfe), 0x68454
++	     0x68400  lbu  $2, 0x4($21) ; andi 0x80 ; beqz 0x68454
++	   then the DE-ENCAPSULATION (0x68410-0x68448), two memmoves over the SAME buffer:
++	     0x68410-0x6841c  memmove(base, base+8, len-8) ; len -= 8      -- strip the 8-byte
++	                      exception header
++	     0x68424          lbu $21,0x7($21)             -- hl = pdu[7], and this is the jal's
++	                      DELAY SLOT, so it is read from the buffer BEFORE the strip
++	     0x68428-0x68448  memmove(base+12, base+hl, len+12-hl) ; len = len+12-hl
++	   and finally `j 0x68524` @0x6844c with `addiu $3,$zero,0x7` @0x68450 in the delay slot —
++	   cb slot 7. The oracle does NOT touch the `off` field on this arm (no store to sp+0x54
++	   anywhere in it), so `data` stays put, `off` stays 0 and only `len` is rewritten.
++	   ⭐ WHAT IT MEANS, and it is the exact inverse of our own dbc TX: net_pdu_write inserts a
++	     4-byte 0x81000000 tag at frame offset 12 for this port (desc row 7's f18 bit0 -> f1c),
++	     and this arm keeps the first 12 bytes (DA+SA) and splices out [12, hl). With the
++	     shipped tag, hl is 16 and the frame shrinks by exactly those 4 bytes.
++
++	   🔴 #FAITHFUL-DEVIATION(dbc splice bound) — TWO GUARDS THE ORACLE LACKS, ON A
++	     WIRE-REACHABLE PATH. `hl` is a byte taken straight off a frame the OLT sent, and the
++	     oracle indexes and sizes with it unchecked:
++	       · hl > len-8  =>  `len+12-hl` UNDERFLOWS to a huge unsigned and the memmove runs
++	         with a ~4 GB count;
++	       · hl < 12     =>  the count EXCEEDS the remaining data and `dst > src`, expanding
++	         the frame past its allocation.
++	     We reject both with the function's OWN existing rejection (`return -1`, which frees
++	     the buffer at the caller — the same exit the two LCT-VLAN filter drops use), so the
++	     deviation adds no new error path and no new print. In-range behaviour is identical.
++	     ⛔ Do NOT remove these to "match stock": this is the only bound in the driver whose
++	     attacker is the far end of the fibre rather than a local ioctl.
++	   ⚠ AND A THIRD, SMALLER ONE, STATED BECAUSE IT IS A REAL DIFFERENCE IN THE EMITTED CALL:
++	     the oracle passes `len+12-hl` as BOTH the new length AND the memmove count, so it
++	     copies 12 bytes more than the output holds — reading up to `base+len+12`, i.e. 12
++	     bytes past the valid data (our allocator's `__netdev_alloc_skb(NULL, len+2, ...)`
++	     leaves tailroom, which is why it is survivable in stock). The output's meaningful
++	     span is `12 + (len-hl)` = exactly `len+12-hl`, so copying `len-hl` fills the declared
++	     frame COMPLETELY: **the delivered bytes are byte-for-byte identical either way** and
++	     only the over-read and the over-write past the end are gone. That is why the count is
++	     the corrected one here while the LENGTH is the oracle's expression verbatim. */
++	if (ex_idx == 0 && hdr->byte.gpix == 0xFEu) {
++		const uint8_t *pkt = net_buf->data;
++
++		if ((pkt[4] & 0x80) != 0) {		/* 0x68400/0x68404/0x68408 */
++			const uint32_t hl = pkt[7];	/* 0x68424, read BEFORE the strip */
++			const uint32_t stripped = net_buf->len - hdr_len;
++
++			/* #FAITHFUL-DEVIATION(dbc splice bound): see above. */
++			if (hl < 12u || hl > stripped)
++				return -1;
++
++			memmove(net_buf->data, net_buf->data + hdr_len,
++				stripped);			/* 0x68420 */
++			memmove(net_buf->data + 12, net_buf->data + hl,
++				stripped - hl);			/* 0x68444, count bounded */
++			net_buf->len = stripped + 12u - hl;	/* 0x68448, oracle's own */
++
++			return ONU_NET_NETDEV_FE_PORT;		/* 0x68450: slot 7 */
++		}
++	}
++
+ 	/* exception header byte[1] == ingress_info: bits(7:6) = LAN port index */
+ 	lan_port_idx = (hdr->byte.ingress_info >> 6) & 0x3;
+ 	netdev_port = net_port_get(lan_port_idx);

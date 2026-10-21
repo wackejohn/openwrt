@@ -1,0 +1,133 @@
+#182 — the measurement walk never reaches the temperature types: a flat averaging depth of 20
+
+MEASURED SYMPTOM (r135, /proc/driver/optic/temperatures — the oracle's own readout, no probe code):
+    STOCK : [ 320847, 352, 340 ]   step 240
+    CLONE : [  10220,   0,   0 ]   step   6
+Samples ARE being taken. Every one reads [ *, 0, 0 ]. So the measure loop RUNS and the channels
+never acquire — and `temp_int` is zero too, which rules out anything optic-front-end-specific
+because that sensor is on-die.
+
+THE ORACLE'S RULE, from the sample-store path @0x9290-0x92d4:
+    sltiu $8, $2, 0xc        ; type < 12 ?
+    ...   $7 = 5             ; type >= 12  -> FIVE samples
+    ...   $7 = 1             ; type <  12  -> ONE sample
+We used ONE constant, OPTIC_MM_INIT_AVERAGE_DEPTH = 20, for every type.
+
+WHY THAT IS A STALL AND NOT MERELY SLOWNESS. The init walk advances to the next type only once
+`measure_index[type]` reaches the depth (drv_optic_mm.c, MEASUREMODE_INIT). Cost of one full walk:
+    ours    19 types x 20 samples                   = ~380 measure ticks
+    oracle  12 types x 1  +  7 types x 5            =  ~47 measure ticks
+The temperature types sit at the END of that walk — 12/13/14 internal, 15 external — so the walk
+must survive ~240 ticks before it even programs the first temperature channel. It does not: the
+optic FSM is re-driving its config sequence the whole time (the measured 2->3->4->8 cycle), and
+each pass restarts the walk. calibrate.temperature_int/_ext therefore stay at their initialised 0
+forever, which is precisely what the /proc readout shows.
+
+FIXED: `OPTIC_MM_AVG_DEPTH(type)` = 5 for type >= OPTIC_MEASURE_VDD_HALF (12), else 1 — applied at
+all FOUR gates (the averaging consumer, the two 1550 autorange gates, and the walk advance gate).
+⚠ 12 is the oracle's own boundary constant (0xc), not a number chosen to make the arithmetic work.
+
+⚠ OPTIC_MM_INIT_AVERAGE_DEPTH stays 20 as the `measure_history[][]` ARRAY DIMENSION. It is an
+upper bound and 5 <= 20, so storage is over-provisioned and safe. Only the GATES move. Shrinking
+the array is a separate change that needs every indexer re-checked.
+
+⭐⭐ WHAT THIS PATCH DOES **NOT** CLAIM, because three hypotheses died on the way here and saying
+so is cheaper than re-deriving them:
+  * NOT an enum shift. 7.5.1 does add a type (DDMI voltage at 16, moving RSSI-1490 to 19), but
+    types 12-15 are IDENTICAL on both sides. The temperature types are not shifted. REFUTED.
+  * NOT the PMA base. The oracle maps 0xBDD00000 (verified three ways: the delay-slot store
+    belongs to the PREVIOUS jal, and the probe name strings pair 'optic|pma' with 0xbdd00000
+    while 0xBE803000 is 'optic|dcdc_core'). Ours already uses KSEG1|0x1DD00000 and is CORRECT.
+    An earlier agent report of 0xBE803000 was a delay-slot misread. REFUTED.
+  * NOT the register map or channel count. 0x10C result / 0x134 config / 10 channels / the
+    selector-array assignment all match the oracle exactly. CONFIRMED CORRECT.
+
+STILL OPEN and deliberately not bundled here:
+  * our init walk sweeps types 0..18 sequentially; the oracle's is the 7-entry list
+    {12,13,14,15,16,17,18} at .rodata+0x700, with 0-11 driven by a separate round-robin. Changing
+    the walk ORDER risks starving optic_mm_calibrate, so it wants its own patch and its own boot.
+  * type 16 is DDMI voltage in 7.5.1 and POWER_RSSI_1490 in ours; RSSI-1490 belongs at 19.
+
+Spec: port_scoping/OPTIC_MEASUREMENT_ENGINE_ORACLE_SPEC_2026-08-09.md
+GATE: build_verify.sh 2cp.
+--- a/src/drv_optic_common.h
++++ b/src/drv_optic_common.h
+@@ -82,6 +82,34 @@
+ 
+ /* number of measurement values to build first average value (for filter) */
+ #define OPTIC_MM_INIT_AVERAGE_DEPTH       20
++
++/* #FAITHFUL-790 (#182) -- THE ORACLE'S AVERAGING WINDOW IS PER-TYPE, NOT ONE CONSTANT.
++   Oracle, in the sample-store path @0x9290-0x92d4:
++       sltiu $8, $2, 0xc      ; type < 12 ?
++       ...   $7 = 5           ; type >= 12  -> FIVE samples
++       ...   $7 = 1           ; type <  12  -> ONE sample
++   We used a single depth of 20 for EVERY type, which is 4x the oracle's window for the
++   temperature/power types and 20x for the gain/offset sweep.
++   🔴 WHY THAT IS NOT MERELY SLOW. The measure walk only advances to the next type once
++   `measure_index[type]` reaches the depth, so the whole init walk costs
++       19 types x 20 samples = ~380 measure ticks   (ours)
++   against the oracle's
++       12 types x 1 + 7 types x 5 = ~47 ticks.
++   The internal-temperature types are 12/13/14 and the external is 15, i.e. they sit at the
++   END of that walk -- so with the FSM re-driving its config sequence (the measured 2->3->4->8
++   cycle) the walk is restarted long before it ever reaches them, and
++   calibrate.temperature_int/_ext stay at their initialised 0 forever. That is exactly what
++   /proc/driver/optic/temperatures shows on r135: samples ARE being taken, and every one of
++   them reads [ *, 0, 0 ].
++   ⚠ OPTIC_MM_INIT_AVERAGE_DEPTH stays 20 as the measure_history[] ARRAY DIMENSION -- it is an
++   upper bound and 5 <= 20, so the storage is simply over-provisioned. Only the GATES move to
++   the per-type value. Do not shrink the array to 5 without re-checking every indexer.
++   ⚠ 12 is OPTIC_MEASURE_VDD_HALF, which is the oracle's own boundary constant (0xc), not a
++   number chosen to fit. Types 12,13,14 = internal temperature sub-measurements, 15 = external
++   temperature -- the four the whole optic FSM is waiting on.
++   Spec: port_scoping/OPTIC_MEASUREMENT_ENGINE_ORACLE_SPEC_2026-08-09.md §5. */
++#define OPTIC_MM_AVG_DEPTH(type) \
++	(((type) >= OPTIC_MEASURE_VDD_HALF) ? 5 : 1)
+ /* filter factor (weight of current measurement value) */
+ #define OPTIC_MM_FILTER_FACTOR_MEASURE     5
+ #define OPTIC_MM_FILTER_FACTOR_GAIN_OFFS   1
+--- a/src/drv_optic_mm.c
++++ b/src/drv_optic_mm.c
+@@ -531,7 +531,7 @@
+ 			continue;
+ #endif
+ 		/* initial measurement for buildinng up first average */
+-		if (meas->measure_index[type] < OPTIC_MM_INIT_AVERAGE_DEPTH) {
++		if (meas->measure_index[type] < OPTIC_MM_AVG_DEPTH(type)) {
+ 			ret = mm_prepare_avg (p_ctrl, type, read[i]);
+ 			/* continue with the next value of another channel */
+ 			continue;
+@@ -591,14 +591,14 @@
+ 		p_meas_voltage = &(cal->meas_voltage_1490_rssi);
+ 		break;
+ 	case OPTIC_MEASURE_POWER_RF_1550:
+-		if (cal->measurement.measure_index[type] < OPTIC_MM_INIT_AVERAGE_DEPTH)
++		if (cal->measurement.measure_index[type] < OPTIC_MM_AVG_DEPTH(type))
+ 			return OPTIC_STATUS_GAIN_SELECTOR_UPDATED;
+ 		vref = p_ctrl->config.measurement.rf_1550_vref;
+ 		p_gain_selector = &(meas->gain_selector_1550rf);
+ 		p_meas_voltage = &(cal->meas_voltage_1550_rf);
+ 		break;
+ 	case OPTIC_MEASURE_POWER_RSSI_1550:
+-		if (cal->measurement.measure_index[type] < OPTIC_MM_INIT_AVERAGE_DEPTH)
++		if (cal->measurement.measure_index[type] < OPTIC_MM_AVG_DEPTH(type))
+ 			return OPTIC_STATUS_GAIN_SELECTOR_UPDATED;
+ 		vref = p_ctrl->config.measurement.rssi_1550_vref;
+ 		p_gain_selector = &(meas->gain_selector_1550rx);
+@@ -963,8 +963,14 @@
+ 				   type? -> next one */
+ 				type = meas->measure_type[0];
+ 
++				/* #FAITHFUL-790: per-type window (oracle @0x9290:
++				   5 for type >= 12, 1 below). This is THE walk
++				   advance gate -- with the old flat 20 the sweep
++				   needed ~380 ticks and never reached the
++				   temperature types 12/13/14/15 before the FSM
++				   restarted it. */
+ 				if (meas->measure_index[type] <
+-					OPTIC_MM_INIT_AVERAGE_DEPTH)
++					OPTIC_MM_AVG_DEPTH(type))
+ 						return ret;
+ 
+ 				if (++type < OPTIC_MEASURE_MAX) {

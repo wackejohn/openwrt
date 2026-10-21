@@ -1,0 +1,155 @@
+-Wcast-function-type: all 7 are FAITHFUL, and one of them reproduces a real 7.5.1 bug
+
+GCC 15's last two bug-class warning families on mod_onu were -Wcast-function-type (7) and
+-Wframe-larger-than. This closes the first. Every one of the 7 is CORRECT about the C and WRONG
+about what to do, so they are suppressed at THREE narrow sites (the table arrays themselves, via
+push/ignored/pop) rather than by the blanket KCFLAGS="-Wno-error" this effort exists to delete.
+
+WHY THE CASTS EXIST: the ABI dispatch table is a uniform array of
+onu_function{0,1,2}_t fed heterogeneous handlers. 7.5.1 builds it the same way.
+
+SIX of the seven are pointer-to-pointer and inert on this ABI. THE SEVENTH IS NOT:
+
+    GE(0x80040454, ..., 2, 0, 0, gpe_fsqm_check, 0)      -- slot 84, in_size 2
+
+wires `enum onu_errorcode gpe_fsqm_check(struct onu_device *, uint16_t)` -- a BY-VALUE 16-bit
+parameter -- into onu_function1_t, which is `(struct onu_device *, void *)`. And all THREE
+dispatchers pass a POINTER:
+
+    exchange->error = table[nr].p_entry1(p_dev, p_dev->io_buf);
+        drv_onu_devio.c:269 · drv_onu_base.c:255 · drv_onu_linux.c:725
+
+So the handler receives THE LOW 16 BITS OF THE io_buf KERNEL POINTER as its `len`, never the 2-byte
+payload the caller sent. It is reachable from an unprivileged ioctl. The sibling dump function
+confirms what the ABI intended -- drv_onu_cli_dump.c:1051 prints `*len`, i.e. it treats the payload
+as a POINTER to a uint16_t.
+
+⛔ AND STOCK DOES EXACTLY THE SAME. This is reproduced on purpose. Oracle `gpe_fsqm_check`
+@0x25648, 36 bytes end to end:
+
+    @0x25648  addiu $sp,$sp,-0x18
+    @0x25650  jal   fsqm_check
+    @0x25654  andi  $4,$5,0xffff      <-- DELAY SLOT: $5 (arg 2) masked to 16 bits, passed on AS A
+                                          VALUE. There is no lhu/lw off $5 anywhere in the function.
+    @0x2565c  xori  $2,$2,0x1
+    @0x25660  andi  $2,$2,0xff
+
+⚠ The mask sits in the jal's DELAY SLOT, so it executes BEFORE the call. Reading the listing in
+address order suggests the argument is computed after the call, which is the standard MIPS trap.
+
+⇒ FIO_GPE_FSQM_CHECK is broken in 7.5.1 itself, and binding rule 2 says driver behaviour comes from
+the oracle. Changing our signature to take a pointer would make slot 84 behave differently from
+every shipped MA5671A, which is a divergence, not a fix.
+
+⚠ SCOPE, measured: two of the three tables carrying these casts are `*_dead450` and are NEVER
+DISPATCHED (METHOD 17) -- gpe_function_table_dead450[] in drv_onu_gpe.c and
+gpe_table_function_table_dead450[] in drv_onu_gpe_tables.c. Only the casts in
+drv_onu_abi751_tables.c's live gpe_function_table[] can execute, which is where the full decode
+lives; the other two carry a pointer to it.
+
+⚠ NOTED, NOT FIXED HERE: slot 84's `name` field is a mangled macro expansion
+("(((4U) << (((0+8)+8)+13)) | ...") instead of "FIO_GPE_FSQM_CHECK" -- the table generator failed to
+stringify that one ioctl. Cosmetic (the field feeds debug output under INCLUDE_DEBUG_SUPPORT), and
+it belongs to a table-regeneration pass, not to this patch.
+
+⚠ WRITING THIS COMMENT TRIPPED patch_gen's OWN GUARD TWICE, both times the same way: `/* slot 84 */`
+and the phrase "the TE*/GE macros" each contain `*/` and CLOSED THE BLOCK COMMENT EARLY, turning the
+prose below into code. GUARD "NON-ASCII IN CODE POSITION" named the cause precisely both times; gcc
+would have said `stray '\342'` many lines away. Do not write `*/` inside a comment, not even inside
+a quoted identifier.
+
+NO BEHAVIOUR CHANGE: pragmas and comments only. Brace/paren deltas asserted equal on all 3 edits.
+
+diff -urN a/src/drv_onu_abi751_tables.c b/src/drv_onu_abi751_tables.c
+--- a/src/drv_onu_abi751_tables.c	2026-09-04 18:11:59.811830378 +0100
++++ b/src/drv_onu_abi751_tables.c	2026-09-04 18:11:59.817497483 +0100
+@@ -100,6 +100,33 @@
+ };
+ const unsigned int gtc_func_tbl_size = ARRAY_SIZE(gtc_func_tbl);
+ 
++/* #FAITHFUL-KEEP(999zzzze9): GCC 15 -Wcast-function-type fires 7 times on the TE and GE macros
++   in this table, and every one is CORRECT about the C and WRONG about what to do.
++   The table is a uniform onu_function{0,1,2}_t array fed heterogeneous handlers, which is
++   how 7.5.1 builds it too. SIX of the seven casts are pointer->pointer and inert on this
++   ABI. The SEVENTH is not, and it is worth knowing about:
++     GE(0x80040454, ..., 2, 0, 0, gpe_fsqm_check, 0)   -- slot 84
++   wires `enum onu_errorcode gpe_fsqm_check(struct onu_device *, uint16_t)` -- a BY-VALUE
++   16-bit parameter -- into onu_function1_t, which is `(struct onu_device *, void *)`.
++   All THREE dispatchers pass a POINTER (`table[nr].p_entry1(p_dev, p_dev->io_buf)` at
++   drv_onu_devio.c:269, drv_onu_base.c:255 and drv_onu_linux.c:725), so the handler receives
++   the LOW 16 BITS OF THE io_buf KERNEL POINTER as its `len` -- never the 2-byte payload the
++   caller sent. Reachable from an unprivileged ioctl.
++   ⛔ AND STOCK DOES EXACTLY THE SAME, so this is REPRODUCED ON PURPOSE, not overlooked.
++   Oracle `gpe_fsqm_check` @0x25648 is 36 bytes end to end:
++       @0x25650  jal  fsqm_check
++       @0x25654  andi $4,$5,0xffff     <-- DELAY SLOT: $5 (arg2) masked to 16 bits and
++                                           passed straight on AS A VALUE
++   There is no `lhu`/`lw` off $5 anywhere in the function -- it never dereferences the
++   pointer. ⚠ The mask sits in the jal's DELAY SLOT, so it executes BEFORE the call; reading
++   the listing in address order would suggest the opposite.
++   ⇒ FIO_GPE_FSQM_CHECK is broken in 7.5.1 itself. Binding rule 2 says driver behaviour
++   comes from the oracle, so we keep it. Do NOT "fix" the signature to take a pointer:
++   that would make our slot 84 behave differently from every shipped MA5671A.
++   ⚠ Two of the three tables carrying these casts are `*_dead450` and are never dispatched
++   (METHOD 17), so only the casts in THIS file's live gpe_function_table[] can execute. */
++#pragma GCC diagnostic push
++#pragma GCC diagnostic ignored "-Wcast-function-type"
+ const struct onu_entry gpe_function_table[] = {
+ 	GE(0x80680400, "FIO_GPE_INIT", 104, 0, 0, gpe_init, 0),  /* nr 0 */
+ 	GE(0x80200401, "FIO_GPE_CFG_SET", 32, 0, 0, gpe_cfg_set, 0),  /* nr 1 */
+@@ -230,6 +257,7 @@
+ 	GE(0x8008047e, "FIO_GPE_TOD_NMEA_CFG_SET", 8, 0, 0, gpe_tod_nmea_cfg_set, 0),  /* nr 126 */
+ 	GE(0x4008047f, "FIO_GPE_TOD_NMEA_CFG_GET", 0, 8, 0, gpe_tod_nmea_cfg_get, 0),  /* nr 127 */
+ };
++#pragma GCC diagnostic pop
+ const unsigned int gpe_function_table_size = ARRAY_SIZE(gpe_function_table);
+ 
+ const struct onu_entry gpe_table_function_table[] = {
+diff -urN a/src/drv_onu_gpe.c b/src/drv_onu_gpe.c
+--- a/src/drv_onu_gpe.c	2026-09-04 18:11:59.811334529 +0100
++++ b/src/drv_onu_gpe.c	2026-09-04 18:11:59.814545039 +0100
+@@ -17581,6 +17581,12 @@
+ 		gpe_enqueue_flush(ctrl, epn);
+ }
+ 
++/* #FAITHFUL-KEEP(999zzzze9): -Wcast-function-type on the TE table macros. This table is
++   `*_dead450` and is NEVER DISPATCHED (METHOD 17), so these casts cannot execute at all.
++   The full decode, including the one cast that IS live and IS faithful to a 7.5.1 bug
++   (slot 84 / gpe_fsqm_check, oracle @0x25648), is in drv_onu_abi751_tables.c. */
++#pragma GCC diagnostic push
++#pragma GCC diagnostic ignored "-Wcast-function-type"
+ const struct onu_entry gpe_function_table_dead450[] = {
+ 	TE1in(FIO_GPE_INIT,
+ 		sizeof(struct gpe_init_data),
+@@ -18038,6 +18044,7 @@
+ 		sizeof(struct gpe_bridge_port_cnt_interval),
+ 		gpe_bridge_port_counter_reset),
+ };
++#pragma GCC diagnostic pop
+ 
+ const unsigned int gpe_function_table_size_dead450 = ARRAY_SIZE(gpe_function_table_dead450);
+ 
+diff -urN a/src/drv_onu_gpe_tables.c b/src/drv_onu_gpe_tables.c
+--- a/src/drv_onu_gpe_tables.c	2026-09-04 18:11:59.811693030 +0100
++++ b/src/drv_onu_gpe_tables.c	2026-09-04 18:11:59.816869346 +0100
+@@ -7775,6 +7775,12 @@
+ }
+ #endif
+ 
++/* #FAITHFUL-KEEP(999zzzze9): -Wcast-function-type on the TE table macros. This table is
++   `*_dead450` and is NEVER DISPATCHED (METHOD 17), so these casts cannot execute at all.
++   The full decode, including the one cast that IS live and IS faithful to a 7.5.1 bug
++   (slot 84 / gpe_fsqm_check, oracle @0x25648), is in drv_onu_abi751_tables.c. */
++#pragma GCC diagnostic push
++#pragma GCC diagnostic ignored "-Wcast-function-type"
+ const struct onu_entry gpe_table_function_table_dead450[] = {
+ 	TE1in(FIO_GPE_TABLE_ENTRY_SET,
+ 		sizeof(struct gpe_table_entry),
+@@ -7975,6 +7981,7 @@
+ 		sizeof(struct gpe_ipv4_mc_port_modify),
+ 		gpe_short_fwd_ipv4_mc_port_modify)
+ };
++#pragma GCC diagnostic pop
+ 
+ const unsigned int gpe_table_function_table_size_dead450 =
+ 					   ARRAY_SIZE(gpe_table_function_table_dead450);

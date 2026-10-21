@@ -1,0 +1,898 @@
+#152 S1 -- the PLOAM downstream message RING + 2-arg state handlers + the
+# software PLOAM alarm word.
+#
+# NUMBERED 991, NOT 1010, ON PURPOSE. OpenWrt applies patches in LEXICAL
+# filename order, so "1000-" and "1010-" sort BEFORE "980-"/"990-". This patch
+# depends on 990's 4-argument gtc_ploam_rd in drv_onu_common.c, and as "1010-"
+# it was applied first and its context could not match ("Hunk #2 FAILED at
+# 429"). 1000- has the same wrong position but never conflicted, because it
+# shares no file with 980/990 -- a latent trap that stayed invisible until a
+# patch actually overlapped. Keep new patches in the 9xx range, or zero-pad.
+#
+--- a/src/include/drv_onu_ploam_interface.h
++++ b/src/include/drv_onu_ploam_interface.h
+@@ -734,6 +734,23 @@
+ 	uint16_t olt_tx_power;
+ };
+ 
++/* ─────────────────────────────────────────────────────────────────────────
++   #FAITHFUL-PORT (#152, patch 991): geometry of the downstream PLOAM message
++   ring that 7.5.1 keeps at ploam_context+0x3A.
++
++   ⚠ DEFINED HERE, NEXT TO `struct ploam_msg`, AND NOT IN drv_onu_ploam_api.h,
++   because `struct ploam_context` in drv_onu_api.h declares the ring and
++   drv_onu_api.h includes THIS header, not the api one. Putting it in
++   ploam_api.h compiles for every .c that happens to include both and fails on
++   drv_onu_cli.c, which does not — the size must live with the element type.
++
++   ⚠ The oracle masks the index with `andi 0x7f` on BOTH sides (@0x69b18
++   consumer, @0x219bc producer), so MASK is derived from SIZE rather than
++   written twice, and SIZE must stay a power of two for the mask to equal the
++   modulo the oracle actually performs. */
++#define PLOAM_DS_RING_SIZE                  128
++#define PLOAM_DS_RING_MASK                  (PLOAM_DS_RING_SIZE - 1)
++
+ /** PLOAM message. */
+ struct ploam_msg {
+ 	/**
+--- a/src/drv_onu_api.h
++++ b/src/drv_onu_api.h
+@@ -249,6 +249,76 @@
+ 	struct ploam_msg ds_msg_previous;
+ 	/** repeat count of downstream message */
+ 	uint8_t ds_repeat_count;
++
++	/* ─────────────────────────────────────────────────────────────────────
++	   #FAITHFUL-PORT (#152, patch 991): THE DOWNSTREAM PLOAM MESSAGE RING.
++
++	   4.5.0 kept ONE downstream message (`ds_msg` above) and signalled its
++	   arrival with the PLOAM_MSG_RECEIVED event bit. 7.5.1 does not: it keeps
++	   a 128-entry x 12-byte RING and signals presence purely by
++	   `producer != consumer`. The oracle has NO message-received event bit.
++
++	   Oracle layout (ploam_context is ONE struct there, so these are numeric
++	   offsets; ours is a semantic C struct, so they are mapped BY MEANING —
++	   never re-create the oracle's offsets here, cf. the optic_ctrl rule):
++	      ploam_ctx+0x03A  ring[128], 12 B each   (0x3A + 128*12 == 0x63A ✓)
++	      ploam_ctx+0x63A  meta[128], 1 B each    (0x63A + 128   == 0x6BA ✓)
++	      ploam_ctx+0x6BA  producer index
++	      ploam_ctx+0x6BB  consumer index
++	      ploam_ctx+0x6BC  metadata of the message being handled
++	   ⭐ That the three region sizes chain exactly into the next base is the
++	   strongest corroboration the geometry is right; it was ALSO derived
++	   twice independently — from the consumer's index arithmetic
++	   (`sll 4`/`sll 2`/`subu` == x12 @0x69b14-0x69b30, base 0x3a) and from
++	   the producer `ploam_ds_insert` @0x219c0-0x219e8 writing base 0x38+2.
++
++	   ⚠ BOTH indices are PRE-INCREMENT: the index names the slot last
++	   used, so a producer/consumer must increment BEFORE it touches a slot
++	   (oracle: `lbu`/`addiu 1`/`andi 0x7f` on both sides). Getting this
++	   backwards silently drops the first message and reads one stale slot
++	   forever, which no boot test could distinguish from "no fiber". */
++	/** oracle ploam_ctx+0x03A: downstream PLOAM message ring */
++	struct ploam_msg ds_ring[PLOAM_DS_RING_SIZE];
++	/** ⭐ oracle ploam_ctx+0x63A: THE PER-SLOT REPEAT COUNT.
++
++	    Decoded, not guessed, from `onu_gtc_ds_ploam_handle`'s call into
++	    gtc_ploam_rd @0x1fd38, whose four arguments are set up at
++	    @0x1fccc-0x1fd3c:
++	       $4 = &ring[newprod]        msg_curr
++	       $5 = &ring[oldprod]        msg_prev   <- the PREVIOUS RING SLOT
++	       $6 = &repeat[newprod]      ds_repeat_count
++	       $7 = tm_ignore_ploam_rx_loss_enable  (patch 990's 4th arg)
++	    and the byte is CARRIED FORWARD from the previous slot immediately
++	    before the read (`lbu -0x1026($10)` / `sb -0x1026($9)` @0x1fd30-34),
++	    so the count accumulates across a run of identical messages.
++
++	    ⭐⭐ THIS IS WHAT PATCH 990's `msg_prev` NOTE WAS ACTUALLY ABOUT. We
++	    kept a 1-deep `ds_msg_previous` and had gtc_ploam_rd write it back,
++	    precisely because we had no ring; the oracle needs no writeback
++	    because slot[oldprod] IS the previous message. Two findings, one
++	    cause — which is why the ring had to be ported before the symptom. */
++	uint8_t ds_ring_repeat[PLOAM_DS_RING_SIZE];
++	/** oracle ploam_ctx+0x6BA: producer index (pre-increment) */
++	uint8_t ds_ring_prod;
++	/** oracle ploam_ctx+0x6BB: consumer index (pre-increment) */
++	uint8_t ds_ring_cons;
++	/** oracle ploam_ctx+0x6BC: the repeat count OF THE MESSAGE CURRENTLY
++	    BEING DISPATCHED. The oracle publishes it in the DELAY SLOT of the
++	    handler `jalr` (@0x69c08), so it is live before the handler body
++	    runs, and 8 oracle handlers read it — that is how a handler tells a
++	    fresh message from a retransmission. */
++	uint8_t ds_msg_repeat;
++
++	/** #FAITHFUL-PORT (#152): oracle ploam_ctx+0x734 — the SOFTWARE PLOAM
++	    alarm word. Identified with ctx_access.py: 28 accessors, spread over
++	    ploam_fsm and the O4/O5/O6 handlers, and read by `gtc_alarm_get`
++	    @0x3df10, which `ext`racts five single bits into its output:
++	       bit 6 -> ploam_suf   bit 7 -> ploam_mem   bit 8 -> ploam_dact
++	       bit 9 -> ploam_dis   bit 10 -> ploam_mis
++	    ⚠ Those five fields already existed in `struct gtc_alarm` (added for
++	    wire-size parity, with the oracle bit numbers in comments) but had
++	    ZERO writers in our tree, so all five reported 0 unconditionally. */
++	uint32_t alarm;
+ 	/** PLOAM password */
+ 	uint8_t password[PLOAM_FIELD_PASSWORD_LEN];
+ 	/** Signal Fail threshold */
+--- a/src/drv_onu_ploam_api.h
++++ b/src/drv_onu_ploam_api.h
+@@ -68,6 +68,25 @@
+ /** ONU should REI message */
+ #define PLOAM_BER_EXPIRED                   0x0400
+ 
++/* PLOAM_DS_RING_SIZE / _MASK (#152) live in drv_onu_ploam_interface.h, beside
++   `struct ploam_msg` — see the note there for why they cannot live here. */
++
++/* ─────────────────────────────────────────────────────────────────────────
++   #FAITHFUL-PORT (#152): bits of the oracle's software PLOAM alarm word at
++   ploam_ctx+0x734, as extracted by `gtc_alarm_get` @0x3df10-0x3df4c. The
++   names come from our own `struct gtc_alarm`, whose five ploam_* fields
++   already carried these bit numbers in comments. G.984.3 alarm vocabulary:
++     SUF  start-up failure          MEM  PLOAM message error
++     DACT deactivate ONU-ID         DIS  disabled ONU
++     MIS  link mismatch
++   ⭐ MEM being "PLOAM message error" is why the oracle's msg_id range check
++   raises exactly this bit: an out-of-range message id IS a message error. */
++#define PLOAM_ALARM_SUF                     0x0040	/* oracle bit 6  */
++#define PLOAM_ALARM_MEM                     0x0080	/* oracle bit 7  */
++#define PLOAM_ALARM_DACT                    0x0100	/* oracle bit 8  */
++#define PLOAM_ALARM_DIS                     0x0200	/* oracle bit 9  */
++#define PLOAM_ALARM_MIS                     0x0400	/* oracle bit 10 */
++
+ /**
+    ONU-ID value, assignable.
+    Assigned by OLT at ONU activation. Used to identify the sender
+--- a/src/drv_onu_ploam.c
++++ b/src/drv_onu_ploam.c
+@@ -1510,19 +1510,28 @@
+ 	fsm_o5_incorrect_msg_handle
+ };
+ 
+-STATIC int fsm_o0(struct ploam_context *ploam_ctx);
+-STATIC int fsm_o1(struct ploam_context *ploam_ctx);
+-STATIC int fsm_o2(struct ploam_context *ploam_ctx);
+-STATIC int fsm_o3(struct ploam_context *ploam_ctx);
+-STATIC int fsm_o4(struct ploam_context *ploam_ctx);
+-STATIC int fsm_o5(struct ploam_context *ploam_ctx);
+-STATIC int fsm_o6(struct ploam_context *ploam_ctx);
+-STATIC int fsm_o7(struct ploam_context *ploam_ctx);
++STATIC int fsm_o0(struct ploam_context *ploam_ctx,
++			 union ploam_dn_msg *msg);
++STATIC int fsm_o1(struct ploam_context *ploam_ctx,
++			 union ploam_dn_msg *msg);
++STATIC int fsm_o2(struct ploam_context *ploam_ctx,
++			 union ploam_dn_msg *msg);
++STATIC int fsm_o3(struct ploam_context *ploam_ctx,
++			 union ploam_dn_msg *msg);
++STATIC int fsm_o4(struct ploam_context *ploam_ctx,
++			 union ploam_dn_msg *msg);
++STATIC int fsm_o5(struct ploam_context *ploam_ctx,
++			 union ploam_dn_msg *msg);
++STATIC int fsm_o6(struct ploam_context *ploam_ctx,
++			 union ploam_dn_msg *msg);
++STATIC int fsm_o7(struct ploam_context *ploam_ctx,
++			 union ploam_dn_msg *msg);
+ 
+ /**
+    The Finite State Machine Handler definition.
+ */
+-typedef int (*onu_fsm_handler_t) (struct ploam_context *ploam_ctx);
++typedef int (*onu_fsm_handler_t) (struct ploam_context *ploam_ctx,
++				  union ploam_dn_msg *msg);
+ 
+ /**
+    Finite State Machine Handler array.
+@@ -1537,7 +1546,8 @@
+    then goto state O7 else to state O1.
+    \see 10.2.4 ONU Functional Transitions
+ */
+-STATIC int fsm_o0(struct ploam_context *ploam_ctx)
++STATIC int fsm_o0(struct ploam_context *ploam_ctx,
++			 union ploam_dn_msg *msg)
+ {
+ 	if (ploam_ctx->emergency_stop_state) {
+ 		ONU_DEBUG_MSG("FSM O0->O7 prev state was O7");
+@@ -1556,7 +1566,8 @@
+    Initial State Handler.
+    ONU is switched on and is waiting for downstream frames.
+ */
+-STATIC int fsm_o1(struct ploam_context *ploam_ctx)
++STATIC int fsm_o1(struct ploam_context *ploam_ctx,
++			 union ploam_dn_msg *msg)
+ {
+ 	/* kill the timer for safety reason */
+ 	onu_timer_stop(ONU_TIMER_TO1);
+@@ -1597,7 +1608,8 @@
+    Standby State Handler.
+    ONU waits for network parameters.
+ */
+-STATIC int fsm_o2(struct ploam_context *ploam_ctx)
++STATIC int fsm_o2(struct ploam_context *ploam_ctx,
++			 union ploam_dn_msg *msg)
+ {
+ 	if (ploam_ctx->event & PLOAM_LOS || ploam_ctx->event & PLOAM_LOF) {
+ 		fsm_los_lof_print(ploam_ctx);
+@@ -1606,19 +1618,18 @@
+ 		return 0;
+ 	}
+ 
+-	if (ploam_ctx->event & PLOAM_MSG_RECEIVED) {
+-		ploam_ctx->event &= ~PLOAM_MSG_RECEIVED;
+-		switch (ploam_ctx->ds_msg.msg_id) {
++	if (msg != NULL) {
++		switch (msg->message.msg_id) {
+ 
+ 		case PLOAM_DN_UPSTREAM_OVERHEAD:
+ 			return fsm_o2_us_oh_handle(ploam_ctx,
+ 						   (union ploam_dn_msg *)
+-							&ploam_ctx->ds_msg);
++							msg);
+ 
+ 		case PLOAM_DN_DISABLE_SERIAL_NUM:
+ 			return fsm_o2_dis_ser_num_handle(ploam_ctx,
+ 							 (union ploam_dn_msg *)
+-							    &ploam_ctx->ds_msg);
++							    msg);
+ 			return 0;
+ 
+ 		case PLOAM_DN_NO_MESSAGE:
+@@ -1632,7 +1643,7 @@
+ 
+ 		default:
+ 			ONU_DEBUG_ERR("FSM O2: message id %x not handled",
+-				      ploam_ctx->ds_msg.msg_id);
++				      msg->message.msg_id);
+ 		}
+ 	}
+ 
+@@ -1647,7 +1658,8 @@
+    Serial Number State Handler.
+    ONU waits for Serial Number Request.
+ */
+-STATIC int fsm_o3(struct ploam_context *ploam_ctx)
++STATIC int fsm_o3(struct ploam_context *ploam_ctx,
++			 union ploam_dn_msg *msg)
+ {
+ 	/* ONU detects LOS or LOF */
+ 	if (ploam_ctx->event & PLOAM_LOS || ploam_ctx->event & PLOAM_LOF) {
+@@ -1671,27 +1683,26 @@
+ 		ploam_ctx->event &= ~PLOAM_BER_EXPIRED;
+ 	}
+ 
+-	if (ploam_ctx->event & PLOAM_MSG_RECEIVED) {
+-		ploam_ctx->event &= ~PLOAM_MSG_RECEIVED;
++	if (msg != NULL) {
+ 
+-		if (ploam_ctx->ds_msg.msg_id == PLOAM_DN_EXTENDED_BURST_LEN)
++		if (msg->message.msg_id == PLOAM_DN_EXTENDED_BURST_LEN)
+ 			fsm_o3_ext_burst_len_handle(ploam_ctx,
+ 						    (union ploam_dn_msg*)
+-							& ploam_ctx->ds_msg);
+-		else if (ploam_ctx->ds_msg.msg_id == PLOAM_DN_ASSIGN_ONU_ID)
++							msg);
++		else if (msg->message.msg_id == PLOAM_DN_ASSIGN_ONU_ID)
+ 			fsm_o3_assign_onu_id_handle(ploam_ctx,
+ 						    (union ploam_dn_msg *)
+-							&ploam_ctx->ds_msg);
+-		else if (ploam_ctx->ds_msg.msg_id ==
++							msg);
++		else if (msg->message.msg_id ==
+ 			   PLOAM_DN_DISABLE_SERIAL_NUM)
+ 			fsm_o3_dis_ser_num_handle(ploam_ctx,
+ 						  (union ploam_dn_msg *)
+-							&ploam_ctx->ds_msg);
+-		else if (ploam_ctx->ds_msg.msg_id ==
++							msg);
++		else if (msg->message.msg_id ==
+ 			   PLOAM_DN_UPSTREAM_OVERHEAD) {
+ 			ONU_DEBUG_MSG
+ 			    ("FSM O3 PLOAM_DN_UPSTREAM_OVERHEAD ignored");
+-		} else if (ploam_ctx->ds_msg.msg_id == PLOAM_DN_NO_MESSAGE)
++		} else if (msg->message.msg_id == PLOAM_DN_NO_MESSAGE)
+ 			ONU_DEBUG_MSG("FSM O3 PLOAM_DN_NO_MESSAGE ignored");
+ 	}
+ 
+@@ -1706,7 +1717,8 @@
+    Ranging State Handler.
+    ONU waits for Ranging Request.
+ */
+-STATIC int fsm_o4(struct ploam_context *ploam_ctx)
++STATIC int fsm_o4(struct ploam_context *ploam_ctx,
++			 union ploam_dn_msg *msg)
+ {
+ 	/* ONU detects LOS or LOF */
+ 	if (ploam_ctx->event & PLOAM_LOS || ploam_ctx->event & PLOAM_LOF) {
+@@ -1734,15 +1746,14 @@
+ 	}
+ 
+ 	/* PLOAMd message received */
+-	if (ploam_ctx->event & PLOAM_MSG_RECEIVED) {
+-		ploam_ctx->event &= ~PLOAM_MSG_RECEIVED;
++	if (msg != NULL) {
+ 
+-		switch (ploam_ctx->ds_msg.msg_id) {
++		switch (msg->message.msg_id) {
+ 			/* The ONU receives a Change_Power_Level message */
+ 		case PLOAM_DN_CHANGE_POWER_LEVEL:
+ 			fsm_o4_change_pwr_lvl_handle(ploam_ctx,
+ 						    (union ploam_dn_msg *)
+-							& ploam_ctx->ds_msg);
++							msg);
+ 			break;
+ 
+ 		/* The ONU receives its Equalization Delay
+@@ -1752,7 +1763,7 @@
+ 			gtc_ploam_flush();
+ 			fsm_o4_rng_time_handle(ploam_ctx,
+ 					       (union ploam_dn_msg *)
+-							&ploam_ctx->ds_msg);
++							msg);
+ 			break;
+ 
+ 		/* The ONU receives Deactivation message
+@@ -1760,7 +1771,7 @@
+ 		case PLOAM_DN_DEACTIVE_ONU_ID:
+ 			fsm_o4_deact_onu_id_handle(ploam_ctx,
+ 						   (union ploam_dn_msg *)
+-							&ploam_ctx->ds_msg);
++							msg);
+ 			break;
+ 
+ 		/* The ONU receives Disable message
+@@ -1768,7 +1779,7 @@
+ 		case PLOAM_DN_DISABLE_SERIAL_NUM:
+ 			fsm_o4_dis_ser_num_handle(ploam_ctx,
+ 						  (union ploam_dn_msg *)
+-							&ploam_ctx->ds_msg);
++							msg);
+ 			break;
+ 
+ 		case PLOAM_DN_ASSIGN_ONU_ID:
+@@ -1777,7 +1788,7 @@
+ 
+ 		default:
+ 			ONU_DEBUG_WRN("FSM O4 PLOAM msg %x ignored",
+-				      ploam_ctx->ds_msg.msg_id);
++				      msg->message.msg_id);
+ 			break;
+ 		}
+ 	}
+@@ -1793,7 +1804,8 @@
+    Operation State Handler.
+    ONU receives and transmits data.
+ */
+-STATIC int fsm_o5(struct ploam_context *ploam_ctx)
++STATIC int fsm_o5(struct ploam_context *ploam_ctx,
++			 union ploam_dn_msg *msg)
+ {
+ 	/* ONU detects LOS or LOF */
+ 	if (ploam_ctx->event & PLOAM_LOS || ploam_ctx->event & PLOAM_LOF) {
+@@ -1815,8 +1827,7 @@
+ 	}
+ 
+ 	/* PLOAMd message received */
+-	if (ploam_ctx->event & PLOAM_MSG_RECEIVED) {
+-		ploam_ctx->event &= ~PLOAM_MSG_RECEIVED;
++	if (msg != NULL) {
+ 
+       /** The ONU received:
+          - Change_Power_Level message
+@@ -1836,11 +1847,11 @@
+ 		/* note! The bounds are checked in the gtc_ploam_rd;
+ 		   this check is used to shut up the klocwork */
+ 		ONU_DEBUG_MSG("FSM O5 received message %d",
+-			      ploam_ctx->ds_msg.msg_id);
+-		if (ploam_ctx->ds_msg.msg_id > 0
+-		    && ploam_ctx->ds_msg.msg_id < 21) {
+-			ploam_o5_handlers[ploam_ctx->ds_msg.msg_id](ploam_ctx,
+-				(union ploam_dn_msg *) &ploam_ctx->ds_msg);
++			      msg->message.msg_id);
++		if (msg->message.msg_id > 0
++		    && msg->message.msg_id < 21) {
++			ploam_o5_handlers[msg->message.msg_id](ploam_ctx,
++				msg);
+ 		}
+ 	}
+ 
+@@ -1855,7 +1866,8 @@
+    POPUP State Handler.
+    ONU asserts LOS/LOF.
+ */
+-STATIC int fsm_o6(struct ploam_context *ploam_ctx)
++STATIC int fsm_o6(struct ploam_context *ploam_ctx,
++			 union ploam_dn_msg *msg)
+ {
+ 	if (ploam_ctx->event & PLOAM_LOS || ploam_ctx->event & PLOAM_LOF)
+ 		ploam_ctx->event &= ~(PLOAM_LOS | PLOAM_LOF);
+@@ -1866,7 +1878,6 @@
+ 		ONU_DEBUG_MSG("FSM O6->O1 TO2 expired");
+ 		ploam_fsm_state_set(ploam_ctx, PLOAM_STATE_O1);
+ 		ploam_ctx->event &= ~PLOAM_TO2_EXPIRED;
+-		ploam_ctx->event &= ~PLOAM_MSG_RECEIVED;
+ 		return 0;
+ 	}
+ 
+@@ -1879,31 +1890,30 @@
+ 	}
+ 
+ 	/* PLOAMd message received */
+-	if (ploam_ctx->event & PLOAM_MSG_RECEIVED) {
+-		ploam_ctx->event &= ~PLOAM_MSG_RECEIVED;
++	if (msg != NULL) {
+ 
+ 		/* The ONU receives Deactivation message
+ 		   (PLOAMd = Deactivate_ONUID) */
+-		if (ploam_ctx->ds_msg.msg_id == PLOAM_DN_DEACTIVE_ONU_ID) {
++		if (msg->message.msg_id == PLOAM_DN_DEACTIVE_ONU_ID) {
+ 			fsm_o6_deact_onu_id_handle(ploam_ctx,
+ 						   (union ploam_dn_msg *)
+-							&ploam_ctx->ds_msg);
++							msg);
+ 		}
+ 
+ 		/* POPUP message (PLOAMd = POPUP with ONU-ID = 0xFF)
+ 		   is received */
+-		if (ploam_ctx->ds_msg.msg_id == PLOAM_DN_POPUP) {
++		if (msg->message.msg_id == PLOAM_DN_POPUP) {
+ 			fsm_o6_popup_handle(ploam_ctx,
+ 					    (union ploam_dn_msg *)
+-							&ploam_ctx->ds_msg);
++							msg);
+ 		}
+ 
+ 		/* The ONU receives Disable message
+ 		   (PLOAMd = Disable_Serial_Number) with Disable */
+-		if (ploam_ctx->ds_msg.msg_id == PLOAM_DN_DISABLE_SERIAL_NUM) {
++		if (msg->message.msg_id == PLOAM_DN_DISABLE_SERIAL_NUM) {
+ 			fsm_o6_dis_ser_num_handle(ploam_ctx,
+ 						  (union ploam_dn_msg *)
+-							&ploam_ctx->ds_msg);
++							msg);
+ 		}
+ 	}
+ 
+@@ -1918,7 +1928,8 @@
+    Emergency Stop State Handler.
+    ONU stops transmitting data in U/S until enabled by OLT.
+ */
+-STATIC int fsm_o7(struct ploam_context *ploam_ctx)
++STATIC int fsm_o7(struct ploam_context *ploam_ctx,
++			 union ploam_dn_msg *msg)
+ {
+ 	if (ploam_ctx->event & PLOAM_LOS || ploam_ctx->event & PLOAM_LOF) {
+ 		/* nothing to do - we are already in state 7 */
+@@ -1932,16 +1943,15 @@
+ 	}
+ 
+ 	/* PLOAMd message received */
+-	if (ploam_ctx->event & PLOAM_MSG_RECEIVED) {
++	if (msg != NULL) {
+ 
+-		ploam_ctx->event &= ~PLOAM_MSG_RECEIVED;
+ 
+ 		/* The ONU receives Disable message
+ 		   (PLOAMd = Disable_Serial_Number) with Enable */
+-		if (ploam_ctx->ds_msg.msg_id == PLOAM_DN_DISABLE_SERIAL_NUM)
++		if (msg->message.msg_id == PLOAM_DN_DISABLE_SERIAL_NUM)
+ 			fsm_o7_dis_ser_num_handle(ploam_ctx,
+ 						  (union ploam_dn_msg *)
+-							&ploam_ctx->ds_msg);
++							msg);
+ 	}
+ 
+ 	if (ploam_ctx->event)
+@@ -1990,45 +2000,163 @@
+ 	return 0;
+ }
+ 
++/**
++   #FAITHFUL-PORT (#152, patch 991): advance the ring consumer by one slot.
++
++   Oracle: this exact 6-instruction sequence appears TWICE — @0x69ba4-0x69bc0
++   (the PON-ID path) and @0x69c0c-0x69c20 (the post-handler path).
++
++   ⚠⚠ THE ORACLE'S STORE SITS IN A BRANCH DELAY SLOT. `sb $4,0x6bb($16)`
++   @0x69bc0 is the delay slot of `beq $2,$4` @0x69bbc, so it executes whether
++   or not that branch is taken. Reading it as GUARDED — the natural reading,
++   since the branch tests "is the ring about to be empty" — would leave the
++   LAST pending message permanently unconsumed: a one-message backlog that
++   stalls the FSM forever and that no fiber-less boot could reveal. Same
++   delay-slot trap as patch 970's unconditional aging-time store.
++*/
++STATIC INLINE void ploam_ds_ring_consume(struct ploam_context *ploam_ctx)
++{
++	if (ploam_ctx->ds_ring_prod == ploam_ctx->ds_ring_cons)
++		return;
++
++	ploam_ctx->ds_ring_cons =
++	    (uint8_t)((ploam_ctx->ds_ring_cons + 1) & PLOAM_DS_RING_MASK);
++}
++
++/*
++   #FAITHFUL-PORT (#152, patch 991): ploam_fsm rewritten onto the oracle's
++   MESSAGE-RING model. Oracle @0x69ae8, 584 B. This replaces 4.5.0's
++   single-slot + PLOAM_MSG_RECEIVED-event model wholesale.
++
++   Five behavioural changes, each cited at the instruction that proves it:
++
++   (1) MESSAGES COME FROM THE RING, NOT AN EVENT BIT. Presence is
++       `prod != cons` (@0x69b04-0x69b0c). The oracle has no message-received
++       event bit at all — `ploam_ds_insert` @0x21a14 only ORs bit 0
++       (== our PLOAM_GTC_FRAME_SYNC) and only when state == 1.
++   (2) HANDLERS TAKE THE MESSAGE AS A 2nd ARGUMENT (`move $5,$17` @0x69c00,
++       and `move $5,$zero` @0x69cec for the no-message case) — so a handler
++       can no longer confuse "a message arrived" with "the slot still holds
++       the previous one".
++   (3) THE SLOT IS CONSUMED **AFTER** THE HANDLER RETURNS (@0x69c0c), so a
++       handler may legitimately re-read its own message while running.
++   (4) AN OUT-OF-RANGE msg_id RAISES A REAL ALARM: `(msg_id-1) >= 23` sets
++       ploam_ctx+0x734 bit 7 (@0x69bcc-0x69be0), which `gtc_alarm_get`
++       @0x3df38 reports as `ploam_mem` — G.984.3's PLOAM Message Error.
++       4.5.0 had no range check at all.
++   (5) A PON-ID MESSAGE NEVER REACHES THE STATE HANDLER: the oracle captures
++       12 bytes and jumps straight to the ring-advance tail (@0x69bc4 → the
++       loop tail @0x69c94), whereas 4.5.0 handled it and then ALSO ran the
++       state handler on the same message.
++
++   ⚠ AND ONE CONTROL-FLOW DIFFERENCE THAT IS EASY TO MISS: the oracle loops
++   only while the state is STABLE. A state change RETURNS immediately
++   (@0x69c74-0x69c80), so at most one transition happens per call and the
++   caller re-enters. 4.5.0 kept looping and merely OR-ed STATE_CHANGED in,
++   which lets several transitions collapse into one notification — and its
++   `cnt > 10` cap (ours-only; the oracle has no cap) could silently abandon
++   a backlog mid-way. Both are gone.
++
++   ⚠ The `ret != 0` leg looks different from the oracle and is equivalent:
++   @0x69c30's `beqz $7` chooses only whether to PRINT, because its delay slot
++   `addiu $16,$zero,-1` sets the return value on both paths. So the oracle
++   always returns -1 there, exactly as we do.
++*/
+ int ploam_fsm(struct ploam_context *ploam_ctx)
+ {
+-	int ret = 0;
+-	int cnt = 0;
++	int ret;
+ 	enum ploam_state old_state;
++	union ploam_dn_msg *msg;
++	uint8_t slot = 0;
+ 
+-	do {
++	for (;;) {
++		/* peek the next slot WITHOUT consuming it (oracle
++		   @0x69b04-0x69b34; `msg = NULL` when the ring is empty) */
++		if (ploam_ctx->ds_ring_prod == ploam_ctx->ds_ring_cons) {
++			msg = NULL;
++		} else {
++			slot = (uint8_t)((ploam_ctx->ds_ring_cons + 1)
++					 & PLOAM_DS_RING_MASK);
++			msg = (union ploam_dn_msg *)&ploam_ctx->ds_ring[slot];
++		}
++
++		/* oracle `lw $18,0x0($16)` @0x69b38 — sampled BEFORE the
++		   handler runs, and re-compared after */
+ 		old_state = ploam_ctx->curr_state;
+ 
+-		if (ploam_ctx->event & PLOAM_MSG_RECEIVED &&
+-			ploam_ctx->ds_msg.msg_id == PLOAM_DN_PON_ID) {
+-			ploam_ctx->event &= ~PLOAM_MSG_RECEIVED;
+-			fsm_pon_id_handle(ploam_ctx,
+-				 (union ploam_dn_msg *) &ploam_ctx->ds_msg);
++		if (msg == NULL) {
++			/* oracle @0x69ce0: handler(ctx, NULL). Nothing to
++			   consume, so the consume step is skipped entirely. */
++			ret = ploam_fsm_handler[ploam_ctx->curr_state]
++							(ploam_ctx, NULL);
++		} else {
++			/* oracle @0x69b5c with $6 = 0xc — the whole 12-byte
++			   message, logged before any interpretation */
++			onu_ploam_log(ONU_EVENT_PLOAM_DS, msg,
++				      sizeof(struct ploam_msg));
++
++			if (msg->message.msg_id == PLOAM_DN_PON_ID) {
++				/* oracle @0x69b70-0x69bc4: capture, consume,
++				   and jump to the tail — the state handler is
++				   NOT invoked for a PON-ID message. */
++				fsm_pon_id_handle(ploam_ctx, msg);
++				ploam_ds_ring_consume(ploam_ctx);
++				if (ploam_ctx->ds_ring_prod ==
++				    ploam_ctx->ds_ring_cons &&
++				    ploam_ctx->event == 0)
++					return 0;
++				continue;
++			}
++
++			/* oracle @0x69bcc-0x69be0 */
++			if ((uint32_t)(msg->message.msg_id - 1) >= 23)
++				ploam_ctx->alarm |= PLOAM_ALARM_MEM;
++
++			/* oracle @0x69bfc + the `jalr` delay slot @0x69c08:
++			   publish THIS message's repeat count before the
++			   handler body runs. 8 oracle handlers read it, and
++			   that is how they tell a fresh message from an OLT
++			   retransmission. */
++			ploam_ctx->ds_msg_repeat =
++					ploam_ctx->ds_ring_repeat[slot];
++
++			ret = ploam_fsm_handler[ploam_ctx->curr_state]
++							(ploam_ctx, msg);
++
++			/* oracle @0x69c0c-0x69c20 — AFTER the handler */
++			ploam_ds_ring_consume(ploam_ctx);
+ 		}
+ 
+-		ret = ploam_fsm_handler[ploam_ctx->curr_state] (ploam_ctx);
+-		if (ret != 0)
++		if (ret != 0) {
++			/* oracle @0x69c24-0x69c4c: always -1 */
++			if (ploam_ctx->event)
++				ONU_DEBUG_ERR("ploam_fsm: handler failed in "
++					      "state %d", old_state);
+ 			return PLOAM_FSM_ERROR;
++		}
+ 
+ 		if (old_state != ploam_ctx->curr_state) {
++			/* oracle @0x69c5c-0x69c80 and @0x69cc4-0x69cdc */
+ 			ONU_DEBUG_MSG("PLOAM_FSM_STATE_CHANGED from %d to %d",
+ 				      old_state, ploam_ctx->curr_state);
+-			ret |= PLOAM_FSM_STATE_CHANGED;
++
++			if (ploam_ctx->event == 0)
++				return PLOAM_FSM_STATE_CHANGED;
++
++			ONU_DEBUG_WRN("ploam_fsm: event not handled - %x "
++				      "in state %d",
++				      ploam_ctx->event, old_state);
++			ploam_ctx->event = 0;
++			return PLOAM_FSM_STATE_CHANGED |
++			       PLOAM_FSM_ERROR_EVENT_NOT_HANDLED;
+ 		}
+-		if (++cnt > 10)
+-			break;
+-	} while (ploam_ctx->event);
+ 
+-	if (ploam_ctx->event) {
+-		ONU_DEBUG_WRN("ploam_fsm: event not handled - %x",
+-				ploam_ctx->event);
+-		ONU_DEBUG_WRN("ploam_fsm: event not handled - %x in state %d",
+-				ploam_ctx->event, old_state);
+-		ploam_ctx->event = 0;
+-		ret |= PLOAM_FSM_ERROR_EVENT_NOT_HANDLED;
++		/* oracle @0x69c84-0x69cbc: keep going only while something is
++		   still pending; no iteration cap. */
++		if (ploam_ctx->ds_ring_prod == ploam_ctx->ds_ring_cons &&
++		    ploam_ctx->event == 0)
++			return 0;
+ 	}
+-
+-	return ret;
+ }
+ 
+ STATIC void ploam_fsm_cleanup(struct ploam_context *ploam_ctx)
+@@ -2038,7 +2166,18 @@
+ 	bool forceO0 = gtc_trace_enabled();
+ 	uint32_t repn, pepn;
+ 
+-	ploam_ctx->event &= ~PLOAM_MSG_RECEIVED;
++	/* #FAITHFUL-PORT (#152, patch 991): discarding pending downstream PLOAM
++	   now means EMPTYING THE RING, not clearing an event bit.
++
++	   ⚠ This line used to be `event &= ~PLOAM_MSG_RECEIVED`. Under the ring
++	   model that bit no longer signals anything, so leaving it would have
++	   turned this statement into a silent no-op and let every message queued
++	   before the cleanup be REPLAYED into the fresh state afterwards —
++	   exactly the kind of "compiles, boots, wrong on fiber" residue the
++	   single-slot→ring conversion invites. Setting cons := prod is the
++	   ring's own expression of "empty" (oracle @0x69b0c). */
++	ploam_ctx->ds_ring_cons = ploam_ctx->ds_ring_prod;
++	ploam_ctx->ds_msg_repeat = 0;
+ 	ploam_ctx->event &= ~PLOAM_BER_EXPIRED;
+ 	ploam_ctx->dsimask &= ~GTC_DSIMASK_1_BERINTV;
+ 	gtc_downstream_imask_set(ploam_ctx->dsimask);
+--- a/src/drv_onu_common.c
++++ b/src/drv_onu_common.c
+@@ -371,6 +371,8 @@
+ {
+ 	enum onu_errorcode ret = ONU_STATUS_OK;
+ 	int read_msg = -1;
++	/* #FAITHFUL-PORT (#152): ring producer indices, oracle $3/$17 @0x1fce0 */
++	uint8_t oldprod, newprod;
+ #if 0				/* (defined(LINUX) && defined(__KERNEL__)) */
+ 	static unsigned long old_jiffies;
+ #endif
+@@ -427,19 +429,53 @@
+ 		   ⭐ This also gives tm_ignore_ploam_rx_loss_enable its FIRST READER: static_audit
+ 		   (#137) had it as WRITE-ONLY-ABSENT, i.e. GCC could see nothing ever read it. Two
+ 		   independent tools pointing at the same gap. */
+-		read_msg =
+-		    gtc_ploam_rd(&ploam_ctx->ds_msg,
+-				 &ploam_ctx->ds_msg_previous,
+-				 &ploam_ctx->ds_repeat_count,
+-				 tm_ignore_ploam_rx_loss_enable);
++		/* #FAITHFUL-PORT (#152, patch 991): READ STRAIGHT INTO THE RING.
++
++		   Oracle `onu_gtc_ds_ploam_handle` @0x1fccc-0x1fd4c. Its four
++		   gtc_ploam_rd arguments are the whole design:
++		      $4 = &ring[newprod]      the slot being filled
++		      $5 = &ring[oldprod]      the PREVIOUS slot == msg_prev
++		      $6 = &repeat[newprod]    the per-slot repeat count
++		      $7 = the test-mode flag (patch 990)
++		   ⭐ So the ring supplies msg_prev structurally — which is why
++		   patch 990's note said the oracle never needs gtc_ploam_rd to
++		   write msg_prev back. Our old 1-deep ds_msg_previous WAS this
++		   mechanism, flattened to one slot.
++		   ⚠ The repeat count is CARRIED FORWARD from the previous slot
++		   BEFORE the read (@0x1fd30-0x1fd34), so a run of identical
++		   messages accumulates instead of resetting each time.
++		   ⚠ The producer index advances ONLY on a successful read: the
++		   oracle's `sb $17,-0xfa6($16)` @0x1fd4c is the delay slot of
++		   the `j` on the SUCCESS path, not of the failure branch.
++		   ⚠ FULL-RING CHECK FIRST (@0x1fd14 `bne $2,$17`): if the new
++		   producer index would collide with the consumer the oracle
++		   logs and returns -3 WITHOUT calling gtc_ploam_rd, so the
++		   hardware FIFO is left for the flush below to drain. */
++		oldprod = ploam_ctx->ds_ring_prod;
++		newprod = (uint8_t)((oldprod + 1) & PLOAM_DS_RING_MASK);
++
++		if (ploam_ctx->ds_ring_cons == newprod) {
++			ONU_DEBUG_ERR("PLOAM ds ring full, message dropped");
++			read_msg = -3;
++		} else {
++			ploam_ctx->ds_ring_repeat[newprod] =
++					ploam_ctx->ds_ring_repeat[oldprod];
++
++			read_msg =
++			    gtc_ploam_rd(&ploam_ctx->ds_ring[newprod],
++					 &ploam_ctx->ds_ring[oldprod],
++					 &ploam_ctx->ds_ring_repeat[newprod],
++					 tm_ignore_ploam_rx_loss_enable);
++
++			if (read_msg == 0) {
++				ploam_ctx->ds_ring_prod = newprod;
++				onu_ploam_log(ONU_EVENT_PLOAM_DS,
++						&ploam_ctx->ds_ring[newprod],
++						sizeof(struct ploam_msg));
++			}
++		}
+ 		if (read_msg == -3)
+ 			gtc_ploam_rd_flush();
+-		if (read_msg == 0) {
+-			ploam_ctx->event |= PLOAM_MSG_RECEIVED;
+-			onu_ploam_log(ONU_EVENT_PLOAM_DS,
+-					&ploam_ctx->ds_msg,
+-					sizeof(struct ploam_msg));
+-		}
+ 	}
+ 	/* BER interval expired */
+ 	if ((downstr_gtc_dsistat_1 & ploam_ctx->
+@@ -860,10 +896,28 @@
+ 	struct onu_control *ctrl = p_dev->ctrl;
+ 	struct ploam_context *ploam_ctx = &ctrl->ploam_ctx;
+ 
+-	memcpy(&ploam_ctx->ds_msg, msg, 12);
++	/* #FAITHFUL-PORT (#152, patch 991): inject into the RING.
++	   Oracle @0x2198c-0x21a20. Slot (prod+1)&0x7f is filled with 12 bytes
++	   (three swl/swr pairs @0x219ec-0x21a00, base ctx+0x38 then +2, i.e.
++	   ctx+0x3A), then the producer index is stored.
++
++	   ⚠⚠ TWO DELAY-SLOT SUBTLETIES, and they pull in OPPOSITE directions:
++	   the producer store `sb $9,-0xfa6($8)` @0x21a10 is the delay slot of
++	   `bne $3,$2` @0x21a0c, so THE INDEX ADVANCES UNCONDITIONALLY, while
++	   the `ctx+0x10 |= 1` that follows @0x21a14-0x21a1c is genuinely
++	   guarded by state == 1. Reading the pair as uniformly guarded loses
++	   every injected message outside state O1; reading it as uniformly
++	   unguarded corrupts the event word. Only the second is conditional.
++
++	   ⭐ NOTE WHAT IS ABSENT: the oracle sets NO message-received event
++	   bit. Presence is `prod != cons` and nothing else — so 4.5.0's
++	   `event = PLOAM_MSG_RECEIVED` is deleted rather than translated.
++	   The one bit it does OR is 0x1 == our PLOAM_GTC_FRAME_SYNC. */
++	ploam_ctx->ds_ring_prod =
++	    (uint8_t)((ploam_ctx->ds_ring_prod + 1) & PLOAM_DS_RING_MASK);
++	memcpy(&ploam_ctx->ds_ring[ploam_ctx->ds_ring_prod], msg, 12);
+ 
+-	ploam_ctx->event = PLOAM_MSG_RECEIVED;
+-	if(ploam_ctx->curr_state == 1)
++	if (ploam_ctx->curr_state == 1)
+ 		ploam_ctx->event |= PLOAM_GTC_FRAME_SYNC;
+ 
+ 	if ((ret = ploam_fsm(ploam_ctx)) < 0) {
+--- a/src/drv_onu_gtc.c
++++ b/src/drv_onu_gtc.c
+@@ -554,8 +554,10 @@
+ 				 struct gtc_alarm *param)
+ {
+ 	uint32_t dsstat, dsistat, usistat;
+-
+-	(void)p_dev;
++	/* #FAITHFUL-PORT (#152): the oracle reaches ploam_ctx from p_dev here
++	   too — `lw $2,0x2d84($17)` @0x3df0c, then `lw $2,0x734($2)`. */
++	struct onu_control *ctrl = (struct onu_control *)p_dev->ctrl;
++	struct ploam_context *ploam_ctx = &ctrl->ploam_ctx;
+ 
+ 	gtc_ll_alarm_get(&dsstat, &dsistat, NULL, &usistat);
+ 
+@@ -606,7 +608,36 @@
+ 	/* ... and clear it */
+ 	gtc_ll_bwmstat_set(param->loss_of_allocation);
+ 
+-	/* this flag is set if any of the below flags is set */
++	/* #FAITHFUL-PORT (#152, patch 991): THE FIVE SOFTWARE PLOAM ALARMS.
++
++	   The oracle reads ploam_ctx+0x734 @0x3df10 and `ext`racts one bit each
++	   into the output — @0x3df14 bit 9, @0x3df20 bit 8, @0x3df2c bit 10,
++	   @0x3df38 bit 7, @0x3df44 bit 6, landing at param+0x40/0x44/0x48/
++	   0x4c/0x50 respectively.
++
++	   ⚠ These five fields already existed in `struct gtc_alarm` (added for
++	   wire-size parity, with the oracle bit numbers in their comments) but
++	   had ZERO writers anywhere in our tree, so all five reported 0
++	   unconditionally — `onu gtcag` could never show a PLOAM alarm. The
++	   producers live in ploam_fsm and the O4/O5/O6 handlers; the msg_id
++	   range check added by this patch is one of them (ploam_mem). */
++	param->ploam_dis  = (ploam_ctx->alarm & PLOAM_ALARM_DIS)  ? 1 : 0;
++	param->ploam_dact = (ploam_ctx->alarm & PLOAM_ALARM_DACT) ? 1 : 0;
++	param->ploam_mis  = (ploam_ctx->alarm & PLOAM_ALARM_MIS)  ? 1 : 0;
++	param->ploam_mem  = (ploam_ctx->alarm & PLOAM_ALARM_MEM)  ? 1 : 0;
++	param->ploam_suf  = (ploam_ctx->alarm & PLOAM_ALARM_SUF)  ? 1 : 0;
++
++	/* this flag is set if any of the below flags is set
++
++	   🔴 BUG FIX (#152): both arms of this if/else assigned `true`, so the
++	   summary flag reported an alarm on every single call — a permanently
++	   stuck top-level alarm indication. The oracle really does branch:
++	   `beqz $2` @0x3e008 selects between storing 1 (@0x3e010) and storing
++	   0 (@0x3e01c), with the OR chain built at @0x3df7c-0x3dfec.
++	   ⚠ AND THE FIELD LIST IS DELIBERATELY HARDWARE-ONLY: the oracle's OR
++	   chain reloads param+0x04..0x3f and STOPS there — the five software
++	   PLOAM alarms at param+0x40..0x53 are NOT summarised, even though it
++	   has just written them. Do not "improve" this by adding them. */
+ 	if (param->sig_fail | param->sig_degrade | param->loss_of_signal |
+ 	    param->loss_of_gtc_frame | param->loss_of_gtc_superframe |
+ 	    param->ploam_rx_error | param->ploam_rx_buffer_error |
+@@ -615,7 +646,7 @@
+ 	    param->ploam_tx_buffer_error | param->loss_of_allocation) {
+ 		param->alarm = true;
+ 	} else {
+-		param->alarm = true;
++		param->alarm = false;
+ 	}
+ 
+ 	return ONU_STATUS_OK;
+@@ -1342,11 +1373,20 @@
+ 	   @0x3d6a0 gives odn_class (a 3-bit field at bit 4, i.e. bits [6:4]). olt_tx_power is two BYTES,
+ 	   MSB first: `lbu 0x708($6)`->param+2 @0x3d6a8, `lbu 0x709($6)`->param+3 @0x3d6b4. pon_id[7] comes
+ 	   from ploam_context+0x701 (`addiu $4,$6,0x701` @0x3d698) into param+4..+0x0a. Returns 0.
+-	   ⚠ DIVERGENCE (data source, not layout): that 10-byte buffer has NO WRITER anywhere in 7.5.1 —
+-	   all four text sections swept for every displacement/immediate form, only these 4 reads exist and
+-	   onu_control is a LOCAL .bss object — so stock always answers all-zero, while we populate it from
+-	   fsm_pon_id_handle (drv_onu_ploam.c:1458). Both modules also leave param+0x0b (the u16 alignment
+-	   pad of the 12-B size_out) unwritten = 1 stale io_buf byte, inherited from the oracle. */
++	   🔴🔴 RETRACTED 2026-08-05 (#152) — THE PREVIOUS PARAGRAPH HERE WAS WRONG, and it is worth
++	   keeping the correction visible because of HOW it was wrong. It claimed: "that 10-byte buffer
++	   has NO WRITER anywhere in 7.5.1 ... so stock always answers all-zero, while we populate it".
++	   ⭐ THE ORACLE DOES CAPTURE THE PON-ID. `ploam_fsm` @0x69b64 tests `msg_id == 0x15` and
++	   swl/swr-copies the full 12-byte message to ploam_ctx+0x6FE..0x709 (@0x69b88-0x69ba0); this
++	   getter reads 0x700..0x709, i.e. the payload at message offset +2, which is INSIDE that copy.
++	   Both sides special-case PON-ID inside ploam_fsm itself, and both report real data on fiber.
++	   ⚠⚠ WHY THE SWEEP MISSED IT — the reusable lesson: GCC biased a base register to +0x6FE
++	   (`addiu $2,$16,0x6fe`) and addressed the stores as `0x4($2)`/`0x8($2)`, so NO INSTRUCTION
++	   ANYWHERE CARRIES 0x700. A search over displacement forms returned "2 accesses, both reads"
++	   and that absence was read as proof. ⇒ "N found" is not "N exist". ctx_access.py now flags
++	   nearby biased bases and labels its total *direct-displacement*; gate 6g pins this exact case.
++	   ⚠ Both modules do still leave param+0x0b (the u16 alignment pad of the 12-B size_out)
++	   unwritten = 1 stale io_buf byte, inherited from the oracle. That part was correct. */
+ enum onu_errorcode gtc_pon_id_get(struct onu_device *p_dev,
+ 				  struct gtc_pon_id *param)
+ {
+--- a/src/drv_onu_cli.c
++++ b/src/drv_onu_cli.c
+@@ -619,7 +619,8 @@
+ 		return ret;
+ 	}
+ 	fct_ret = gtc_alarm_get(p_dev, &param);
+-	return sprintf(p_out, "errorcode=%d alarm=%u sig_fail=%u sig_degrade=%u loss_of_signal=%u loss_of_gem_frame=%u gem_frame_starvation=%u loss_of_gtc_frame=%u loss_of_gtc_superframe=%u ploam_rx_error=%u ploam_rx_buffer_error=%u ploam_tx_buffer_error=%u counter_overflow=%u plen_warning=%u plen_error=%u physical_equipment_error=%u loss_of_allocation=%u " ONU_CRLF, (int)fct_ret, param.alarm, param.sig_fail, param.sig_degrade, param.loss_of_signal, param.loss_of_gem_frame, param.gem_frame_starvation, param.loss_of_gtc_frame, param.loss_of_gtc_superframe, param.ploam_rx_error, param.ploam_rx_buffer_error, param.ploam_tx_buffer_error, param.counter_overflow, param.plen_warning, param.plen_error, param.physical_equipment_error, param.loss_of_allocation);
++	return sprintf(p_out, "errorcode=%d alarm=%u sig_fail=%u sig_degrade=%u loss_of_signal=%u loss_of_gem_frame=%u gem_frame_starvation=%u loss_of_gtc_frame=%u loss_of_gtc_superframe=%u ploam_rx_error=%u ploam_rx_buffer_error=%u ploam_tx_buffer_error=%u counter_overflow=%u plen_warning=%u plen_error=%u physical_equipment_error=%u loss_of_allocation=%u ploam_dis=%u ploam_dact=%u ploam_mis=%u ploam_mem=%u ploam_suf=%u " ONU_CRLF, (int)fct_ret, param.alarm, param.sig_fail, param.sig_degrade, param.loss_of_signal, param.loss_of_gem_frame, param.gem_frame_starvation, param.loss_of_gtc_frame, param.loss_of_gtc_superframe, param.ploam_rx_error, param.ploam_rx_buffer_error, param.ploam_tx_buffer_error, param.counter_overflow, param.plen_warning, param.plen_error, param.physical_equipment_error, param.loss_of_allocation, param.ploam_dis, param.ploam_dact,
++		param.ploam_mis, param.ploam_mem, param.ploam_suf);
+ }
+ 
+ /** Handle command

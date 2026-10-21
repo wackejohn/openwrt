@@ -1,0 +1,113 @@
+Bound the PLOAM state before storing it: close an attacker-reachable OOB function-pointer call
+
+🔴 THIS IS A MEMORY-SAFETY FIX, and it is the SEVENTH sanctioned deviation of the same family
+CLAUDE.md already records (sfp_i2c bound x4, gainbank bound, cal_mpd_offset_get). Like those, it
+removes an out-of-bounds access reachable from an UNPRIVILEGED ioctl, and like those it must NOT be
+"restored to faithfulness".
+
+THE CHAIN, measured end to end:
+  FIO_PLOAM_STATE_SET (0x80040605, 4 bytes in from userland; LIVE in drv_onu_abi751_tables.c:57)
+    -> ploam_state_set() passes param->state through with NO clamp
+    -> ploam_fsm_state_set() stores it: `ploam_ctx->curr_state = new_state`
+    -> ploam_fsm() evaluates `ploam_fsm_handler[ploam_ctx->curr_state](...)` at BOTH of its
+       dispatch sites (drv_onu_ploam.c:3049 and :3082) on an EIGHT-entry table
+       (`STATIC onu_fsm_handler_t ploam_fsm_handler[8]`, :2254) with NO bounds check.
+⇒ `state = 0x41414141` loads a function pointer from `ploam_fsm_handler + 4*state` — anywhere in
+  the 4 GB address space — and calls it. One ioctl, unprivileged, no fibre required.
+✅ `ploam_fsm_state_set` is the ONLY unconstrained writer of `curr_state`. The other three writers
+  assign the literal PLOAM_STATE_O0 (:2946, :3200) or are reads (:3340).
+
+THE ORACLE HAS THE SAME HOLE — verified instruction by instruction, which is why this is a
+DEVIATION and not a restoration (oracle ploam_fsm_state_set @0x69f54, 344 B):
+    69fc0  sw    $17,0x0($16)      <- stores the state UNCONDITIONALLY
+    69fc4  lw    $3,0x0($16)          (reads it straight back)
+    6a000  sltiu $2,$3,0x8         <- the bound, applied AFTER the store
+    6a004  beqz  $2,0x6a098
+    6a01c  jr    $2                <- and it guards only this LOCAL entry-action jump table
+7.5.1 therefore writes an unbounded state and bounds only its own local dispatch; `ploam_fsm`'s
+`handler[]` call is separately unguarded (W208 reached the same conclusion independently while
+auditing the FSM's termination).
+
+⭐ THE FIX IS THE ORACLE'S OWN CHECK, MOVED EARLIER — the minimal possible change:
+· same constant (8, from its own `sltiu ...,0x8`),
+· same function,
+· applied BEFORE the store instead of after it.
+Nothing else moves. `ploam_fsm_state_set` is `void`, so no return value changes, and
+`ploam_state_set` still returns ONU_STATUS_OK exactly as the oracle does. In-range behaviour is
+byte-identical. `ARRAY_SIZE` is already available in this TU (drv_onu_api.h:105) and already used
+here once, so the bound tracks the table rather than a second hardcoded 8.
+
+⚠ RESIDUAL, STATED NOT HIDDEN: stock accepts an out-of-range state and dispatches through whatever
+pointer it finds there. We refuse it and log at ERR. That IS the divergence, and it is the point.
+
+⬜ WHAT THIS DOES **NOT** FIX, so nobody reads it as more than it is:
+· It does not add a bounds check at the two `ploam_fsm_handler[]` dispatch sites. With the only
+  unconstrained writer bounded, the index is now provably in [0,7] — but a future second writer
+  would re-open it. A defensive check there is cheap and worth adding if one ever appears.
+· It does not address the PLOAM O7/O6 FIXPOINT documented in 999zzzzf8; that is faithful oracle
+  behaviour and deliberately preserved.
+
+diff -urN a/src/drv_onu_ploam.c b/src/drv_onu_ploam.c
+--- a/src/drv_onu_ploam.c	2026-09-05 01:11:13.611003425 +0100
++++ b/src/drv_onu_ploam.c	2026-09-05 01:11:13.611503535 +0100
+@@ -3226,6 +3226,60 @@
+ void ploam_fsm_state_set(struct ploam_context *ploam_ctx,
+ 			 enum ploam_state new_state)
+ {
++	/* 🔴 #FAITHFUL-DEVIATION(ploam state bound) — ONE SITE, and it removes an
++	   ATTACKER-REACHABLE OUT-OF-BOUNDS FUNCTION-POINTER CALL from an unprivileged
++	   ioctl. Same family as the six sanctioned memory-safety deviations CLAUDE.md
++	   already records; this is the seventh.
++
++	   THE CHAIN, measured end to end:
++	     FIO_PLOAM_STATE_SET (0x80040605, 4 bytes in from userland, LIVE in
++	     drv_onu_abi751_tables.c) -> ploam_state_set() passes param->state through
++	     with NO clamp -> this function stores it -> ploam_fsm() then evaluates
++	     `ploam_fsm_handler[ploam_ctx->curr_state](...)` on an EIGHT-entry table with
++	     no bounds check at either of its two dispatch sites.
++	   ⇒ state = 0x41414141 reads a function pointer from ploam_fsm_handler + 4*state,
++	     anywhere in the 4 GB space, and calls it. Unprivileged, one ioctl, no fibre.
++
++	   THE ORACLE HAS THE SAME HOLE — verified instruction by instruction, which is
++	   why this is a DEVIATION and not a restoration:
++	     69fc0  sw    $17,0x0($16)      <- stores the state UNCONDITIONALLY
++	     6a000  sltiu $2,$3,0x8         <- the bound, applied AFTER the store
++	     6a004  beqz  $2,0x6a098
++	     6a01c  jr    $2                <- and it guards only this LOCAL entry-action
++	                                       jump table, NOT ploam_fsm's handler[] call.
++	   So 7.5.1 writes an unbounded state and bounds only its own local dispatch.
++
++	   ⭐ THE FIX IS THE ORACLE'S OWN CHECK, MOVED EARLIER. Same constant (8, from its
++	   `sltiu ...,0x8`), same function, applied before the store instead of after it.
++	   Nothing else changes: this is `void`, so no return value moves, and
++	   ploam_state_set still returns ONU_STATUS_OK exactly as the oracle does.
++	   ⛔ Do NOT "restore faithfulness" by deleting this. In-range behaviour is
++	   byte-identical; the only difference is that an out-of-range state is refused
++	   instead of dispatched through.
++	   ⚠ RESIDUAL, stated rather than hidden: stock accepts an out-of-range state and
++	   then jumps through whatever pointer it finds. We refuse it. That IS the
++	   divergence, and it is the point.
++
++	   ⛔ THE REFUSAL IS SILENT ON PURPOSE — DO NOT ADD A PRINT BACK. It had an
++	   ONU_DEBUG_ERR until 2026-09-05 and that cost two separate false alarms:
++	     · The oracle's own out-of-range arm @0x6a098 is a BARE EPILOGUE — `lw $ra` /
++	       `lw $17` / `lw $16` / `jr $ra` — with NO onu_debug_print. A print here is
++	       therefore an ours-only call on a path stock keeps silent, and ko_audit
++	       correctly reported it as [HIGH] OURS-EXTRA-CALLEE. Same family as the
++	       ssb_data_write pair CLAUDE.md already records.
++	     · Worse, the print was the only COLD code in the function, so GCC outlined the
++	       hot body into `ploam_fsm_state_set.part.0` and left a 40-byte GLOBAL stub.
++	       Calls into a LOCAL symbol relocate against the SECTION (`R_MIPS_26 .text` +
++	       addend) with the name absent, so FOUR name-keyed gate clauses and one
++	       ko_audit row went blind at once and reported a dropped 1 s PLOAM re-sync
++	       tick and a dropped O7 laser-off. All five were phantoms; every call was
++	       present. (The harness is now clone- and LOCAL-aware regardless — see
++	       build_verify.sh `_reloc_count` — but silence keeps the shape from arising.)
++	   ⇒ A bound that must never fire in correct operation does not need a voice, and
++	     the oracle agrees. */
++	if ((unsigned int)new_state >= ARRAY_SIZE(ploam_fsm_handler))
++		return;
++
+ 	ONU_DEBUG_MSG("FSM: state %d -> %d", ploam_ctx->curr_state, new_state);
+ 
+ 	if (new_state && new_state == ploam_ctx->curr_state) {

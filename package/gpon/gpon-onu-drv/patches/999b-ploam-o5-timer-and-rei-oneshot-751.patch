@@ -1,0 +1,95 @@
+# #152 BUNDLE A -- fsm_o5's two omissions. Both .ko-verified against the oracle myself.
+#
+# 1. THE SECOND TIMER ON THE O5 -> O6 LOSS PATH. Oracle @0x6a55c calls onu_timer_start with
+#    a0 = `move $4,$zero` @0x6a558 and a1 = `addiu $5,$zero,0xa` @0x6a560 (the jal's DELAY SLOT),
+#    i.e. onu_timer_start(0, 10) -- arming timer 0 at 10 ms IN ADDITION to the timer 2 /
+#    ploam_timeout_2 start at @0x6a550. We armed only TO2, so the fast 10 ms re-check that drives
+#    recovery out of intermittent LOS never ran and O6 would sit until the far longer TO2 expiry.
+#
+# 2. THE REI ONE-SHOT (ploam_context+0x6D1). Set by the O5 BER_Interval handler (@0x69444, right
+#    after gtc_bip_interval_set), tested and consumed in fsm_o5's REI arm. Our tree had no
+#    counterpart at all, so we emitted an upstream REI that stock deliberately swallows.
+#    Semantics: retuning the BER interval restarts the measurement window, so the very next REI
+#    would report a partial interval -- stock throws exactly one away.
+#    ⚠⚠ THE CLEAR IS IN THE DELAY SLOT OF THE SKIP BRANCH:
+#        6a5d8  lbu  $3, 0x6d1($16)
+#        6a5dc  beqz $3, 0x6a5ec        ; ZERO -> fall through and SEND
+#        6a5e4  j    0x6a63c            ; NON-ZERO -> skip the whole message build
+#        6a5e8  sb   $zero, 0x6d1($16)  ; <<< DELAY SLOT: consumed ONLY on the suppressed pass
+#    That placement is the entire semantic. Clearing before the test suppresses nothing;
+#    clearing after the send suppresses forever. It is a ONE-SHOT, not a mode.
+#
+# ⚠ ONE DIVERGENCE RECORDED RATHER THAN HIDDEN: the oracle calls gtc_bip_value_get() @0x6a5d0
+# BEFORE the one-shot test, so the BIP counter is read even on a suppressed pass. Ours reads it
+# inside onu_rei_send(), so we now skip that read when suppressing. This matters only if
+# gtc_bip_value_get is clear-on-read, which I have NOT established -- flagged for whoever ports
+# the ll_gtc side of it.
+#
+# ⚠ FILENAME `999b-`, not `1001-`: OpenWrt applies patches in LEXICAL order and this touches
+# drv_onu_ploam.c alongside 991-999a. See the 999a header.
+#
+# ⚠ EDIT NOTE: the fsm_o5 body was edited by SLICING between its definition brace and closing
+# brace. A plain search hits the FORWARD DECLARATION block (lines ~1687-1702) first -- my first
+# attempt did exactly that and sliced from the wrong offset.
+#
+diff -ru a/src/drv_onu_api.h b/src/drv_onu_api.h
+--- a/src/drv_onu_api.h
++++ b/src/drv_onu_api.h
+@@ -331,6 +331,12 @@
+ 	uint32_t ds_count_pee;
+ 	/** REI sequence number */
+ 	uint8_t rei_seq_num;
++	/** #FAITHFUL-PORT (patch 999b): ORACLE ploam_context+0x6D1 — a ONE-SHOT that
++	    suppresses the NEXT upstream REI exactly once. Set by the O5 BER_Interval
++	    handler (@0x69444), tested and consumed in fsm_o5's REI arm
++	    (@0x6a5d8/@0x6a5e8). Had no counterpart in our tree, so we emitted a REI
++	    that stock deliberately swallows right after the OLT retunes the interval. */
++	uint8_t rei_suppress_once;
+ 	/** downstream irq mask */
+ 	uint32_t dsimask;
+ 	/** upstream irq mask */
+diff -ru a/src/drv_onu_ploam.c b/src/drv_onu_ploam.c
+--- a/src/drv_onu_ploam.c
++++ b/src/drv_onu_ploam.c
+@@ -2401,6 +2401,14 @@
+ 	if (ploam_ctx->event & PLOAM_LOS || ploam_ctx->event & PLOAM_LOF) {
+ 		gtc_tx_enable(false);
+ 		onu_timer_start(ONU_TIMER_TO2, ploam_ctx->ploam_timeout_2);
++		/* #FAITHFUL-PORT (#152 BUNDLE A, patch 999b): the SECOND timer.
++		   ORACLE @0x6a55c `jal onu_timer_start`, a0 = `move $4,$zero` @0x6a558,
++		   a1 = `addiu $5,$zero,0xa` @0x6a560 (delay slot) => onu_timer_start(0, 10).
++		   It arms timer 0 at 10 ms IN ADDITION to timer 2 above, on the O5 -> O6
++		   loss path. We armed only TO2, so the fast 10 ms re-check that drives
++		   recovery out of intermittent LOS never ran and O6 would sit until the
++		   far longer TO2 expiry. */
++		onu_timer_start(ONU_TIMER_TO0, 10);
+ 		ONU_DEBUG_MSG("FSM O5 disable upstream transmission");
+ 		fsm_los_lof_print(ploam_ctx);
+ 		ploam_fsm_state_set(ploam_ctx, PLOAM_STATE_O6);
+@@ -2413,7 +2421,25 @@
+ 		ploam_ctx->event &= ~PLOAM_BER_EXPIRED;
+ 		ONU_DEBUG_MSG("FSM O5 REI");
+ 		gtc_refresh_rdi();
+-		onu_rei_send(ploam_ctx);
++		/* #FAITHFUL-PORT (#152 BUNDLE A, patch 999b): CONSUME THE ONE-SHOT.
++		   ORACLE @0x6a5d8 `lbu $3,0x6d1($16)` / @0x6a5dc `beqz $3,0x6a5ec` — if
++		   ZERO fall through and send; if NON-ZERO `j 0x6a63c` skips the whole
++		   message build.
++		   ⚠⚠ THE CLEAR SITS IN THE DELAY SLOT OF THE SKIP BRANCH (@0x6a5e8
++		   `sb $zero,0x6d1($16)`), so it fires ONLY on the suppressed pass — that
++		   is exactly what makes it a one-shot rather than a mode. Clearing it
++		   before the test suppresses nothing; clearing it after the send
++		   suppresses forever.
++		   ⚠ DIVERGENCE RECORDED, NOT PAPERED OVER: the oracle calls
++		   gtc_bip_value_get() @0x6a5d0 BEFORE the test, so the BIP counter is
++		   read even on a suppressed pass. Ours reads it inside onu_rei_send, so
++		   we now skip that read when suppressing. It matters only if
++		   gtc_bip_value_get is clear-on-read, which I have not established. */
++		if (ploam_ctx->rei_suppress_once) {
++			ploam_ctx->rei_suppress_once = 0;
++		} else {
++			onu_rei_send(ploam_ctx);
++		}
+ 	}
+ 
+ 	/* PLOAMd message received */

@@ -1,0 +1,122 @@
+#106 residue — port the ORACLE's clamp-to-row-0 idiom into optic_bosa_init (kills the r131 panic)
+
+THE QUESTION THIS ANSWERS. r130/r131 both panicked once patch 710 opened the optic FSM's
+TABLE_INIT gate. The obvious framing — "temperature_ext is 0, find what seeds it" — is WRONG,
+and measurement killed it:
+  * `temp_ref` has NO 7.5.1 writer. The oracle's goi_cfg_set usage[] has FIFTEEN input fields
+    and temp_ref is not one; stock's `optic goicg` agrees.
+  * The oracle's goi_init_ctrl does NOT store temperature_ext at all — its init body runs
+    optic_timer_stop(0) -> optic_ll_fcsi_tia_gain_set -> optic_ll_status_fuses_get ->
+    optic_ll_fcsi_fuses_set -> optic_mm_init, with no store in between.
+  * An operand-position census of the ORACLE for stores to ctrl+0x578 (= temperature_ext,
+    proven from optic_calc_ith_se @0x532c passing `lhu $5, 0x578($4)` to
+    optic_rangecheck_etemp_corr alongside `addiu $4,$4,0x610` = &config.range) finds exactly
+    THREE: optic_ctrl_reset+0xf0 writes ZERO, optic_mm_init+0xb4 writes ZERO, and
+    optic_mm_temp_ext_get+0x148 writes the measured value.
+  * optic_mm_temp_ext_get is called from optic_mm_calculate — the periodic measure chain —
+    on BOTH sides (`./re_callees.py --ko mod_optic --callers optic_mm_temp_ext_get`).
+⇒ **STOCK ALSO REACHES optic_bosa_init WITH temperature_ext == 0.** It is zeroed by mm_init
+  immediately before, and the first real measurement only happens later. There is nothing to
+  seed. The oracle simply does not fault on it.
+
+HOW THE ORACLE DOES NOT FAULT — optic_bosa_init @0xf684-0xf6a8, and it is one idiom:
+    f684  jal   memset                  ; the out-local starts at ZERO
+    f690  addiu $4, $16, 0x610          ; &ctrl->config.range
+    f694  move  $5, $19                 ; the temperature
+    f698  addiu $6, $sp, 0x24           ; &out
+    f69c  sw    $17, 0x918($16)         ; (ctrl+0x918 = 1)
+    f6a0  jal   optic_rangecheck_etemp_nom
+    f6a4  sb    $2, 0x714($16)          ; DELAY SLOT => ctrl+0x714 = 0xff UNCONDITIONALLY
+    f6a8  move  $4, $zero               ; <- the RETURN VALUE IS DISCARDED, never tested
+                                        ;    (the beqz at f6b4 tests optic_ll_pll_laser_set)
+optic_rangecheck_etemp_nom writes *out ONLY when the temperature is inside
+[tabletemp_extnom_min .. max]; out of range it returns UNDERRUN/OVERFLOW and leaves *out
+alone. Pre-zeroed + ignored error = **temp_index 0 = the first table row, in bounds always.**
+
+OUR DEFECT, exactly:
+    uint16_t temp_index = p_ctrl->config.temp_ref - range.tabletemp_extnom_min;
+temp_ref is permanently 0 and extnom_min is 200 on this unit, so temp_index = 65336 and
+`table_temperature_corr[65336]` is ~2.6 MB past a 40-byte-stride table:
+    r131 panic, BadVA c064a0d4, epc optic_bosa_init+0x444, `lhu $19, 0x14($2)`
+    (row+0x14 = ibiasimod.ibias[pl]; row+0x1a = imod[pl] on the next line).
+
+⭐ COMPLETENESS, MEASURED RATHER THAN HOPED. Of the EIGHT readers of
+calibrate.temperature_ext / temp_ref that index a temperature table, SIX already reach a
+rangecheck (dcdc_apd.c:330, mpd.c:1362/1494/1702/1819, calc.c:983). The only two that did not
+are precisely the two sites that panicked: optic_mpd_codeword_calc (mpd.c:1125, guarded by
+patch 720) and this one. There is no third — so this is the last panic of this class, not the
+next one in a queue.
+
+⛔ THE IGNORED RETURN IS THE PORT, NOT AN OVERSIGHT. `(void)` plus a comment, because the
+faithful behaviour is to PROCEED with row 0. Adding error handling here would be a divergence
+from a measured oracle sequence, and it is exactly the kind of "helpful" fix a later reader
+would apply. Two oracle stores at the same site (ctrl+0x918 = 1, and ctrl+0x714 = 0xff in the
+delay slot, therefore unconditional) are NOT ported here: neither offset is mapped in our
+struct yet, and inventing fields is how a port acquires phantom state. Filed under #106.
+
+ACCEPTANCE, PRE-REGISTERED:
+  PRIMARY   no kernel panic; `./wait_ssh.sh --expect clone` succeeds and the box stays up.
+  SECONDARY `optic goiesg` -> state_history[0] >= 4, i.e. the FSM is past OPTIC_STATE_CONFIG(2).
+  WATCH     patch 720's ERR line ("temp_ext_corr=0 outside extcorr range") should STILL appear —
+            it is the codeword path, which this patch does not touch. Its disappearance would
+            mean the measure chain started, which would be a bonus, not the criterion.
+  ⚠ DO NOT read a surviving boot as "the optic works". With temperature 0 the calibration is
+    row 0 for everything; bosa_init may still report -4008/-4016. The bar here is: no OOB, box
+    reachable, and the optic FSM observable in-band for the first time.
+
+--- a/src/drv_optic_bosa.c
++++ b/src/drv_optic_bosa.c
+@@ -555,8 +555,38 @@
+ enum optic_errorcode optic_bosa_init ( struct optic_control *p_ctrl )
+ {
+ 	enum optic_errorcode ret = OPTIC_STATUS_OK;
+-	uint16_t temp_index = p_ctrl->config.temp_ref -
+-			      p_ctrl->config.range.tabletemp_extnom_min;
++	/* #FAITHFUL-730: the ORACLE's clamp-to-row-0 idiom, ported verbatim from
++	   optic_bosa_init @0xf684-0xf6a4:
++	       f684  jal   memset                   ; the out-local starts at ZERO
++	       f690  addiu $4, $16, 0x610           ; &ctrl->config.range
++	       f694  move  $5, $19                  ; the temperature
++	       f698  addiu $6, $sp, 0x24            ; &out
++	       f6a0  jal   optic_rangecheck_etemp_nom
++	       f6a8  move  $4, $zero                ; <- RETURN VALUE DISCARDED, never tested
++	   optic_rangecheck_etemp_nom writes *temp_index ONLY when the temperature is in
++	   range, so an out-of-range reading leaves the pre-zeroed local at 0 = the first
++	   table row. In bounds, always. That is how stock survives a temperature it has
++	   not measured yet, and it is the whole mechanism.
++	   ⛔ DO NOT "FIX" THE IGNORED RETURN. Checking it and bailing would be a
++	   DIVERGENCE: the oracle deliberately proceeds with row 0. The `(void)` cast and
++	   this comment exist so the next reader does not helpfully add error handling.
++
++	   🔴 WHAT IT REPLACES, and why that was fatal. The 4.5.0 line was
++	       uint16_t temp_index = config.temp_ref - range.tabletemp_extnom_min;
++	   `config.temp_ref` is a 4.5.0-only field: the 7.5.1 `goi_cfg_set` ABI has FIFTEEN
++	   input parameters and temp_ref is not one of them (oracle usage[]; stock `optic
++	   goicg` agrees), so NOTHING can ever write it and it is permanently 0. On this
++	   unit tabletemp_extnom_min is 200, so temp_index = 0 - 200 = 65336 (uint16) and
++	   `table_temperature_corr[65336]` is ~2.6 MB past a 40-byte-stride table:
++	       r131 panic, BadVA c064a0d4, epc optic_bosa_init+0x444, `lhu $19, 0x14($2)`
++	       (row+0x14 = ibiasimod.ibias[pl]).
++	   This path had never executed before patch 710 opened the optic FSM's TABLE_INIT
++	   gate, so the bug is as old as the port and was simply unreachable.
++	   ⚠ Measured completeness: of the EIGHT readers of calibrate.temperature_ext /
++	   temp_ref that index a temperature table, SIX already reach a rangecheck. The two
++	   that did not are exactly the two sites that panicked — this one, and
++	   optic_mpd_codeword_calc (guarded by patch 720). There is no third. */
++	uint16_t temp_index = 0;
+ 	enum optic_powerlevel pl = p_ctrl->calibrate.powerlevel;
+ 	uint16_t ibias, imod;
+ 	bool ignore_error;
+@@ -567,6 +597,12 @@
+ 	ignore_error = (p_ctrl->config.run_mode &
+ 	                (1<<OPTIC_RUNMODE_ERROR_IGNORE)) ? true : false;
+ 
++	/* #FAITHFUL-730: oracle @0xf6a0, immediately before optic_ll_pll_laser_set(0)
++	   @0xf6ac. Return DELIBERATELY discarded — see the temp_index comment above. */
++	(void) optic_rangecheck_etemp_nom ( &(p_ctrl->config.range),
++					    p_ctrl->calibrate.temperature_ext,
++					    &temp_index );
++
+ 	ret = optic_ll_pll_laser_set ( OPTIC_DISABLE );
+ 	if (ret != OPTIC_STATUS_OK) {
+ 	 	OPTIC_DEBUG_ERR("optic_bosa_init/optic_ll_pll_laser_set: %d",

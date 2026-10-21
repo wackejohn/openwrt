@@ -1,0 +1,196 @@
+ORACLE FIDELITY: mc_engine_lock and ctrl->gpe_fwd_lock are ONE oracle object.
+
+Our tree carried two representations of the lock 7.5.1 takes at eighteen
+`_onu_lock_get` sites: the `onu_lock_t mc_engine_lock` spinlock, and the
+`onu_sema_t ctrl->gpe_fwd_lock` semaphore added in r306.  The old declaration's
+own comment gave the game away -- `(ctrl+0x2d94)+0xe93c, $LC16` -- and `$LC16`
+resolves in 7.5.1's .rodata (@0xE5C0) to "&ctrl->gpe_fwd_lock".
+
+Since r306/r307 all six acquire sites sat inside a gpe_fwd_lock region their own
+wrapper holds.  So the nest was redundant, violated W148 §7.4's no-nested-acquire
+invariant, and held interrupts off (spin_lock_irqsave) across COP transactions the
+oracle runs with interrupts on.  The oracle takes no spinlock on these paths at
+all: `gpe_long_fwd_ipv6_mc_port_delete` @0x387D4 loads $LC16 and calls
+`_onu_lock_get`, and that is its only lock.
+
+Each of the six `_nolock` inners has exactly ONE caller -- its acquiring wrapper --
+so every path stays serialised exactly as 7.5.1 serialises it.
+
+This also retires the 13 ADMITTED-OPEN ledger rows whose shared verdict read "the
+LOCK half is a REAL OPEN QUESTION ... which mutual-exclusion domain the multicast
+handlers share".  The answer is: the same one, ctrl->gpe_fwd_lock, and they now do.
+diff -urN a/src/drv_onu_gpe.c b/src/drv_onu_gpe.c
+--- a/src/drv_onu_gpe.c	2026-08-29 21:50:27.180357285 +0100
++++ b/src/drv_onu_gpe.c	2026-08-29 21:50:27.193194054 +0100
+@@ -133,6 +133,23 @@
+ /* #FAITHFUL-PORT (task #65, multicast engine): two more distinct oracle lock sites -- see the
+    MC engine block below (near gpe_mac_filter_set) for the full derivation. */
+ extern onu_lock_t ipv6_reduction_lock;		/* oracle global_onu_locks+0x150 */
++/* ⛔⛔ mc_engine_lock IS A DUPLICATE OF `ctrl->gpe_fwd_lock`. ONE ORACLE OBJECT, TWO
++   REPRESENTATIONS IN OUR TREE -- and the second one was ours-only.
++   The comment on the old declaration already said `(ctrl+0x2d94)+0xe93c, $LC16`, and
++   `$LC16` resolves in 7.5.1's OWN .rodata (@0xE5C0) to the string "&ctrl->gpe_fwd_lock"
++   -- the same +0xe93c the semaphore added in r306 represents. So this spinlock and that
++   semaphore were two names for the lock 7.5.1 takes at eighteen `_onu_lock_get` sites.
++   Verified from the binary: oracle `gpe_long_fwd_ipv6_mc_port_delete` @0x387D4 loads
++   `$LC16` into $5 and calls `_onu_lock_get` -- it takes NO spinlock anywhere.
++
++   ⇒ Since r306/r307 all six acquire sites sat INSIDE a gpe_fwd_lock region their own
++   wrapper holds, so the nest was (a) redundant, (b) a nested acquire, which W148 §7.4's
++   invariant forbids, and (c) `spin_lock_irqsave` -- INTERRUPTS OFF across a COP
++   transaction the oracle runs with interrupts ON.
++   Each of the six `_nolock` inners has exactly ONE caller, its acquiring wrapper, so
++   removing the nest leaves every path serialised exactly as 7.5.1 serialises it.
++   ⛔ Do NOT reintroduce it as "extra safety": two objects for one lock is how two
++   callers end up excluding each other on different things. */
+ extern onu_lock_t mc_engine_lock;		/* oracle (ctrl+0x2d94)+0xe93c, $LC16 */
+ 
+ int gem_port_remove(const uint16_t gem_port_id)
+@@ -3755,7 +3772,6 @@
+ 	struct gpe_table_entry ipv6_row;
+ 	uint32_t activity = 0;
+ 	enum onu_errorcode ret;
+-	unsigned long flags = 0;
+ 
+ 	port = mc_be32_at(&i[0x8]);			/* RESOLVED: full word, not memcpy 1 byte */
+ 	if (port >= 4)					/* PORT_SPEC.md 2.4: "no 0xff mask, plain -5 gate" */
+@@ -3770,7 +3786,9 @@
+ 	if (ret != ONU_STATUS_OK)
+ 		return ret;		/* RESOLVED: oracle skips the rest on lookup failure too */
+ 
+-	onu_spin_lock_get(&mc_engine_lock, &flags);
++	/* #FAITHFUL-999zzzza4: the mc_engine_lock nest is GONE. It was THE SAME ORACLE
++	   OBJECT as ctrl->gpe_fwd_lock, which this function's wrapper already holds --
++	   see the note at the mc_engine_lock declaration. */
+ 	memmove(out, in, 0x20);
+ 	/* Output word position for the activity result is NOT pinned by
+ 	 * either input document for the long/IPv6 variant (only the short/
+@@ -3778,7 +3796,6 @@
+ 	 * after the port field) as the closest analogue; flagged. */
+ 	if (mc_activity_probe(p_dev, 6, (const uint8_t *)&ipv6_row.index, &activity) == ONU_STATUS_OK)	/* RESOLVED: key */
+ 		*(uint32_t *)((uint8_t *)out + 0x8) = activity;
+-	onu_spin_lock_release(&mc_engine_lock, flags);
+ 
+ 	return ret;
+ }
+@@ -3810,12 +3827,12 @@
+ {
+ 	const uint32_t *b = (const uint32_t *)buf;
+ 	enum onu_errorcode ret;
+-	unsigned long flags = 0;
+ 
+-	onu_spin_lock_get(&mc_engine_lock, &flags);
++	/* #FAITHFUL-999zzzza4: the mc_engine_lock nest is GONE. It was THE SAME ORACLE
++	   OBJECT as ctrl->gpe_fwd_lock, which this function's wrapper already holds --
++	   see the note at the mc_engine_lock declaration. */
+ 	ret = mc_port_lookup_insert_age_commit(p_dev, b[0x4 / 4], b[0x8 / 4],
+ 					       (const uint8_t *)buf + 0x10);
+-	onu_spin_lock_release(&mc_engine_lock, flags);
+ 	return ret;
+ }
+ /* NOTE: b[0xc/4] (per the map card: "read in+{0x4,0x8,0xc}") is not
+@@ -3873,7 +3890,6 @@
+ 	uint32_t bridge_index, port_map_bits, fid;
+ 	bool igmp;
+ 	enum onu_errorcode ret;
+-	unsigned long flags = 0;
+ 
+ 	if (b[0x4 / 4] >= 8)			/* oracle @0x381a4: buf[4]<8 else -5 */
+ 		return ONU751_VALUE_RANGE_ERR;
+@@ -3884,7 +3900,9 @@
+ 	igmp = (b[0x10 / 4] != 0);		/* RESOLVED (item 1): row_buf[+0x1c] -> arg11 */
+ 	memcpy(key16, (const uint8_t *)buf + 0x14, 16);
+ 
+-	onu_spin_lock_get(&mc_engine_lock, &flags);
++	/* #FAITHFUL-999zzzza4: the mc_engine_lock nest is GONE. It was THE SAME ORACLE
++	   OBJECT as ctrl->gpe_fwd_lock, which this function's wrapper already holds --
++	   see the note at the mc_engine_lock declaration. */
+ 	ret = commit_long_fwd_row(p_dev, key16, bridge_index, fid,
+ 				  true /* port_op: OR-merge, RESOLVED item 1 */,
+ 				  0 /* include_enable_bits: hard-zeroed by this caller */,
+@@ -3892,7 +3910,6 @@
+ 				  false /* msf_enable: hard-zeroed by this caller */,
+ 				  0 /* source_filter_pointer: hard-zeroed by this caller */,
+ 				  igmp);
+-	onu_spin_lock_release(&mc_engine_lock, flags);
+ 	return ret;
+ }
+ 
+@@ -3949,7 +3966,6 @@
+ 	bool igmp;
+ 	uint8_t key16[16];
+ 	enum onu_errorcode ret;
+-	unsigned long flags = 0;
+ 
+ 	/* CORRECTED this revision: the oracle reads buf+8 as a big-endian WORD
+ 	 * then masks &0xff (`lwl/lwr` @ 0x38078/0x38084, then `andi $5,$5,0xff`
+@@ -3970,7 +3986,9 @@
+ 	igmp = (mc_be32_at(&b[0xc]) != 0);	/* RESOLVED (item 1): row_buf[+0x1c] -> arg11 */
+ 	memcpy(key16, &b[0x10], 16);		/* CORRECTED offset, see header comment */
+ 
+-	onu_spin_lock_get(&mc_engine_lock, &flags);
++	/* #FAITHFUL-999zzzza4: the mc_engine_lock nest is GONE. It was THE SAME ORACLE
++	   OBJECT as ctrl->gpe_fwd_lock, which this function's wrapper already holds --
++	   see the note at the mc_engine_lock declaration. */
+ 	ret = commit_long_fwd_row(p_dev, key16, gate[1] /* bridge_index */, fid,
+ 				  true /* port_op: OR-merge, RESOLVED item 1 */,
+ 				  0 /* include_enable_bits: hard-zeroed by this caller */,
+@@ -3978,7 +3996,6 @@
+ 				  false /* msf_enable: hard-zeroed by this caller */,
+ 				  0 /* source_filter_pointer: hard-zeroed by this caller */,
+ 				  igmp);
+-	onu_spin_lock_release(&mc_engine_lock, flags);
+ 	return ret;
+ }
+ 
+@@ -4030,7 +4047,6 @@
+ 	uint32_t base_idx, count, port_word;
+ 	uint32_t cap[2];
+ 	enum onu_errorcode ret;
+-	unsigned long flags = 0;
+ 
+ 	/* CORRECTED this revision: buf[8]/buf[0x1c]/buf[0xc] are all read as
+ 	 * big-endian WORDS by the oracle (`lwl/lwr` pairs at 0x37828/0x37878/
+@@ -4065,7 +4081,9 @@
+ 	if (ret != ONU_STATUS_OK)
+ 		return ret;
+ 
+-	onu_spin_lock_get(&mc_engine_lock, &flags);
++	/* #FAITHFUL-999zzzza4: the mc_engine_lock nest is GONE. It was THE SAME ORACLE
++	   OBJECT as ctrl->gpe_fwd_lock, which this function's wrapper already holds --
++	   see the note at the mc_engine_lock declaration. */
+ 	/* #FAITHFUL-999zzzx4 (W127 B18 the table-0x22 row WRITER + B5 the allocator;
+ 	 * W135 sec M4.1/Q3-M4.3): LINK the channel we just allocated and filled INTO the
+ 	 * forwarding row. Until now this passed pointer=0 with msf_enable=0, i.e. it wrote 8
+@@ -4110,7 +4128,6 @@
+ 	 * sec Q4.2 lands the key. */
+ 	if (ret != ONU_STATUS_OK)
+ 		release_mc_filter_channel(p_dev, 4, base_idx);
+-	onu_spin_lock_release(&mc_engine_lock, flags);
+ 	return ret;
+ }
+ 
+@@ -4183,7 +4200,6 @@
+ 	uint32_t cap[2], base_idx, count, port_word;
+ 	struct gpe_table_entry found_row;
+ 	enum onu_errorcode ret;
+-	unsigned long flags = 0;
+ 
+ 	/* CORRECTED this revision: same big-endian-word-not-byte class of fix
+ 	 * as 2.7/2.8 above (buf[8]/buf[0x28]/buf[0xc] are all WORDS). */
+@@ -4240,12 +4256,13 @@
+ 		if (source_filter_pointer == 0)
+ 			msf_enable = false;
+ 
+-		onu_spin_lock_get(&mc_engine_lock, &flags);
++	/* #FAITHFUL-999zzzza4: the mc_engine_lock nest is GONE. It was THE SAME ORACLE
++	   OBJECT as ctrl->gpe_fwd_lock, which this function's wrapper already holds --
++	   see the note at the mc_engine_lock declaration. */
+ 		ret = commit_long_fwd_row(p_dev, key16, bridge_index, fid,
+ 					  false /* port_op: DIRECT overwrite, RESOLVED item 2 */,
+ 					  include_enable_bits, port_map_bits,
+ 					  msf_enable, source_filter_pointer, igmp);
+-		onu_spin_lock_release(&mc_engine_lock, flags);
+ 		return ret;
+ 	}
+ 	return ret;

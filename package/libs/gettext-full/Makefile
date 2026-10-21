@@ -60,14 +60,24 @@ PKG_MAKEFILES_FAKE:= \
 
 include $(INCLUDE_DIR)/package.mk
 include $(INCLUDE_DIR)/host-build.mk
+include $(INCLUDE_DIR)/nls.mk
 
 define Package/libintl-full
   SECTION:=libs
   CATEGORY:=Libraries
+  DEPENDS:=$(ICONV_DEPENDS)
   TITLE:=GNU Internationalization library
   DEPENDS:=+libunistring +libxml2
   URL:=https://www.gnu.org/software/gettext/
   ABI_VERSION:=8
+endef
+
+define Package/gettext-tools
+  SECTION:=utils
+  CATEGORY:=Utilities
+  DEPENDS:=+libintl-full +libunistring
+  TITLE:=GNU Internationalization library
+  URL:=http://www.gnu.org/software/gettext/
 endef
 
 export GNULIB_SRCDIR:=$(HOST_GNULIB_SRCDIR)
@@ -184,5 +194,13 @@ define Package/libintl-full/install
 	$(CP) $(PKG_INSTALL_DIR)/usr/lib/libintl.so.* $(1)/usr/lib/
 endef
 
+define Package/gettext-tools/install
+	$(INSTALL_DIR) $(1)/usr/bin
+	$(CP) $(PKG_INSTALL_DIR)/usr/bin/gettext $(1)/usr/bin
+	$(TARGET_CC) -o $(1)/usr/bin/gettext_filter $(TARGET_CFLAGS) $(TARGET_LDFLAGS) -I$(PKG_INSTALL_DIR)/usr/include -L$(PKG_INSTALL_DIR)/usr/lib -lintl $(PKG_BUILD_DIR)/gettext-tools/gettext_filter.c
+endef
+
+
 $(eval $(call HostBuild))
 $(eval $(call BuildPackage,libintl-full))
+$(eval $(call BuildPackage,gettext-tools))

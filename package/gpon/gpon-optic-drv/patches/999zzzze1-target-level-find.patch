@@ -1,0 +1,456 @@
+Faithful 7.5.1: port `optic_target_level_find` (@0xcf28, 2944 B) — the P0/P1 MPD target-level
+calibration engine, and the largest single function in this port. Depends on 999zzzzd5
+(`optic_target_level_search`), 999zzzzd8 (`optic_debug_switch`) and 999zzzzd9 (`optic_bert_mode_set`).
+
+SOURCES. Oracle: `port_scoping/OPTIC_TARGET_LEVEL_FIND_ORACLE_SPEC_2026-08-13.md` — a 1,392-line
+decode whose §11 carries the nine-phase skeleton this follows line for line. ⚠ That spec was missing
+from `a4_specs/INDEX.md` and my brief never named it; W65 found it and indexed it. Ours-side field
+map, signature and callee survey: `port_scoping/a4_specs/W65_TARGET_LEVEL_FIND_FIELD_MAP_OURS.md` —
+26 rows, **nothing ABSENT**, all resolving at `struct_offset.py` rc 0.
+
+⛔⛔ THE TWO `optic_debug_switch` CALLS BRACKET THE LOCK REGION, AND THAT IS THE SAFETY PROPERTY.
+The enable is in PHASE A **before** `IFXOS_MutexGet`; the disable is in PHASE H **after**
+`IFXOS_MutexRelease`. `optic_debug_switch` takes the SAME `access.dac_lock` internally (999zzzzd8), and
+`IFXOS_MutexGet` is `down()` on a count-1 `struct semaphore` — uninterruptible. Moving either call
+inside the lock region yields an unkillable D-state task and an ioctl that never returns. The oracle is
+safe purely by this ordering (0xd07c before 0xd468; 0xd918 after 0xd830), and no starved agent could
+have warned about it because the lock is on OUR side.
+⭐ Note 999zzzzd8 also removed the four pre-existing `dac_lock` leak paths in `cal_debug_enable`/
+`cal_debug_disable` that would have turned into a hang the next time this function ran.
+
+THREE STRUCTURAL FACTS A TRANSCRIPTION GETS WRONG, all reproduced here:
+1. PHASES A6/A7/A8 return DIRECTLY — they do NOT go through `teardown:`, because the instrument state
+   the teardown would undo has not been established yet. Every failure from PHASE B onward does.
+2. The `-32768` NOT-FOUND sentinel is written at the top, and PHASE E overwrites each output
+   **UNCONDITIONALLY** — the stores sit in the branches' delay slots, so they execute even when the
+   range test then fails. A caller therefore cannot distinguish "never attempted" from "attempted and
+   out of range"; `cal_target_level_find` is what mints -4317 by re-testing the OUTPUT.
+3. PHASE H's closing "failed to disable manual mode" print is **UNCONDITIONAL** in the oracle — it
+   runs whether the disable failed, succeeded, or was never attempted. ⚠ On stock it is INVISIBLE
+   (that module runs at ERR and this is a WRN); in ours the level is WRN, so it WILL print once per
+   ioctl. W65 closed that as faithfulness, not a defect — worth knowing before someone files it.
+
+⚠ THE SCALE DIVISOR IS (P1 - P0), NOT (P0 - P1) — oracle 0xd334, recorded in the spec as correction
+#1 against an earlier reading. Inverting it drives the search the wrong way from the first step.
+
+⚠ THE PLAUSIBILITY WINDOW IS AN UNSIGNED-WRAPPING TEST, which is what makes it symmetric:
+`(uint16_t)(v + 0x7fbb) < 0xff77` ⇔ |v| <= 32699 (oracle 0xd288-0xd2a4 plus six more sites). Written
+as a macro so all seven uses stay identical; a hand-rolled `>= -32699 && <= 32699` would also admit the
+sentinel on some paths.
+
+FOUR ARITY / TYPE DIVERGENCES FROM THE ORACLE, all ours and all deliberate:
+· `optic_ll_mpd_loop_set` takes a FOURTH argument in our tree (an in/out `loopmode` array) that the
+  oracle's three-arg form does not. We pass `calibrate.loopmode`, exactly as every existing call site
+  in this file already does — so this follows our own established convention rather than inventing one.
+· `optic_ll_tx_path_bert_get` fills a `bool`, not the spec's `uint32_t`.
+· `optic_mpd_bias_get` / `_mod_get` carry the 4.5.0 `init` flag (#182): passed **false**, the runtime
+  path, and reached through the `optic_current_measure_fn` typedef 999zzzzd5 widened for exactly this.
+· the DAC and current selectors are passed as OUR enumerators (`OPTIC_DAC_P0_LEVEL`/`P1_LEVEL`,
+  `OPTIC_BIAS`/`OPTIC_MOD`, `OPTIC_LOOPMODE_*`) rather than the oracle's raw 2/3 and 1/2 literals.
+  ⛔ This is the trap that has now appeared three times in this series: our `optic_dac_type` is
+  `TIA_OFFSET=0, P0_LEVEL=1, P1_LEVEL=2`, so a verbatim 2/3 would drive the WRONG DAC and then run off
+  the end of the enum.
+
+⬜ NO CALL SITE YET. Its only caller is `cal_target_level_find` (cal ioctl 61), which today carries a
+documented #212 stub. Wiring it is a separate patch: the stub is the one place ours returns an error
+where the oracle returns 0, and closing it is what makes the -4317 contract observable.
+
+diff -urN a/src/drv_optic_mpd.c b/src/drv_optic_mpd.c
+⚠ ONE MISSING INCLUDE ON THE FIRST BUILD: `optic_ll_tx_path_bert_get` lives in
+`drv_optic_ll_tx.h`, which `drv_optic_mpd.c` did not include — it had `drv_optic_ll_bert.h` but not
+the TX-path header. Added beside it. ⚠ Worth noting the failure mode C gives you here: an implicit
+declaration is a WARNING by default, so with a laxer flag set this would have linked against an
+assumed `int (*)()` signature and passed a `bool *` into it. The build's `-Werror=implicit-function-
+declaration` is what turned a silent ABI mismatch into a compile error.
+
+diff -urN a/src/drv_optic_mpd.c b/src/drv_optic_mpd.c
+--- a/src/drv_optic_mpd.c	2026-08-23 09:36:35.241150046 +0100
++++ b/src/drv_optic_mpd.c	2026-08-23 09:36:35.241966478 +0100
+@@ -28,6 +28,9 @@
+ #include "drv_optic_calc.h"
+ #include "drv_optic_ll_mpd.h"
+ #include "drv_optic_ll_bert.h"
++/* #FAITHFUL-999zzzze1: optic_target_level_find calls optic_ll_tx_path_bert_get to learn
++   whether BERT was already running, so it can leave it as it found it. */
++#include "drv_optic_ll_tx.h"
+ #include "drv_optic_ll_dcdc_apd.h"
+ #include "drv_optic_ll_int.h"
+ 
+@@ -2373,6 +2376,356 @@
+ 	\param p_level    IN: the starting level.  OUT: the found level, or -32768
+ 	\return OPTIC_STATUS_OK (including the not-found cases), or a propagated error
+ */
++/* #FAITHFUL-PORT helpers for optic_target_level_find.  Oracle-verified at 0xd288-0xd2a4 and
++   six more sites: the plausibility window is an UNSIGNED-WRAPPING test, which is what makes it
++   symmetric.  |v| <= 32699, i.e. it rejects the -32768 sentinel and the extremes. */
++#define OPTIC_TLF_IN_RANGE(v) \
++	((uint16_t)((uint16_t)(v) + 0x7fbb) < 0xff77)
++/* The oracle prints the CALLER-SIDE line number as a bare integer; those literals are its own
++   and are reproduced so a log line can still be matched against 7.5.1's. */
++#define OPTIC_TLF_ERR(line, fmt, val) \
++	OPTIC_DEBUG_ERR("%s (%d): " fmt, "optic_target_level_find", (line), (val))
++#define OPTIC_TLF_WRN(fmt, val) \
++	OPTIC_DEBUG_WRN("%s: " fmt, "optic_target_level_find", (val))
++
++/**
++	Find the P0/P1 DAC levels that hit the requested bias/modulation targets.
++
++	#FAITHFUL-PORT 7.5.1 `optic_target_level_find` @0xcf28 (2944 B).  Decode:
++	`port_scoping/OPTIC_TARGET_LEVEL_FIND_ORACLE_SPEC_2026-08-13.md` (§11 carries the phase
++	skeleton this follows); ours-side field map, signature and callee survey:
++	`port_scoping/a4_specs/W65_TARGET_LEVEL_FIND_FIELD_MAP_OURS.md`.
++
++	⛔⛔ PROCESS CONTEXT ONLY.  It spends >= 1.6 s busy-waiting, and PHASES E-G do so while
++	holding `access.dac_lock` -- a `struct semaphore` taken with `down()`.  Never call it from
++	atomic context, and never convert that mutex to a spinlock.
++
++	⛔ THE TWO optic_debug_switch CALLS BRACKET THE LOCK REGION, AND THAT ORDER IS THE SAFETY
++	PROPERTY.  The enable is in PHASE A, BEFORE `IFXOS_MutexGet`; the disable is in PHASE H,
++	AFTER `IFXOS_MutexRelease`.  `optic_debug_switch` takes the SAME `access.dac_lock`
++	internally, so moving either call inside the lock region produces an unkillable D-state
++	task and an ioctl that never returns.  The oracle is safe purely by this ordering
++	(0xd07c before 0xd468; 0xd918 after 0xd830).
++
++	⚠ NINE PHASES, and three structural facts a transcription gets wrong:
++	1. PHASES A6/A7/A8 return DIRECTLY on failure -- they do NOT go through the teardown,
++	   because the instrument state they would undo has not been set up yet.  Every failure
++	   from PHASE B onward DOES go through `teardown:`.
++	2. `*p_level_p0` / `*p_level_p1` are seeded with the -32768 NOT-FOUND sentinel at the very
++	   top, and PHASE E overwrites each UNCONDITIONALLY (the store is in the branch's delay
++	   slot) even when the range test then fails.  So a caller cannot distinguish "never
++	   attempted" from "attempted and out of range" -- and `cal_target_level_find` is what
++	   turns the sentinel into -4317.
++	3. PHASE H's final "failed to disable manual mode" print is UNCONDITIONAL in the oracle --
++	   it runs whether or not the disable failed, and whether or not it was even attempted.
++	   ⚠ On stock it is INVISIBLE (that module's debug level is ERR and this is a WRN); in ours
++	   the level is WRN, so it WILL appear once per ioctl.  Faithful, not a defect.
++
++	⚠ FOUR ARITY / TYPE DIVERGENCES from the oracle, all in OUR favour and all deliberate:
++	· `optic_ll_mpd_loop_set` takes a fourth argument here (an in/out `loopmode` array) that the
++	   oracle's three-arg form does not; we pass `calibrate.loopmode`, as every existing call
++	   site in this file already does.
++	· `optic_ll_tx_path_bert_get` fills a `bool`, not a `uint32_t`.
++	· `optic_mpd_bias_get`/`_mod_get` carry the 4.5.0 `init` flag (#182) -- passed **false**,
++	   the runtime path, and passed as the function POINTER's third parameter through
++	   `optic_current_measure_fn`.
++	· `optic_bert_mode_set` is the ctrl-level function restored by 999zzzzd9; before that patch
++	   there was no p_ctrl-level way to set the BERT mode at all.
++
++	⚠ THE SCALE DIVISOR IS (P1 - P0), NOT (P0 - P1) -- oracle 0xd334, and the spec records this
++	as correction #1 against an earlier reading.  Sign-inverting it would drive the search the
++	wrong way from the first step.
++
++	\param p_ctrl       Pointer to the optic control structure
++	\param bias_current starting bias current
++	\param mod_current  starting modulation current
++	\param bias_target  bias current to hit
++	\param mod_target   modulation current to hit
++	\param p_level_p0   OUT: P0 level, or -32768 if not found
++	\param p_level_p1   OUT: P1 level, or -32768 if not found
++	\return OPTIC_STATUS_OK, or a propagated error
++*/
++enum optic_errorcode optic_target_level_find ( struct optic_control *p_ctrl,
++                                               const uint16_t bias_current,
++                                               const uint16_t mod_current,
++                                               const uint16_t bias_target,
++                                               const uint16_t mod_target,
++                                               int16_t *p_level_p0,
++                                               int16_t *p_level_p1 )
++{
++	struct optic_calibrate *cal = &(p_ctrl->calibrate);
++	enum optic_errorcode ret = OPTIC_STATUS_OK;
++	bool bert_was_on = false;
++	uint16_t saved_bias = 0, saved_mod = 0;
++	int16_t dac2_lo = 0, dac2_hi = 0, dac3_lo = 0, dac3_hi = 0;
++	int16_t lvl_p0 = 0, lvl_p1 = 0;
++	uint32_t scale = 0;
++	int32_t cal2, cal3, cal4, cal5;
++	uint16_t cfr_p0, cfr_p1;
++	int32_t corr_p0, corr_p1;
++	uint32_t dbg_on_entry, saved_bert_mode;
++	enum optic_bosa_loop_mode saved_loopmode;
++	uint32_t pl = (uint32_t) cal->powerlevel;
++
++	/* ---- PHASE A — snapshot the parameter set and the instrument state ------ */
++	if (p_ctrl->config.debug_mode) {
++		cal2    = (int16_t) cal->dbg_dac_offset_delta_p0_c;
++		cal3    = (int16_t) cal->dbg_dac_offset_delta_p0_f;
++		cal4    = (int16_t) cal->dbg_dac_offset_delta_p1_c;
++		cal5    = (int16_t) cal->dbg_dac_offset_delta_p1_f;
++		cfr_p0  = cal->dbg_ratio_p0;
++		cfr_p1  = cal->dbg_ratio_p1;
++		corr_p0 = (int16_t) cal->dbg_gain_correct_p0;
++		corr_p1 = (int16_t) cal->dbg_gain_correct_p1;
++	} else {
++		/* NO BOUND CHECK — the invariant lives in the writer (spec §10) */
++		cal2    = (int16_t) cal->dac_offset_delta_p0_c[pl];
++		cal3    = (int16_t) cal->dac_offset_delta_p0_f[pl];
++		cal4    = (int16_t) cal->dac_offset_delta_p1_c[pl];
++		cal5    = (int16_t) cal->dac_offset_delta_p1_f[pl];
++		cfr_p0  = cal->ratio_p0[pl];
++		cfr_p1  = cal->ratio_p1[pl];
++		corr_p0 = (int16_t) cal->gain_correct_p0[pl];
++		corr_p1 = (int16_t) cal->gain_correct_p1[pl];
++	}
++
++	*p_level_p0 = (int16_t) 0x8000;		/* the NOT-FOUND sentinel */
++	*p_level_p1 = (int16_t) 0x8000;
++
++	dbg_on_entry    = (uint32_t) p_ctrl->config.debug_mode;
++	saved_loopmode  = p_ctrl->config.bosa.loop_mode;
++	(void) optic_ll_tx_path_bert_get ( &bert_was_on );	/* rc DISCARDED */
++	saved_bert_mode = p_ctrl->bert_mode;
++
++	ret = optic_mpd_bias_get ( p_ctrl, false, &saved_bias );
++	if (ret != OPTIC_STATUS_OK)
++		return ret;				/* NO teardown — A6 */
++	ret = optic_mpd_mod_get ( p_ctrl, false, &saved_mod );
++	if (ret != OPTIC_STATUS_OK)
++		return ret;				/* NO teardown — A7 */
++
++	if (dbg_on_entry == 0) {
++		ret = optic_debug_switch ( p_ctrl, true );
++		if (ret != OPTIC_STATUS_OK)
++			return ret;			/* NO teardown — A8 */
++	}
++
++	/* ---- PHASE B — instrument setup; every failure below goes to teardown --- */
++	ret = optic_bert_mode_set ( p_ctrl, 0x1f );
++	if (ret != OPTIC_STATUS_OK) {
++		OPTIC_TLF_ERR(1064, "failed to set BERT mode (%d)", ret);
++		goto teardown;
++	}
++	ret = bert_start ( p_ctrl );
++	if (ret != OPTIC_STATUS_OK) {
++		OPTIC_TLF_ERR(1067, "failed to enable BERT (%d)", ret);
++		goto teardown;
++	}
++	ret = optic_ll_mpd_loop_set ( &(p_ctrl->config.monitor), cal->loopmode,
++				      OPTIC_LOOPMODE_INTERBURST,
++				      OPTIC_LOOPMODE_INTERBURST );
++	if (ret != OPTIC_STATUS_OK) {
++		OPTIC_TLF_ERR(1073, "failed to set open-loop mode (%d)", ret);
++		goto teardown;
++	}
++	ret = optic_mpd_bias_set ( p_ctrl, bias_current );
++	if (ret != OPTIC_STATUS_OK) {
++		OPTIC_TLF_ERR(1077, "failed to set bias current (%d)", ret);
++		goto teardown;
++	}
++	ret = optic_mpd_mod_set ( p_ctrl, mod_current );
++	if (ret != OPTIC_STATUS_OK) {
++		OPTIC_TLF_ERR(1079, "failed to set modulation current (%d)", ret);
++		goto teardown;
++	}
++	ret = optic_mpd_actual_levels ( p_ctrl, 0, 0, &dac2_lo, &dac2_hi, &lvl_p0,
++					&dac3_lo, &dac3_hi, &lvl_p1 );
++	if (ret != OPTIC_STATUS_OK) {
++		OPTIC_TLF_ERR(1083, "failed to read levels (%d)", ret);
++		goto teardown;
++	}
++
++	/* ---- PHASE C — plausibility gates and the DAC scale --------------------- */
++	if (!(lvl_p0 < lvl_p1)) {
++		OPTIC_TLF_ERR(1087, "p0 target >= p1 target (%d)", (int) 0xffff8000);
++		goto teardown;
++	}
++	if (!OPTIC_TLF_IN_RANGE(lvl_p0) || !OPTIC_TLF_IN_RANGE(lvl_p1)) {
++		OPTIC_TLF_ERR(1090, "bad bias or modulation current (%d)", (int) 0xffff8000);
++		goto teardown;
++	}
++	ret = optic_mpd_mod_get ( p_ctrl, false, &saved_mod );	/* RE-READ, same slot */
++	if (ret != OPTIC_STATUS_OK) {
++		OPTIC_TLF_ERR(1094, "failed to read modulation current (%d)", ret);
++		goto teardown;
++	}
++	/* ⚠ the divisor is (P1 - P0) — oracle 0xd334, spec correction #1 */
++	scale = optic_div_round_u32 ( (uint32_t) saved_mod << 3,
++				      (uint32_t) ((int32_t) lvl_p1 - (int32_t) lvl_p0),
++				      &ret );
++	if (ret != OPTIC_STATUS_OK) {
++		OPTIC_TLF_ERR(1098, "division failure (%d)", ret);
++		goto teardown;
++	}
++
++	/* ---- PHASE D — retarget, re-read the DACs, take the lock ---------------- */
++	ret = optic_mpd_bias_set ( p_ctrl, bias_target );
++	if (ret != OPTIC_STATUS_OK) {
++		OPTIC_TLF_ERR(1102, "failed to set bias current (%d)", ret);
++		goto teardown;
++	}
++	ret = optic_mpd_mod_set ( p_ctrl, mod_target );
++	if (ret != OPTIC_STATUS_OK) {
++		OPTIC_TLF_ERR(1106, "failed to set modulation current (%d)", ret);
++		goto teardown;
++	}
++	ret = optic_mpd_actual_levels ( p_ctrl, 0, 0, &dac2_lo, &dac2_hi, &lvl_p0,
++					&dac3_lo, &dac3_hi, &lvl_p1 );
++	if (ret != OPTIC_STATUS_OK) {
++		OPTIC_TLF_ERR(1110, "failed to read levels (%d)", ret);
++		goto teardown;
++	}
++
++	/* ⛔ SLEEPING mutex, held across >= 1.6 s below.  A failure here skips the
++	   ENTIRE teardown, which is the oracle's behaviour (0xd470/0xda70). */
++	if (IFXOS_MutexGet(&p_ctrl->access.dac_lock) != IFX_SUCCESS)
++		return OPTIC_STATUS_ERR;
++
++	ret = optic_ll_mpd_dac_get ( OPTIC_DAC_P0_LEVEL, &dac2_lo, &dac2_hi );
++	if (ret != OPTIC_STATUS_OK) {
++		OPTIC_TLF_ERR(1119, "failed to read DAC settings (%d)", ret);
++		goto unlock;
++	}
++	ret = optic_ll_mpd_dac_get ( OPTIC_DAC_P1_LEVEL, &dac3_lo, &dac3_hi );
++	if (ret != OPTIC_STATUS_OK) {
++		OPTIC_TLF_ERR(1123, "failed to read DAC settings (%d)", ret);
++		goto unlock;
++	}
++
++	/* ---- PHASE E — search round 1 ------------------------------------------- */
++	*p_level_p0 = lvl_p0;			/* UNCONDITIONAL — delay slot */
++	if (OPTIC_TLF_IN_RANGE(lvl_p0)) {
++		ret = optic_ll_mpd_loop_set ( &(p_ctrl->config.monitor), cal->loopmode,
++					      OPTIC_LOOPMODE_DUALLOOP,
++					      OPTIC_LOOPMODE_INTERBURST );
++		if (ret != OPTIC_STATUS_OK) {
++			OPTIC_TLF_ERR(1131, "failed to set single-loop mode (%d)", ret);
++			goto unlock;
++		}
++		ret = optic_target_level_search ( p_ctrl, bias_target, OPTIC_BIAS,
++						  optic_mpd_bias_get, (int32_t) scale,
++						  cfr_p0, OPTIC_DAC_P0_LEVEL, p_level_p0 );
++		if (ret != OPTIC_STATUS_OK) {
++			OPTIC_TLF_ERR(1136, "P0 target level search failed (%d)", ret);
++			goto unlock;
++		}
++	}
++	*p_level_p1 = lvl_p1;			/* UNCONDITIONAL — delay slot */
++	if (OPTIC_TLF_IN_RANGE(lvl_p1)) {
++		ret = optic_ll_mpd_loop_set ( &(p_ctrl->config.monitor), cal->loopmode,
++					      OPTIC_LOOPMODE_INTERBURST,
++					      OPTIC_LOOPMODE_DUALLOOP );
++		if (ret != OPTIC_STATUS_OK) {
++			OPTIC_TLF_ERR(1145, "failed to set single-loop mode (%d)", ret);
++			goto unlock;
++		}
++		ret = optic_target_level_search ( p_ctrl, mod_target, OPTIC_MOD,
++						  optic_mpd_mod_get, (int32_t) scale,
++						  cfr_p1, OPTIC_DAC_P1_LEVEL, p_level_p1 );
++		if (ret != OPTIC_STATUS_OK) {
++			OPTIC_TLF_ERR(1150, "P1 target level search failed (%d)", ret);
++			goto unlock;
++		}
++	}
++
++	/* ---- PHASE F — round 2, BOTH loops closed.  Gate re-tests the LOCALS. --- */
++	if (OPTIC_TLF_IN_RANGE(lvl_p0) && OPTIC_TLF_IN_RANGE(lvl_p1)) {
++		/* rc deliberately NOT tested here — the oracle does not test it */
++		ret = optic_ll_mpd_loop_set ( &(p_ctrl->config.monitor), cal->loopmode,
++					      OPTIC_LOOPMODE_DUALLOOP,
++					      OPTIC_LOOPMODE_DUALLOOP );
++		ret = optic_target_level_search ( p_ctrl, bias_target, OPTIC_BIAS,
++						  optic_mpd_bias_get, (int32_t) scale,
++						  cfr_p0, OPTIC_DAC_P0_LEVEL, p_level_p0 );
++		if (ret != OPTIC_STATUS_OK) {
++			OPTIC_TLF_ERR(1164, "P0 target level search failed (%d)", ret);
++			goto unlock;
++		}
++		ret = optic_target_level_search ( p_ctrl, mod_target, OPTIC_MOD,
++						  optic_mpd_mod_get, (int32_t) scale,
++						  cfr_p1, OPTIC_DAC_P1_LEVEL, p_level_p1 );
++		if (ret != OPTIC_STATUS_OK)
++			OPTIC_TLF_ERR(1170, "P1 target level search failed (%d)", ret);
++		/* falls through — the oracle does not branch away here */
++	}
++
++unlock:						/* ---- PHASE G ---- */
++	ret = optic_ll_mpd_dac_set ( OPTIC_DAC_P0_LEVEL, dac2_lo, dac2_hi );
++	if (ret != OPTIC_STATUS_OK)
++		OPTIC_TLF_WRN("P0 DAC set failed (%d)", ret);
++	ret = optic_ll_mpd_dac_set ( OPTIC_DAC_P1_LEVEL, dac3_lo, dac3_hi );
++	if (ret != OPTIC_STATUS_OK)
++		OPTIC_TLF_WRN("P1 DAC set failed (%d)", ret);
++	IFXOS_MutexRelease(&p_ctrl->access.dac_lock);
++
++teardown:					/* ---- PHASE H ---- */
++	p_ctrl->config.bosa.loop_mode = saved_loopmode;
++	ret = optic_mpd_loopmode ( p_ctrl );
++	if (ret != OPTIC_STATUS_OK)
++		OPTIC_TLF_WRN("failed to set loop mode (%d)", ret);
++	ret = optic_mpd_bias_set ( p_ctrl, saved_bias );
++	if (ret != OPTIC_STATUS_OK)
++		OPTIC_TLF_WRN("failed to set bias current (%d)", ret);
++	ret = optic_mpd_mod_set ( p_ctrl, saved_mod );
++	if (ret != OPTIC_STATUS_OK)
++		OPTIC_TLF_WRN("failed to set modulation current (%d)", ret);
++	ret = optic_bert_mode_set ( p_ctrl, saved_bert_mode );
++	if (ret != OPTIC_STATUS_OK)
++		OPTIC_TLF_WRN("failed to set BERT mode (%d)", ret);
++	if (!bert_was_on)
++		(void) bert_stop ( p_ctrl );		/* rc fully discarded */
++	if (dbg_on_entry == 0)
++		ret = optic_debug_switch ( p_ctrl, false );
++	/* 🔴 UNCONDITIONAL in the oracle — see note 3 in the header comment. */
++	OPTIC_TLF_WRN("failed to disable manual mode (%d)", ret);
++
++	/* ---- PHASE I — level -> corrected level --------------------------------- */
++	if (OPTIC_TLF_IN_RANGE(*p_level_p0)) {
++		int16_t cf;
++		int32_t t;
++
++		ret = optic_ll_mpd_cf_to_level ( (int16_t) cal2, (int16_t) cal3,
++						 cfr_p0, &cf );
++		if (ret != OPTIC_STATUS_OK)
++			return ret;
++		*p_level_p0 = (int16_t) ((uint16_t) *p_level_p0 - (uint16_t) cf);
++		t = optic_shift_i32 ( *p_level_p0, 11, &ret );
++		if (ret != OPTIC_STATUS_OK)
++			return ret;
++		/* the store is a DELAY SLOT — it happens even on the error path */
++		*p_level_p0 = (int16_t) optic_div_round_i32 ( t, corr_p0, &ret );
++		if (ret != OPTIC_STATUS_OK)
++			return ret;
++	}
++	if (OPTIC_TLF_IN_RANGE(*p_level_p1)) {
++		int16_t cf;
++		int32_t t;
++
++		ret = optic_ll_mpd_cf_to_level ( (int16_t) cal4, (int16_t) cal5,
++						 cfr_p1, &cf );
++		if (ret != OPTIC_STATUS_OK)
++			return ret;
++		*p_level_p1 = (int16_t) ((uint16_t) *p_level_p1 - (uint16_t) cf);
++		t = optic_shift_i32 ( *p_level_p1, 11, &ret );
++		if (ret != OPTIC_STATUS_OK)
++			return ret;
++		*p_level_p1 = (int16_t) optic_div_round_i32 ( t, corr_p1, &ret );
++		return ret;
++	}
++
++	return OPTIC_STATUS_OK;
++}
++
+ enum optic_errorcode optic_target_level_search ( struct optic_control *p_ctrl,
+                                                  const uint16_t target,
+                                                  const enum optic_current_type which,
+diff -urN a/src/drv_optic_mpd.h b/src/drv_optic_mpd.h
+--- a/src/drv_optic_mpd.h	2026-08-23 09:36:35.241285342 +0100
++++ b/src/drv_optic_mpd.h	2026-08-23 09:36:35.241729721 +0100
+@@ -122,6 +122,17 @@
+     ⛔ NEVER from atomic context: up to 51 x 20 us + 2001 x 200 us of optic_udelay ~= 0.4 s per
+     call, and the oracle bounds BOTH loops itself — add no cap.
+     ⚠ ITS "NOT FOUND" PATHS RETURN 0 and signal ONLY through `*p_level = -32768'. */
++/** #FAITHFUL-PORT 7.5.1 optic_target_level_find @0xcf28 (2944 B) — the P0/P1 MPD
++    target-level calibration engine.  NINE phases; see the body.
++    ⛔⛔ MUST run in process context: it busy-waits >= 1.6 s, and >= 1.6 s of that is UNDER a
++    sleeping mutex.  ⚠ Its "not found" answer is *p_level_* == -32768 with rc 0. */
++enum optic_errorcode optic_target_level_find ( struct optic_control *p_ctrl,
++                                               const uint16_t bias_current,
++                                               const uint16_t mod_current,
++                                               const uint16_t bias_target,
++                                               const uint16_t mod_target,
++                                               int16_t *p_level_p0,
++                                               int16_t *p_level_p1 );
+ enum optic_errorcode optic_target_level_search ( struct optic_control *p_ctrl,
+                                                  const uint16_t target,
+                                                  const enum optic_current_type which,

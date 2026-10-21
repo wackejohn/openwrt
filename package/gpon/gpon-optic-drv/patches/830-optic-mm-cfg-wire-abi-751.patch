@@ -1,0 +1,270 @@
+#186 (second instance, found by the new `wire_layout_check.py`) — `mm_cfg`'s wire payload had the
+SAME big-endian truncation defect as goi_cfg, one struct over, on the measurement module that
+patch 820 brings to life.
+
+HOW IT WAS FOUND, and this is the point of the tool
+---------------------------------------------------
+patch 820 was the THIRD mis-laid-out optic payload (760 bosa_tx, 800 goi_range, 820 goi_cfg).
+`optic_wire_check` compares payload SIZES and `getter_field_check` compares POPULATION —
+neither compares LAYOUT, so all three walked through both gates. `wire_layout_check.py` aligns
+the oracle's own `usage[]` field sequence (TYPE + NAME + ORDER) against our C struct, and the
+first thing it did after 820 was report this one.
+
+THE FILTER THAT MADE IT ACTIONABLE, because 40 raw rows is not a worklist:
+a layout mismatch only corrupts data where the OTHER side of the wire is stock's binary. So:
+    strings -a optic.real ocal.real | grep 'ioctl access'
+gives the ELEVEN verbs stock userland issues as BINARY ioctls (identical set from both):
+    bosa_rx_cfg_set · bosa_tx_cfg_set · config_mpd · dcdc_apd_cfg_set · fcsi_cfg_set ·
+    goi_cfg_set · goi_range_def_set · goi_table_get · goi_table_set · mm_cfg_set · omu_cfg_set
+Of those, the layout check reports OK for bosa_rx/dcdc_apd/fcsi/goi_cfg(=820), a pure RENAME
+for bosa_tx (`intcoeff_init` ↔ `cint_init`, same index, same width — benign), and a REAL row
+for exactly one: **mm_cfg_set**. Everything else it flags is on a CLI-only path where our
+driver both fills and prints the struct, so it is self-consistent and can wait.
+
+THE DEFECT, measured
+--------------------
+Authoritative size: the oracle's `mm_cfg_get` @.text+0x8b00 does `memset(param, 0, 0x36)`
+(`addiu $6, $zero, 0x36` @0x8b20; the following `jal`'s R_MIPS_26 relocation names `memset` —
+llvm-objdump annotates that jal `<optic_sgmii_clk_set_register>`, which is meaningless in a
+relocatable object). 0x36 = **54 bytes**, exactly the sum of the 19 field widths the oracle's
+usage[] declares. Ours was **43 bytes / 16 fields**.
+
+  field 11 `rssi_1490_parabolic_ref` — oracle int16_t, ours uint16_t. Same width, so nothing
+           shifts, but a negative parabolic reference read as ~65000.
+  field 13 `RSSI_autolevel`          — oracle **uint32_t**, ours **bool**. 🔴 Big-endian: our
+           1-byte read took the HIGH byte of stock's 32-bit value, so it was 0 for anything
+           below 0x01000000 — i.e. RSSI_autolevel read FALSE unconditionally, and the three
+           `== true` tests on it (drv_optic_bosa.c ×3, drv_optic_common.c ×1) never fired.
+           The missing 3 bytes then SHIFTED EVERYTHING AFTER IT: `RSSI_1490threshold_low` and
+           `_high` were reassembled from bytes straddling two neighbouring fields.
+  fields 16-18 `t_src`, `vdd_scal`, `v0k_tref` — ABSENT from our struct. Stock supplies them
+           and we dropped them. ⭐ These are the TEMPERATURE-SENSOR references, which puts them
+           on the temperature half of #106/#182, not on the RSSI side where the name suggests.
+
+And the getter was wrong independently of the struct: the pre-830 sprintf printed both 32-bit
+thresholds with `%hu` and RSSI_autolevel with `%hhu`, so `optic mmcg` truncated on the way out
+even for correctly stored values. BOTH HALVES of a getter have to agree with the wire.
+
+WHY IT IS IN THE SAME WAVE AS 820, deliberately
+-----------------------------------------------
+Normally a second wire-ABI change in one boot is bad for bisection, and that reasoning is why
+#183 (OPTIC_CFACTOR_MAX) was consciously left OUT of this wave. This one is different: 820
+activates `optic_mm_control()` for the first time in the project's history, and `mm_cfg_set` is
+what configures the module it activates. Shipping 820 alone would have run the measure loop
+against a corrupted configuration and made the result of the whole experiment ambiguous — a
+false-negative risk on the primary measurement, which costs more than the bisection convenience.
+
+WHAT THIS PATCH DOES
+ * `RSSI_autolevel` bool -> uint32_t; `rssi_1490_parabolic_ref` uint16_t -> int16_t; appends
+   `t_src` (u32), `vdd_scal` (u16), `v0k_tref` (u16). Struct stays `__PACKED__`.
+ * `optic830_mm_config_is_54` compile-time assert against the measured memset length.
+ * Internal `struct optic_config_measurement` gains the same three fields + the two retypes.
+ * `mm_cfg_set` / `mm_cfg_get` carry the three new fields (verbatim, no scaling).
+ * CLI: 19 sscanf conversions at the right widths (`%hd` for the signed one, `%u` not `%bu` for
+   autolevel), both usage[] blocks, and the get-side sprintf lifted verbatim from the oracle's
+   literal @strings:2246.
+
+⚠ NO CONSUMER YET for t_src / vdd_scal / v0k_tref. They are STORED and REPORTED so `optic mmcg`
+matches stock and so the temperature-source port finds its configuration already in context.
+That is deliberate and is not a stub: the wire contract is what this patch is about.
+
+--- a/src/drv_optic_common.h
++++ b/src/drv_optic_common.h
+@@ -688,16 +688,33 @@
+ 	uint16_t rssi_1550_scal_ref;
+ 	/** RF 1550 scal ref, << OPTIC_FLOAT2INTSHIFT_PSCALREF */
+ 	uint16_t rf_1550_scal_ref;
+-	/** RF 1490 parabolic ref, << OPTIC_FLOAT2INTSHIFT_PSCALREF */
+-	uint16_t rssi_1490_parabolic_ref;
++	/** RF 1490 parabolic ref, << OPTIC_FLOAT2INTSHIFT_PSCALREF.
++	   ⚠ SIGNED on the 7.5.1 wire (patch 830) -- a negative reference used to read ~65000. */
++	int16_t rssi_1490_parabolic_ref;
+ 	/** measured RSSI 1490 dark current curing calibration */
+ 	uint16_t meas_dark_current_1490_rssi;
+-	/** RSSI_autolevel switch for automatic power leveling */
+-	bool RSSI_autolevel;
++	/** RSSI_autolevel switch for automatic power leveling.
++	   🔴 uint32_t, NOT bool: it is 32 bits on the wire and a 1-byte read of a big-endian u32
++	   takes the HIGH byte, so this read FALSE unconditionally before patch 830. The three
++	   `== true` comparisons against it (drv_optic_bosa.c, drv_optic_common.c) are unchanged
++	   and still correct -- C compares the promoted value, and stock sends 0 or 1. */
++	uint32_t RSSI_autolevel;
+ 	/** RSSI1490 low threshold for automatic power leveling */
+ 	uint32_t RSSI_1490threshold_low;
+ 	/** RSSI1490 high threshold for automatic power leveling */
+ 	uint32_t RSSI_1490threshold_high;
++	/** Temperature source select (7.5.1 wire, patch 830).
++	   ⭐ These three arrive from stock's `optic config_apply` and our struct simply had
++	   nowhere to put them, so they were dropped. They are the TEMPERATURE-SENSOR
++	   references, i.e. exactly the inputs the measurement loop needs -- which makes them
++	   relevant to the temperature half of #106/#182 rather than to RSSI. No consumer in our
++	   tree yet: STORED and REPORTED so `optic mmcg` matches stock and so whoever ports the
++	   temperature-source selection finds the configuration already in the context. */
++	uint32_t t_src;
++	/** VDD scaling reference for the temperature sensor (7.5.1 wire, patch 830). */
++	uint16_t vdd_scal;
++	/** V(0K) reference temperature for the temperature sensor (7.5.1 wire, patch 830). */
++	uint16_t v0k_tref;
+ };
+ 
+ /** monitor config parameters */
+--- a/src/include/drv_optic_mm_interface.h
++++ b/src/include/drv_optic_mm_interface.h
+@@ -72,18 +72,53 @@
+ 	uint16_t rssi_1550_scal_ref;
+ 	/** RF 1550 scal ref, << OPTIC_FLOAT2INTSHIFT_PSCALREF */
+ 	uint16_t rf_1550_scal_ref;
+-	/** RSSI 1490 parabolic ref, << OPTIC_FLOAT2INTSHIFT_PSCALREF */
+-	uint16_t rssi_1490_parabolic_ref;
++	/** RSSI 1490 parabolic ref, << OPTIC_FLOAT2INTSHIFT_PSCALREF.
++	   ⚠ SIGNED on the 7.5.1 wire (`int16_t` in the oracle's usage[]). Same width as the
++	   uint16_t we had, so no field shifts -- but a negative reference used to read as
++	   ~65000, which is why this is a real fix and not a cosmetic retype. */
++	int16_t rssi_1490_parabolic_ref;
+ 	/** RSSI 1490 dark current ref, << OPTIC_FLOAT2INTSHIFT_CURRENT_FINE */
+ 	uint16_t rssi_1490_dark_ref;
+-	/** RSSI_autolevel switch for automatic power leveling */
+-	bool RSSI_autolevel;
++	/** RSSI_autolevel switch for automatic power leveling.
++	   🔴 uint32_t, NOT bool -- see the layout note at the end of this struct. */
++	uint32_t RSSI_autolevel;
+ 	/** RSSI1490 low threshold for automatic power leveling */
+ 	uint32_t RSSI_1490threshold_low;
+ 	/** RSSI1490 high threshold for automatic power leveling */
+ 	uint32_t RSSI_1490threshold_high;
++	/** Temperature source select. */
++	uint32_t t_src;
++	/** VDD scaling reference for the temperature sensor. */
++	uint16_t vdd_scal;
++	/** V(0K) reference temperature for the temperature sensor. */
++	uint16_t v0k_tref;
+ } __PACKED__;
+ 
++/** Compile-time proof that the 7.5.1 mm_cfg wire payload is 54 bytes (patch 830, #186).
++   MEASURED, not inferred: the oracle's `mm_cfg_get` @.text+0x8b00 does
++   `memset(param, 0, 0x36)` -- `addiu $6, $zero, 0x36` @0x8b20, with the following `jal`'s
++   R_MIPS_26 relocation naming `memset`. (llvm-objdump's own label annotation on that jal reads
++   `<optic_sgmii_clk_set_register>` and is MEANINGLESS in a relocatable object -- always read
++   the relocation, never the label.) 0x36 = 54, which is exactly the sum of the 19 field widths
++   the oracle's usage[] declares.
++
++   🔴 WHAT WAS WRONG, AND IT IS THE PATCH-820 DEFECT AGAIN, ONE STRUCT OVER.
++   `RSSI_autolevel` was declared `bool` (1 byte) against the oracle's `uint32_t` (4). We are
++   BIG-ENDIAN, so our 1-byte read landed on the HIGH byte of stock's 32-bit value -- always 0
++   for any value below 0x01000000, i.e. `RSSI_autolevel` read FALSE unconditionally. Worse, the
++   missing 3 bytes SHIFTED EVERY FOLLOWING FIELD: `RSSI_1490threshold_low` and `_high` were
++   reassembled from bytes straddling two neighbours. And `t_src`, `vdd_scal` and `v0k_tref` --
++   the temperature-sensor references -- were absent from our struct entirely, so stock supplied
++   them and we dropped them on the floor.
++   ⭐ WHY IT MATTERS HERE SPECIFICALLY: `mm_cfg_set` is one of the ELEVEN verbs stock userland
++   issues as a BINARY ioctl (measured: `strings optic.real ocal.real | grep 'ioctl access'`),
++   so this payload really does arrive with the oracle's layout, and it configures the
++   measurement module that patch 820 brings to life for the first time. Landing 820 without
++   this would have activated the measure loop against a corrupted configuration and made the
++   result of the whole experiment ambiguous. */
++typedef char optic830_mm_config_is_54[
++	(sizeof(struct optic_mm_config) == 54) ? 1 : -1];
++
+ /**
+ 	Measurement Module temperature measurement result.
+ 	Used by \ref FIO_MM_DIE_TEMPERATURE_GET and
+--- a/src/drv_optic_mm.c
++++ b/src/drv_optic_mm.c
+@@ -90,6 +90,12 @@
+ 			param->RSSI_1490threshold_high <<
+ 			OPTIC_FLOAT2INTSHIFT_POWER, 1000);
+ 
++	/* 7.5.1 wire fields 16-18 (patch 830, #186) -- temperature-sensor references stock
++	   supplies and we used to drop. Stored verbatim; no scaling applies. */
++	cm->t_src =     param->t_src;
++	cm->vdd_scal =  param->vdd_scal;
++	cm->v0k_tref =  param->v0k_tref;
++
+ 	p_ctrl->state.config_read[OPTIC_CONFIGTYPE_MM] = true;
+ 	optic_state_set ( p_ctrl, OPTIC_STATE_CONFIG );
+ 
+@@ -137,6 +143,11 @@
+ 					cm->RSSI_1490threshold_high * 1000,
+ 					1 << OPTIC_FLOAT2INTSHIFT_POWER);
+ 
++	/* 7.5.1 wire fields 16-18 (patch 830, #186) */
++	param->t_src =     cm->t_src;
++	param->vdd_scal =  cm->vdd_scal;
++	param->v0k_tref =  cm->v0k_tref;
++
+ 	return OPTIC_STATUS_OK;
+ }
+ 
+--- a/src/drv_optic_cli.c
++++ b/src/drv_optic_cli.c
+@@ -1584,11 +1584,14 @@
+ 		"- uint16_t rssi_1490_scal_ref" OPTIC_CRLF
+ 		"- uint16_t rssi_1550_scal_ref" OPTIC_CRLF
+ 		"- uint16_t rf_1550_scal_ref" OPTIC_CRLF
+-		"- uint16_t rssi_1490_parabolic_ref" OPTIC_CRLF
++		"- int16_t rssi_1490_parabolic_ref" OPTIC_CRLF
+ 		"- uint16_t rssi_1490_dark_ref" OPTIC_CRLF
+-		"- bool RSSI_autolevel" OPTIC_CRLF
+-		"- uint16_t RSSI_1490threshold_low" OPTIC_CRLF
+-		"- uint16_t RSSI_1490threshold_high" OPTIC_CRLF
++		"- uint32_t RSSI_autolevel" OPTIC_CRLF
++		"- uint32_t RSSI_1490threshold_low" OPTIC_CRLF
++		"- uint32_t RSSI_1490threshold_high" OPTIC_CRLF
++		"- uint32_t t_src" OPTIC_CRLF
++		"- uint16_t vdd_scal" OPTIC_CRLF
++		"- uint16_t v0k_tref" OPTIC_CRLF
+ 		OPTIC_CRLF
+ 		"Output Parameter" OPTIC_CRLF
+ 		"- enum optic_errorcode errorcode" OPTIC_CRLF
+@@ -1601,13 +1604,16 @@
+ 	if ((ret = optic_cli_check_help(p_cmd, usage, bufsize_max, p_out)) >= 0) {
+ 		return ret;
+ 	}
+-	ret = optic_cli_sscanf(p_cmd, "%hu %hu %u %u %hu %hu %u %u %hu %hu %hu %hu %hu %bu %u %u",
++	/* 19 conversions, widths matched to the 7.5.1 wire struct (patch 830, #186).
++	   ⚠ rssi_1490_parabolic_ref is SIGNED (%hd); RSSI_autolevel is a 32-bit %u, not %bu. */
++	ret = optic_cli_sscanf(p_cmd, "%hu %hu %u %u %hu %hu %u %u %hu %hu %hu %hd %hu %u %u %u %u %hu %hu",
+ 			&param.tscal_ref, &param.pn_r, &param.rssi_1490_mode, &param.pn_iref,
+ 			&param.rssi_1490_dark_corr, &param.rssi_1490_shunt_res, &param.rssi_1550_vref,
+ 			&param.rf_1550_vref, &param.rssi_1490_scal_ref, &param.rssi_1550_scal_ref,
+ 			&param.rf_1550_scal_ref, &param.rssi_1490_parabolic_ref, &param.rssi_1490_dark_ref,
+-			&param.RSSI_autolevel, &param.RSSI_1490threshold_low, &param.RSSI_1490threshold_high);
+-	if (ret != 16) {
++			&param.RSSI_autolevel, &param.RSSI_1490threshold_low, &param.RSSI_1490threshold_high,
++			&param.t_src, &param.vdd_scal, &param.v0k_tref);
++	if (ret != 19) {
+ 		return optic_cli_check_help("-h", usage, bufsize_max, p_out);
+ 	}
+ 	fct_ret = mm_cfg_set(p_dev, &param);
+@@ -1659,11 +1665,14 @@
+ 		"- uint16_t rssi_1490_scal_ref" OPTIC_CRLF
+ 		"- uint16_t rssi_1550_scal_ref" OPTIC_CRLF
+ 		"- uint16_t rf_1550_scal_ref" OPTIC_CRLF
+-		"- uint16_t rssi_1490_parabolic_ref" OPTIC_CRLF
++		"- int16_t rssi_1490_parabolic_ref" OPTIC_CRLF
+ 		"- uint16_t rssi_1490_dark_ref" OPTIC_CRLF
+-		"- bool RSSI_autolevel" OPTIC_CRLF
+-		"- uint16_t RSSI_1490threshold_low" OPTIC_CRLF
+-		"- uint16_t RSSI_1490threshold_high" OPTIC_CRLF
++		"- uint32_t RSSI_autolevel" OPTIC_CRLF
++		"- uint32_t RSSI_1490threshold_low" OPTIC_CRLF
++		"- uint32_t RSSI_1490threshold_high" OPTIC_CRLF
++		"- uint32_t t_src" OPTIC_CRLF
++		"- uint16_t vdd_scal" OPTIC_CRLF
++		"- uint16_t v0k_tref" OPTIC_CRLF
+ 		OPTIC_CRLF;
+ #else
+ #undef usage
+@@ -1674,7 +1683,11 @@
+ 		return ret;
+ 	}
+ 	fct_ret = mm_cfg_get(p_dev, &param);
+-	return sprintf(p_out, "errorcode=%d tscal_ref=%hu pn_r=%hu rssi_1490_mode=%u pn_iref=%u rssi_1490_dark_corr=%hu rssi_1490_shunt_res=%hu rssi_1550_vref=%u rf_1550_vref=%u rssi_1490_scal_ref=%hu rssi_1550_scal_ref=%hu rf_1550_scal_ref=%hu rssi_1490_parabolic_ref=%hu rssi_1490_dark_ref=%hu  RSSI_autolevel=%hhu RSSI_1490threshold_low=%hu RSSI_1490threshold_high=%hu" OPTIC_CRLF, (int)fct_ret, param.tscal_ref, param.pn_r, param.rssi_1490_mode, param.pn_iref, param.rssi_1490_dark_corr, param.rssi_1490_shunt_res, param.rssi_1550_vref, param.rf_1550_vref, param.rssi_1490_scal_ref, param.rssi_1550_scal_ref, param.rf_1550_scal_ref, param.rssi_1490_parabolic_ref, param.rssi_1490_dark_ref, param.RSSI_autolevel, param.RSSI_1490threshold_low, param.RSSI_1490threshold_high);
++	/* Format lifted VERBATIM from the oracle's own literal @strings:2246 (patch 830, #186).
++	   ⚠ The pre-830 version printed the two 32-bit thresholds with %hu and RSSI_autolevel
++	   with %hhu -- so even where the stored value was right, `optic mmcg` truncated it on the
++	   way out. Both halves of a getter have to agree with the wire, not just the struct. */
++	return sprintf(p_out, "errorcode=%d tscal_ref=%hu pn_r=%hu rssi_1490_mode=%u pn_iref=%u rssi_1490_dark_corr=%hu rssi_1490_shunt_res=%hu rssi_1550_vref=%u rf_1550_vref=%u rssi_1490_scal_ref=%hu rssi_1550_scal_ref=%hu rf_1550_scal_ref=%hu rssi_1490_parabolic_ref=%hd rssi_1490_dark_ref=%hu RSSI_autolevel=%u RSSI_1490threshold_low=%u RSSI_1490threshold_high=%u t_src=%u vdd_scal=%hu v0k_tref=%hu " OPTIC_CRLF, (int)fct_ret, param.tscal_ref, param.pn_r, param.rssi_1490_mode, param.pn_iref, param.rssi_1490_dark_corr, param.rssi_1490_shunt_res, param.rssi_1550_vref, param.rf_1550_vref, param.rssi_1490_scal_ref, param.rssi_1550_scal_ref, param.rf_1550_scal_ref, param.rssi_1490_parabolic_ref, param.rssi_1490_dark_ref, param.RSSI_autolevel, param.RSSI_1490threshold_low, param.RSSI_1490threshold_high, param.t_src, param.vdd_scal, param.v0k_tref);
+ }
+ 
+ /** Handle command

@@ -1,0 +1,3184 @@
+diff -uNr linux-6.12.74_orig/drivers/net/wireguard/device.c linux-6.12.74/drivers/net/wireguard/device.c
+--- linux-6.12.74_orig/drivers/net/wireguard/device.c	2026-02-19 23:29:56.000000000 +0800
++++ linux-6.12.74/drivers/net/wireguard/device.c	2026-06-02 20:28:37.000000000 +0800
+@@ -1,12 +1,14 @@
+ // SPDX-License-Identifier: GPL-2.0
+ /*
+  * Copyright (C) 2015-2019 Jason A. Donenfeld <Jason@zx2c4.com>. All Rights Reserved.
++ * TCP/UDP Obfuscation Transport Mode - Copyright (C) 2026 Jeff Nathan, Dragos Ruiu and Wacke <cao88yu@gamil.com>. All Rights Reserved.
+  */
+ 
+ #include "queueing.h"
+ #include "socket.h"
+ #include "timers.h"
+ #include "device.h"
++#include <crypto/blake2s.h>
+ #include "ratelimiter.h"
+ #include "peer.h"
+ #include "messages.h"
+@@ -19,6 +21,9 @@
+ #include <linux/if_arp.h>
+ #include <linux/icmp.h>
+ #include <linux/suspend.h>
++#include <linux/spinlock.h>
++#include <linux/wireguard.h>
++#include <crypto/blake2s.h>
+ #include <net/dst_metadata.h>
+ #include <net/gso.h>
+ #include <net/icmp.h>
+@@ -26,6 +31,8 @@
+ #include <net/ip_tunnels.h>
+ #include <net/addrconf.h>
+ 
++void wg_tcp_listener_socket_release(struct wg_device *wg);
++
+ static LIST_HEAD(device_list);
+ 
+ static int wg_open(struct net_device *dev)
+@@ -34,7 +41,7 @@
+ 	struct inet6_dev *dev_v6 = __in6_dev_get(dev);
+ 	struct wg_device *wg = netdev_priv(dev);
+ 	struct wg_peer *peer;
+-	int ret;
++	int ret = 0;
+ 
+ 	if (dev_v4) {
+ 		/* At some point we might put this check near the ip_rt_send_
+@@ -47,10 +54,11 @@
+ 	if (dev_v6)
+ 		dev_v6->cnf.addr_gen_mode = IN6_ADDR_GEN_MODE_NONE;
+ 
+-	mutex_lock(&wg->device_update_lock);
++	wg->listener_active = false;
+ 	ret = wg_socket_init(wg, wg->incoming_port);
+ 	if (ret < 0)
+ 		goto out;
++	mutex_lock(&wg->device_update_lock);
+ 	list_for_each_entry(peer, &wg->peer_list, peer_list) {
+ 		wg_packet_send_staged_packets(peer);
+ 		if (peer->persistent_keepalive_interval)
+@@ -130,6 +138,13 @@
+ 	while ((skb = ptr_ring_consume(&wg->handshake_queue.ring)) != NULL)
+ 		kfree_skb(skb);
+ 	atomic_set(&wg->handshake_queue_len, 0);
++	// Cancel the delayed work and wait for it to finish
++	cancel_delayed_work_sync(&wg->tcp_cleanup_work);
++	// Clear the tcp_cleanup_scheduled flag
++	spin_lock_bh(&wg->tcp_cleanup_lock);
++	wg->tcp_cleanup_scheduled = false;
++	spin_unlock_bh(&wg->tcp_cleanup_lock);
++	wg_tcp_listener_socket_release(wg);
+ 	wg_socket_reinit(wg, NULL, NULL);
+ 	return 0;
+ }
+@@ -263,6 +278,7 @@
+ 	memzero_explicit(&wg->static_identity, sizeof(wg->static_identity));
+ 	kvfree(wg->index_hashtable);
+ 	kvfree(wg->peer_hashtable);
++	wg_destruct_tcp_connection_list(wg);
+ 	mutex_unlock(&wg->device_update_lock);
+ 
+ 	pr_debug("%s: Interface destroyed\n", dev->name);
+@@ -284,7 +300,7 @@
+ 	dev->header_ops = &ip_tunnel_header_ops;
+ 	dev->hard_header_len = 0;
+ 	dev->addr_len = 0;
+-	dev->needed_headroom = DATA_PACKET_HEAD_ROOM;
++	dev->needed_headroom = DATA_PACKET_HEAD_ROOM + WG_TCP_ENCAP_HDR_LEN;
+ 	dev->needed_tailroom = noise_encrypted_len(MESSAGE_PADDING_MULTIPLE);
+ 	dev->type = ARPHRD_NONE;
+ 	dev->flags = IFF_POINTOPOINT | IFF_NOARP;
+@@ -294,7 +310,7 @@
+ 	dev->hw_features |= WG_NETDEV_FEATURES;
+ 	dev->hw_enc_features |= WG_NETDEV_FEATURES;
+ 	dev->mtu = ETH_DATA_LEN - overhead;
+-	dev->max_mtu = round_down(INT_MAX, MESSAGE_PADDING_MULTIPLE) - overhead;
++	dev->max_mtu = round_down(INT_MAX, MESSAGE_PADDING_MULTIPLE) - overhead - WG_TCP_ENCAP_HDR_LEN;
+ 	dev->pcpu_stat_type = NETDEV_PCPU_STAT_TSTATS;
+ 
+ 	SET_NETDEV_DEVTYPE(dev, &device_type);
+@@ -306,6 +322,21 @@
+ 	wg->dev = dev;
+ }
+ 
++/* 混淆种子更新逻辑：基于私钥衍生默认种子 */
++void wg_obf_update_default_seed(struct wg_device *wg)
++{
++	struct blake2s_state state;
++	u8 temp_key[NOISE_PUBLIC_KEY_LEN];
++
++	down_read(&wg->static_identity.lock);
++	memcpy(temp_key, wg->static_identity.static_private, NOISE_PUBLIC_KEY_LEN);
++	up_read(&wg->static_identity.lock);
++
++	blake2s(wg->obf_default_seed, temp_key, NULL, BLAKE2S_HASH_SIZE, NOISE_PUBLIC_KEY_LEN, 0);
++
++	memzero_explicit(temp_key, NOISE_PUBLIC_KEY_LEN);
++}
++
+ static int wg_newlink(struct net *src_net, struct net_device *dev,
+ 		      struct nlattr *tb[], struct nlattr *data[],
+ 		      struct netlink_ext_ack *extack)
+@@ -321,6 +352,12 @@
+ 	wg_cookie_checker_init(&wg->cookie_checker, wg);
+ 	INIT_LIST_HEAD(&wg->peer_list);
+ 	wg->device_update_gen = 1;
++	// Initialize the tcp_cleanup_scheduled flag and spinlock
++	wg->tcp_cleanup_scheduled = false;
++	spin_lock_init(&wg->tcp_cleanup_lock);
++
++	// Initialize the work for tcp_cleanup_worker
++	INIT_DELAYED_WORK(&wg->tcp_cleanup_work, wg_tcp_cleanup_worker);
+ 
+ 	wg->peer_hashtable = wg_pubkey_hashtable_alloc();
+ 	if (!wg->peer_hashtable)
+@@ -370,10 +407,16 @@
+ 
+ 	list_add(&wg->device_list, &device_list);
+ 
++	wg->incoming_port = WG_INCOMING_PORT;
++	INIT_LIST_HEAD(&wg->tcp_connection_list);
++	spin_lock_init(&wg->tcp_connection_list_lock);
++	wg->tcp_socket4_ready = false;
++	wg->tcp_socket6_ready = false;
+ 	/* We wait until the end to assign priv_destructor, so that
+ 	 * register_netdevice doesn't call it for us if it fails.
+ 	 */
+ 	dev->priv_destructor = wg_destruct;
++	wg_obf_update_default_seed(wg);
+ 
+ 	pr_debug("%s: Interface created\n", dev->name);
+ 	return ret;
+diff -uNr linux-6.12.74_orig/drivers/net/wireguard/device.h linux-6.12.74/drivers/net/wireguard/device.h
+--- linux-6.12.74_orig/drivers/net/wireguard/device.h	2026-02-19 23:29:56.000000000 +0800
++++ linux-6.12.74/drivers/net/wireguard/device.h	2026-06-02 08:47:16.351696376 +0800
+@@ -1,6 +1,7 @@
+ /* SPDX-License-Identifier: GPL-2.0 */
+ /*
+  * Copyright (C) 2015-2019 Jason A. Donenfeld <Jason@zx2c4.com>. All Rights Reserved.
++ * TCP/UDP Obfuscation Transport Mode - Copyright (C) 2026 Jeff Nathan, Dragos Ruiu and Wacke <cao88yu@gamil.com>. All Rights Reserved.
+  */
+ 
+ #ifndef _WG_DEVICE_H
+@@ -10,13 +11,17 @@
+ #include "allowedips.h"
+ #include "peerlookup.h"
+ #include "cookie.h"
++#include <crypto/blake2s.h>
+ 
+ #include <linux/types.h>
+ #include <linux/netdevice.h>
+ #include <linux/workqueue.h>
++#include <linux/ktime.h>
+ #include <linux/mutex.h>
+ #include <linux/net.h>
+ #include <linux/ptr_ring.h>
++#include <linux/spinlock.h>
++#define WG_INCOMING_PORT 51820
+ 
+ struct wg_device;
+ 
+@@ -37,10 +42,27 @@
+ 	atomic_t count;
+ };
+ 
++struct endpoint {
++	union {
++		struct sockaddr addr;
++		struct sockaddr_in addr4;
++		struct sockaddr_in6 addr6;
++	};
++	union {
++		struct {
++			struct in_addr src4;
++			/* Essentially the same as addr6->scope_id */
++			int src_if4;
++		};
++		struct in6_addr src6;
++	};
++};
++
+ struct wg_device {
+ 	struct net_device *dev;
+ 	struct crypt_queue encrypt_queue, decrypt_queue, handshake_queue;
+-	struct sock __rcu *sock4, *sock6;
++	struct sock __rcu *sock4, *sock6; // UDP listening sockets
++	struct socket __rcu *tcp_listen_socket4, *tcp_listen_socket6; // TCP listening sockets
+ 	struct net __rcu *creating_net;
+ 	struct noise_static_identity static_identity;
+ 	struct workqueue_struct *packet_crypt_wq,*handshake_receive_wq, *handshake_send_wq;
+@@ -49,11 +71,23 @@
+ 	struct index_hashtable *index_hashtable;
+ 	struct allowedips peer_allowedips;
+ 	struct mutex device_update_lock, socket_update_lock;
+-	struct list_head device_list, peer_list;
++	struct endpoint device_endpoint;
++	struct list_head device_list, peer_list, tcp_connection_list;
++	struct task_struct *tcp_listener4_thread, *tcp_listener6_thread;
++	struct delayed_work tcp_cleanup_work;
++	spinlock_t tcp_cleanup_lock; // Add a spinlock to protect the flag
++	bool tcp_cleanup_scheduled;
++	bool tcp_socket4_ready;
++	bool tcp_socket6_ready;
++	bool listener_active;
++	spinlock_t tcp_connection_list_lock;
+ 	atomic_t handshake_queue_len;
+ 	unsigned int num_peers, device_update_gen;
+ 	u32 fwmark;
+ 	u16 incoming_port;
++
++	/* 混淆全局默认种子：用于未匹配到 Peer 时的初始解密尝试 */
++	u8 obf_default_seed[BLAKE2S_HASH_SIZE];
+ };
+ 
+ int wg_device_init(void);
+diff -uNr linux-6.12.74_orig/drivers/net/wireguard/main.c linux-6.12.74/drivers/net/wireguard/main.c
+--- linux-6.12.74_orig/drivers/net/wireguard/main.c	2026-02-19 23:29:56.000000000 +0800
++++ linux-6.12.74/drivers/net/wireguard/main.c	2026-06-02 08:47:16.351777837 +0800
+@@ -1,6 +1,7 @@
+ // SPDX-License-Identifier: GPL-2.0
+ /*
+  * Copyright (C) 2015-2019 Jason A. Donenfeld <Jason@zx2c4.com>. All Rights Reserved.
++ * TCP/UDP Obfuscation Transport Mode - Copyright (C) 2026 Jeff Nathan, Dragos Ruiu and Wacke <cao88yu@gamil.com>. All Rights Reserved.
+  */
+ 
+ #include "version.h"
+@@ -9,6 +10,7 @@
+ #include "queueing.h"
+ #include "ratelimiter.h"
+ #include "netlink.h"
++#include "socket.h"
+ 
+ #include <uapi/linux/wireguard.h>
+ 
+@@ -17,6 +19,12 @@
+ #include <net/genetlink.h>
+ #include <net/rtnetlink.h>
+ 
++#include <linux/netdevice.h>  // Required for net_device
++#include <linux/inetdevice.h> // Required for inetdev processing
++
++#include <net/route.h>			// Required for routing table access
++#include <net/ip_fib.h>			// Required for FIB (Forwarding Information Base) access
++
+ static int __init wg_mod_init(void)
+ {
+ 	int ret;
+@@ -47,6 +55,7 @@
+ 
+ 	pr_info("WireGuard " WIREGUARD_VERSION " loaded. See www.wireguard.com for information.\n");
+ 	pr_info("Copyright (C) 2015-2019 Jason A. Donenfeld <Jason@zx2c4.com>. All Rights Reserved.\n");
++	pr_info("TCP/UDP Obfuscation Transport Mode - Copyright (C) 2026 Jeff Nathan, Dragos Ruiu and Wacke <cao88yu@gamil.com>. All Rights Reserved.\n");
+ 
+ 	return 0;
+ 
+@@ -71,7 +80,7 @@
+ module_init(wg_mod_init);
+ module_exit(wg_mod_exit);
+ MODULE_LICENSE("GPL v2");
+-MODULE_DESCRIPTION("WireGuard secure network tunnel");
++MODULE_DESCRIPTION("WireGuard secure network tunnel - with UDP/TCP Obfuscation");
+ MODULE_AUTHOR("Jason A. Donenfeld <Jason@zx2c4.com>");
+ MODULE_VERSION(WIREGUARD_VERSION);
+ MODULE_ALIAS_RTNL_LINK(KBUILD_MODNAME);
+diff -uNr linux-6.12.74_orig/drivers/net/wireguard/netlink.c linux-6.12.74/drivers/net/wireguard/netlink.c
+--- linux-6.12.74_orig/drivers/net/wireguard/netlink.c	2026-02-19 23:29:56.000000000 +0800
++++ linux-6.12.74/drivers/net/wireguard/netlink.c	2026-06-02 08:47:16.351839457 +0800
+@@ -1,6 +1,7 @@
+ // SPDX-License-Identifier: GPL-2.0
+ /*
+  * Copyright (C) 2015-2019 Jason A. Donenfeld <Jason@zx2c4.com>. All Rights Reserved.
++ * TCP/UDP Obfuscation Transport Mode - Copyright (C) 2026 Jeff Nathan, Dragos Ruiu and Wacke <cao88yu@gamil.com>. All Rights Reserved.
+  */
+ 
+ #include "netlink.h"
+@@ -13,10 +14,15 @@
+ #include <uapi/linux/wireguard.h>
+ 
+ #include <linux/if.h>
++#include <linux/version.h>
+ #include <net/genetlink.h>
++#include <net/netlink.h>
+ #include <net/sock.h>
++#include <crypto/algapi.h>
+ #include <crypto/utils.h>
+ 
++void wg_tcp_listener_socket_release(struct wg_device *wg);
++
+ static struct genl_family genl_family;
+ 
+ static const struct nla_policy device_policy[WGDEVICE_A_MAX + 1] = {
+@@ -40,6 +46,8 @@
+ 	[WGPEER_A_RX_BYTES]				= { .type = NLA_U64 },
+ 	[WGPEER_A_TX_BYTES]				= { .type = NLA_U64 },
+ 	[WGPEER_A_ALLOWEDIPS]				= { .type = NLA_NESTED },
++	[WGPEER_A_OBFUSCATED]				= { .type = NLA_U8 },
++	[WGPEER_A_TRANSPORT]				= { .type = NLA_U8 },
+ 	[WGPEER_A_PROTOCOL_VERSION]			= { .type = NLA_U32 }
+ };
+ 
+@@ -142,6 +150,8 @@
+ 				      WGPEER_A_UNSPEC) ||
+ 		    nla_put_u64_64bit(skb, WGPEER_A_RX_BYTES, peer->rx_bytes,
+ 				      WGPEER_A_UNSPEC) ||
++		    nla_put_u8(skb, WGPEER_A_OBFUSCATED, peer->is_obfuscated) ||
++		    nla_put_u8(skb, WGPEER_A_TRANSPORT, (peer->peer_socket && peer->tcp_established) ? 1 : peer->transport) ||
+ 		    nla_put_u32(skb, WGPEER_A_PROTOCOL_VERSION, 1))
+ 			goto err;
+ 
+@@ -200,7 +210,11 @@
+ {
+ 	struct wg_device *wg;
+ 
++#if LINUX_VERSION_CODE >= KERNEL_VERSION(6,6,0)
+ 	wg = lookup_interface(genl_info_dump(cb)->attrs, cb->skb);
++#else
++	wg = lookup_interface(genl_dumpit_info(cb)->attrs, cb->skb);
++#endif
+ 	if (IS_ERR(wg))
+ 		return PTR_ERR(wg);
+ 	DUMP_CTX(cb)->wg = wg;
+@@ -314,6 +328,7 @@
+ static int set_port(struct wg_device *wg, u16 port)
+ {
+ 	struct wg_peer *peer;
++	int retu;
+ 
+ 	if (wg->incoming_port == port)
+ 		return 0;
+@@ -323,7 +338,10 @@
+ 		wg->incoming_port = port;
+ 		return 0;
+ 	}
+-	return wg_socket_init(wg, port);
++	wg_tcp_listener_socket_release(wg);
++	wg_tcp_listener_socket_init(wg, port);
++	retu = wg_socket_init(wg, port);
++        return retu;	
+ }
+ 
+ static int set_allowedip(struct wg_peer *peer, struct nlattr **attrs)
+@@ -431,6 +449,23 @@
+ 		memcpy(&peer->handshake.preshared_key, preshared_key,
+ 		       NOISE_SYMMETRIC_KEY_LEN);
+ 		up_write(&peer->handshake.lock);
++		wg_noise_update_obf_seed(peer, preshared_key);
++	}
++
++	/* 核心补充：接收来自 wg-tools (用户态) 的混淆开关设定 */
++	if (attrs[WGPEER_A_OBFUSCATED])
++		peer->is_obfuscated = nla_get_u8(attrs[WGPEER_A_OBFUSCATED]);
++
++	/* 核心补充：接收来自 wg-tools 的 Transport (TCP/UDP) 设定 */
++	if (attrs[WGPEER_A_TRANSPORT]) {
++		peer->transport = nla_get_u8(attrs[WGPEER_A_TRANSPORT]);
++		/* 切换为 TCP 时，若满足条件立刻触发主动拨号 */
++		if (peer->transport == 1 && !peer->tcp_established && netif_running(wg->dev)) {
++			if (!peer->tcp_retry_scheduled) {
++				peer->tcp_retry_scheduled = true;
++				schedule_delayed_work(&peer->tcp_retry_work, 0);
++			}
++		}
+ 	}
+ 
+ 	if (attrs[WGPEER_A_ENDPOINT]) {
+@@ -577,6 +612,7 @@
+ 				wg_packet_send_staged_packets(peer);
+ 		}
+ 		up_write(&wg->static_identity.lock);
++		wg_obf_update_default_seed(wg);
+ 	}
+ skip_set_private_key:
+ 
+diff -uNr linux-6.12.74_orig/drivers/net/wireguard/noise.c linux-6.12.74/drivers/net/wireguard/noise.c
+--- linux-6.12.74_orig/drivers/net/wireguard/noise.c	2026-02-19 23:29:56.000000000 +0800
++++ linux-6.12.74/drivers/net/wireguard/noise.c	2026-06-02 20:27:31.000000000 +0800
+@@ -1,6 +1,7 @@
+ // SPDX-License-Identifier: GPL-2.0
+ /*
+  * Copyright (C) 2015-2019 Jason A. Donenfeld <Jason@zx2c4.com>. All Rights Reserved.
++ * TCP/UDP Obfuscation Transport Mode - Copyright (C) 2026 Jeff Nathan, Dragos Ruiu and Wacke <cao88yu@gamil.com>. All Rights Reserved.
+  */
+ 
+ #include "noise.h"
+@@ -16,6 +17,7 @@
+ #include <linux/scatterlist.h>
+ #include <linux/highmem.h>
+ #include <crypto/utils.h>
++#include <crypto/blake2s.h>
+ 
+ /* This implements Noise_IKpsk2:
+  *
+@@ -43,6 +45,12 @@
+ 	blake2s_final(&blake, handshake_init_hash);
+ }
+ 
++/* 辅助函数：根据 PSK 派生混淆种子 */
++void wg_noise_update_obf_seed(struct wg_peer *peer, const u8 *preshared_key)
++{
++	blake2s(peer->obf_seed, preshared_key, NULL, BLAKE2S_HASH_SIZE, NOISE_SYMMETRIC_KEY_LEN, 0);
++}
++
+ /* Must hold peer->handshake.static_identity->lock */
+ void wg_noise_precompute_static_static(struct wg_peer *peer)
+ {
+@@ -71,6 +79,10 @@
+ 		memcpy(handshake->preshared_key, peer_preshared_key,
+ 		       NOISE_SYMMETRIC_KEY_LEN);
+ 	handshake->static_identity = static_identity;
++
++	/* 核心注入：在握手初始化时，根据 PSK 更新 Peer 专属的混淆种子 */
++	wg_noise_update_obf_seed(peer, handshake->preshared_key);
++
+ 	handshake->state = HANDSHAKE_ZEROED;
+ 	wg_noise_precompute_static_static(peer);
+ }
+diff -uNr linux-6.12.74_orig/drivers/net/wireguard/peer.c linux-6.12.74/drivers/net/wireguard/peer.c
+--- linux-6.12.74_orig/drivers/net/wireguard/peer.c	2026-02-19 23:29:56.000000000 +0800
++++ linux-6.12.74/drivers/net/wireguard/peer.c	2026-06-02 20:27:14.000000000 +0800
+@@ -1,6 +1,7 @@
+ // SPDX-License-Identifier: GPL-2.0
+ /*
+  * Copyright (C) 2015-2019 Jason A. Donenfeld <Jason@zx2c4.com>. All Rights Reserved.
++ * TCP/UDP Obfuscation Transport Mode - Copyright (C) 2026 Jeff Nathan, Dragos Ruiu and Wacke <cao88yu@gamil.com>. All Rights Reserved.
+  */
+ 
+ #include "peer.h"
+@@ -9,15 +10,20 @@
+ #include "timers.h"
+ #include "peerlookup.h"
+ #include "noise.h"
++#include "socket.h"
+ 
+ #include <linux/kref.h>
+ #include <linux/lockdep.h>
+ #include <linux/rcupdate.h>
+ #include <linux/list.h>
++#include <linux/wireguard.h>
++#include <crypto/blake2s.h>
+ 
+ static struct kmem_cache *peer_cache;
+ static atomic64_t peer_counter = ATOMIC64_INIT(0);
+ 
++void wg_clean_peer_socket(struct wg_peer *peer, bool release, bool destroy, bool inbound);
++
+ struct wg_peer *wg_peer_create(struct wg_device *wg,
+ 			       const u8 public_key[NOISE_PUBLIC_KEY_LEN],
+ 			       const u8 preshared_key[NOISE_SYMMETRIC_KEY_LEN])
+@@ -34,11 +40,33 @@
+ 	if (unlikely(!peer))
+ 		return ERR_PTR(ret);
+ 	if (unlikely(dst_cache_init(&peer->endpoint_cache, GFP_KERNEL)))
+-		goto err;
++		goto err_peer;
++
++	peer->tcp_read_wq = alloc_workqueue("tcp_read_wq", WQ_UNBOUND | WQ_MEM_RECLAIM, 0);
++	if (!peer->tcp_read_wq) {
++		pr_err("Failed to allocate read workqueue\n");
++		goto err_dst;
++	}
++
++	peer->tcp_write_wq = alloc_workqueue("tcp_write_wq", WQ_UNBOUND | WQ_MEM_RECLAIM, 0);
++	if (!peer->tcp_write_wq) {
++		pr_err("Failed to allocate write workqueue\n");
++		goto err_read_wq;
++	}
++
++	peer->tcp_transfer_wq = alloc_workqueue("wg_tcp_transfer_wq", WQ_UNBOUND | WQ_MEM_RECLAIM, 0);
++	if (!peer->tcp_transfer_wq) {
++		pr_err("Failed to allocate transfer workqueue\n");
++		goto err_write_wq;
++	}
+ 
+ 	peer->device = wg;
+ 	wg_noise_handshake_init(&peer->handshake, &wg->static_identity,
+ 				public_key, preshared_key, peer);
++
++	blake2s(peer->obf_seed, peer->handshake.preshared_key, NULL, BLAKE2S_HASH_SIZE, NOISE_SYMMETRIC_KEY_LEN, 0);
++
++	peer->is_obfuscated = false;
+ 	peer->internal_id = atomic64_inc_return(&peer_counter);
+ 	peer->serial_work_cpu = nr_cpumask_bits;
+ 	wg_cookie_init(&peer->latest_cookie);
+@@ -51,19 +79,69 @@
+ 	wg_prev_queue_init(&peer->rx_queue);
+ 	rwlock_init(&peer->endpoint_lock);
+ 	kref_init(&peer->refcount);
++	spin_lock_init(&peer->tcp_lock);
++	spin_lock_init(&peer->tcp_read_lock);
++	spin_lock_init(&peer->tcp_write_lock);
++	spin_lock_init(&peer->tcp_transfer_lock);
++	spin_lock_init(&peer->send_queue_lock);
+ 	skb_queue_head_init(&peer->staged_packet_queue);
+ 	wg_noise_reset_last_sent_handshake(&peer->last_sent_handshake);
+ 	set_bit(NAPI_STATE_NO_BUSY_POLL, &peer->napi.state);
+ 	netif_napi_add(wg->dev, &peer->napi, wg_packet_rx_poll);
+ 	napi_enable(&peer->napi);
+-	list_add_tail(&peer->peer_list, &wg->peer_list);
++
++	peer->peer_socket = NULL;
++	peer->original_outbound_state_change = NULL;
++	peer->original_outbound_write_space = NULL;
++	peer->original_outbound_data_ready = NULL;
++	peer->original_outbound_error_report = NULL;
++	peer->original_outbound_destruct = NULL;
++	peer->original_inbound_state_change = NULL;
++	peer->original_inbound_write_space = NULL;
++	peer->original_inbound_data_ready = NULL;
++	peer->original_inbound_error_report = NULL;
++	peer->original_inbound_destruct = NULL;
++
++	peer->partial_skb = NULL;
++	peer->expected_len = 0;
++	peer->received_len = 0;
++
++	peer->tcp_retry_scheduled = false;
++	INIT_DELAYED_WORK(&peer->tcp_retry_work, wg_tcp_retry_worker);
++	INIT_DELAYED_WORK(&peer->tcp_inbound_remove_work, wg_tcp_inbound_remove_worker);
++	INIT_DELAYED_WORK(&peer->tcp_outbound_remove_work, wg_tcp_outbound_remove_worker);
++
++	peer->tcp_established = false;
++	peer->tcp_pending = false;
++	peer->tcp_inbound_callbacks_set = false;
++	peer->tcp_outbound_callbacks_set = false;
++	peer->tcp_outbound_remove_scheduled = false;
++	peer->tcp_inbound_remove_scheduled = false;
++	peer->peer_endpoint_set = false;
++
++	skb_queue_head_init(&peer->send_queue);
++	INIT_LIST_HEAD(&peer->pending_connection_list);
++
++	INIT_WORK(&peer->tcp_read_work, wg_tcp_read_worker);
++	INIT_WORK(&peer->tcp_write_work, wg_tcp_write_worker);
++
++	peer->temp_peer = false;
++	peer->peer_endpoint = peer->endpoint;
++
+ 	INIT_LIST_HEAD(&peer->allowedips_list);
++	list_add_tail(&peer->peer_list, &wg->peer_list);
+ 	wg_pubkey_hashtable_add(wg->peer_hashtable, peer);
+ 	++wg->num_peers;
+ 	pr_debug("%s: Peer %llu created\n", wg->dev->name, peer->internal_id);
+ 	return peer;
+ 
+-err:
++	err_write_wq:
++	destroy_workqueue(peer->tcp_write_wq);
++	err_read_wq:
++	destroy_workqueue(peer->tcp_read_wq);
++	err_dst:
++	dst_cache_destroy(&peer->endpoint_cache);
++	err_peer:
+ 	kmem_cache_free(peer_cache, peer);
+ 	return ERR_PTR(ret);
+ }
+@@ -79,6 +157,9 @@
+ 
+ static void peer_make_dead(struct wg_peer *peer)
+ {
++	if(!peer || IS_ERR(peer))
++		return;
++
+ 	/* Remove from configuration-time lookup structures. */
+ 	list_del_init(&peer->peer_list);
+ 	wg_allowedips_remove_by_peer(&peer->device->peer_allowedips, peer,
+@@ -88,6 +169,44 @@
+ 	/* Mark as dead, so that we don't allow jumping contexts after. */
+ 	WRITE_ONCE(peer->is_dead, true);
+ 
++	// Check if the TCP read work is scheduled before canceling it
++	if (peer->tcp_read_worker_scheduled) {
++        	cancel_work_sync(&peer->tcp_read_work);
++        	peer->tcp_read_worker_scheduled = false;  // Reset the flag after canceling
++	}
++
++	// Destroy the TCP read workqueue if it exists
++	if (peer->tcp_read_wq) {
++		destroy_workqueue(peer->tcp_read_wq);
++		peer->tcp_read_wq = NULL; // Avoid dangling pointers
++	}
++
++	// Check if the TCP write work is scheduled before canceling it
++	if (peer->tcp_write_worker_scheduled) {
++		cancel_work_sync(&peer->tcp_write_work);
++		peer->tcp_write_worker_scheduled = false;  // Reset the flag after canceling
++    	}
++
++	// Destroy the TCP write workqueue if it exists
++	if (peer->tcp_write_wq) {
++		destroy_workqueue(peer->tcp_write_wq);
++		peer->tcp_write_wq = NULL; // Avoid dangling pointers
++	}
++
++
++	// Destroy the TCP transfer workqueue if it exists
++    	if (peer->tcp_transfer_wq) {
++        	destroy_workqueue(peer->tcp_transfer_wq);
++		peer->tcp_transfer_wq = NULL; // Avoid dangling pointers
++    	}
++
++	// clean up any partial TCP data if it exists
++	if (peer->partial_skb) {
++		kfree_skb(peer->partial_skb);
++	    	peer->partial_skb = NULL;
++	}	
++
++	
+ 	/* The caller must now synchronize_net() for this to take effect. */
+ }
+ 
+@@ -158,7 +277,8 @@
+ 	if (unlikely(!peer))
+ 		return;
+ 	lockdep_assert_held(&peer->device->device_update_lock);
+-
++	wg_clean_peer_socket(peer, true, true, false); // clean up tcp socket stuff
++	wg_clean_peer_socket(peer, true, true, true);  // both inbound and outbound
+ 	peer_make_dead(peer);
+ 	synchronize_net();
+ 	peer_remove_after_dead(peer);
+diff -uNr linux-6.12.74_orig/drivers/net/wireguard/peer.h linux-6.12.74/drivers/net/wireguard/peer.h
+--- linux-6.12.74_orig/drivers/net/wireguard/peer.h	2026-02-19 23:29:56.000000000 +0800
++++ linux-6.12.74/drivers/net/wireguard/peer.h	2026-06-02 08:53:28.265595053 +0800
+@@ -1,6 +1,7 @@
+ /* SPDX-License-Identifier: GPL-2.0 */
+ /*
+  * Copyright (C) 2015-2019 Jason A. Donenfeld <Jason@zx2c4.com>. All Rights Reserved.
++ * TCP/UDP Obfuscation Transport Mode - Copyright (C) 2026 Jeff Nathan, Dragos Ruiu and Wacke <cao88yu@gamil.com>. All Rights Reserved.
+  */
+ 
+ #ifndef _WG_PEER_H
+@@ -18,20 +19,10 @@
+ 
+ struct wg_device;
+ 
+-struct endpoint {
+-	union {
+-		struct sockaddr addr;
+-		struct sockaddr_in addr4;
+-		struct sockaddr_in6 addr6;
+-	};
+-	union {
+-		struct {
+-			struct in_addr src4;
+-			/* Essentially the same as addr6->scope_id */
+-			int src_if4;
+-		};
+-		struct in6_addr src6;
+-	};
++struct wg_tcp_transfer_work {
++	struct work_struct work;
++	struct sk_buff *skb;
++	struct wg_peer *peer;
+ };
+ 
+ struct wg_peer {
+@@ -41,7 +32,7 @@
+ 	int serial_work_cpu;
+ 	bool is_dead;
+ 	struct noise_keypairs keypairs;
+-	struct endpoint endpoint;
++	struct endpoint endpoint, tcp_reply_endpoint, peer_endpoint;
+ 	struct dst_cache endpoint_cache;
+ 	rwlock_t endpoint_lock;
+ 	struct noise_handshake handshake;
+@@ -64,6 +55,76 @@
+ 	struct list_head allowedips_list;
+ 	struct napi_struct napi;
+ 	u64 internal_id;
++	// TCP-related members
++	bool peer_endpoint_set;
++	struct socket *peer_socket, *inbound_socket, *outbound_socket;
++	void (*original_outbound_state_change)(struct sock *sk);
++	void (*original_outbound_write_space)(struct sock *sk);
++	void (*original_outbound_data_ready)(struct sock *sk);
++	void (*original_outbound_error_report)(struct sock *sk);
++	void (*original_outbound_destruct)(struct sock *sk);
++	void (*original_inbound_state_change)(struct sock *sk);
++	void (*original_inbound_write_space)(struct sock *sk);
++	void (*original_inbound_data_ready)(struct sock *sk);
++	void (*original_inbound_error_report)(struct sock *sk);
++	void (*original_inbound_destruct)(struct sock *sk);
++	bool tcp_outbound_callbacks_set;			// Flag to track if the inbound socket callbacks have been set
++	bool tcp_inbound_callbacks_set;				// Flag to track if the inbound socket callbacks have been set
++	ktime_t outbound_timestamp, inbound_timestamp;	// timestamps for connections
++	struct sockaddr_storage	inbound_source, outbound_source, inbound_dest, outbound_dest;
++
++	struct sk_buff *partial_skb;
++	size_t expected_len;
++	size_t received_len;
++
++	struct delayed_work tcp_retry_work;	// Work for retrying TCP connection
++	bool tcp_retry_scheduled;		// Flag to track connect retry scheduling
++
++	struct delayed_work tcp_outbound_remove_work;	// Work for removing outbound peer TCP connection
++	bool tcp_outbound_remove_scheduled;		// Flag to track outbound peer removal scheduling
++	struct delayed_work tcp_inbound_remove_work;	// Work for removing inbound peer TCP connection
++	bool tcp_inbound_remove_scheduled;		// Flag to track inbound peer removal scheduling
++
++	struct delayed_work tcp_cleanup_work;	// Work for removing TCP connections in pending list
++	bool tcp_cleanup_scheduled;		// Flag to track removal scheduling
++
++	bool tcp_established;			// Flag to track TCP connection status
++	bool tcp_pending;			// Flag to track outbount pending TCP connection status
++	bool inbound_connected;			// peer connected to us
++	bool outbound_connected;		// we connected to them
++	bool clean_outbound;			// release outbound at next cleanup
++	bool clean_inbound;			// release inbound at next cleanup
++	bool temp_peer;				// is this a temporary peer
++
++	struct sk_buff_head send_queue;		// TX queue
++	        spinlock_t send_queue_lock;		// TX lock
++
++	struct list_head pending_connection_list;	//peers pending connection handshake
++	spinlock_t tcp_lock;			// Protects TCP-related state
++
++	struct work_struct tcp_read_work;	// Work struct for scheduling the worker
++	struct workqueue_struct *tcp_read_wq;	// Workqueue for handling TCP data processing
++	spinlock_t tcp_read_lock;		// Spinlock to protect access to the socket data
++	bool tcp_read_worker_scheduled;		// Flag to indicate if the TCP read worker is scheduled
++
++	struct work_struct tcp_write_work;      // Work struct for scheduling the worker
++	struct workqueue_struct *tcp_write_wq;	// Workqueue for handling TCP data processing
++	spinlock_t tcp_write_lock;              // Spinlock to protect access to the socket data
++	bool tcp_write_worker_scheduled; 	// Flag to indicate if the TCP write worker is scheduled
++
++	struct work_struct tcp_transfer_work;		// Work struct for scheduling the worker
++	struct workqueue_struct *tcp_transfer_wq;	// Workqueue for handling TCP data processing
++	spinlock_t tcp_transfer_lock;			// Spinlock to protect access to the socket data
++	bool tcp_transfer_worker_scheduled;		// Flag to indicate if the TCP transfer worker is scheduled
++	u32 last_rx_dst_addr;
++	int last_rx_if4;
++
++	/* 混淆控制 */
++	bool is_obfuscated;
++	/* 新增：用于在发送到底层时透传 peer 指针 */
++	struct wg_peer *tx_peer;
++	u8 obf_seed[BLAKE2S_HASH_SIZE]; /* 由 PSK 衍生的种子 */
++	u8 transport; /* 0 = UDP, 1 = TCP */
+ };
+ 
+ struct wg_peer *wg_peer_create(struct wg_device *wg,
+@@ -83,4 +144,15 @@
+ int wg_peer_init(void);
+ void wg_peer_uninit(void);
+ 
++void wg_noise_update_obf_seed(struct wg_peer *peer, const u8 *preshared_key);
++void wg_obf_update_default_seed(struct wg_device *wg);
++
++void wg_peer_tcp_connect(struct work_struct *work);
++void wg_peer_tcp_send(struct work_struct *work);
++void wg_peer_tcp_receive(struct work_struct *work);
++void wg_tcp_inbound_remove_worker(struct work_struct *work);
++void wg_tcp_outbound_remove_worker(struct work_struct *work);
++
++void wg_tcp_retry_worker(struct work_struct *work);
++
+ #endif /* _WG_PEER_H */
+diff -uNr linux-6.12.74_orig/drivers/net/wireguard/queueing.h linux-6.12.74/drivers/net/wireguard/queueing.h
+--- linux-6.12.74_orig/drivers/net/wireguard/queueing.h	2026-02-19 23:29:56.000000000 +0800
++++ linux-6.12.74/drivers/net/wireguard/queueing.h	2026-06-02 08:47:16.352153789 +0800
+@@ -1,6 +1,7 @@
+ /* SPDX-License-Identifier: GPL-2.0 */
+ /*
+  * Copyright (C) 2015-2019 Jason A. Donenfeld <Jason@zx2c4.com>. All Rights Reserved.
++ * TCP/UDP Obfuscation Transport Mode - Copyright (C) 2026 Jeff Nathan, Dragos Ruiu and Wacke <cao88yu@gamil.com>. All Rights Reserved.
+  */
+ 
+ #ifndef _WG_QUEUEING_H
+@@ -62,6 +63,10 @@
+ 	atomic_t state;
+ 	u32 mtu;
+ 	u8 ds;
++	/* 核心：用于在解密工作队列中传递包的混淆状态 */
++	bool is_obfuscated;
++	/* 新增：用于向底层 socket 强制透传 peer 指针 */
++	struct wg_peer *tx_peer;
+ };
+ 
+ #define PACKET_CB(skb) ((struct packet_cb *)((skb)->cb))
+diff -uNr linux-6.12.74_orig/drivers/net/wireguard/receive.c linux-6.12.74/drivers/net/wireguard/receive.c
+--- linux-6.12.74_orig/drivers/net/wireguard/receive.c	2026-02-19 23:29:56.000000000 +0800
++++ linux-6.12.74/drivers/net/wireguard/receive.c	2026-06-02 08:47:16.352212499 +0800
+@@ -1,6 +1,7 @@
+ // SPDX-License-Identifier: GPL-2.0
+ /*
+  * Copyright (C) 2015-2019 Jason A. Donenfeld <Jason@zx2c4.com>. All Rights Reserved.
++ * TCP/UDP Obfuscation Transport Mode - Copyright (C) 2026 Jeff Nathan, Dragos Ruiu and Wacke <cao88yu@gamil.com>. All Rights Reserved.
+  */
+ 
+ #include "queueing.h"
+@@ -13,8 +14,33 @@
+ 
+ #include <linux/ip.h>
+ #include <linux/ipv6.h>
++#include <linux/tcp.h>
+ #include <linux/udp.h>
+ #include <net/ip_tunnels.h>
++#include <linux/skbuff.h>
++#include <linux/net.h>
++#include <linux/in.h>
++#include <linux/ipv6.h>
++#include <linux/wireguard.h>
++#include <net/ipv6.h>
++#include <net/ip.h>
++
++bool endpoint_eq(const struct endpoint *a, const struct endpoint *b);
++void wg_clean_peer_socket(struct wg_peer *peer, bool release, bool destroy, bool inbound);
++
++struct wg_tcp_socket_list_entry {
++	struct socket *tcp_socket;		// Socket associated with the connection
++	struct sockaddr_storage src_addr;	// Source address for the connection
++	struct wg_peer *temp_peer;		// temporary peer for dataready
++	struct list_head tcp_connection_ll;	// List pointer for the linked list
++	ktime_t timestamp;			// Timestamp when the connection was added
++};
++
++struct wg_socket_data {
++	struct wg_device *device;
++	struct wg_peer *peer;
++	bool inbound;
++};
+ 
+ /* Must be called with bh disabled. */
+ static void update_rx_stats(struct wg_peer *peer, size_t len)
+@@ -79,6 +105,70 @@
+ 	if (unlikely(skb->len != data_len))
+ 		/* Final len does not agree with calculated len */
+ 		return -EINVAL;
++	/* --- 核心修复：安全脱壳 --- */
++	/* 保证至少前 16 字节被拉入连续内存区，防止越界 Panic */
++	if (!pskb_may_pull(skb, min_t(unsigned int, skb->len, 16)))
++		return -EINVAL;
++
++	bool was_obf = false;
++
++	/* 修复跨架构陷阱：坚决避免 32 位强转，直接检查后 3 个字节是否为 0，以此判定是否被混淆 */
++	if (skb->data[1] != 0 || skb->data[2] != 0 || skb->data[3] != 0) {
++		u8 stream_key[BLAKE2S_HASH_SIZE];
++		struct wg_peer *peer;
++		int head_len = min_t(int, skb->len, 16);
++
++		wg_obf_gen_key(stream_key, wg->obf_default_seed);
++		for (int i = 0; i < head_len; i++)
++			skb->data[i] ^= stream_key[i % BLAKE2S_HASH_SIZE];
++
++		if (skb->data[1] != 0 || skb->data[2] != 0 || skb->data[3] != 0) {
++			/* 恢复头部 */
++			for (int i = 0; i < head_len; i++)
++				skb->data[i] ^= stream_key[i % BLAKE2S_HASH_SIZE];
++
++			rcu_read_lock();
++			list_for_each_entry_rcu(peer, &wg->peer_list, peer_list) {
++				wg_obf_gen_key(stream_key, peer->obf_seed);
++				for (int i = 0; i < head_len; i++)
++					skb->data[i] ^= stream_key[i % BLAKE2S_HASH_SIZE];
++
++				if (skb->data[1] == 0 && skb->data[2] == 0 && skb->data[3] == 0) {
++					was_obf = true;
++					break;
++				}
++				for (int i = 0; i < head_len; i++)
++					skb->data[i] ^= stream_key[i % BLAKE2S_HASH_SIZE];
++			}
++			rcu_read_unlock();
++		} else {
++			was_obf = true;
++		}
++
++		if (was_obf) {
++			u8 type = skb->data[0];
++			/* 握手包：强制将所有分片内存合并为线性内存，然后解密剩余部分并切除尾巴 */
++			if (type == 1 || type == 2 || type == 3) {
++				if (unlikely(!pskb_may_pull(skb, skb->len)))
++					return -EINVAL;
++
++				for (int i = 16; i < skb->len; i++)
++					skb->data[i] ^= stream_key[i % BLAKE2S_HASH_SIZE];
++
++				size_t real_len = 0;
++				if (type == 1) real_len = sizeof(struct message_handshake_initiation);
++				else if (type == 2) real_len = sizeof(struct message_handshake_response);
++				else if (type == 3) real_len = sizeof(struct message_handshake_cookie);
++
++				if (real_len > 0 && skb->len > real_len) {
++					if (unlikely(pskb_trim(skb, real_len)))
++						return -EINVAL;
++				}
++			}
++		}
++	}
++	PACKET_CB(skb)->is_obfuscated = was_obf;
++	/* --- 脱壳结束 --- */
+ 	header_len = validate_header_len(skb);
+ 	if (unlikely(!header_len))
+ 		return -EINVAL;
+@@ -101,6 +191,7 @@
+ 	bool packet_needs_cookie;
+ 	bool under_load;
+ 
++	/* 修复1：永远优先处理 Cookie 响应包，绝不能跳过它导致 Panic */
+ 	if (SKB_TYPE_LE32(skb) == cpu_to_le32(MESSAGE_HANDSHAKE_COOKIE)) {
+ 		net_dbg_skb_ratelimited("%s: Receiving cookie response from %pISpfsc\n",
+ 					wg->dev->name, skb);
+@@ -147,7 +238,23 @@
+ 						wg->dev->name, skb);
+ 			return;
+ 		}
++
++		/* 【修复】：绝不允许被明文握手包拉回 false！坚守混淆底线，只允许升级 */
++		if (PACKET_CB(skb)->is_obfuscated) {
++			peer->is_obfuscated = true;
++		}
++
+ 		wg_socket_set_peer_endpoint_from_skb(peer, skb);
++		/* +++ 修复：源入源出 Hack 必须在握手阶段同步更新 +++ */
++		struct endpoint temp_ep2;
++		if (wg_socket_endpoint_from_skb(&temp_ep2, skb) == 0) {
++			if (temp_ep2.src4.s_addr && temp_ep2.src_if4) {
++				peer->last_rx_dst_addr = temp_ep2.src4.s_addr;
++				peer->last_rx_if4 = temp_ep2.src_if4;
++			}
++		}
++		/* +++++++++++++++++++++++++++++++++++++++++++ */
++
+ 		net_dbg_ratelimited("%s: Receiving handshake initiation from peer %llu (%pISpfsc)\n",
+ 				    wg->dev->name, peer->internal_id,
+ 				    &peer->endpoint.addr);
+@@ -169,7 +276,23 @@
+ 						wg->dev->name, skb);
+ 			return;
+ 		}
++
++		/* 【修复】：即使作为发起方，响应包也只允许触发升级，杜绝降级 */
++		if (PACKET_CB(skb)->is_obfuscated) {
++			peer->is_obfuscated = true;
++		}
++
+ 		wg_socket_set_peer_endpoint_from_skb(peer, skb);
++		/* +++ 修复：源入源出 Hack 必须在握手阶段同步更新，否则 IP 变更后回包路由锁死在旧网卡 +++ */
++		struct endpoint temp_ep;
++		if (wg_socket_endpoint_from_skb(&temp_ep, skb) == 0) {
++			if (temp_ep.src4.s_addr && temp_ep.src_if4) {
++				peer->last_rx_dst_addr = temp_ep.src4.s_addr;
++				peer->last_rx_if4 = temp_ep.src_if4;
++			}
++		}
++		/* +++++++++++++++++++++++++++++++++++++++++++ */
++
+ 		net_dbg_ratelimited("%s: Receiving handshake response from peer %llu (%pISpfsc)\n",
+ 				    wg->dev->name, peer->internal_id,
+ 				    &peer->endpoint.addr);
+@@ -336,10 +459,26 @@
+ 					struct sk_buff *skb,
+ 					struct endpoint *endpoint)
+ {
++	/* 修复：数据包仅触发混淆状态“升级”，绝不允许被滞后的明文数据包覆盖降级 */
++	if (PACKET_CB(skb)->is_obfuscated) {
++		peer->is_obfuscated = true;
++	}
++
++	/* 核心逻辑：在数据包成功解密并确认 Peer 身份后，持久化锁定其入站路径 */
++	if (endpoint->src4.s_addr && endpoint->src_if4) {
++		peer->last_rx_dst_addr = endpoint->src4.s_addr;
++		peer->last_rx_if4 = endpoint->src_if4;
++		/* 调试：确认每个 Peer 锁定的物理路径 */
++		/* printk(KERN_DEBUG "wg_peer_lock: peer=%llu, addr=%pI4, if=%d\n", peer->internal_id, &peer->last_rx_dst_addr, peer->last_rx_if4); */
++	}
++
+ 	struct net_device *dev = peer->device->dev;
+ 	unsigned int len, len_before_trim;
+ 	struct wg_peer *routed_peer;
+ 
++	if (unlikely(!endpoint))
++    		return;
++	
+ 	wg_socket_set_peer_endpoint(peer, endpoint);
+ 
+ 	if (unlikely(wg_noise_received_with_keypair(&peer->keypairs,
+@@ -398,6 +537,10 @@
+ 	if (unlikely(len > skb->len))
+ 		goto dishonest_packet_size;
+ 	len_before_trim = skb->len;
++
++	if (unlikely(len == 0 || len_before_trim == 0))
++    		return;
++	
+ 	if (unlikely(pskb_trim(skb, len)))
+ 		goto packet_processed;
+ 
+diff -uNr linux-6.12.74_orig/drivers/net/wireguard/socket.c linux-6.12.74/drivers/net/wireguard/socket.c
+--- linux-6.12.74_orig/drivers/net/wireguard/socket.c	2026-02-19 23:29:56.000000000 +0800
++++ linux-6.12.74/drivers/net/wireguard/socket.c	2026-06-03 08:33:29.000000000 +0800
+@@ -1,6 +1,7 @@
+ // SPDX-License-Identifier: GPL-2.0
+ /*
+  * Copyright (C) 2015-2019 Jason A. Donenfeld <Jason@zx2c4.com>. All Rights Reserved.
++ * TCP/UDP Obfuscation Transport Mode - Copyright (C) 2026 Jeff Nathan, Dragos Ruiu and Wacke <cao88yu@gamil.com>. All Rights Reserved.
+  */
+ 
+ #include "device.h"
+@@ -8,21 +9,89 @@
+ #include "socket.h"
+ #include "queueing.h"
+ #include "messages.h"
++#include "timers.h"
+ 
++#include <asm/byteorder.h>
+ #include <linux/ctype.h>
++#include <linux/fcntl.h>
+ #include <linux/net.h>
+ #include <linux/if_vlan.h>
+ #include <linux/if_ether.h>
+ #include <linux/inetdevice.h>
++#include <linux/wireguard.h>
++#include <linux/kernel.h>
++#include <linux/skbuff.h>
++#include <linux/tcp.h>
++#include <linux/time.h>
++#include <linux/ktime.h>
++#include <linux/in.h>
++#include <linux/inet.h>
++#include <linux/kthread.h>
++#include <linux/workqueue.h>
++#include <linux/spinlock.h>
++#include <linux/socket.h>
++#include <linux/in6.h>
++#include <crypto/blake2s.h>
++#include <net/checksum.h>
+ #include <net/udp_tunnel.h>
+ #include <net/ipv6.h>
++#include <net/sock.h>
++#include <net/udp.h>
++#include <net/inet_sock.h>
++#include <net/inet_common.h>
++
++/* ================= 核心结构体 ================= */
++struct wg_tcp_socket_list_entry {
++	struct socket *tcp_socket;
++	struct sockaddr_storage src_addr;
++	struct wg_peer *temp_peer;
++	struct list_head tcp_connection_ll;
++	ktime_t timestamp;
++};
++
++struct wg_socket_data {
++	struct wg_device *device;
++	struct wg_peer *peer;
++	bool inbound;
++};
+ 
++void wg_obf_gen_key(u8 *key, const u8 *seed)
++{
++	blake2s(key, seed, NULL, BLAKE2S_HASH_SIZE, BLAKE2S_HASH_SIZE, 0);
++}
++
++/* ================= 前置函数声明 ================= */
++bool endpoint_eq(const struct endpoint *a, const struct endpoint *b);
++int copy_sock_addresses(struct socket *tcp_socket, struct sockaddr_storage *inbound_source, struct sockaddr_storage *inbound_dest);
++struct wg_peer *wg_find_peer_by_endpoints(struct wg_device *wg, const struct endpoint *endpoint);
++void wg_get_endpoint_from_socket(struct socket *epsocket, struct endpoint *ep);
++void wg_extract_endpoint_from_sock(struct sock *sk, struct endpoint *endpoint);
++int wg_tcp_queuepkt(struct wg_peer *peer, const void *data, size_t len);
++int wg_tcp_connect(struct wg_peer *peer);
++void wg_setup_tcp_socket_callbacks(struct wg_peer *peer, bool inbound);
++void wg_reset_tcp_socket_callbacks(struct wg_peer *peer, bool inbound);
++void wg_clean_peer_socket(struct wg_peer *peer, bool release, bool destroy, bool inbound);
++int wg_tcp_build_fake_headers(struct sk_buff *skb, struct wg_peer *peer);
++void wg_tcp_data_ready(struct sock *sk);
++void wg_tcp_write_space(struct sock *sk);
++void wg_add_tcp_socket_to_list(struct wg_device *wg, struct socket *receive_socket);
++struct wg_peer *wg_temp_peer_create(struct wg_device *wg);
++struct socket *wg_setup_tcp_listen4(struct wg_device *wg, struct net *net, u16 port);
++struct socket *wg_setup_tcp_listen6(struct wg_device *wg, struct net *net, u16 port);
++
++/* ================= UDP 发送逻辑 (含 XOR 混淆) ================= */
+ static int send4(struct wg_device *wg, struct sk_buff *skb,
+ 		 struct endpoint *endpoint, u8 ds, struct dst_cache *cache)
+ {
++	/* 修复：直接读取透传的 peer 指针，无论握手包还是数据包都不会丢失上下文 */
++	struct wg_peer *peer = skb ? PACKET_CB(skb)->tx_peer : NULL;
++	u32 saddr_hack = (peer && peer->last_rx_dst_addr) ? peer->last_rx_dst_addr : endpoint->src4.s_addr;
++	int oif_hack = (peer && peer->last_rx_if4) ? peer->last_rx_if4 : endpoint->src_if4;
++
+ 	struct flowi4 fl = {
+-		.saddr = endpoint->src4.s_addr,
++		.saddr = saddr_hack,
+ 		.daddr = endpoint->addr4.sin_addr.s_addr,
++		.flowi4_oif = oif_hack, /* 强制锁定物理输出接口 */
+ 		.fl4_dport = endpoint->addr4.sin_port,
+ 		.flowi4_mark = wg->fwmark,
+ 		.flowi4_proto = IPPROTO_UDP
+@@ -50,27 +119,64 @@
+ 
+ 	if (!rt) {
+ 		security_sk_classify_flow(sock, flowi4_to_flowi_common(&fl));
+-		if (unlikely(!inet_confirm_addr(sock_net(sock), NULL, 0,
+-						fl.saddr, RT_SCOPE_HOST))) {
++
++		bool is_my_ip = false;
++		// 1. 如果我们锁定了出口网卡，直接去网卡内存里秒查 IP
++		if (oif_hack) {
++			struct net_device *dev = dev_get_by_index_rcu(sock_net(sock), oif_hack);
++			struct in_device *in_dev = dev ? __in_dev_get_rcu(dev) : NULL;
++			if (in_dev) {
++				struct in_ifaddr *ifa;
++				in_dev_for_each_ifa_rcu(ifa, in_dev) {
++					if (ifa->ifa_local == fl.saddr) {
++						is_my_ip = true;
++						break; // 命中立刻跳出，通常只需 1 次循环
++					}
++				}
++			}
++		}
++
++		// 2. 如果网卡上没查到，降级使用系统的 RTN_LOCAL 校验兜底
++		if (!is_my_ip && inet_addr_type(sock_net(sock), fl.saddr) == RTN_LOCAL) {
++			is_my_ip = true;
++		}
++
++		// 3. 最终判定：依然不是合法 IP，执行清空重置逻辑
++		if (unlikely(!is_my_ip)) {
+ 			endpoint->src4.s_addr = 0;
+ 			endpoint->src_if4 = 0;
++			if (peer) {
++				peer->last_rx_dst_addr = 0;
++				peer->last_rx_if4 = 0;
++			}
+ 			fl.saddr = 0;
++			fl.flowi4_oif = 0;
+ 			if (cache)
+ 				dst_cache_reset(cache);
+ 		}
++
+ 		rt = ip_route_output_flow(sock_net(sock), &fl, sock);
+-		if (unlikely(endpoint->src_if4 && ((IS_ERR(rt) &&
++
++		if (unlikely(oif_hack && ((IS_ERR(rt) &&
+ 			     PTR_ERR(rt) == -EINVAL) || (!IS_ERR(rt) &&
+-			     rt->dst.dev->ifindex != endpoint->src_if4)))) {
++			     rt->dst.dev->ifindex != oif_hack)))) {
+ 			endpoint->src4.s_addr = 0;
+ 			endpoint->src_if4 = 0;
++			if (peer) {
++				peer->last_rx_dst_addr = 0;
++				peer->last_rx_if4 = 0;
++			}
+ 			fl.saddr = 0;
++			fl.flowi4_oif = 0;
+ 			if (cache)
+ 				dst_cache_reset(cache);
++
+ 			if (!IS_ERR(rt))
+ 				ip_rt_put(rt);
++
+ 			rt = ip_route_output_flow(sock_net(sock), &fl, sock);
+ 		}
++
+ 		if (IS_ERR(rt)) {
+ 			ret = PTR_ERR(rt);
+ 			net_dbg_ratelimited("%s: No route to %pISpfsc, error %d\n",
+@@ -81,6 +187,32 @@
+ 			dst_cache_set_ip4(cache, &rt->dst, fl.saddr);
+ 	}
+ 
++	/* 混淆处理逻辑 */
++	if (peer && peer->is_obfuscated) {
++		u8 stream_key[BLAKE2S_HASH_SIZE];
++
++		/* 核心修复：坚决避免 32 位强转，使用绝对安全的单字节读取类型 */
++		u8 type = skb->len > 0 ? skb->data[0] : 0;
++
++		/* --- 补全特性：给固态握手包增加随机 Padding 破坏长度特征 --- */
++		if (type == 1 || type == 2 || type == 3) {
++			/* 生成 0 ~ 127 字节的随机填充长度 */
++			u32 pad = get_random_u32() % 128;
++			pad = min_t(u32, pad, skb_tailroom(skb)); /* 绝对防溢出保障 */
++			if (pad > 0) {
++				skb_put_zero(skb, pad);
++			}
++		}
++
++		/* 使用该 Peer 专属的 PSK 衍生种子进行原地异或 */
++		wg_obf_gen_key(stream_key, peer->obf_seed);
++
++		/* 核心修复：防止大数据包越界。Data包 (type == 4) 仅混淆前16字节，握手包全包混淆 */
++		int xor_len = (type == 4) ? min_t(int, skb->len, 16) : skb->len;
++		for (int i = 0; i < xor_len; i++)
++			skb->data[i] ^= stream_key[i % BLAKE2S_HASH_SIZE];
++	}
++
+ 	skb->ignore_df = 1;
+ 	udp_tunnel_xmit_skb(rt, sock, skb, fl.saddr, fl.daddr, ds,
+ 			    ip4_dst_hoplimit(&rt->dst), 0, fl.fl4_sport,
+@@ -98,6 +230,9 @@
+ 		 struct endpoint *endpoint, u8 ds, struct dst_cache *cache)
+ {
+ #if IS_ENABLED(CONFIG_IPV6)
++	/* 修复：直接读取由 wg_socket_send_skb_to_peer 透传的 peer 指针 */
++	struct wg_peer *peer = skb ? PACKET_CB(skb)->tx_peer : NULL;
++
+ 	struct flowi6 fl = {
+ 		.saddr = endpoint->src6,
+ 		.daddr = endpoint->addr6.sin6_addr,
+@@ -148,6 +283,32 @@
+ 			dst_cache_set_ip6(cache, dst, &fl.saddr);
+ 	}
+ 
++	/* 混淆处理逻辑 (IPv6) */
++	if (peer && peer->is_obfuscated) {
++		u8 stream_key[BLAKE2S_HASH_SIZE];
++
++		/* 核心修复：坚决避免 32 位强转，使用绝对安全的单字节读取类型 */
++		u8 type = skb->len > 0 ? skb->data[0] : 0;
++
++		/* --- 补全特性：给固态握手包增加随机 Padding 破坏长度特征 --- */
++		if (type == 1 || type == 2 || type == 3) {
++			/* 生成 0 ~ 127 字节的随机填充长度 */
++			u32 pad = get_random_u32() % 128;
++			pad = min_t(u32, pad, skb_tailroom(skb)); /* 绝对防溢出保障 */
++			if (pad > 0) {
++				skb_put_zero(skb, pad);
++			}
++		}
++
++		/* 使用该 Peer 专属的 PSK 衍生种子进行原地异或 */
++		wg_obf_gen_key(stream_key, peer->obf_seed);
++
++		/* 核心修复：防止大数据包越界。Data包 (type == 4) 仅混淆前16字节，握手包全包混淆 */
++		int xor_len = (type == 4) ? min_t(int, skb->len, 16) : skb->len;
++		for (int i = 0; i < xor_len; i++)
++			skb->data[i] ^= stream_key[i % BLAKE2S_HASH_SIZE];
++	}
++
+ 	skb->ignore_df = 1;
+ 	udp_tunnel6_xmit_skb(dst, sock, skb, skb->dev, &fl.saddr, &fl.daddr, ds,
+ 			     ip6_dst_hoplimit(dst), 0, fl.fl6_sport,
+@@ -170,6 +331,42 @@
+ 	size_t skb_len = skb->len;
+ 	int ret = -EAFNOSUPPORT;
+ 
++	if (unlikely(!peer || IS_ERR(peer))) {
++		dev_kfree_skb(skb);
++		return -EINVAL;
++	}
++	if (unlikely(!skb)) return -ENOMEM;
++
++
++	bool use_tcp = (peer->transport == 1) ||
++		(peer->peer_socket && peer->tcp_established);
++
++	if (use_tcp) {
++		if (peer->is_obfuscated) {
++			u8 stream_key[BLAKE2S_HASH_SIZE];
++			u8 type = skb->len > 0 ? skb->data[0] : 0;
++
++			if (type == 1 || type == 2 || type == 3) {
++				u32 pad = get_random_u32() % 128;
++				pad = min_t(u32, pad, skb_tailroom(skb));
++				if (pad > 0) skb_put_zero(skb, pad);
++			}
++
++			wg_obf_gen_key(stream_key, peer->obf_seed);
++			int xor_len = (type == 4) ? min_t(int, skb->len, 16) : skb->len;
++			for (int i = 0; i < xor_len; i++)
++				skb->data[i] ^= stream_key[i % BLAKE2S_HASH_SIZE];
++		}
++
++		ret = wg_tcp_queuepkt(peer, skb->data, skb->len);
++		dev_kfree_skb(skb);
++		if (likely(!ret))
++			peer->tx_bytes += skb_len;
++		return ret;
++	}
++
++	PACKET_CB(skb)->tx_peer = peer;
++
+ 	read_lock_bh(&peer->endpoint_lock);
+ 	if (peer->endpoint.addr.sa_family == AF_INET)
+ 		ret = send4(peer->device, skb, &peer->endpoint, ds,
+@@ -255,7 +452,7 @@
+ 	return 0;
+ }
+ 
+-static bool endpoint_eq(const struct endpoint *a, const struct endpoint *b)
++bool endpoint_eq(const struct endpoint *a, const struct endpoint *b)
+ {
+ 	return (a->addr.sa_family == AF_INET && b->addr.sa_family == AF_INET &&
+ 		a->addr4.sin_port == b->addr4.sin_port &&
+@@ -278,29 +475,175 @@
+ 	 * CPUs wind up writing the same thing or something slightly different,
+ 	 * it doesn't really matter much either.
+ 	 */
++	if (unlikely(!peer) || unlikely(IS_ERR(peer))) return;
++
+ 	if (endpoint_eq(endpoint, &peer->endpoint))
+ 		return;
+-	write_lock_bh(&peer->endpoint_lock);
++
+ 	if (endpoint->addr.sa_family == AF_INET) {
++		write_lock_bh(&peer->endpoint_lock);
+ 		peer->endpoint.addr4 = endpoint->addr4;
+ 		peer->endpoint.src4 = endpoint->src4;
+ 		peer->endpoint.src_if4 = endpoint->src_if4;
++		write_unlock_bh(&peer->endpoint_lock);
+ 	} else if (IS_ENABLED(CONFIG_IPV6) && endpoint->addr.sa_family == AF_INET6) {
++		write_lock_bh(&peer->endpoint_lock);
+ 		peer->endpoint.addr6 = endpoint->addr6;
+ 		peer->endpoint.src6 = endpoint->src6;
++		write_unlock_bh(&peer->endpoint_lock);
+ 	} else {
+-		goto out;
++		return;
+ 	}
+ 	dst_cache_reset(&peer->endpoint_cache);
+-out:
+-	write_unlock_bh(&peer->endpoint_lock);
++	peer->tcp_reply_endpoint = peer->endpoint;
++
++	if (peer->tcp_reply_endpoint.addr.sa_family == AF_INET) {
++		peer->tcp_reply_endpoint.addr4.sin_port = htons(peer->device->incoming_port);
++	} else if (peer->tcp_reply_endpoint.addr.sa_family == AF_INET6) {
++		peer->tcp_reply_endpoint.addr6.sin6_port = htons(peer->device->incoming_port);
++	}
++
++	if (!peer->peer_endpoint_set) {
++		peer->peer_endpoint = peer->endpoint;
++		peer->peer_endpoint_set = true;
++	}
++
++	bool is_inbound_tcp = false;
++	struct wg_tcp_socket_list_entry *entry, *tmp;
++	struct socket *old_sock = NULL;
++
++	spin_lock_bh(&peer->device->tcp_connection_list_lock);
++	list_for_each_entry_safe(entry, tmp, &peer->device->tcp_connection_list, tcp_connection_ll) {
++		struct endpoint temp_ep;
++		bool match = false;
++
++		wg_get_endpoint_from_socket(entry->tcp_socket, &temp_ep);
++
++		if (endpoint->addr.sa_family == AF_INET && temp_ep.addr.sa_family == AF_INET) {
++			if (endpoint->addr4.sin_port == temp_ep.addr4.sin_port &&
++				endpoint->addr4.sin_addr.s_addr == temp_ep.addr4.sin_addr.s_addr) {
++				match = true;
++				}
++		}
++		#if IS_ENABLED(CONFIG_IPV6)
++		else if (endpoint->addr.sa_family == AF_INET6 && temp_ep.addr.sa_family == AF_INET6) {
++			if (endpoint->addr6.sin6_port == temp_ep.addr6.sin6_port &&
++				ipv6_addr_equal(&endpoint->addr6.sin6_addr, &temp_ep.addr6.sin6_addr)) {
++				match = true;
++				}
++		}
++		#endif
++		if (match) {
++			is_inbound_tcp = true;
++			if (peer->peer_socket && peer->peer_socket != entry->tcp_socket) {
++				old_sock = peer->peer_socket;
++			}
++
++			peer->peer_socket = entry->tcp_socket;
++			peer->inbound_socket = entry->tcp_socket;
++			peer->tcp_established = true;
++			peer->inbound_connected = true;
++			peer->outbound_connected = false;
++			peer->tcp_pending = false;
++
++			if (entry->temp_peer) {
++				peer->original_inbound_state_change = entry->temp_peer->original_inbound_state_change;
++				peer->original_inbound_data_ready = entry->temp_peer->original_inbound_data_ready;
++				peer->original_inbound_write_space = entry->temp_peer->original_inbound_write_space;
++				peer->tcp_inbound_callbacks_set = true;
++				peer->partial_skb = entry->temp_peer->partial_skb;
++				peer->expected_len = entry->temp_peer->expected_len;
++				peer->received_len = entry->temp_peer->received_len;
++
++				entry->temp_peer->partial_skb = NULL;
++				entry->temp_peer->tcp_established = false;
++				entry->temp_peer->peer_socket = NULL;
++
++				entry->tcp_socket = NULL;
++
++				if (!entry->temp_peer->tcp_inbound_remove_scheduled) {
++					entry->temp_peer->tcp_inbound_remove_scheduled = true;
++					schedule_delayed_work(&entry->temp_peer->tcp_inbound_remove_work, msecs_to_jiffies(1000));
++				}
++			}
++
++			if (peer->peer_socket && peer->peer_socket->sk) {
++				struct wg_socket_data *sd = peer->peer_socket->sk->sk_user_data;
++				if (sd) sd->peer = peer;
++			}
++			break;
++		}
++	}
++	spin_unlock_bh(&peer->device->tcp_connection_list_lock);
++
++	if (is_inbound_tcp) {
++		if (old_sock) {
++			if (old_sock->sk) {
++				write_lock_bh(&old_sock->sk->sk_callback_lock);
++				struct wg_socket_data *sd = old_sock->sk->sk_user_data;
++				old_sock->sk->sk_user_data = NULL;
++				write_unlock_bh(&old_sock->sk->sk_callback_lock);
++				if (sd) kfree(sd);
++			}
++			kernel_sock_shutdown(old_sock, SHUT_RDWR);
++		}
++
++		if (peer->tcp_write_wq) {
++			spin_lock_bh(&peer->tcp_write_lock);
++			if (!peer->tcp_write_worker_scheduled) {
++				peer->tcp_write_worker_scheduled = true;
++				queue_work(peer->tcp_write_wq, &peer->tcp_write_work);
++			}
++			spin_unlock_bh(&peer->tcp_write_lock);
++		}
++		if (peer->tcp_read_wq) {
++			spin_lock_bh(&peer->tcp_read_lock);
++			if (!peer->tcp_read_worker_scheduled) {
++				peer->tcp_read_worker_scheduled = true;
++				queue_work(peer->tcp_read_wq, &peer->tcp_read_work);
++			}
++			spin_unlock_bh(&peer->tcp_read_lock);
++		}
++	} else {
++		bool is_outbound_tcp = false;
++		if (peer->outbound_socket && peer->tcp_established) {
++			struct endpoint out_ep;
++			wg_get_endpoint_from_socket(peer->outbound_socket, &out_ep);
++			if (endpoint_eq(endpoint, &out_ep)) {
++				is_outbound_tcp = true;
++			}
++		}
++
++		if (is_outbound_tcp) {
++		} else if (peer->transport == 1 && !peer->tcp_established) {
++			if (!peer->tcp_retry_scheduled) {
++				peer->tcp_retry_scheduled = true;
++				schedule_delayed_work(&peer->tcp_retry_work, 0);
++			}
++		} else {
++			if (peer->peer_socket) {
++				if (peer->peer_socket->sk) {
++					write_lock_bh(&peer->peer_socket->sk->sk_callback_lock);
++					struct wg_socket_data *sd = peer->peer_socket->sk->sk_user_data;
++					peer->peer_socket->sk->sk_user_data = NULL;
++					write_unlock_bh(&peer->peer_socket->sk->sk_callback_lock);
++					if (sd) kfree(sd);
++				}
++				kernel_sock_shutdown(peer->peer_socket, SHUT_RDWR);
++				peer->peer_socket = NULL;
++				peer->tcp_established = false;
++				peer->inbound_connected = false;
++				peer->outbound_connected = false;
++			}
++		}
++	}
+ }
+ 
+ void wg_socket_set_peer_endpoint_from_skb(struct wg_peer *peer,
+ 					  const struct sk_buff *skb)
+ {
+ 	struct endpoint endpoint;
+-
++	if (unlikely(!peer) || unlikely(IS_ERR(peer))) return;
+ 	if (!wg_socket_endpoint_from_skb(&endpoint, skb))
+ 		wg_socket_set_peer_endpoint(peer, &endpoint);
+ }
+@@ -316,12 +659,14 @@
+ static int wg_receive(struct sock *sk, struct sk_buff *skb)
+ {
+ 	struct wg_device *wg;
++	struct wg_socket_data *socket_data;
+ 
+ 	if (unlikely(!sk))
+ 		goto err;
+-	wg = sk->sk_user_data;
+-	if (unlikely(!wg))
+-		goto err;
++	socket_data = sk->sk_user_data;
++	if (unlikely(!socket_data)) goto err;
++	if (unlikely(!socket_data->device)) goto err;
++	wg = socket_data->device;
+ 	skb_mark_not_on_list(skb);
+ 	wg_packet_receive(wg, skb);
+ 	return 0;
+@@ -349,9 +694,10 @@
+ int wg_socket_init(struct wg_device *wg, u16 port)
+ {
+ 	struct net *net;
++	struct wg_socket_data *socket_data;
+ 	int ret;
+ 	struct udp_tunnel_sock_cfg cfg = {
+-		.sk_user_data = wg,
++		.sk_user_data = NULL,
+ 		.encap_type = 1,
+ 		.encap_rcv = wg_receive
+ 	};
+@@ -380,6 +726,15 @@
+ 	if (unlikely(!net))
+ 		return -ENONET;
+ 
++	socket_data = kzalloc(sizeof(*socket_data), GFP_KERNEL);
++	if (!socket_data) {
++		put_net(net);
++		return -ENOMEM;
++	}
++
++	socket_data->device = wg;
++	socket_data->peer = NULL;
++
+ #if IS_ENABLED(CONFIG_IPV6)
+ retry:
+ #endif
+@@ -390,6 +745,8 @@
+ 		goto out;
+ 	}
+ 	set_sock_opts(new4);
++
++	cfg.sk_user_data = socket_data;
+ 	setup_udp_tunnel_sock(net, new4, &cfg);
+ 
+ #if IS_ENABLED(CONFIG_IPV6)
+@@ -410,6 +767,9 @@
+ #endif
+ 
+ 	wg_socket_reinit(wg, new4->sk, new6 ? new6->sk : NULL);
++
++	wg_tcp_listener_socket_init(wg, port);
++
+ 	ret = 0;
+ out:
+ 	put_net(net);
+@@ -435,3 +795,1519 @@
+ 	sock_free(old4);
+ 	sock_free(old6);
+ }
++
++/* ========================================================================= *
++ * WIREGAURD TCP ENGINE (PURE DEDUPLICATED & SISO INJECTED)
++ * ========================================================================= */
++
++int copy_sock_addresses(struct socket *tcp_socket, struct sockaddr_storage *inbound_source, struct sockaddr_storage *inbound_dest)
++{
++	if (!tcp_socket || !tcp_socket->sk) return -1;
++	struct sock *sk = tcp_socket->sk;
++	int family = sk->sk_family;
++
++	if (family == AF_INET) {
++		struct inet_sock *inet = inet_sk(sk);
++		if (!inet) return -1;
++		memset(inbound_source, 0, sizeof(struct sockaddr_storage));
++		memset(inbound_dest, 0, sizeof(struct sockaddr_storage));
++		struct sockaddr_in *source_in = (struct sockaddr_in *)inbound_source;
++		struct sockaddr_in *dest_in = (struct sockaddr_in *)inbound_dest;
++		source_in->sin_family = AF_INET;
++		dest_in->sin_family = AF_INET;
++		source_in->sin_addr.s_addr = inet->inet_rcv_saddr;
++		source_in->sin_port = inet->inet_sport;
++		dest_in->sin_addr.s_addr = inet->inet_daddr;
++		dest_in->sin_port = inet->inet_dport;
++	}
++	#if IS_ENABLED(CONFIG_IPV6)
++	else if (family == AF_INET6) {
++		struct ipv6_pinfo *np = inet6_sk(sk);
++		if (!np) return -1;
++		memset(inbound_source, 0, sizeof(struct sockaddr_storage));
++		memset(inbound_dest, 0, sizeof(struct sockaddr_storage));
++		struct sockaddr_in6 *source_in6 = (struct sockaddr_in6 *)inbound_source;
++		struct sockaddr_in6 *dest_in6 = (struct sockaddr_in6 *)inbound_dest;
++		source_in6->sin6_family = AF_INET6;
++		dest_in6->sin6_family = AF_INET6;
++		source_in6->sin6_addr = sk->sk_v6_rcv_saddr;
++		source_in6->sin6_port = inet_sk(sk)->inet_sport;
++		dest_in6->sin6_addr = sk->sk_v6_daddr;
++		dest_in6->sin6_port = inet_sk(sk)->inet_dport;
++		source_in6->sin6_scope_id = ipv6_iface_scope_id(&sk->sk_v6_rcv_saddr, sk->sk_bound_dev_if);
++	}
++	#endif
++	else { return -1; }
++	return 0;
++}
++
++void wg_get_endpoint_from_socket(struct socket *epsocket, struct endpoint *ep)
++{
++	if (!epsocket || !epsocket->sk || !ep) return;
++	struct sock *sk = epsocket->sk;
++	memset(ep, 0, sizeof(*ep));
++
++	if (sk->sk_family == AF_INET) {
++		struct inet_sock *inet = inet_sk(sk);
++		ep->addr4.sin_family = AF_INET;
++		ep->addr4.sin_addr.s_addr = inet->inet_daddr;
++		ep->addr4.sin_port = inet->inet_dport;
++		ep->src4.s_addr = inet->inet_saddr;
++		ep->src_if4 = sk->sk_bound_dev_if;
++	}
++	#if IS_ENABLED(CONFIG_IPV6)
++	else if (sk->sk_family == AF_INET6) {
++		ep->addr6.sin6_family = AF_INET6;
++		ep->addr6.sin6_addr = sk->sk_v6_daddr;
++		ep->addr6.sin6_port = inet_sk(sk)->inet_dport;
++		ep->addr6.sin6_scope_id = ipv6_iface_scope_id(&sk->sk_v6_rcv_saddr, sk->sk_bound_dev_if);
++		ep->src6 = sk->sk_v6_rcv_saddr;
++	}
++	#endif
++}
++
++void wg_extract_endpoint_from_sock(struct sock *sk, struct endpoint *endpoint)
++{
++	if (!sk || !endpoint) return;
++	memset(endpoint, 0, sizeof(*endpoint));
++	if (sk->sk_family == AF_INET) {
++		struct inet_sock *inet = inet_sk(sk);
++		endpoint->addr4.sin_family = AF_INET;
++		endpoint->addr4.sin_port = inet->inet_dport;
++		endpoint->addr4.sin_addr.s_addr = inet->inet_daddr;
++	} else if (sk->sk_family == AF_INET6) {
++		#if IS_ENABLED(CONFIG_IPV6)
++		endpoint->addr6.sin6_family = AF_INET6;
++		endpoint->addr6.sin6_port = sk->sk_dport;
++		endpoint->addr6.sin6_addr = sk->sk_v6_daddr;
++		if (ipv6_addr_type((struct in6_addr *)&sk->sk_v6_daddr) & IPV6_ADDR_LINKLOCAL)
++			endpoint->addr6.sin6_scope_id = sk->sk_bound_dev_if;
++		else
++			endpoint->addr6.sin6_scope_id = 0;
++		#endif
++	}
++}
++
++struct wg_peer *wg_find_peer_by_endpoints(struct wg_device *wg, const struct endpoint *endpoint)
++{
++	struct wg_peer *peer = NULL;
++	struct wg_peer *matched_peer = NULL;
++	if (!wg || !endpoint) return NULL;
++	rcu_read_lock();
++	list_for_each_entry_rcu(peer, &wg->peer_list, peer_list) {
++		if (endpoint_eq(&peer->endpoint, endpoint) ||
++			endpoint_eq(&peer->peer_endpoint, endpoint) ||
++			endpoint_eq(&peer->tcp_reply_endpoint, endpoint)) {
++			matched_peer = peer;
++		break;
++			}
++	}
++	rcu_read_unlock();
++	return matched_peer;
++}
++
++void wg_clean_peer_socket(struct wg_peer *peer, bool release, bool destroy, bool inbound)
++{
++	if (!peer || IS_ERR(peer)) return;
++
++	struct socket **socket_to_clean = inbound ? &peer->inbound_socket : &peer->outbound_socket;
++	bool *callbacks_set_flag = inbound ? &peer->tcp_inbound_callbacks_set : &peer->tcp_outbound_callbacks_set;
++	bool *connected_flag = inbound ? &peer->inbound_connected : &peer->outbound_connected;
++	ktime_t *timestamp = inbound ? &peer->inbound_timestamp : &peer->outbound_timestamp;
++
++	if (*socket_to_clean) {
++		kernel_sock_shutdown(*socket_to_clean, SHUT_RDWR);
++	}
++
++	if ((inbound && peer->peer_socket == peer->inbound_socket) ||
++		(!inbound && peer->peer_socket == peer->outbound_socket)) {
++
++		if (peer->tcp_read_worker_scheduled) {
++			cancel_work_sync(&peer->tcp_read_work);
++			peer->tcp_read_worker_scheduled = false;
++		}
++		if (peer->tcp_write_worker_scheduled) {
++			cancel_work_sync(&peer->tcp_write_work);
++			peer->tcp_write_worker_scheduled = false;
++		}
++
++		if (!inbound) {
++			peer->tcp_retry_scheduled = false;
++			cancel_delayed_work_sync(&peer->tcp_retry_work);
++		}
++
++		if (peer->partial_skb) {
++			kfree_skb(peer->partial_skb);
++			peer->partial_skb = NULL;
++		}
++		if (peer->tcp_read_wq && destroy) {
++			destroy_workqueue(peer->tcp_read_wq);
++			peer->tcp_read_wq = NULL;
++		}
++		if (peer->tcp_write_wq && destroy) {
++			destroy_workqueue(peer->tcp_write_wq);
++			peer->tcp_write_wq = NULL;
++		}
++		if (!skb_queue_empty(&peer->send_queue))
++			skb_queue_purge(&peer->send_queue);
++
++		peer->received_len = 0;
++		peer->expected_len = 0;
++		peer->tcp_established = false;
++		peer->tcp_pending = false;
++		}
++
++		if (destroy) {
++
++			peer->tcp_inbound_remove_scheduled = false;
++			cancel_delayed_work_sync(&peer->tcp_inbound_remove_work);
++
++			peer->tcp_outbound_remove_scheduled = false;
++			cancel_delayed_work_sync(&peer->tcp_outbound_remove_work);
++		} else {
++			if (inbound) {
++				peer->tcp_inbound_remove_scheduled = false;
++			} else {
++				peer->tcp_outbound_remove_scheduled = false;
++			}
++		}
++
++		if (*socket_to_clean) {
++			if (peer->peer_socket == *socket_to_clean) {
++				peer->peer_socket = NULL;
++			}
++
++			if (release) {
++				if ((*socket_to_clean)->sk) {
++					write_lock_bh(&(*socket_to_clean)->sk->sk_callback_lock);
++					struct wg_socket_data *sd = (*socket_to_clean)->sk->sk_user_data;
++					(*socket_to_clean)->sk->sk_user_data = NULL;
++					write_unlock_bh(&(*socket_to_clean)->sk->sk_callback_lock);
++					if (sd) kfree(sd);
++				}
++				sock_release(*socket_to_clean);
++			}
++			*socket_to_clean = NULL;
++		}
++
++		*callbacks_set_flag = false;
++		*connected_flag = false;
++		*timestamp = 0;
++}
++
++void wg_add_tcp_socket_to_list(struct wg_device *wg, struct socket *receive_socket)
++{
++	struct wg_tcp_socket_list_entry *entry;
++	struct sockaddr_storage addr;
++
++	entry = kzalloc(sizeof(*entry), GFP_KERNEL);
++	if (!entry) return;
++
++	entry->tcp_socket = receive_socket;
++	entry->timestamp = ktime_get();
++	memset(&addr, 0, sizeof(addr));
++
++	if (receive_socket->ops->getname(receive_socket, (struct sockaddr *)&addr,  1) < 0) {
++		kfree(entry);
++		return;
++	}
++
++	memcpy(&entry->src_addr, &addr, sizeof(addr));
++	spin_lock_bh(&wg->tcp_connection_list_lock);
++	list_add_tail_rcu(&entry->tcp_connection_ll, &wg->tcp_connection_list);
++	spin_unlock_bh(&wg->tcp_connection_list_lock);
++}
++
++void wg_remove_from_tcp_connection_list(struct wg_device *wg, struct socket *pending_socket)
++{
++	struct wg_tcp_socket_list_entry *entry;
++	if (!pending_socket || list_empty(&wg->tcp_connection_list)) return;
++
++	list_for_each_entry_rcu(entry, &wg->tcp_connection_list, tcp_connection_ll) {
++		if (entry->tcp_socket == pending_socket) {
++			spin_lock_bh(&wg->tcp_connection_list_lock);
++			list_del_rcu(&entry->tcp_connection_ll);
++			spin_unlock_bh(&wg->tcp_connection_list_lock);
++			synchronize_rcu();
++
++			if (entry->tcp_socket) {
++				kernel_sock_shutdown(entry->tcp_socket, SHUT_RDWR);
++				sock_release(entry->tcp_socket);
++			}
++			if (!IS_ERR(entry->temp_peer) && entry->temp_peer) {
++				entry->temp_peer->peer_socket = NULL;
++				napi_disable(&entry->temp_peer->napi);
++				netif_napi_del(&entry->temp_peer->napi);
++				schedule_delayed_work(&entry->temp_peer->tcp_inbound_remove_work, msecs_to_jiffies(1000));
++			}
++			kfree(entry);
++			break;
++		}
++	}
++}
++
++void wg_destruct_tcp_connection_list(struct wg_device *wg)
++{
++	struct wg_tcp_socket_list_entry *entry, *tmp;
++
++	wg->tcp_cleanup_scheduled = false;
++	cancel_delayed_work_sync(&wg->tcp_cleanup_work);
++
++	list_for_each_entry_safe(entry, tmp, &wg->tcp_connection_list, tcp_connection_ll) {
++		spin_lock_bh(&wg->tcp_connection_list_lock);
++		list_del(&entry->tcp_connection_ll);
++		spin_unlock_bh(&wg->tcp_connection_list_lock);
++
++		if (entry->tcp_socket) {
++			kernel_sock_shutdown(entry->tcp_socket, SHUT_RDWR);
++			sock_release(entry->tcp_socket);
++		}
++
++		if (!IS_ERR(entry->temp_peer) && entry->temp_peer) {
++			struct wg_peer *tp = entry->temp_peer;
++
++			if (tp->tcp_read_worker_scheduled) {
++				cancel_work_sync(&tp->tcp_read_work);
++				tp->tcp_read_worker_scheduled = false;
++			}
++			if (tp->tcp_read_wq) {
++				destroy_workqueue(tp->tcp_read_wq);
++				tp->tcp_read_wq = NULL;
++			}
++
++			napi_disable(&tp->napi);
++			netif_napi_del(&tp->napi);
++			wg_timers_stop(tp);
++			cancel_delayed_work(&tp->tcp_retry_work);
++			cancel_delayed_work(&tp->tcp_inbound_remove_work);
++			cancel_delayed_work(&tp->tcp_outbound_remove_work);
++
++			kfree(tp);
++		}
++		kfree(entry);
++	}
++}
++
++void wg_tcp_outbound_remove_worker(struct work_struct *work)
++{
++	struct wg_peer *peer = container_of(work, struct wg_peer, tcp_outbound_remove_work.work);
++	wg_reset_tcp_socket_callbacks(peer, false);
++	wg_clean_peer_socket(peer, true, false, false);
++}
++
++void wg_tcp_inbound_remove_worker(struct work_struct *work)
++{
++	struct wg_peer *peer = container_of(work, struct wg_peer, tcp_inbound_remove_work.work);
++
++	if (peer->temp_peer) {
++		struct wg_device *wg = peer->device;
++		struct wg_tcp_socket_list_entry *entry, *tmp;
++
++		if (wg) {
++			spin_lock_bh(&wg->tcp_connection_list_lock);
++			list_for_each_entry_safe(entry, tmp, &wg->tcp_connection_list, tcp_connection_ll) {
++				if (entry->temp_peer == peer) {
++					list_del(&entry->tcp_connection_ll);
++					kfree(entry);
++					break;
++				}
++			}
++			spin_unlock_bh(&wg->tcp_connection_list_lock);
++		}
++
++		if (peer->partial_skb) kfree_skb(peer->partial_skb);
++		skb_queue_purge(&peer->send_queue);
++		if (peer->tcp_read_worker_scheduled) {
++			cancel_work_sync(&peer->tcp_read_work);
++			peer->tcp_read_worker_scheduled = false;
++		}
++		if (peer->tcp_read_wq) {
++			destroy_workqueue(peer->tcp_read_wq);
++			peer->tcp_read_wq = NULL;
++		}
++		napi_disable(&peer->napi);
++		netif_napi_del(&peer->napi);
++		wg_timers_stop(peer);
++		kfree(peer);
++	} else {
++		wg_reset_tcp_socket_callbacks(peer, true);
++		wg_clean_peer_socket(peer, true, false, true);
++	}
++}
++
++void wg_tcp_cleanup_worker(struct work_struct *work)
++{
++	struct wg_device *wg = container_of(work, struct wg_device, tcp_cleanup_work.work);
++	struct wg_tcp_socket_list_entry *entry, *tmp;
++	ktime_t now = ktime_get();
++
++	if (!wg->tcp_cleanup_scheduled) return;
++
++	list_for_each_entry_safe(entry, tmp, &wg->tcp_connection_list, tcp_connection_ll) {
++
++		if (entry->temp_peer && entry->temp_peer->tcp_inbound_remove_scheduled)
++			continue;
++
++		if (ktime_ms_delta(now, entry->timestamp) > 5000) {
++			if (!IS_ERR(entry->temp_peer) && entry->temp_peer) {
++				entry->temp_peer->peer_socket = NULL;
++				if (entry->tcp_socket) {
++					kernel_sock_shutdown(entry->tcp_socket, SHUT_RDWR);
++					sock_release(entry->tcp_socket);
++					entry->tcp_socket = NULL;
++				}
++				entry->temp_peer->tcp_inbound_remove_scheduled = true;
++				schedule_delayed_work(&entry->temp_peer->tcp_inbound_remove_work, msecs_to_jiffies(1000));
++			} else {
++				spin_lock_bh(&wg->tcp_connection_list_lock);
++				list_del(&entry->tcp_connection_ll);
++				spin_unlock_bh(&wg->tcp_connection_list_lock);
++
++				if (entry->tcp_socket) {
++					kernel_sock_shutdown(entry->tcp_socket, SHUT_RDWR);
++					sock_release(entry->tcp_socket);
++				}
++				kfree(entry);
++			}
++		}
++	}
++
++	if (wg->tcp_cleanup_scheduled) {
++		schedule_delayed_work(&wg->tcp_cleanup_work, msecs_to_jiffies(5000));
++	}
++}
++
++struct wg_peer *wg_temp_peer_create(struct wg_device *wg)
++{
++	struct wg_peer *peer;
++	int ret = -ENOMEM;
++
++	peer = kzalloc(sizeof(struct wg_peer), GFP_KERNEL);
++	if (unlikely(!peer)) return ERR_PTR(ret);
++
++	if (unlikely(dst_cache_init(&peer->endpoint_cache, GFP_KERNEL))) goto err;
++
++	peer->device = wg;
++	peer->internal_id = (u64)0;
++	peer->serial_work_cpu = (int)nr_cpumask_bits;
++	wg_timers_init(peer);
++	wg_prev_queue_init(&peer->tx_queue);
++	wg_prev_queue_init(&peer->rx_queue);
++	rwlock_init(&peer->endpoint_lock);
++	kref_init(&peer->refcount);
++	skb_queue_head_init(&peer->staged_packet_queue);
++	wg_noise_reset_last_sent_handshake(&peer->last_sent_handshake);
++	set_bit(NAPI_STATE_NO_BUSY_POLL, &peer->napi.state);
++	netif_napi_add(wg->dev, &peer->napi, wg_packet_rx_poll);
++	napi_enable(&peer->napi);
++	INIT_LIST_HEAD(&peer->allowedips_list);
++
++	peer->peer_socket = NULL;
++	peer->original_outbound_state_change = NULL;
++	peer->original_outbound_write_space = NULL;
++	peer->original_outbound_data_ready = NULL;
++	peer->original_inbound_state_change = NULL;
++	peer->original_inbound_write_space = NULL;
++	peer->original_inbound_data_ready = NULL;
++
++	peer->partial_skb = NULL;
++	peer->expected_len = 0;
++	peer->received_len = 0;
++
++	INIT_DELAYED_WORK(&peer->tcp_retry_work, wg_tcp_retry_worker);
++	INIT_DELAYED_WORK(&peer->tcp_inbound_remove_work, wg_tcp_inbound_remove_worker);
++	INIT_DELAYED_WORK(&peer->tcp_outbound_remove_work, wg_tcp_outbound_remove_worker);
++
++	peer->tcp_established = false;
++	peer->tcp_pending = false;
++	peer->tcp_inbound_callbacks_set = false;
++	peer->tcp_outbound_callbacks_set = false;
++	peer->clean_inbound = false;
++	peer->clean_outbound = false;
++	peer->inbound_connected = false;
++	peer->outbound_connected = false;
++	peer->tcp_retry_scheduled = false;
++	peer->tcp_inbound_remove_scheduled = false;
++	peer->tcp_outbound_remove_scheduled = false;
++
++	spin_lock_init(&peer->tcp_lock);
++	spin_lock_init(&peer->tcp_transfer_lock);
++	spin_lock_init(&peer->tcp_read_lock);
++	spin_lock_init(&peer->tcp_write_lock);
++	skb_queue_head_init(&peer->send_queue);
++	spin_lock_init(&peer->send_queue_lock);
++	INIT_LIST_HEAD(&peer->pending_connection_list);
++
++	INIT_WORK(&peer->tcp_read_work, wg_tcp_read_worker);
++	peer->tcp_read_wq = alloc_workqueue("tcp_read_wq", WQ_UNBOUND | WQ_MEM_RECLAIM, 0);
++	if (!peer->tcp_read_wq) goto err;
++
++	INIT_WORK(&peer->tcp_write_work, wg_tcp_write_worker);
++	peer->temp_peer = true;
++
++	return peer;
++
++	err:
++	kfree(peer);
++	return ERR_PTR(ret);
++}
++
++static __be16 wg_header_checksum(const struct wg_tcp_encap_header *hdr)
++{
++	uint16_t checksum = 0;
++	uint32_t length = ntohl(hdr->length);
++	checksum ^= (length >> 16) & 0xFFFF;
++	checksum ^= length & 0xFFFF;
++	checksum ^= (hdr->flags << 8) | hdr->type;
++	checksum = (checksum << 5) | (checksum >> (16 - 5));
++	checksum ^= 0xA5A5;
++	return htons(checksum);
++}
++
++int wg_tcp_queuepkt(struct wg_peer *peer, const void *data, size_t len)
++{
++	struct sk_buff *skb;
++	struct wg_tcp_encap_header *hdr;
++
++	if (!peer || IS_ERR(peer) || !data || len == 0) return -EINVAL;
++
++	skb = alloc_skb(len + sizeof(struct wg_tcp_encap_header), GFP_ATOMIC);
++	if (!skb) return -ENOMEM;
++
++	hdr = (struct wg_tcp_encap_header *)skb_put(skb, sizeof(*hdr));
++	hdr->length = htonl(len + sizeof(*hdr));
++	hdr->type = 0;
++	hdr->flags = 0;
++	hdr->checksum = 0;
++
++	skb_put_data(skb, data, len);
++
++	if (!peer->peer_socket || !peer->tcp_established) {
++		if (!peer->tcp_retry_scheduled) {
++			peer->tcp_retry_scheduled = true;
++			schedule_delayed_work(&peer->tcp_retry_work, 0);
++		} else {
++
++			mod_delayed_work(system_wq, &peer->tcp_retry_work, 0);
++		}
++	}
++
++	spin_lock_bh(&peer->send_queue_lock);
++	skb_queue_tail(&peer->send_queue, skb);
++	spin_unlock_bh(&peer->send_queue_lock);
++
++	if (peer->peer_socket && peer->tcp_established) {
++		if (peer->tcp_write_wq) {
++			spin_lock_bh(&peer->tcp_write_lock);
++			if (!peer->tcp_write_worker_scheduled) {
++				peer->tcp_write_worker_scheduled = true;
++				queue_work(peer->tcp_write_wq, &peer->tcp_write_work);
++			}
++			spin_unlock_bh(&peer->tcp_write_lock);
++		}
++	}
++	return 0;
++}
++
++void wg_tcp_write_worker(struct work_struct *work)
++{
++	struct wg_peer *peer = container_of(work, struct wg_peer, tcp_write_work);
++	struct sock *sk;
++	struct socket *sock;
++	struct sk_buff *skb;
++	int sent;
++
++	sock = peer->peer_socket;
++	if (!peer || IS_ERR(peer) || !sock) goto out;
++	sk = sock->sk;
++	if (!sk) goto out;
++
++	while (true) {
++		if (peer->peer_socket != sock || !sock->sk) break;
++
++		spin_lock_bh(&peer->send_queue_lock);
++		skb = skb_dequeue(&peer->send_queue);
++		spin_unlock_bh(&peer->send_queue_lock);
++
++		if (!skb) break;
++
++		struct msghdr msg = { .msg_flags = MSG_DONTWAIT | MSG_NOSIGNAL };
++		struct kvec vec;
++		vec.iov_base = skb->data;
++		vec.iov_len = skb->len;
++
++		sent = kernel_sendmsg(sock, &msg, &vec, 1, skb->len);
++
++		if (sent > 0) {
++			if (sent < skb->len) {
++				skb_pull(skb, sent);
++				spin_lock_bh(&peer->send_queue_lock);
++				skb_queue_head(&peer->send_queue, skb);
++				spin_unlock_bh(&peer->send_queue_lock);
++				break;
++			} else {
++				if (peer->device && peer->device->dev) {
++					dev_sw_netstats_tx_add(peer->device->dev, 1, skb->len);
++				}
++				kfree_skb(skb);
++			}
++		} else if (sent == -EAGAIN || sent == -EWOULDBLOCK || sent == 0) {
++			spin_lock_bh(&peer->send_queue_lock);
++			skb_queue_head(&peer->send_queue, skb);
++			spin_unlock_bh(&peer->send_queue_lock);
++			break;
++		} else {
++			kfree_skb(skb);
++			break;
++		}
++	}
++
++	out:
++	spin_lock_bh(&peer->tcp_write_lock);
++	peer->tcp_write_worker_scheduled = false;
++	spin_unlock_bh(&peer->tcp_write_lock);
++}
++
++bool wg_check_potential_header_validity(struct wg_tcp_encap_header *hdr, size_t remaining_len)
++{
++	if (remaining_len < WG_TCP_ENCAP_HDR_LEN) return false;
++	return wg_header_checksum(hdr) == hdr->checksum;
++}
++int wg_tcp_build_fake_headers(struct sk_buff *skb, struct wg_peer *peer)
++{
++	struct ethhdr *ethh;
++	struct udphdr *udph;
++	struct sock *sk;
++	int payload_len;
++
++	if (!peer || !peer->peer_socket || !peer->peer_socket->sk) return -EINVAL;
++	sk = peer->peer_socket->sk;
++
++	if (skb_is_nonlinear(skb)) {
++		if (skb_linearize(skb) != 0) return -ENOMEM;
++		skb_reset_tail_pointer(skb);
++	}
++
++	payload_len = skb->len;
++
++	if (skb_headroom(skb) < sizeof(struct udphdr) + sizeof(struct iphdr) + sizeof(struct ethhdr)) {
++		if (pskb_expand_head(skb, sizeof(struct udphdr) + sizeof(struct iphdr) + sizeof(struct ethhdr) + 16, 0, GFP_ATOMIC))
++			return -ENOMEM;
++	}
++
++	skb_push(skb, sizeof(struct udphdr));
++	skb_reset_transport_header(skb);
++
++	if (sk->sk_family == AF_INET) {
++		struct iphdr *iph;
++		struct inet_sock *inet = inet_sk(sk);
++
++		skb_push(skb, sizeof(struct iphdr));
++		skb_reset_network_header(skb);
++		skb_push(skb, sizeof(struct ethhdr));
++		skb_reset_mac_header(skb);
++
++		ethh = eth_hdr(skb);
++		ethh->h_proto = htons(ETH_P_IP);
++
++		udph = udp_hdr(skb);
++		udph->source = inet->inet_dport;
++		udph->dest = inet->inet_sport;
++		udph->len = htons(sizeof(struct udphdr) + payload_len);
++		udph->check = 0;
++
++		iph = ip_hdr(skb);
++		iph->version = 4;
++		iph->ihl = 5;
++		iph->tos = 0;
++		iph->tot_len = htons(sizeof(struct iphdr) + sizeof(struct udphdr) + payload_len);
++		iph->id = 0;
++		iph->frag_off = 0;
++		iph->ttl = 64;
++		iph->protocol = IPPROTO_UDP;
++		iph->check = 0;
++		iph->saddr = inet->inet_daddr;
++		iph->daddr = inet->inet_rcv_saddr;
++
++		iph->check = ip_fast_csum((u8 *)iph, iph->ihl);
++		skb->protocol = htons(ETH_P_IP);
++	}
++#if IS_ENABLED(CONFIG_IPV6)
++	else if (sk->sk_family == AF_INET6) {
++		struct ipv6hdr *ip6h;
++
++		skb_push(skb, sizeof(struct ipv6hdr));
++		skb_reset_network_header(skb);
++		skb_push(skb, sizeof(struct ethhdr));
++		skb_reset_mac_header(skb);
++
++		ethh = eth_hdr(skb);
++		ethh->h_proto = htons(ETH_P_IPV6);
++
++		udph = udp_hdr(skb);
++		udph->source = inet_sk(sk)->inet_dport;
++		udph->dest = inet_sk(sk)->inet_sport;
++		udph->len = htons(sizeof(struct udphdr) + payload_len);
++		udph->check = 0;
++
++		ip6h = ipv6_hdr(skb);
++		ip6h->version = 6;
++		ip6h->priority = 0;
++		memset(ip6h->flow_lbl, 0, sizeof(ip6h->flow_lbl));
++		ip6h->payload_len = htons(sizeof(struct udphdr) + payload_len);
++		ip6h->nexthdr = IPPROTO_UDP;
++		ip6h->hop_limit = 64;
++		ip6h->saddr = sk->sk_v6_daddr;
++		ip6h->daddr = sk->sk_v6_rcv_saddr;
++
++		skb->protocol = htons(ETH_P_IPV6);
++	}
++#endif
++	else {
++		return -EAFNOSUPPORT;
++	}
++
++	skb_pull(skb, sizeof(struct ethhdr));
++
++	return 0;
++}
++
++void wg_tcp_read_worker(struct work_struct *work)
++{
++	struct wg_peer *peer = container_of(work, struct wg_peer, tcp_read_work);
++	struct sock *sk;
++	struct socket *sock;
++	struct msghdr msg = { .msg_flags = MSG_DONTWAIT };
++	struct kvec vec;
++	int read_bytes;
++
++	sock = peer->peer_socket;
++	if (!peer || IS_ERR(peer) || !sock) goto out;
++	sk = sock->sk;
++	if (!sk) goto out;
++
++	while (true) {
++		if (peer->peer_socket != sock || !sock->sk) break;
++
++		if (!peer->partial_skb) {
++			peer->partial_skb = alloc_skb(8192, GFP_ATOMIC);
++			if (!peer->partial_skb) break;
++		}
++
++		if (skb_tailroom(peer->partial_skb) < 4096) {
++			struct sk_buff *new_skb = alloc_skb(peer->partial_skb->len + 8192, GFP_ATOMIC);
++			if (!new_skb) break;
++			skb_put_data(new_skb, peer->partial_skb->data, peer->partial_skb->len);
++			kfree_skb(peer->partial_skb);
++			peer->partial_skb = new_skb;
++		}
++
++		vec.iov_base = skb_tail_pointer(peer->partial_skb);
++		vec.iov_len = skb_tailroom(peer->partial_skb);
++
++		read_bytes = kernel_recvmsg(sock, &msg, &vec, 1, vec.iov_len, msg.msg_flags);
++
++		if (read_bytes <= 0) break;
++
++		skb_put(peer->partial_skb, read_bytes);
++		peer->received_len += read_bytes;
++
++		while (peer->partial_skb && peer->partial_skb->len > 0) {
++			if (peer->expected_len == 0) {
++				if (peer->partial_skb->len < sizeof(struct wg_tcp_encap_header)) break;
++
++				struct wg_tcp_encap_header *hdr = (struct wg_tcp_encap_header *)peer->partial_skb->data;
++				peer->expected_len = ntohl(hdr->length);
++
++				if (peer->expected_len < sizeof(struct wg_tcp_encap_header) || peer->expected_len > 65535) {
++					peer->expected_len = 0;
++					kfree_skb(peer->partial_skb);
++					peer->partial_skb = NULL;
++					goto out;
++				}
++			}
++
++			if (peer->partial_skb->len < peer->expected_len) break;
++
++			struct sk_buff *skb = alloc_skb(peer->expected_len + 128, GFP_ATOMIC);
++			if (!skb) goto out;
++			skb_reserve(skb, 128);
++
++			skb_put_data(skb, peer->partial_skb->data + sizeof(struct wg_tcp_encap_header), peer->expected_len - sizeof(struct wg_tcp_encap_header));
++
++			skb_pull(peer->partial_skb, peer->expected_len);
++			peer->expected_len = 0;
++
++			if (peer->partial_skb->len == 0) {
++				kfree_skb(peer->partial_skb);
++				peer->partial_skb = NULL;
++			}
++
++			if (peer->temp_peer && !peer->is_obfuscated && skb->len >= 4) {
++				if (skb->data[1] == 0 && skb->data[2] == 0 && skb->data[3] == 0 &&
++					(skb->data[0] >= 1 && skb->data[0] <= 4)) {
++					} else {
++						struct wg_peer *p;
++						rcu_read_lock();
++						list_for_each_entry_rcu(p, &peer->device->peer_list, peer_list) {
++							if (p->is_obfuscated) {
++								u8 stream_key[BLAKE2S_HASH_SIZE];
++								wg_obf_gen_key(stream_key, p->obf_seed);
++
++								if ((skb->data[1] ^ stream_key[1]) == 0 &&
++									(skb->data[2] ^ stream_key[2]) == 0 &&
++									(skb->data[3] ^ stream_key[3]) == 0) {
++									u8 peek_type = skb->data[0] ^ stream_key[0];
++								if (peek_type >= 1 && peek_type <= 4) {
++									peer->is_obfuscated = true;
++									memcpy(peer->obf_seed, p->obf_seed, sizeof(peer->obf_seed));
++									break;
++								}
++									}
++							}
++						}
++						rcu_read_unlock();
++					}
++			}
++
++			u8 parsed_type = skb->len > 0 ? skb->data[0] : 0;
++
++			if (peer->is_obfuscated) {
++				u8 stream_key[BLAKE2S_HASH_SIZE];
++				wg_obf_gen_key(stream_key, peer->obf_seed);
++				parsed_type = skb->len > 0 ? (skb->data[0] ^ stream_key[0]) : 0;
++				int xor_len = (parsed_type == 4) ? min_t(int, skb->len, 16) : skb->len;
++				for (int i = 0; i < xor_len; i++) {
++					skb->data[i] ^= stream_key[i % BLAKE2S_HASH_SIZE];
++				}
++			}
++
++			if (parsed_type == 1 && skb->len > 148) skb_trim(skb, 148);
++			else if (parsed_type == 2 && skb->len > 92) skb_trim(skb, 92);
++			else if (parsed_type == 3 && skb->len > 64) skb_trim(skb, 64);
++
++			if (wg_tcp_build_fake_headers(skb, peer) == 0) {
++				wg_packet_receive(peer->device, skb);
++			} else {
++				kfree_skb(skb);
++			}
++		}
++	}
++	out:
++	spin_lock_bh(&peer->tcp_read_lock);
++	peer->tcp_read_worker_scheduled = false;
++	spin_unlock_bh(&peer->tcp_read_lock);
++}
++
++void wg_tcp_data_ready(struct sock *sk)
++{
++	struct wg_socket_data *socket_data;
++
++	socket_data = sk->sk_user_data;
++	if (!socket_data) {
++		return;
++	}
++
++	read_lock_bh(&sk->sk_callback_lock);
++	if (socket_data->peer && socket_data->peer->tcp_read_wq) {
++		spin_lock_bh(&socket_data->peer->tcp_read_lock);
++		if (!socket_data->peer->tcp_read_worker_scheduled) {
++			socket_data->peer->tcp_read_worker_scheduled = true;
++			queue_work(socket_data->peer->tcp_read_wq, &socket_data->peer->tcp_read_work);
++		}
++		spin_unlock_bh(&socket_data->peer->tcp_read_lock);
++	}
++	read_unlock_bh(&sk->sk_callback_lock);
++}
++
++void wg_tcp_write_space(struct sock *sk)
++{
++	if (!sk) return;
++	struct wg_socket_data *socket_data = sk->sk_user_data;
++	if (!socket_data || IS_ERR(socket_data)) return;
++	struct wg_peer *peer = socket_data->peer;
++	if (!peer || IS_ERR(peer) || !peer->tcp_write_wq) return;
++
++	spin_lock_bh(&peer->tcp_write_lock);
++	if (!peer->tcp_write_worker_scheduled) {
++		peer->tcp_write_worker_scheduled = true;
++		queue_work(peer->tcp_write_wq, &peer->tcp_write_work);
++	}
++	spin_unlock_bh(&peer->tcp_write_lock);
++
++	if (socket_data->inbound && peer->original_inbound_write_space)
++		peer->original_inbound_write_space(sk);
++	else if (!socket_data->inbound && peer->original_outbound_write_space)
++		peer->original_outbound_write_space(sk);
++}
++
++void wg_tcp_state_change(struct sock *sk)
++{
++	if (!sk || IS_ERR(sk)) return;
++	struct wg_socket_data *socket_data = sk->sk_user_data;
++	if (!socket_data || IS_ERR(socket_data)) return;
++	struct wg_peer *peer = socket_data->peer;
++	if (!peer || IS_ERR(peer)) return;
++
++	switch (sk->sk_state) {
++		case TCP_ESTABLISHED:
++			if (peer->temp_peer) break;
++			if (!peer->tcp_established && !peer->outbound_connected) {
++				peer->tcp_pending = false;
++				peer->tcp_established = true;
++				peer->outbound_connected = true;
++				peer->outbound_timestamp = ktime_get();
++				peer->tcp_outbound_remove_scheduled = false;
++				if (peer->tcp_retry_scheduled) {
++					peer->tcp_retry_scheduled = false;
++					cancel_delayed_work(&peer->tcp_retry_work);
++				}
++
++				if (peer->tcp_write_wq) {
++					spin_lock_bh(&peer->tcp_write_lock);
++					if (!peer->tcp_write_worker_scheduled) {
++						peer->tcp_write_worker_scheduled = true;
++						queue_work(peer->tcp_write_wq, &peer->tcp_write_work);
++					}
++					spin_unlock_bh(&peer->tcp_write_lock);
++				}
++				if (peer->tcp_read_wq) {
++					spin_lock_bh(&peer->tcp_read_lock);
++					if (!peer->tcp_read_worker_scheduled) {
++						peer->tcp_read_worker_scheduled = true;
++						queue_work(peer->tcp_read_wq, &peer->tcp_read_work);
++					}
++					spin_unlock_bh(&peer->tcp_read_lock);
++				}
++			}
++			break;
++		case TCP_CLOSE:
++		case TCP_CLOSE_WAIT:
++		case TCP_CLOSING:
++		case TCP_FIN_WAIT1:
++		case TCP_FIN_WAIT2:
++		case TCP_LAST_ACK:
++			if (peer->tcp_established || peer->tcp_pending) {
++				bool inbound = socket_data->inbound;
++				if (inbound) {
++					if (peer->tcp_established && !peer->outbound_connected)
++						peer->tcp_established = false;
++					peer->inbound_timestamp = ktime_set(0, 0);
++					peer->inbound_connected = false;
++				} else {
++					if (peer->tcp_established && !peer->inbound_connected)
++						peer->tcp_established = false;
++					peer->outbound_timestamp = ktime_set(0, 0);
++					peer->outbound_connected = false;
++					peer->tcp_pending = false;
++				}
++
++				if (!peer->tcp_established && !peer->tcp_retry_scheduled && !peer->temp_peer) {
++					peer->tcp_retry_scheduled = true;
++					schedule_delayed_work(&peer->tcp_retry_work, msecs_to_jiffies(5000));
++				}
++
++				if (inbound) {
++					if (!peer->tcp_inbound_remove_scheduled) {
++						peer->tcp_inbound_remove_scheduled = true;
++						schedule_delayed_work(&peer->tcp_inbound_remove_work, 0);
++					}
++				} else {
++					if (!peer->tcp_outbound_remove_scheduled) {
++						peer->tcp_outbound_remove_scheduled = true;
++						schedule_delayed_work(&peer->tcp_outbound_remove_work, 0);
++					}
++				}
++				if (!peer->inbound_connected && !peer->outbound_connected)
++					peer->tcp_established = false;
++			}
++		default:
++			break;
++	}
++
++	if (socket_data->inbound && peer->original_inbound_state_change)
++		peer->original_inbound_state_change(sk);
++	else if (!socket_data->inbound && peer->original_outbound_state_change)
++		peer->original_outbound_state_change(sk);
++}
++
++void wg_setup_tcp_socket_callbacks(struct wg_peer *peer, bool inbound)
++{
++	if (!peer || IS_ERR(peer)) return;
++	struct socket *target_socket = inbound ? peer->inbound_socket : peer->outbound_socket;
++
++	if (!target_socket || (inbound ? peer->tcp_inbound_callbacks_set : peer->tcp_outbound_callbacks_set)) return;
++
++	struct sock *sk = target_socket->sk;
++	struct wg_socket_data *socket_data;
++
++	if (inbound) peer->tcp_inbound_callbacks_set = true;
++	else peer->tcp_outbound_callbacks_set = true;
++
++	write_lock_bh(&sk->sk_callback_lock);
++	socket_data = sk->sk_user_data;
++	if (socket_data) {
++		socket_data->device = peer->device;
++		socket_data->peer = peer;
++	} else {
++		socket_data = kzalloc(sizeof(*socket_data), GFP_KERNEL);
++		if (socket_data) {
++			socket_data->device = peer->device;
++			socket_data->peer = peer;
++			socket_data->inbound = inbound;
++			sk->sk_user_data = socket_data;
++		}
++	}
++
++	if (inbound) {
++		peer->original_inbound_state_change = sk->sk_state_change;
++		peer->original_inbound_write_space = sk->sk_write_space;
++		peer->original_inbound_data_ready = sk->sk_data_ready;
++	} else {
++		peer->original_outbound_state_change = sk->sk_state_change;
++		peer->original_outbound_write_space = sk->sk_write_space;
++		peer->original_outbound_data_ready = sk->sk_data_ready;
++	}
++
++	sk->sk_state_change = wg_tcp_state_change;
++	sk->sk_write_space = wg_tcp_write_space;
++	sk->sk_data_ready = wg_tcp_data_ready;
++
++	write_unlock_bh(&sk->sk_callback_lock);
++	if (peer->tcp_read_wq) {
++		spin_lock_bh(&peer->tcp_read_lock);
++		if (!peer->tcp_read_worker_scheduled) {
++			peer->tcp_read_worker_scheduled = true;
++			queue_work(peer->tcp_read_wq, &peer->tcp_read_work);
++		}
++		spin_unlock_bh(&peer->tcp_read_lock);
++	}
++}
++
++void wg_reset_tcp_socket_callbacks(struct wg_peer *peer, bool inbound)
++{
++	struct sock *sk;
++
++	if (!peer || !peer->peer_socket || !peer->peer_socket->sk)
++		return;
++
++	sk = peer->peer_socket->sk;
++
++	write_lock_bh(&sk->sk_callback_lock);
++
++	sk->sk_user_data = NULL;
++
++	if (inbound && peer->tcp_inbound_callbacks_set) {
++		sk->sk_state_change = peer->original_inbound_state_change;
++		sk->sk_data_ready = peer->original_inbound_data_ready;
++		sk->sk_write_space = peer->original_inbound_write_space;
++		peer->tcp_inbound_callbacks_set = false;
++	} else if (!inbound && peer->tcp_outbound_callbacks_set) {
++		sk->sk_state_change = peer->original_outbound_state_change;
++		sk->sk_data_ready = peer->original_outbound_data_ready;
++		sk->sk_write_space = peer->original_outbound_write_space;
++		peer->tcp_outbound_callbacks_set = false;
++	}
++
++	write_unlock_bh(&sk->sk_callback_lock);
++}
++
++int wg_tcp_connect(struct wg_peer *peer)
++{
++	struct wg_socket_data *socket_data;
++	struct sockaddr_storage addr_storage;
++	struct sockaddr *addr = (struct sockaddr *)&addr_storage;
++	struct net *net;
++	int ret;
++	struct endpoint connect_ep;
++	struct socket *new_sock = NULL;
++	struct sock *sk = NULL;
++
++	if (!peer->device->tcp_socket4_ready && !peer->device->tcp_socket6_ready)
++		wg_tcp_listener_socket_init(peer->device, peer->device->incoming_port);
++
++	if (peer->peer_socket || peer->inbound_connected || peer->tcp_established)
++		return 0;
++
++	if (peer->transport != 1) return -EINVAL;
++
++	memset(&addr_storage, 0, sizeof(addr_storage));
++
++	read_lock_bh(&peer->endpoint_lock);
++	if (peer->peer_endpoint_set) {
++		connect_ep = peer->peer_endpoint;
++	} else {
++		connect_ep = peer->endpoint;
++	}
++	read_unlock_bh(&peer->endpoint_lock);
++
++	if (connect_ep.addr.sa_family == AF_INET) {
++		struct sockaddr_in *addr4 = (struct sockaddr_in *)&addr_storage;
++		addr4->sin_family = AF_INET;
++		addr4->sin_port = connect_ep.addr4.sin_port;
++		addr4->sin_addr.s_addr = connect_ep.addr4.sin_addr.s_addr;
++		addr = (struct sockaddr *)addr4;
++	}
++	#if IS_ENABLED(CONFIG_IPV6)
++	else if (connect_ep.addr.sa_family == AF_INET6) {
++		struct sockaddr_in6 *addr6 = (struct sockaddr_in6 *)&addr_storage;
++		addr6->sin6_family = AF_INET6;
++		addr6->sin6_port = connect_ep.addr6.sin6_port;
++		memcpy(&addr6->sin6_addr, &connect_ep.addr6.sin6_addr, sizeof(connect_ep.addr6.sin6_addr));
++		addr = (struct sockaddr *)addr6;
++	}
++	#endif
++	else return -EAFNOSUPPORT;
++
++	rcu_read_lock();
++	net = rcu_dereference(peer->device->creating_net);
++	net = net ? maybe_get_net(net) : NULL;
++	rcu_read_unlock();
++	if (!net) return -ENONET;
++
++	ret = sock_create_kern(net, connect_ep.addr.sa_family, SOCK_STREAM, IPPROTO_TCP, &new_sock);
++	put_net(net);
++	if (ret) return ret;
++
++	sk = new_sock->sk;
++
++	tcp_sock_set_nodelay(sk);
++
++	sk->sk_sndbuf = INT_MAX;
++	sk->sk_rcvbuf = INT_MAX;
++	sk->sk_allocation = GFP_ATOMIC;
++
++	peer->tcp_established = false;
++	peer->tcp_pending = false;
++	peer->outbound_connected = false;
++	peer->tcp_outbound_callbacks_set = false;
++	peer->outbound_timestamp = ktime_set(0, 0);
++
++	socket_data = kzalloc(sizeof(*socket_data), GFP_KERNEL);
++	if (!socket_data) {
++		sock_release(new_sock);
++		return -ENOMEM;
++	}
++	socket_data->device = peer->device;
++	socket_data->peer = peer;
++	socket_data->inbound = false;
++	sk->sk_user_data = socket_data;
++
++	peer->outbound_socket = new_sock;
++	if (!peer->peer_socket) {
++		peer->peer_socket = new_sock;
++	}
++
++	wg_setup_tcp_socket_callbacks(peer, false);
++
++	sk->sk_sndtimeo = 5 * HZ;
++	sk->sk_rcvtimeo = 5 * HZ;
++
++	if (peer->device->fwmark)
++		sk->sk_mark = peer->device->fwmark;
++
++	sock_hold(sk);
++
++	ret = kernel_connect(new_sock, addr, addr->sa_family == AF_INET ? sizeof(struct sockaddr_in) : sizeof(struct sockaddr_in6), O_NONBLOCK);
++
++	sock_put(sk);
++
++	if (ret == 0 || ret == -EINPROGRESS) {
++		if (ret == 0) {
++			peer->tcp_established = true;
++			peer->outbound_connected = true;
++
++			if (peer->tcp_write_wq) {
++				spin_lock_bh(&peer->tcp_write_lock);
++				if (!peer->tcp_write_worker_scheduled) {
++					peer->tcp_write_worker_scheduled = true;
++					queue_work(peer->tcp_write_wq, &peer->tcp_write_work);
++				}
++				spin_unlock_bh(&peer->tcp_write_lock);
++			}
++
++			if (peer->tcp_read_wq) {
++				spin_lock_bh(&peer->tcp_read_lock);
++				if (!peer->tcp_read_worker_scheduled) {
++					peer->tcp_read_worker_scheduled = true;
++					queue_work(peer->tcp_read_wq, &peer->tcp_read_work);
++				}
++				spin_unlock_bh(&peer->tcp_read_lock);
++			}
++		} else {
++			peer->tcp_pending = true;
++		}
++
++		return 0;
++	} else {
++		if (peer->outbound_socket == new_sock) {
++			peer->peer_socket = NULL;
++			peer->outbound_socket = NULL;
++			if (sk && sk->sk_user_data) {
++				kfree(sk->sk_user_data);
++				sk->sk_user_data = NULL;
++			}
++			sock_release(new_sock);
++		}
++		return ret;
++	}
++}
++
++void wg_tcp_retry_worker(struct work_struct *work)
++{
++	struct wg_peer *peer = container_of(work, struct wg_peer, tcp_retry_work.work);
++
++	if (!peer->tcp_retry_scheduled) return;
++
++	if (peer->tcp_established || peer->inbound_connected) {
++		if (peer->outbound_socket) {
++			if (peer->peer_socket == peer->outbound_socket) peer->peer_socket = NULL;
++
++			if (peer->outbound_socket->sk) {
++				write_lock_bh(&peer->outbound_socket->sk->sk_callback_lock);
++				struct wg_socket_data *sd = peer->outbound_socket->sk->sk_user_data;
++				peer->outbound_socket->sk->sk_user_data = NULL;
++				write_unlock_bh(&peer->outbound_socket->sk->sk_callback_lock);
++				if (sd) kfree(sd);
++			}
++			kernel_sock_shutdown(peer->outbound_socket, SHUT_RDWR);
++			sock_release(peer->outbound_socket);
++			peer->outbound_socket = NULL;
++		}
++		peer->tcp_retry_scheduled = false;
++		return;
++	}
++
++	if (peer->outbound_socket) {
++		if (peer->peer_socket == peer->outbound_socket) peer->peer_socket = NULL;
++
++		if (peer->outbound_socket->sk) {
++			write_lock_bh(&peer->outbound_socket->sk->sk_callback_lock);
++			struct wg_socket_data *sd = peer->outbound_socket->sk->sk_user_data;
++			peer->outbound_socket->sk->sk_user_data = NULL;
++			write_unlock_bh(&peer->outbound_socket->sk->sk_callback_lock);
++			if (sd) kfree(sd);
++		}
++		kernel_sock_shutdown(peer->outbound_socket, SHUT_RDWR);
++		sock_release(peer->outbound_socket);
++		peer->outbound_socket = NULL;
++	}
++
++	peer->tcp_pending = false;
++
++	int ret = wg_tcp_connect(peer);
++
++	if (!peer->tcp_retry_scheduled) return;
++
++	if (ret < 0) {
++		schedule_delayed_work(&peer->tcp_retry_work, msecs_to_jiffies(3000));
++	} else {
++		peer->tcp_retry_scheduled = false;
++	}
++}
++
++int wg_tcp_listener_worker(struct wg_device *wg, struct socket *tcp_socket)
++{
++	bool found = false;
++	struct socket *new_peer_connection = NULL;
++
++	if (!tcp_socket) return -EINVAL;
++
++	while (!kthread_should_stop()) {
++		int err;
++		err = kernel_accept(tcp_socket, &new_peer_connection, 0);
++		if (err < 0) continue;
++		if (!new_peer_connection) continue;
++
++		tcp_sock_set_nodelay(new_peer_connection->sk);
++		new_peer_connection->sk->sk_sndbuf = INT_MAX;
++		new_peer_connection->sk->sk_rcvbuf = INT_MAX;
++		new_peer_connection->sk->sk_allocation = GFP_ATOMIC;
++
++		struct wg_peer *matched_peer = NULL;
++		struct wg_peer *new_temp_peer = NULL;
++		struct endpoint new_endpoint;
++		struct wg_tcp_socket_list_entry *socket_iter = NULL;
++		struct wg_socket_data *socket_data = NULL;
++
++		new_peer_connection->ops->getname(new_peer_connection, (struct sockaddr *)&new_endpoint, 1);
++
++		if (!list_empty(&wg->peer_list)) {
++			rcu_read_lock();
++			list_for_each_entry_rcu(matched_peer, &wg->peer_list, peer_list) {
++				if (endpoint_eq(&matched_peer->endpoint, &new_endpoint)) {
++					found = true;
++					break;
++				}
++			}
++			rcu_read_unlock();
++		}
++		if (found) {
++			if (!skb_queue_empty(&new_peer_connection->sk->sk_receive_queue)) {
++				wg_tcp_data_ready(new_peer_connection->sk);
++			}
++		}
++
++		if (!matched_peer) {
++			kernel_sock_shutdown(new_peer_connection, SHUT_RDWR);
++			sock_release(new_peer_connection);
++		} else {
++			if (!list_empty(&wg->peer_list)) {
++				rcu_read_lock();
++				list_for_each_entry_rcu(socket_iter, &wg->tcp_connection_list, tcp_connection_ll) {
++					if (!socket_iter || !socket_iter->tcp_socket || !socket_iter->tcp_socket->sk) continue;
++					if (endpoint_eq(&new_endpoint, (struct endpoint *)&socket_iter->src_addr)) {
++						found = true;
++						break;
++					}
++				}
++				rcu_read_unlock();
++			}
++			if (found) {
++				spin_lock_bh(&wg->tcp_connection_list_lock);
++				list_del_rcu(&socket_iter->tcp_connection_ll);
++				spin_unlock_bh(&wg->tcp_connection_list_lock);
++				synchronize_rcu();
++				wg_clean_peer_socket(socket_iter->temp_peer, true, true, true);
++				if (!IS_ERR(socket_iter->temp_peer) && socket_iter->temp_peer) {
++					napi_disable(&socket_iter->temp_peer->napi);
++					netif_napi_del(&socket_iter->temp_peer->napi);
++
++					cancel_delayed_work_sync(&socket_iter->temp_peer->tcp_retry_work);
++					cancel_delayed_work_sync(&socket_iter->temp_peer->tcp_inbound_remove_work);
++					cancel_delayed_work_sync(&socket_iter->temp_peer->tcp_outbound_remove_work);
++
++					wg_timers_stop(socket_iter->temp_peer);
++
++					kfree(socket_iter->temp_peer);
++				}
++				kfree(socket_iter);
++			}
++
++			new_temp_peer = wg_temp_peer_create(wg);
++			if (!IS_ERR(new_temp_peer) && new_temp_peer) {
++				socket_data = kzalloc(sizeof(*socket_data), GFP_KERNEL);
++				if (!socket_data) {
++					kernel_sock_shutdown(new_peer_connection, SHUT_RDWR);
++					sock_release(new_peer_connection);
++					continue;
++				}
++
++				socket_data->device = wg;
++				socket_data->peer = new_temp_peer;
++				socket_data->inbound = true;
++				new_peer_connection->sk->sk_user_data = socket_data;
++
++				new_temp_peer->peer_socket = new_peer_connection;
++				new_temp_peer->inbound_socket = new_peer_connection;
++				new_temp_peer->endpoint = new_endpoint;
++				new_temp_peer->tcp_established = true;
++				new_temp_peer->inbound_connected = true;
++				new_temp_peer->inbound_timestamp = ktime_get();
++				new_temp_peer->tcp_inbound_callbacks_set = false;
++				wg_add_tcp_socket_to_list(wg, new_peer_connection);
++
++				spin_lock_bh(&wg->tcp_connection_list_lock);
++				struct wg_tcp_socket_list_entry *pop_entry;
++				list_for_each_entry(pop_entry, &wg->tcp_connection_list, tcp_connection_ll) {
++					if (pop_entry->tcp_socket == new_peer_connection) {
++						pop_entry->temp_peer = new_temp_peer;
++						break;
++					}
++				}
++				spin_unlock_bh(&wg->tcp_connection_list_lock);
++
++				wg_setup_tcp_socket_callbacks(new_temp_peer, true);
++
++				if (!skb_queue_empty(&new_peer_connection->sk->sk_receive_queue)) {
++					wg_tcp_data_ready(new_peer_connection->sk);
++				}
++			}
++		}
++	}
++	return 0;
++}
++
++int wg_tcp_listener4_thread(void *data)
++{
++	struct wg_device *wg = data;
++	if (!wg->tcp_socket4_ready) return 0;
++	return wg_tcp_listener_worker(wg, wg->tcp_listen_socket4);
++}
++
++struct socket *wg_setup_tcp_listen4(struct wg_device *wg, struct net *net, u16 port)
++{
++	if (!wg || !net || port == 0) return NULL;
++	int ret;
++	struct socket *listen_socket4 = NULL;
++	struct sockaddr_in addr4 = {
++		.sin_family = AF_INET,
++		.sin_port = htons(port),
++		.sin_addr = { htonl(INADDR_ANY) }
++	};
++
++	ret = sock_create_kern(net, AF_INET, SOCK_STREAM, IPPROTO_TCP, &listen_socket4);
++	if (ret < 0) return NULL;
++
++	sock_set_reuseaddr(listen_socket4->sk);
++	sock_set_reuseport(listen_socket4->sk);
++
++	ret = kernel_bind(listen_socket4, (struct sockaddr *)&addr4, sizeof(addr4));
++	if (ret < 0) goto release_ipv4;
++
++	ret = kernel_listen(listen_socket4, SOMAXCONN);
++	if (ret < 0) goto release_ipv4;
++
++	return listen_socket4;
++
++	release_ipv4:
++	sock_release(listen_socket4);
++	return NULL;
++}
++
++#if IS_ENABLED(CONFIG_IPV6)
++int wg_tcp_listener6_thread(void *data)
++{
++	struct wg_device *wg = data;
++	if (!wg->tcp_socket6_ready) return 0;
++	return wg_tcp_listener_worker(wg, wg->tcp_listen_socket6);
++}
++
++struct socket *wg_setup_tcp_listen6(struct wg_device *wg, struct net *net, u16 port)
++{
++	if (!wg || !net || port == 0) return NULL;
++	int ret;
++	struct socket *listen_socket6 = NULL;
++	struct sockaddr_in6 addr6 = {
++		.sin6_family = AF_INET6,
++		.sin6_port = htons(port),
++		.sin6_addr = IN6ADDR_ANY_INIT,
++	};
++
++	ret = sock_create_kern(net, AF_INET6, SOCK_STREAM, IPPROTO_TCP, &listen_socket6);
++	if (ret < 0) return NULL;
++
++	sock_set_reuseaddr(listen_socket6->sk);
++	sock_set_reuseport(listen_socket6->sk);
++
++	ret = kernel_bind(listen_socket6, (struct sockaddr *)&addr6, sizeof(addr6));
++	if (ret < 0) goto release_ipv6;
++
++	ret = kernel_listen(listen_socket6, SOMAXCONN);
++	if (ret < 0) goto release_ipv6;
++
++	return listen_socket6;
++
++	release_ipv6:
++	sock_release(listen_socket6);
++	return NULL;
++}
++#endif
++
++int wg_tcp_listener_socket_init(struct wg_device *wg, u16 port)
++{
++	if (!wg || port == 0 || !wg->dev) return -EINVAL;
++	if (wg->tcp_socket4_ready || wg->tcp_socket6_ready) return 0;
++
++	struct net *net;
++	rcu_read_lock();
++	net = rcu_dereference(wg->creating_net);
++	net = net ? maybe_get_net(net) : NULL;
++	rcu_read_unlock();
++	if (unlikely(!net)) return -ENONET;
++
++	wg->tcp_listen_socket4 = wg_setup_tcp_listen4(wg, net, port);
++	if (wg->tcp_listen_socket4) {
++		wg->tcp_socket4_ready = true;
++		if (!wg->tcp_listener4_thread) {
++			wg->tcp_listener4_thread = kthread_run(wg_tcp_listener4_thread, (void *)wg, "wg_listener4");
++			/* 修复：检查 kthread_run 是否返回错误指针 */
++			if (IS_ERR(wg->tcp_listener4_thread))
++				wg->tcp_listener4_thread = NULL;
++		}
++	}
++
++	#if IS_ENABLED(CONFIG_IPV6)
++	wg->tcp_listen_socket6 = wg_setup_tcp_listen6(wg, net, port);
++	if (wg->tcp_listen_socket6) {
++		wg->tcp_socket6_ready = true;
++		if (!wg->tcp_listener6_thread) {
++			wg->tcp_listener6_thread = kthread_run(wg_tcp_listener6_thread, (void *)wg, "wg_listener6");
++			/* 修复：检查 kthread_run 是否返回错误指针 */
++			if (IS_ERR(wg->tcp_listener6_thread))
++				wg->tcp_listener6_thread = NULL;
++		}
++	}
++	#endif
++
++	return 0;
++}
++
++void wg_tcp_listener_socket_release(struct wg_device *wg)
++{
++	struct wg_peer *peer;
++
++	if (!list_empty(&wg->peer_list)) {
++		list_for_each_entry(peer, &wg->peer_list, peer_list) {
++			if (peer->outbound_socket) kernel_sock_shutdown(peer->outbound_socket, SHUT_RDWR);
++			if (peer->inbound_socket) kernel_sock_shutdown(peer->inbound_socket, SHUT_RDWR);
++
++			peer->tcp_retry_scheduled = false;
++			cancel_delayed_work_sync(&peer->tcp_retry_work);
++
++			peer->tcp_read_worker_scheduled = false;
++			cancel_work_sync(&peer->tcp_read_work);
++
++			peer->tcp_write_worker_scheduled = false;
++			cancel_work_sync(&peer->tcp_write_work);
++
++			peer->tcp_inbound_remove_scheduled = false;
++			cancel_delayed_work_sync(&peer->tcp_inbound_remove_work);
++
++			peer->tcp_outbound_remove_scheduled = false;
++			cancel_delayed_work_sync(&peer->tcp_outbound_remove_work);
++
++			if (peer->outbound_socket) {
++				if (peer->outbound_socket->sk && peer->outbound_socket->sk->sk_user_data) {
++					kfree(peer->outbound_socket->sk->sk_user_data);
++					peer->outbound_socket->sk->sk_user_data = NULL;
++				}
++				sock_release(peer->outbound_socket);
++				peer->outbound_socket = NULL;
++			}
++			if (peer->inbound_socket && peer->inbound_socket != peer->outbound_socket) {
++				if (peer->inbound_socket->sk && peer->inbound_socket->sk->sk_user_data) {
++					kfree(peer->inbound_socket->sk->sk_user_data);
++					peer->inbound_socket->sk->sk_user_data = NULL;
++				}
++				sock_release(peer->inbound_socket);
++				peer->inbound_socket = NULL;
++			}
++			peer->peer_socket = NULL;
++		}
++	}
++
++	if (wg->tcp_listen_socket4) {
++		kernel_sock_shutdown(wg->tcp_listen_socket4, SHUT_RDWR);
++	}
++	if (wg->tcp_listener4_thread) {
++		kthread_stop(wg->tcp_listener4_thread);
++		wg->tcp_listener4_thread = NULL;
++	}
++	if (wg->tcp_listen_socket4) {
++		sock_release(wg->tcp_listen_socket4);
++		wg->tcp_listen_socket4 = NULL;
++		wg->tcp_socket4_ready = false;
++	}
++	#if IS_ENABLED(CONFIG_IPV6)
++	if (wg->tcp_listener6_thread) {
++		kthread_stop(wg->tcp_listener6_thread);
++		wg->tcp_listener6_thread = NULL;
++	}
++	if (wg->tcp_listen_socket6) {
++		sock_release(wg->tcp_listen_socket6);
++		wg->tcp_listen_socket6 = NULL;
++		wg->tcp_socket6_ready = false;
++	}
++	#endif
++}
+diff -uNr linux-6.12.74_orig/drivers/net/wireguard/socket.h linux-6.12.74/drivers/net/wireguard/socket.h
+--- linux-6.12.74_orig/drivers/net/wireguard/socket.h	2026-02-19 23:29:56.000000000 +0800
++++ linux-6.12.74/drivers/net/wireguard/socket.h	2026-06-02 20:25:55.000000000 +0800
+@@ -1,16 +1,20 @@
+ /* SPDX-License-Identifier: GPL-2.0 */
+ /*
+  * Copyright (C) 2015-2019 Jason A. Donenfeld <Jason@zx2c4.com>. All Rights Reserved.
++ * TCP/UDP Obfuscation Transport Mode - Copyright (C) 2026 Jeff Nathan, Dragos Ruiu and Wacke <cao88yu@gamil.com>. All Rights Reserved.
+  */
+ 
+ #ifndef _WG_SOCKET_H
+ #define _WG_SOCKET_H
+ 
++#include <linux/net.h>
+ #include <linux/netdevice.h>
+ #include <linux/udp.h>
+ #include <linux/if_vlan.h>
+ #include <linux/if_ether.h>
+ 
++void wg_obf_gen_key(u8 *key, const u8 *seed);
++
+ int wg_socket_init(struct wg_device *wg, u16 port);
+ void wg_socket_reinit(struct wg_device *wg, struct sock *new4,
+ 		      struct sock *new6);
+@@ -29,6 +33,17 @@
+ void wg_socket_set_peer_endpoint_from_skb(struct wg_peer *peer,
+ 					  const struct sk_buff *skb);
+ void wg_socket_clear_peer_endpoint_src(struct wg_peer *peer);
++void wg_destruct_tcp_connection_list(struct wg_device *wg);
++
++struct wg_tcp_encap_header {
++	__be32 length;
++	__u8 type;
++	__u8 flags;
++	__be16 checksum;
++};
++
++#define WG_TCP_ENCAP_HDR_LEN sizeof(struct wg_tcp_encap_header)
++#define WG_MAX_PACKET_SIZE 65535 + WG_TCP_ENCAP_HDR_LEN
+ 
+ #if defined(CONFIG_DYNAMIC_DEBUG) || defined(DEBUG)
+ #define net_dbg_skb_ratelimited(fmt, dev, skb, ...) do {                       \
+@@ -41,4 +56,45 @@
+ #define net_dbg_skb_ratelimited(fmt, skb, ...)
+ #endif
+ 
++/* Forward declarations of functions */
++int wg_socket_send_skb_to_peer(struct wg_peer *peer, struct sk_buff *skb, u8 ds);
++int wg_socket_send_buffer_to_peer(struct wg_peer *peer, void *buffer, size_t len, u8 ds);
++int wg_socket_send_buffer_as_reply_to_skb(struct wg_device *wg, struct sk_buff *in_skb, void *buffer, size_t len);
++int wg_socket_endpoint_from_skb(struct endpoint *endpoint, const struct sk_buff *skb);
++void wg_socket_set_peer_endpoint(struct wg_peer *peer, const struct endpoint *endpoint);
++void wg_socket_set_peer_endpoint_from_skb(struct wg_peer *peer, const struct sk_buff *skb);
++void wg_socket_clear_peer_endpoint_src(struct wg_peer *peer);
++void wg_socket_reinit(struct wg_device *wg, struct sock *new4, struct sock *new6);
++void wg_tcp_state_change(struct sock *sk);
++void wg_extract_endpoint_from_sock(struct sock *sk, struct endpoint *endpoint);
++bool wg_check_potential_header_validity(struct wg_tcp_encap_header *hdr, size_t remaining_len);
++
++int wg_tcp_queuepkt(struct wg_peer *, const void *, size_t);
++void wg_tcp_write_space(struct sock *sk);
++void wg_tcp_data_ready(struct sock *sk);
++
++void wg_add_tcp_socket_to_list(struct wg_device *wg, struct socket *sock);
++void wg_remove_from_tcp_connection_list(struct wg_device *wg, struct socket *sock);
++void wg_destruct_tcp_connection_list(struct wg_device *wg);
++
++int wg_tcp_listener_socket_init(struct wg_device *wg, u16 port);
++void wg_tcp_listener_socket_release(struct wg_device *wg);
++
++void wg_tcp_connection_retry_timer(struct timer_list *);
++int wg_tcp_connect(struct wg_peer *);
++
++int wg_tcp_listener_worker(struct wg_device *wg, struct socket *tcp_socket);
++struct socket *wg_setup_tcp_listen4(struct wg_device *wg, struct net *net, u16 port);
++struct socket *wg_setup_tcp_listen6(struct wg_device *wg, struct net *net, u16 port);
++int wg_tcp_listener4_thread(void *data);
++int wg_tcp_listener6_thread(void *data);
++
++void wg_clean_peer_socket(struct wg_peer *peer, bool release, bool destroy, bool inbound);
++void wg_timers_init(struct wg_peer *peer);
++void wg_tcp_write_worker(struct work_struct *work);
++void wg_tcp_read_worker(struct work_struct *work);
++void wg_tcp_cleanup_worker(struct work_struct *work);
++
++void lookup_default_interface(void);
++
+ #endif /* _WG_SOCKET_H */
+diff -uNr linux-6.12.74_orig/include/uapi/linux/wireguard.h linux-6.12.74/include/uapi/linux/wireguard.h
+--- linux-6.12.74_orig/include/uapi/linux/wireguard.h	2026-02-19 23:29:56.000000000 +0800
++++ linux-6.12.74/include/uapi/linux/wireguard.h	2026-06-02 08:47:16.352641082 +0800
+@@ -136,6 +136,9 @@
+ 
+ #define WG_KEY_LEN 32
+ 
++#define WG_TRANSPORT_UDP 0
++#define WG_TRANSPORT_TCP 1
++
+ enum wg_cmd {
+ 	WG_CMD_GET_DEVICE,
+ 	WG_CMD_SET_DEVICE,
+@@ -179,6 +182,8 @@
+ 	WGPEER_A_RX_BYTES,
+ 	WGPEER_A_TX_BYTES,
+ 	WGPEER_A_ALLOWEDIPS,
++	WGPEER_A_OBFUSCATED,
++	WGPEER_A_TRANSPORT,
+ 	WGPEER_A_PROTOCOL_VERSION,
+ 	__WGPEER_A_LAST
+ };

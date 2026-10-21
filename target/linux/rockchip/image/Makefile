@@ -33,7 +33,7 @@ define Build/pine64-img
 	# http://opensource.rock-chips.com/wiki_Boot_option#Boot_flow
 	#
 	# U-Boot SPL expects the U-Boot ITB to be located at sector 0x4000 (8 MiB) on the MMC storage
-	PADDING=1 $(SCRIPT_DIR)/gen_image_generic.sh \
+	GUID=`uuidgen` PADDING=1 $(SCRIPT_DIR)/gen_image_gpt.sh \
 		$@ \
 		$(CONFIG_TARGET_KERNEL_PARTSIZE) $@.boot \
 		$(CONFIG_TARGET_ROOTFS_PARTSIZE) $(IMAGE_ROOTFS) \
@@ -43,14 +43,31 @@ define Build/pine64-img
 	dd if="$(STAGING_DIR_IMAGE)"/$(UBOOT_DEVICE_NAME)-u-boot-rockchip.bin of="$@" seek=64 conv=notrunc
 endef
 
+define Build/sysupgrade-img
+	# Creates the final SD/eMMC images,
+	# combining boot partition, root partition as well as the u-boot bootloader
+
+	# Generate a new partition table in $@ with 32 MiB of
+	# alignment padding for the idbloader and u-boot to fit:
+	# http://opensource.rock-chips.com/wiki_Boot_option#Boot_flow
+	#
+	# U-Boot SPL expects the U-Boot ITB to be located at sector 0x4000 (8 MiB) on the MMC storage
+	SYSUPGRADE=1 $(SCRIPT_DIR)/gen_image_gpt.sh \
+		$@ \
+		$(CONFIG_TARGET_KERNEL_PARTSIZE) $@.boot \
+		$(CONFIG_TARGET_ROOTFS_PARTSIZE) $(IMAGE_ROOTFS) \
+		32768
+endef
+
 ### Devices ###
 define Device/Default
   PROFILES := Default
   KERNEL = kernel-bin | lzma | fit lzma $$(KDIR)/image-$$(firstword $$(DEVICE_DTS)).dtb
   KERNEL_LOADADDR :=
   BOOT_SCRIPT :=
-  IMAGES := sysupgrade.img.gz
-  IMAGE/sysupgrade.img.gz = boot-common | boot-script $$(BOOT_SCRIPT) | pine64-img | gzip | append-metadata
+  IMAGES := factory.img.gz sysupgrade.bin
+  IMAGE/factory.img.gz := boot-common | boot-script $$(BOOT_SCRIPT) | pine64-img | gzip | append-metadata
+  IMAGE/sysupgrade.bin := boot-common | boot-script $$(BOOT_SCRIPT) | sysupgrade-img | append-rootfs | pad-to 64k | sysupgrade-tar kernel=$$$$(KDIR)/tmp/openwrt-$(firstword $(subst /, ,$(TARGETID)))-$(lastword $(subst /, ,$(TARGETID)))-$(1)-squashfs-sysupgrade.bin.img rootfs=$$$$@ uboot=$(STAGING_DIR_IMAGE)/$(1)-u-boot-rockchip.bin | append-metadata
   DEVICE_DTS_DIR = $$(DTS_DIR)/rockchip
   DEVICE_DTS = $$(SOC)-$(lastword $(subst _, ,$(1)))
   UBOOT_DEVICE_NAME = $(lastword $(subst _, ,$(1)))-$$(SOC)

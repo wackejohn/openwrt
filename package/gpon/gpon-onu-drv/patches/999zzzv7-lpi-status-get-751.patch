@@ -1,0 +1,266 @@
+diff -urN a/src/drv_onu_abi751_stubs.c b/src/drv_onu_abi751_stubs.c
+--- a/src/drv_onu_abi751_stubs.c	2026-08-27 16:07:06.699830011 +0100
++++ b/src/drv_onu_abi751_stubs.c	2026-08-27 16:07:06.702264182 +0100
+@@ -315,6 +315,14 @@
+  * the port index (< 4, else -5), then returns LAN_STATUS_NO_SUPPORT (-6006) when the PHY-address
+  * table entry is -1 (skipping all EEE/LPI readback). No external PHY on this SFP -> phy==-1 always
+  * -> -6006 after the range check. Full EEE/LPI readback deferred (PHY_MMD_LED_MAP.md). */
++/* ⛔ SUPERSEDED by the FAITHFUL-PORT in drv_onu_gpe.c (999zzzv7, W110). Kept here as a comment
++ * because its own reasoning is the lesson: it said "we still do not implement LPI (this remains a
++ * NO_SUPPORT stub, which is the correct answer for this board)". The zeroing note was right and is
++ * preserved in the real handler. What was wrong is everything else — stock ANSWERS this ioctl with
++ * 15 populated fields from TMU, EIM and the PHY's MMD 3, and it checks the bound AFTER the memset,
++ * not before. This stub also checked `in[0] >= 4` FIRST, which inverts the oracle's order.
++ * enum onu_errorcode lan_port_lpi_status_get_OLD_STUB(...) { ... } */
++#if 0
+ enum onu_errorcode lan_port_lpi_status_get(struct onu_device *p_dev, const void *in, void *out)
+ {
+ 	(void)p_dev;
+@@ -332,6 +340,7 @@
+ 		memset(out, 0, 0x3c);
+ 	return (enum onu_errorcode)LAN_STATUS_NO_SUPPORT;
+ }
++#endif /* 0 — superseded by drv_onu_gpe.c's faithful port (999zzzv7) */
+ /* lan_port_mac_cfg_get: FAITHFUL-PORT in drv_onu_gpe.c (task #66) — stub removed. */
+ /* lan_total_counter_get: FAITHFUL-PORT in drv_onu_gpe.c (task #69) — stub removed. */
+ /* onu_ssb_check: HOLD (task #70). SBS0RAM march self-test, oracle @0x1f544 (+ ssb_segm_test_range
+diff -urN a/src/drv_onu_gpe.c b/src/drv_onu_gpe.c
+--- a/src/drv_onu_gpe.c	2026-08-27 16:07:06.699596543 +0100
++++ b/src/drv_onu_gpe.c	2026-08-27 16:07:06.700999377 +0100
+@@ -6005,6 +6005,91 @@
+  */
+ static uint32_t lan_individual_led_cfg[4][3][6];	/* oracle ctrl+0xFEC9+lport*292+idx*24 */
+ 
++/** #FAITHFUL-PORT lan_port_lpi_status_get — oracle @0x45770, 476 B. Spec: a4_specs/W110.
++ * A LIVE 7.5.1 ioctl (`lan_function_table[27]`, in/out 4/60) that stock ANSWERS and ours refused.
++ *
++ * ⛔⛔ THE ORDER OF THE FIRST THREE STATEMENTS IS THE WHOLE POINT, AND IT LOOKS LIKE A BUG.
++ * The oracle reads `in->pport` TWICE: once as the `jal memset` DELAY SLOT (pre-memset, kept only
++ * for the echo written LAST), and again AFTER the memset — and the second read is what drives the
++ * bound check, the mdio lookup and the TMU/EIM index.
++ * ⇒ AND OUR DISPATCHER ALIASES `in` ONTO `out` EXACTLY AS THE ORACLE'S DOES:
++ *   ours   `table->p_entry2(p_dev, p_dev->io_buf, p_dev->io_buf)`   (drv_onu_linux.c)
++ *   oracle `jalr $7` with `move $6,$5` in the delay slot           (@0x4c0fc/0x4c100)
++ * So over the IOCTL the re-read yields **0** on both sides: stock always samples EIM/TMU index
++ * `3-0 = 3` and pport 0's mdio address, while echoing the pport userland asked for. The
++ * `pport >= 4` bound is therefore UNREACHABLE via the ioctl (it is reachable from the CLI, whose
++ * buffers are disjoint).
++ * ⛔ DO NOT "FIX" THIS by latching once and reusing the value. It is stock's observable behaviour
++ * on the path userland actually takes, three sibling slot-2 handlers read the input FIRST and this
++ * one is the outlier, and rule 2 says a mismatch with stock is a missed faithful step — not a
++ * licence to improve it. If it is ever changed, it must be as a documented deviation, not a tidy.
++ *
++ * ⚠ THE THREE HELPERS' RETURNS ARE NOT TREATED ALIKE: TMU and EIM returns are IGNORED (they have
++ * none), the PHY return is TESTED, and on PHY failure the handler aborts returning that rc
++ * VERBATIM — leaving the TMU and EIM fields already written and `pport` still 0, because the echo
++ * is the LAST store. That partial-fill-on-error is stock; reproduce it.
++ * ⚠ `mdio == -1` returns -6006 with NO debug print on that path (unlike the bound, which prints).
++ */
++enum onu_errorcode lan_port_lpi_status_get(struct onu_device *p_dev,
++					   const void *in, void *out)
++{
++	struct onu_control *ctrl = p_dev->ctrl;
++	uint32_t *o = (uint32_t *)out;
++	struct tmu_low_pwr_idle_status tmu;
++	struct lan_eee_status eee;
++	uint8_t eim[4];
++	uint32_t pport_echo, pport;
++	uint8_t idx;
++	int8_t mdio;
++	enum onu_errorcode ret;
++
++	if (!in || !out)
++		return ONU_STATUS_ERR;
++
++	pport_echo = *(const uint32_t *)in;	/* (1) LATCHED FIRST — the memset delay-slot load */
++	memset(out, 0, 0x3c);			/* (2) 60 B, unconditionally, before any check */
++	pport = *(const uint32_t *)in;		/* (3) RE-READ — see the block comment; over the
++						       ioctl this is 0 because in == out */
++
++	if (pport >= 4) {			/* unsigned; unreachable via the ioctl */
++		ONU_DEBUG_ERR("lan_port_lpi_status_get: in->pport >= ONU_LAN_MAX");
++		return ONU751_VALUE_RANGE_ERR;	/* literal -5 */
++	}
++
++	mdio = ctrl->mdio_dev_addr[pport & 0x3];
++	idx  = (uint8_t)(3 - pport);		/* ⛔ THE INVERSION IS REAL — both non-PHY calls
++						   index the MAC/TMU block by (3 - pport) */
++	if (mdio == ONU_LAN_MDIO_ADDR_NULL)
++		return (enum onu_errorcode)LAN_STATUS_NO_SUPPORT;	/* -6006, no print */
++
++	tmu_low_power_idle_status_get(idx, &tmu);	/* return ignored (it has none) */
++	o[1] = tmu.lpstate ? 1 : 0;			/* out+0x04 state   <- TMU bit 31 */
++	o[2] = tmu.lpireq  ? 1 : 0;			/* out+0x08 request <- TMU bit 30 */
++	o[3] = tmu.lptimer;				/* out+0x0c timer   <- TMU bits 23:0 */
++
++	eim_mac_lpi_status_get(idx, eim);		/* return ignored (it has none) */
++	o[4] = eim[0];					/* out+0x10 rx  */
++	o[5] = eim[1];					/* out+0x14 tx  */
++	o[6] = eim[2];					/* out+0x18 on  */
++	o[7] = eim[3];					/* out+0x1c off */
++
++	ret = lan_phy_eee_status_get(ctrl, mdio, &eee);	/* return TESTED */
++	if (ret != ONU_STATUS_OK) {
++		ONU_DEBUG_ERR("PHY(%d) EEE status get failed, %d!", mdio, ret);
++		return ret;				/* VERBATIM; TMU+EIM stay written, pport 0 */
++	}
++	o[8]  = eee.phy_txclk;				/* out+0x20 */
++	o[9]  = eee.phy_rx_ind;				/* out+0x24 */
++	o[10] = eee.phy_tx_ind;				/* out+0x28 */
++	o[11] = eee.phy_rx_rcvd;			/* out+0x2c */
++	o[12] = eee.phy_tx_rcvd;			/* out+0x30 */
++	o[13] = eee.eee_capability;			/* out+0x34 raw u16 zero-extended */
++	o[14] = eee.wake_err_cnt;			/* out+0x38 raw u16 zero-extended */
++
++	o[0] = pport_echo & 0xff;			/* (4) WRITTEN LAST, from the LATCHED value */
++	return ONU_STATUS_OK;
++}
++
+ enum onu_errorcode lan_port_individual_led_cfg_set(struct onu_device *p_dev, void *buf)
+ {
+ 	const uint32_t *in = (const uint32_t *)buf;
+diff -urN a/src/drv_onu_lan_api_intern.h b/src/drv_onu_lan_api_intern.h
+--- a/src/drv_onu_lan_api_intern.h	2026-08-27 16:07:06.699551889 +0100
++++ b/src/drv_onu_lan_api_intern.h	2026-08-27 16:07:06.700553850 +0100
+@@ -156,6 +156,25 @@
+    includes and its only caller (lan_port_common_led_cfg_set) lives there. External linkage for
+    that reason alone; the three return-0 gates and the two MMD 0x1F writes are documented at the
+    definition in drv_onu_lan.c. */
++/* #FAITHFUL-PORT: the oracle's phy_eee_status_get output, 10 bytes (W108 §7.3, confirmed by
++   W110 §11.3 from the reader's side). ⛔ THE HOLE AT +5 IS DELIBERATE — it keeps every
++   displacement and sizeof matching the oracle, and the two u16s are stored with an aligned `sh`,
++   so this struct must NOT be packed. */
++struct lan_eee_status {
++	uint8_t  phy_txclk;		/* +0x00, MMD 3.0x01 bit 6  */
++	uint8_t  phy_rx_ind;		/* +0x01, bit 8             */
++	uint8_t  phy_tx_ind;		/* +0x02, bit 9             */
++	uint8_t  phy_rx_rcvd;		/* +0x03, bit 10            */
++	uint8_t  phy_tx_rcvd;		/* +0x04, bit 11            */
++	uint8_t  _hole;			/* +0x05, never written, never read */
++	uint16_t eee_capability;	/* +0x06, MMD 3.0x14 raw    */
++	uint16_t wake_err_cnt;		/* +0x08, MMD 3.0x16 raw    */
++};
++
++enum onu_errorcode lan_phy_eee_status_get(struct onu_control *ctrl,
++					  const int8_t phy_addr,
++					  struct lan_eee_status *out);
++
+ /* #FAITHFUL-PORT lan_phy_led_i_set = the oracle's phy_led_i_set @0x4217c (W108 §7).
+    ⛔ `phy_addr == -1` returns -6006 HERE and 0 in the c-variant below — deliberate in 7.5.1. */
+ enum onu_errorcode lan_phy_led_i_set(struct onu_control *ctrl,
+diff -urN a/src/drv_onu_lan.c b/src/drv_onu_lan.c
+--- a/src/drv_onu_lan.c	2026-08-27 16:07:06.699455207 +0100
++++ b/src/drv_onu_lan.c	2026-08-27 16:07:06.700422814 +0100
+@@ -1606,6 +1606,63 @@
+ 			      (uint16_t)(0x01e3 + 2 * lan_led_index), 0xffff, val, NULL);
+ }
+ 
++/** #FAITHFUL-PORT phy_eee_status_get — oracle @0x426b0, 352 B (W108 §7, CONFIRMED IN FULL by
++ * W110 §11 from the caller's side — both routes agree on every displacement).
++ *
++ * THREE PURE READS, all on MMD device 3 (the oracle's own names come from its `.rodata`):
++ *   reg 0x01 EEE_STAT1   -> five 1-bit fields
++ *   reg 0x14 EEE_CAP     -> a RAW 16-bit value
++ *   reg 0x16 EEE_WAKERR  -> a RAW 16-bit value
++ * ⚠ Reads, not RMW: `clr_mask = 0` and `set = 0` is what makes lan_mmd_access a pure read.
++ *
++ * ⛔ THE FIVE BIT POSITIONS ARE 6, 8, 9, 10, 11 — NOT 6,7,8,9,10. There is a GAP at bit 7, and
++ * the store ORDER in the oracle is scrambled (bit 11 is stored FIRST), so reading the stores in
++ * address order without matching each `sb`'s source register to its `ext` produces a wrong map.
++ * W108 matched by register; W110 then confirmed the same five bits independently from the
++ * caller's readbacks. Each is a 1-bit `ext`, so every byte is 0 or 1 — a MASK would be wrong.
++ *
++ * ⚠ THE OUTPUT STRUCT HAS A HOLE AT +5 that nobody writes and nobody reads. It is kept so every
++ * displacement and `sizeof` matches the oracle: u8 at +0..+4, hole at +5, u16 at +6 and +8.
++ * Do NOT pack it — the oracle stores the two u16s with an aligned `sh`.
++ * ⚠ NO NULL CHECK AND NO `phy_addr == -1` SPECIAL CASE — W108 bounded that absence over the whole
++ *   352-byte span with a positive control. Do not add either.
++ */
++enum onu_errorcode lan_phy_eee_status_get(struct onu_control *ctrl,
++					  const int8_t phy_addr,
++					  struct lan_eee_status *out)
++{
++	enum onu_errorcode ret;
++	uint16_t v = 0;
++
++	ret = lan_mmd_access(ctrl, phy_addr, 3, 0x0001, 0, 0, &v);	/* EEE_STAT1 */
++	if (ret != ONU_STATUS_OK) {
++		ONU_DEBUG_ERR("MMD(%d) EEE_STAT1 get failed, %d!", phy_addr, ret);
++		return ret;
++	}
++	out->phy_txclk   = (uint8_t)((v >> 6)  & 1);
++	out->phy_rx_ind  = (uint8_t)((v >> 8)  & 1);
++	out->phy_tx_ind  = (uint8_t)((v >> 9)  & 1);
++	out->phy_rx_rcvd = (uint8_t)((v >> 10) & 1);
++	out->phy_tx_rcvd = (uint8_t)((v >> 11) & 1);
++
++	v = 0;
++	ret = lan_mmd_access(ctrl, phy_addr, 3, 0x0014, 0, 0, &v);	/* EEE_CAP */
++	if (ret != ONU_STATUS_OK) {
++		ONU_DEBUG_ERR("MMD(%d) EEE_CAP get failed, %d!", phy_addr, ret);
++		return ret;
++	}
++	out->eee_capability = v;			/* RAW 16 bits, no mask, no shift */
++
++	v = 0;
++	ret = lan_mmd_access(ctrl, phy_addr, 3, 0x0016, 0, 0, &v);	/* EEE_WAKERR */
++	if (ret != ONU_STATUS_OK) {
++		ONU_DEBUG_ERR("MMD(%d) EEE_WAKERR get failed, %d!", phy_addr, ret);
++		return ret;
++	}
++	out->wake_err_cnt = v;				/* RAW 16 bits */
++	return ONU_STATUS_OK;
++}
++
+ STATIC enum onu_errorcode eim_sgmii_rxaneg_get(uint16_t *out)
+ {
+ 	uint32_t tbistat, istat, h, l;
+diff -urN a/src/drv_onu_ll_eim.c b/src/drv_onu_ll_eim.c
+--- a/src/drv_onu_ll_eim.c	2026-08-27 16:07:06.699324011 +0100
++++ b/src/drv_onu_ll_eim.c	2026-08-27 16:07:06.699933055 +0100
+@@ -579,6 +579,31 @@
+ 	return 0;
+ }
+ 
++/** #FAITHFUL-PORT eim_mac_lpi_status_get — oracle @0x52480-region, 132 B (W107 §3).
++ *
++ * `void f(uint8_t idx, uint8_t out[4])` — two reads, four 1-bit extractions, no return value.
++ * ⛔ NO RANGE CHECK AND NO ERROR RETURN. An out-of-range idx is MASKED to `idx & 3`. Do not add a
++ *   check: the caller ignores the return, so a rejection would be invisible and would silently
++ *   skip two output fields instead.
++ * ⚠ THE `+1` IN THE ORACLE'S `eim + 0x28*((idx&3)+1)` IS REAL, and in our register map it is
++ *   already accounted for: `struct eim_mac_pdi_a2x mac_pdi[4]` starts at eim+0x28, so
++ *   `mac_pdi[idx & 3]` IS that address. Writing `mac_pdi[(idx & 3) + 1]` would be off by one block.
++ * ⛔ THE CALLER MUST PASS `(3 - pport) & 0xff`, NOT `pport` — the logical LAN port is INVERTED to
++ *   reach the EIM MAC index. That inversion lives at the call site (W110 §11.2), not here.
++ */
++void eim_mac_lpi_status_get(const uint8_t idx, uint8_t *out)
++{
++	uint32_t a, b;
++
++	a = eim_r32(mac_pdi[idx & 3].pstat);		/* blk + 0x00 */
++	out[0] = (uint8_t)(a & 1);			/* -> `rx`  */
++	out[1] = (uint8_t)((a >> 1) & 1);		/* -> `tx`  */
++
++	b = eim_r32(mac_pdi[idx & 3].pisr);		/* blk + 0x04 */
++	out[2] = (uint8_t)((b >> 7) & 1);		/* -> `on`  */
++	out[3] = (uint8_t)((b >> 8) & 1);		/* -> `off` */
++}
++
+ void eim_xmii_enable(const uint8_t xmii_idx, const bool enable)
+ {
+ 	eim_w32_mask(EIM_MII_CFG_EN, enable ? EIM_MII_CFG_EN : 0,
+diff -urN a/src/drv_onu_ll_eim.h b/src/drv_onu_ll_eim.h
+--- a/src/drv_onu_ll_eim.h	2026-08-27 16:07:06.699409231 +0100
++++ b/src/drv_onu_ll_eim.h	2026-08-27 16:07:06.700016862 +0100
+@@ -266,6 +266,10 @@
+    \param xmii_idx xMII index (0 or 1)
+    \param enable enable/disable
+ */
++/* #FAITHFUL-PORT eim_mac_lpi_status_get (W107 §3). out[4] = {rx, tx, on, off} as 1-bit values.
++   ⛔ The caller passes (3 - pport), not pport. No range check by design; idx is masked to & 3. */
++void eim_mac_lpi_status_get(const uint8_t idx, uint8_t *out);
++
+ void eim_xmii_enable(const uint8_t xmii_idx, const bool enable);
+ 
+ /**

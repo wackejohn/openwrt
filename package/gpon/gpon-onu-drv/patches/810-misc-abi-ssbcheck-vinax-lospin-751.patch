@@ -1,0 +1,161 @@
+#70 misc ABI: de-fang onu_ssb_check, wire the hollow vinax wrapper, fix LOS-pin semantics
+
+Three independent faithful-port fixes from port_scoping/PORT_SPEC_70_MISC_ABI.md. None touches a
+datapath; all three are oracle-derived with offsets cited inline.
+
+1. ⛔⛔ SAFETY — DE-FANG `onu_ssb_check` (spec §1.3). It funnelled into `onu_abi751_stub_p2`, which
+   memsets **ONU_IO_BUF_SIZE = 8192** bytes of `out`. Correct when `out` IS `p_dev->io_buf`; a
+   catastrophic overrun when a CLI wrapper passes a stack buffer. The oracle's OWN wrapper
+   (unnamed static @.text 0x1BE38, registered as `onusc`) uses a **192-byte stack frame** and
+   passes `$sp+0x58` as `out` after `memset(sp+0x58, 0, 0x44)` ⇒ an **8124-byte kernel-stack
+   overrun** if we ever wired a wrapper to it. That is precisely how patch 580 panicked.
+   ⚠ The only thing preventing it today is that we register NO CLI verb for it — while stock's own
+   `ssb_check.sh` (START=68) runs `onu onu_ssb_check 8 0` in a loop. So the verb registration and
+   this fix are ORDER-DEPENDENT: **body first, verb second, never the reverse.**
+   New body reads `in[0]`/`in[1]` BEFORE zeroing (oracle order: first `out` store @0x1f618 comes
+   after the input loads @0x1f56c/0x1f5d0/0x1f5d4, which is what makes `in == out` aliasing safe)
+   and zeroes exactly **68** bytes = the ioctl's declared out size = the oracle's own memset length.
+   STILL NOT A REAL PORT — the SBS0RAM march self-test (@0x1f544 + `ssb_segm_test_range`@0x6090c +
+   5 helpers) writes real SBS0 SRAM and a per-segment status table; diagnostic-only, zero bench
+   value, recipe stays banked in STUBS_PORT_DRAFT.md.
+
+2. 🔴 `cli_gpe_vinax_tag_cfg_set` was HOLLOW (spec §3, drv_onu_cli.c:10926). It parsed both
+   arguments, threw them away with `(void)param;(void)p_dev;`, printed `errorcode=0` and never
+   called the handler — reporting success while doing nothing. Identical shape to
+   `cli_lan_port_mac_cfg_set`, the hollow wrapper that gated RX for weeks (#96).
+   The oracle does `jal gpe_vinax_tag_cfg_set` @0x827c with `a1 = $sp+0x10`.
+   ✅ SAFE to wire because `gpe_vinax_tag_cfg_set` is a REAL handler (drv_onu_gpe.c:1346), NOT one
+   of the seven that funnel into `stub_p1`/`_p2`. ⛔ Do not generalise this into a "fix all hollow
+   wrappers" sweep: two of the other three hollow wrappers in our tree
+   (`cli_lan_synce_cfg_set`, `cli_lan_synce_pin_cfg_set`) ARE landmine-backed.
+
+3. LOS pin semantics (spec §3.4), two parts:
+   a. `onu_los_pin_value` is the oracle's ctrl+0x12FB4, a **signed int32 whose "no pin" value is
+      -1**, initialised to -1 by `onu_device_init`@0x203b4. Ours was a zero-init `uint32_t`, so
+      before any set() we reported pin 0 — a real pin — where stock reports "none", and
+      `onu_los_pin_setup(old,new)`@0x4df20 (`if (old != -1) gpio_free(old)`) would free pin 0.
+   b. `onu_los_pin_cfg_set` uses **two INDEPENDENT `if`s** (@0x1ee74, @0x1ee8c), not if/else-if.
+      Reachable divergence: `gpe_tod_pin_cfg_set` sets ctrl+0x12FB4 = 5 without touching
+      ctrl+0x12EF8, so a following set(5) sees old==5 && flag==0; the oracle runs both arms and
+      ends with flag=0, ours ran one and ended with flag=4 — after which OURS rejects the next
+      set(5) with -1 while the oracle accepts it.
+   ⬜ Still DEFERRED (unchanged): the real `onu_los_pin_setup` gpio_request/gpio_free
+      make-before-break. Bench-inert — RX_LOS is forced low on this bench.
+
+ACCEPTANCE: build gates only (no CLI verb is registered for ssb_check, and vinax/LOS are not on the
+bench datapath), plus the standing regression bar — both ping directions, SSH, rx_dropped=0,
+IRQ-92 delta 0, no panic. ⚠ Expect NO visible behaviour change on the bench; that is the correct
+outcome. This wave's value is removing a latent stack overrun and a lying CLI verb.
+diff -ur a/src/drv_onu_abi751_stubs.c b/src/drv_onu_abi751_stubs.c
+--- a/src/drv_onu_abi751_stubs.c
++++ b/src/drv_onu_abi751_stubs.c
+@@ -268,6 +268,38 @@
+  * NOT verify against the oracle (flagged OOB-write risk), and the self-repair/pattern CFG in
+  * STUBS_PORT_DRAFT.c was re-derived twice after a first-pass error (author recommends a 3rd pass). Not
+  * worth a potential memory-corruption bug for zero bench value. Recipe banked in STUBS_PORT_DRAFT.md. */
++/* ⛔ DE-FANGED (task #70, PORT_SPEC_70_MISC_ABI.md §1.3). This function used to funnel into
++ * onu_abi751_stub_p2, which memsets ONU_IO_BUF_SIZE = 8192 bytes of `out`. That is correct when
++ * `out` IS p_dev->io_buf, but the ORACLE'S OWN CLI wrapper (unnamed static @.text 0x1BE38,
++ * registered as `onusc`) builds its output on a 192-BYTE STACK FRAME and passes `$sp+0x58` as
++ * `out`, after memset(sp+0x58, 0, 0x44). Wiring a CLI wrapper to the old funnel would therefore
++ * have written 8192 bytes into a 68-byte stack slot — an 8124-byte kernel-stack overrun, the
++ * exact class of bug that made patch 580 panic (epc=0, ra=0).
++ * ⚠ The ONLY thing preventing that today is that we do not register `onusc` at all, while stock's
++ * own ssb_check.sh (START=68) calls `onu onu_ssb_check 8 0` in a loop. Registering the verb before
++ * this fix would have detonated it. This is now byte-bounded for BOTH callers: 68 <= 8192 for the
++ * ioctl path, and 68 == the oracle's own memset length for any future CLI wrapper.
++ * Input is read BEFORE the output is zeroed, matching the oracle (first `out` store @0x1f618 is
++ * after both input loads @0x1f56c/0x1f5d0/0x1f5d4), so `in == out` aliasing stays safe.
++ * STILL NOT A REAL PORT: the genuine SBS0RAM march self-test (oracle @0x1f544 + ssb_segm_test_range
++ * @0x6090c + 5 helpers) writes real SBS0 SRAM and a per-segment status table; recipe banked in
++ * STUBS_PORT_DRAFT.md. Diagnostic-only, zero bench value, so it stays unported. */
+ enum onu_errorcode onu_ssb_check(struct onu_device *p_dev, const void *in, void *out)
+-{ return onu_abi751_stub_p2(p_dev, in, out); }
++{
++	uint32_t seg_start, seg_count;
++
++	(void)p_dev;
++	if (!in || !out)
++		return ONU_STATUS_ERR;
++
++	/* read the inputs FIRST — oracle order, and what makes in==out aliasing safe */
++	seg_start = ((const uint32_t *)in)[0];
++	seg_count = ((const uint32_t *)in)[1];
++	(void)seg_start;
++	(void)seg_count;
++
++	/* exactly 68 bytes: the declared out size of FIO_ONU_SSB_CHECK and the oracle's own length */
++	memset(out, 0, 68);
++	return ONU_STATUS_OK;
++}
+ /* psm_counter_get: FAITHFUL-PORT in drv_onu_gpe.c (task #67/#69) — stub removed. */
+diff -ur a/src/drv_onu_cli.c b/src/drv_onu_cli.c
+--- a/src/drv_onu_cli.c
++++ b/src/drv_onu_cli.c
+@@ -9304,6 +9304,11 @@
+ extern enum onu_errorcode lan_total_counter_get(struct onu_device *p_dev,
+ 						const void *in, void *out);
+ 
++/* gpe_vinax_tag_cfg_set: same situation and same idiom — the real handler is
++   drv_onu_gpe.c:1346, declared in drv_onu_abi751.h:67 which this file does not
++   include. Needed by cli_gpe_vinax_tag_cfg_set, which was hollow until task #70. */
++extern enum onu_errorcode gpe_vinax_tag_cfg_set(struct onu_device *p_dev, void *buf);
++
+ /** Handle command
+ 
+    \param[in] p_dev     ONU device pointer
+@@ -10923,8 +10928,15 @@
+ 	if (ret != 2) {
+ 		return onu_cli_check_help("-h", usage, bufsize_max, p_out);
+ 	}
+-	(void)param;
+-	(void)p_dev;
++	/* #FAITHFUL task #70: this wrapper was HOLLOW — it parsed its two arguments, discarded them
++	   with (void)param;(void)p_dev;, printed errorcode=0 and NEVER called the handler. Exactly
++	   the shape of cli_lan_port_mac_cfg_set, the bug that gated RX for weeks (#96): reports
++	   success while doing nothing. The oracle's wrapper does `jal gpe_vinax_tag_cfg_set` @0x827c
++	   with a1 = $sp+0x10, i.e. &param.
++	   ✅ SAFE to wire: gpe_vinax_tag_cfg_set is a REAL handler (drv_onu_gpe.c:1346), NOT one of
++	   the seven that funnel into onu_abi751_stub_p1/_p2 — wiring one of those would reproduce
++	   patch 580's kernel-stack smash. */
++	fct_ret = gpe_vinax_tag_cfg_set(p_dev, &param);
+ 	return sprintf(p_out, "errorcode=%d " ONU_CRLF, (int)fct_ret);
+ }
+ 
+diff -ur a/src/drv_onu_gpe.c b/src/drv_onu_gpe.c
+--- a/src/drv_onu_gpe.c
++++ b/src/drv_onu_gpe.c
+@@ -1681,7 +1681,11 @@
+    is faithful; the physical actuation — asc0 pad-mux applier (oracle 0x4bc7c, unexplored) and los
+    gpio_request/free — is DEFERRED as a bench-inert HW sub-dependency (flagged). */
+ static uint32_t onu_asc0_pin_value;		/* oracle ctrl+0x12FB0 */
+-static uint32_t onu_los_pin_value;		/* oracle ctrl+0x12FB4 */
++/* #FAITHFUL task #70: the oracle's ctrl+0x12FB4 is a SIGNED int32 whose "no pin" value is -1, and
++   onu_device_init@0x203b4 initialises it to -1 — not 0. Ours was a zero-init uint32_t, so before
++   any set() we reported LOS pin 0 (a real pin) where stock reports "none", and the
++   onu_los_pin_setup(old,new) guard `if (old != -1) gpio_free(old)` @0x4df20 would free pin 0. */
++static int32_t onu_los_pin_value = -1;		/* oracle ctrl+0x12FB4, s32, -1 = no pin */
+ static uint32_t onu_los_gpio5_claim;		/* oracle ctrl+0x12EF8 */
+ 
+ enum onu_errorcode onu_asc0_pin_cfg_get(struct onu_device *p_dev, void *buf)
+@@ -1720,11 +1724,16 @@
+ 	if (value == 5 && onu_los_gpio5_claim != 0)	/* oracle @0x1ee..: GPIO5 already claimed -> -1 */
+ 		return ONU_STATUS_ERR;
+ 	/* DEFERRED: oracle onu_los_pin_setup() gpio_request(new)/gpio_free(old) make-before-break (bench-inert) */
++	/* #FAITHFUL task #70: the oracle uses TWO INDEPENDENT `if`s (@0x1ee74 and @0x1ee8c), not
++	   if/else-if. The difference is reachable: gpe_tod_pin_cfg_set sets ctrl+0x12FB4 = 5 WITHOUT
++	   touching ctrl+0x12EF8, so a following set(5) sees old==5 && flag==0. The oracle then runs
++	   BOTH arms and ends with flag = 0; ours ran only the first and ended with flag = 4, after
++	   which ours REJECTS the next set(5) with -1 where the oracle accepts it. */
+ 	if (value == 5)
+-		onu_los_gpio5_claim = 4;		/* claim marker (oracle ctrl+0x12EF8=4) */
+-	else if (onu_los_pin_value == 5)
+-		onu_los_gpio5_claim = 0;		/* release marker */
+-	onu_los_pin_value = value;
++		onu_los_gpio5_claim = 4;		/* claim marker (oracle ctrl+0x12EF8=4) @0x1ee74 */
++	if (onu_los_pin_value == 5)
++		onu_los_gpio5_claim = 0;		/* release marker @0x1ee8c — INDEPENDENT if */
++	onu_los_pin_value = (int32_t)value;
+ 	return ONU_STATUS_OK;
+ }
+ 

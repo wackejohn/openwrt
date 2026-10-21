@@ -1,0 +1,391 @@
+#68/#108: port the NTR / DLL cross-module quartet mod_onu needs from mod_optic
+
+mod_onu's TOD / NTR / SyncE paths call four mod_optic exports we simply do not have, so those
+paths cannot be ported at all until these exist — modpost would reject the module. This adds the
+four exports plus the five low-level register helpers behind them. Imports 7-10 of the oracle's
+16 (task #108); the sixth was optic_ll_gtc_dsdly_get in patch 640.
+
+ORACLE, all five wrappers and all five helpers disassembled in full before writing a line:
+
+  optic_ntr_enable        @0x40  (32 B) -> optic_ll_sys_gpon_ntr_output_enable   @0x14b20 (48 B)
+  optic_ntr8k_enable      @0x20  (32 B) -> optic_ll_sys_gpon_ntr8k_output_enable @0x14af0 (48 B)
+  optic_ntr_freq_set      @0x60  (36 B) -> optic_ll_sys_gpon_ntr_freq_set        @0x14b50 (56 B)
+  optic_dll_enable        @0x84  (52 B) -> optic_ll_pll_dll_pd_enable            @0x15238 (48 B)
+                                        +  optic_ll_pll_dll_rstn_enable          @0x15268 (48 B)
+
+⭐ EVERY CONSTANT RECOVERED FROM THE DISASSEMBLY IS INDEPENDENTLY CONFIRMED BY A NAMED DEFINE IN
+OUR OWN REGISTER HEADERS. That is the strongest corroboration available without hardware, because
+the two sources are independent: the headers were written from the datasheet, the oracle was
+compiled against the silicon, and they agree bit for bit. Not one magic number is introduced:
+
+    oracle immediate      our header                                        file
+    0x80  / -0x81         SYS_GPON_VCC_NTREN       = 0x00000080             drv_optic_reg_sys_gpon.h
+    0x100 / -0x101        SYS_GPON_VCC_NTR8KEN     = 0x00000100             drv_optic_reg_sys_gpon.h
+    -0x8  (freq mask)     SYS_GPON_VCC_NTRFS_MASK  = 0x00000007, OFFSET 0   drv_optic_reg_sys_gpon.h
+    0x800 / -0x801        PMA_PMD_RESETCONTROL_DLL_PD   = 0x00000800        drv_optic_reg_pma.h
+    0x400 / -0x401        PMA_PMD_RESETCONTROL_DLL_RSTN = 0x00000400        drv_optic_reg_pma.h
+    -0xfae (= -4014)      OPTIC_STATUS_INVAL       = -4014                  include/drv_optic_error.h
+
+  Two further agreements worth naming, because each independently identifies a register the
+  disassembly only gave as a number:
+  - the oracle writes offset +0xBC of the sys_gpon block; our struct names that field `vcc` and
+    documents it as "Voice Clock Control Register — Controls the clock outputs NTR and SIF_CLK."
+  - the oracle's bound `sltiu $2, $4, 0x7` is not arbitrary: the header defines exactly SEVEN
+    NTRFS values (8k=0, 512k, 1024k, 1536k, 2048k, 4096k, 8192k=6), so it is rejecting everything
+    outside the enum. Reproduced as `freq > SYS_GPON_VCC_NTRFS_8192k`.
+
+🔴 THE ONE THING THAT WILL BITE ANYONE WHO SKIMS THIS: _pd_enable and _rstn_enable have OPPOSITE
+polarity. _pd_enable branches `bnez $4` (bit 11 = enable); _rstn_enable branches `beqz $4`
+(bit 10 = !enable). And optic_dll_enable passes `!enable` to BOTH — the `move $4,$16` sits in each
+jal's DELAY SLOT, so it is the argument, not a leftover from the previous call. Net:
+    optic_dll_enable(1) -> DLL_PD cleared, DLL_RSTN set    (DLL running)
+    optic_dll_enable(0) -> DLL_PD set,     DLL_RSTN clear  (DLL held in reset)
+Collapse the two helpers into one shared inline and the DLL never leaves reset. The polarity is
+therefore written out longhand in both bodies rather than factored.
+
+⚠ FAITHFUL QUIRK, reproduced deliberately: optic_ntr_enable / optic_ntr8k_enable / optic_dll_enable
+DISCARD their helpers' return values and return 0 unconditionally, while optic_ntr_freq_set
+NORMALISES failure to -1 rather than propagating it (`sltu $2,$zero,$2 ; negu $2,$2` @0x74-0x78),
+so a caller never sees the helper's own -4014. Do not "improve" any of these into honest error
+propagation — stock userland is calibrated against these exact returns.
+
+WHY THIS IS ZERO-RISK BY CONSTRUCTION, measured rather than assumed: a jal-relocation sweep of the
+whole of mod_optic.ko finds ZERO intra-module callers for all four wrappers, while each of the five
+helpers has exactly ONE caller (its own wrapper). So nothing inside mod_optic can reach this code;
+the only thing it changes is what mod_onu is *able* to do, and mod_onu does not call it yet. The
+consumers land with the #68 onu-side wave, after the stub_p1 landmines are de-fanged (BODY FIRST,
+VERB SECOND).
+
+⛔ THE FIFTH EXPORT IS DELIBERATELY NOT HERE. optic_register_los_pin_update (oracle @0x12dac) is
+three instructions — `optic_ctrl[0x904] = fn` in a jr delay slot — and I decoded it fully. It is
+excluded because its ONE consumer does not exist in our tree: the sole reader of +0x904 is
+optic_check_rx_alarm @0x13650, which at 0x13740 does `lw $2,0x904($16)` / `beqz` / `jalr $2` with
+a0 = bit 29 of optic_ctrl[0x8f4] (the LOS bit it has just tested and reported via
+optic_alarm(ctrl, 0xc, 0)). We have no optic_check_rx_alarm at all — ko_audit already carries it as
+ORACLE-ONLY-CALLED debt in ko_audit_baseline_optic.txt. Shipping a registration API that can never
+fire is the hollow-wrapper shape that cost this project weeks in #96, so it goes with the RX-alarm
+port, in the laser wave. Recording the full decode here so that wave does not have to redo it.
+
+VERIFIED AFTER COMPILING, not just before: our optic_dll_enable and optic_ntr_freq_set come out of
+GCC essentially instruction-for-instruction identical to the oracle's — same stack frame, same
+`sltiu $16,$4,0x1`, both `move $4,$16` in the delay slots, same `sltu`/`negu` normalisation, same
+epilogue. The only difference in the whole comparison is that GCC picked `or`-form `move`
+(00 00 10 25) where the vendor's picked `addu`-form (00 00 10 21) — the same pseudo-op. The source
+was written from the disassembly and the compiler independently reproduced the disassembly.
+
+⚠ PRE-EXISTING DIVERGENCE, not introduced here, flagged so it is not later misread as one: our two
+LL layers reach the registers through optic_register_read / optic_register_write rather than the
+oracle's direct lw/sw. That is what this tree's reg_w32_mask macro expands to and it is uniform
+across every existing LL function in the driver, so these five simply follow it. The programmed
+VALUES are identical — our rstn helper compiles to `ori $6,$2,0x400` on the enable==0 branch and
+`ins $2,$zero,0xa,0x1` on the other, i.e. the oracle's inverted polarity exactly, and our
+ntr_freq_set keeps both the literal `sltiu $2,$4,0x7` guard and the literal `-0xfae` return.
+
+ACCEPTANCE: there is no positive behaviour to observe — by the paragraph above, nothing calls this
+code yet. The assertions are static: compile rc=0, the four symbols present in mod_optic's
+__ksymtab (check 2m), ko_audit/optic_wire_check 0 NEW, and the standing bench regression bar (both
+ping directions, SSH, rx_dropped=0, IRQ-92 delta 0, carrier=1, no panic). ⛔ Do NOT expect pma_tx /
+pma_rx to appear — that is still gated on the optic state machine (#106), untouched here.
+
+--- a/src/drv_optic_common.c	2026-08-01 12:50:27.996397068 +0100
++++ b/src/drv_optic_common.c	2026-08-01 12:51:51.726025419 +0100
+@@ -2553,6 +2553,99 @@
+ 						optic_isr_register)
+ };
+ 
++/* ===================================================================
++   7.5.1 NTR / DLL cross-module API (task #108, spec #68 §6)
++
++   These four exist in the oracle SOLELY to be called from mod_onu: a jal-relocation
++   sweep of the whole of mod_optic.ko finds ZERO intra-module callers for any of
++   them, while each of their five LL helpers has exactly one caller (its own
++   wrapper). So adding them cannot perturb mod_optic's own behaviour — the only
++   thing they can change is what mod_onu is able to do, and mod_onu does not call
++   them yet. Consumers land with the #68 onu-side wave.
++
++   ⛔ NOT INCLUDED, deliberately: optic_register_los_pin_update (oracle @0x12dac,
++   three instructions, `optic_ctrl[0x904] = fn`). Its ONE reader is
++   optic_check_rx_alarm @0x13650 (`lw $2,0x904($16)` @0x13740, `jalr $2` with
++   a0 = bit 29 of optic_ctrl[0x8f4]), and we do not have optic_check_rx_alarm at
++   all — it is already carried as ORACLE-ONLY-CALLED debt in
++   ko_audit_baseline_optic.txt. Shipping the setter without its caller would give
++   a registration API that silently never fires: exactly the hollow-wrapper shape
++   that cost this project weeks in #96. It belongs with the RX-alarm port, in the
++   laser wave.
++   =================================================================== */
++
++/**
++   Enable/disable the NTR clock output pin.
++
++   7.5.1 ORACLE optic_ntr_enable @0x40 (32 B): tail-calls
++   optic_ll_sys_gpon_ntr_output_enable(enable) and returns 0 unconditionally
++   (`move $2, $zero` @0x54) — the LL return value is DISCARDED.
++*/
++enum optic_errorcode optic_ntr_enable ( const uint32_t enable )
++{
++	(void) optic_ll_sys_gpon_ntr_output_enable ( enable );
++
++	return OPTIC_STATUS_OK;
++}
++
++/**
++   Enable/disable the 8 kHz NTR clock output pin.
++
++   7.5.1 ORACLE optic_ntr8k_enable @0x20 (32 B): same shape, ll_..._ntr8k_...,
++   return 0 unconditionally (`move $2, $zero` @0x34).
++*/
++enum optic_errorcode optic_ntr8k_enable ( const uint32_t enable )
++{
++	(void) optic_ll_sys_gpon_ntr8k_output_enable ( enable );
++
++	return OPTIC_STATUS_OK;
++}
++
++/**
++   Select the NTR output frequency.
++
++   7.5.1 ORACLE optic_ntr_freq_set @0x60 (36 B). ⚠ Unlike its two siblings this one
++   DOES propagate failure, but it NORMALISES it rather than passing it through:
++      74  sltu $2, $zero, $2   ; $2 = (ll_ret != 0)
++      78  negu $2, $2          ; -> 0 or -1
++   so the caller sees -1, never the LL's own -4014. Reproduced exactly; do not
++   "improve" this into returning the real errorcode.
++*/
++enum optic_errorcode optic_ntr_freq_set ( const uint32_t freq )
++{
++	enum optic_errorcode ret;
++
++	ret = optic_ll_sys_gpon_ntr_freq_set ( freq );
++
++	return ( ret != OPTIC_STATUS_OK ) ? (enum optic_errorcode) -1
++					  : OPTIC_STATUS_OK;
++}
++
++/**
++   Enable/disable the DLL.
++
++   7.5.1 ORACLE optic_dll_enable @0x84 (52 B):
++      8c  sltiu $16, $4, 0x1        ; $16 = (enable == 0) = !enable
++      94  jal   optic_ll_pll_dll_pd_enable   ; delay 98: move $4, $16
++      9c  jal   optic_ll_pll_dll_rstn_enable ; delay a0: move $4, $16
++      ac  move  $2, $zero
++   BOTH helpers receive !enable (the `move $4,$16` sits in each jal's DELAY SLOT,
++   so it is the argument, not a leftover). Combined with rstn_enable's own inverted
++   polarity the net effect is:
++      optic_dll_enable(1) -> DLL_PD cleared, DLL_RSTN set   (DLL running)
++      optic_dll_enable(0) -> DLL_PD set,     DLL_RSTN clear (DLL held in reset)
++   Both LL return values are discarded.
++*/
++enum optic_errorcode optic_dll_enable ( const uint32_t enable )
++{
++	uint32_t inv = ( enable == 0 ) ? 1 : 0;
++
++	(void) optic_ll_pll_dll_pd_enable ( inv );
++	(void) optic_ll_pll_dll_rstn_enable ( inv );
++
++	return OPTIC_STATUS_OK;
++}
++
+ /*! @} */
+ 
+ /*! @} */
+--- a/src/drv_optic_common.h	2026-08-01 12:52:28.613611458 +0100
++++ b/src/drv_optic_common.h	2026-08-01 12:52:28.623699802 +0100
+@@ -1273,6 +1273,15 @@
+ extern const struct optic_entry dcdc_ddr_function_table[OPTIC_DCDC_DDR_MAX];
+ extern const struct optic_entry ldo_function_table[OPTIC_LDO_MAX];
+ 
++/* 7.5.1 NTR / DLL cross-module API — EXPORT_SYMBOL'd in drv_optic_linux.c and called
++   only from mod_onu (task #108). Oracle offsets in mod_optic.ko:
++     optic_ntr_enable @0x40 · optic_ntr8k_enable @0x20 · optic_ntr_freq_set @0x60 ·
++     optic_dll_enable @0x84.  Bodies + evidence: drv_optic_common.c. */
++enum optic_errorcode optic_ntr_enable ( const uint32_t enable );
++enum optic_errorcode optic_ntr8k_enable ( const uint32_t enable );
++enum optic_errorcode optic_ntr_freq_set ( const uint32_t freq );
++enum optic_errorcode optic_dll_enable ( const uint32_t enable );
++
+ /*! @} */
+ 
+ EXTERN_C_END
+--- a/src/drv_optic_linux.c	2026-08-01 12:50:27.997687208 +0100
++++ b/src/drv_optic_linux.c	2026-08-01 12:52:28.623863228 +0100
+@@ -2086,6 +2086,14 @@
+    (oracle mod_optic.ko @0x19760). Sixth of the oracle's 16 mod_onu<-mod_optic
+    imports; see task #108. */
+ EXPORT_SYMBOL(optic_ll_gtc_dsdly_get);
++/* 7.5.1 parity: the NTR / DLL clock-control quartet. mod_onu's TOD/NTR/SyncE paths
++   (gpe_ntr_pin_cfg_set, gpe_tod_pin_cfg_set, lan_synce_cfg_set) call these across
++   the module boundary; the oracle has ZERO intra-mod_optic callers for any of them.
++   Imports 7-10 of the oracle's 16; see task #108 and PORT_SPEC_68_TOD_SYNCE.md §6. */
++EXPORT_SYMBOL(optic_ntr_enable);
++EXPORT_SYMBOL(optic_ntr8k_enable);
++EXPORT_SYMBOL(optic_ntr_freq_set);
++EXPORT_SYMBOL(optic_dll_enable);
+ EXPORT_SYMBOL(optic_powerlevel_set);
+ EXPORT_SYMBOL(optic_powerlevel_get);
+ EXPORT_SYMBOL(goi_lts_trigger);
+--- a/src/drv_optic_ll_pll.c	2026-08-01 12:50:27.994324050 +0100
++++ b/src/drv_optic_ll_pll.c	2026-08-01 12:51:24.205547139 +0100
+@@ -524,5 +524,52 @@
+ }
+ #endif
+ 
++/**
++   Power down / power up the DLL.
++
++   7.5.1 ORACLE optic_ll_pll_dll_pd_enable @0x15238 — PMA +0x280, bit 11 = !!enable:
++      15240  lw    $3, 0x280($2)
++      15244  bnez  $4, 0x15258      ; delay 15248 always loads $4 = 0x800
++      1524c  addiu $4, $zero, -0x801
++      15250  and   $3, $3, $4
++      15258  or    $3, $3, $4 ; sw 0x280 ; return 0
++   0x800 is PMA_PMD_RESETCONTROL_DLL_PD in our register header.
++*/
++enum optic_errorcode optic_ll_pll_dll_pd_enable ( const uint32_t enable )
++{
++	if ( enable )
++		pma_w32_mask ( 0, PMA_PMD_RESETCONTROL_DLL_PD,
++			       gpon_pll_slice_pdi_pmd_resetcontrol );
++	else
++		pma_w32_mask ( PMA_PMD_RESETCONTROL_DLL_PD, 0,
++			       gpon_pll_slice_pdi_pmd_resetcontrol );
++
++	return OPTIC_STATUS_OK;
++}
++
++/**
++   Assert / release the DLL reset-not line.
++
++   🔴 7.5.1 ORACLE optic_ll_pll_dll_rstn_enable @0x15268 — SAME shape as _pd_enable
++   but the branch is INVERTED: `beqz $4` (not bnez), so bit 10 = !enable.
++      15274  beqz  $4, 0x15288      ; delay 15278 always loads $4 = 0x400
++      1527c  addiu $4, $zero, -0x401  ; enable != 0 -> CLEAR the bit
++      15288  or    $3, $3, $4       ; enable == 0 -> SET the bit
++   0x400 is PMA_PMD_RESETCONTROL_DLL_RSTN. Get this backwards and the DLL never
++   leaves reset — which is why the polarity is spelled out here rather than
++   factored into a shared helper with _pd_enable.
++*/
++enum optic_errorcode optic_ll_pll_dll_rstn_enable ( const uint32_t enable )
++{
++	if ( enable )
++		pma_w32_mask ( PMA_PMD_RESETCONTROL_DLL_RSTN, 0,
++			       gpon_pll_slice_pdi_pmd_resetcontrol );
++	else
++		pma_w32_mask ( 0, PMA_PMD_RESETCONTROL_DLL_RSTN,
++			       gpon_pll_slice_pdi_pmd_resetcontrol );
++
++	return OPTIC_STATUS_OK;
++}
++
+ /*! @} */
+ /*! @} */
+--- a/src/drv_optic_ll_pll.h	2026-08-01 12:50:27.995327662 +0100
++++ b/src/drv_optic_ll_pll.h	2026-08-01 12:51:24.205417015 +0100
+@@ -47,6 +47,13 @@
+                                                enum optic_activation *mode );
+ enum optic_errorcode optic_ll_pll_rogue (void);
+ 
++/* 7.5.1 DLL power-down / reset control, PMA gpon_pll_slice_pdi_pmd_resetcontrol
++   (+0x280). ⚠ THE TWO HAVE OPPOSITE POLARITY IN THE ORACLE — see the bodies.
++   Oracle: optic_ll_pll_dll_pd_enable   @0x15238 (48 B)
++           optic_ll_pll_dll_rstn_enable @0x15268 (48 B) */
++enum optic_errorcode optic_ll_pll_dll_pd_enable ( const uint32_t enable );
++enum optic_errorcode optic_ll_pll_dll_rstn_enable ( const uint32_t enable );
++
+ /*! @} */
+ 
+ /*! @} */
+--- a/src/drv_optic_ll_sys_gpon.c	2026-08-01 12:50:27.991783796 +0100
++++ b/src/drv_optic_ll_sys_gpon.c	2026-08-01 12:51:05.073480785 +0100
+@@ -109,5 +109,71 @@
+ 	return OPTIC_STATUS_OK;
+ }
+ 
++/**
++   Enable/disable the NTR clock output.
++
++   7.5.1 ORACLE optic_ll_sys_gpon_ntr_output_enable @0x14b20 — read vcc (+0xBC),
++   then `enable != 0` ? OR 0x80 : (AND ~0x80, OR 0). Net: bit 7 = !!enable.
++      14b28  lw    $3, 0xbc($2)
++      14b2c  bnez  $4, 0x14b40      ; delay slot 14b30 always loads $4 = 0x80
++      14b34  addiu $4, $zero, -0x81 ; disable path: clear mask
++      14b38  and   $3, $3, $4
++      14b3c  move  $4, $zero
++      14b40  or    $3, $3, $4
++      14b44  sw    $3, 0xbc($2)     ; returns 0 unconditionally
++   0x80 is SYS_GPON_VCC_NTREN in our own register header, so this introduces no
++   magic number: the datasheet-derived header and the silicon-derived oracle agree.
++*/
++enum optic_errorcode optic_ll_sys_gpon_ntr_output_enable ( const uint32_t enable )
++{
++	if ( enable )
++		sys_gpon_w32_mask ( 0, SYS_GPON_VCC_NTREN_EN, vcc );
++	else
++		sys_gpon_w32_mask ( SYS_GPON_VCC_NTREN, 0, vcc );
++
++	return OPTIC_STATUS_OK;
++}
++
++/**
++   Enable/disable the 8 kHz NTR clock output.
++
++   7.5.1 ORACLE optic_ll_sys_gpon_ntr8k_output_enable @0x14af0 — identical shape to
++   the above with 0x100 / -0x101, i.e. vcc bit 8 = !!enable. 0x100 is
++   SYS_GPON_VCC_NTR8KEN.
++*/
++enum optic_errorcode optic_ll_sys_gpon_ntr8k_output_enable ( const uint32_t enable )
++{
++	if ( enable )
++		sys_gpon_w32_mask ( 0, SYS_GPON_VCC_NTR8KEN_EN, vcc );
++	else
++		sys_gpon_w32_mask ( SYS_GPON_VCC_NTR8KEN, 0, vcc );
++
++	return OPTIC_STATUS_OK;
++}
++
++/**
++   Select the NTR output frequency.
++
++   7.5.1 ORACLE optic_ll_sys_gpon_ntr_freq_set @0x14b50:
++      14b50  sltiu $2, $4, 0x7      ; UNSIGNED, so it also rejects any negative freq
++      14b54  beqz  $2, 0x14b80
++      14b80  jr    $ra              ; delay 14b84: addiu $2, $zero, -0xfae = -4014
++      ...    $5 = -8 ; $6 = vcc ; $5 = $6 & -8 ; $4 = freq | $5 ; sw vcc ; return 0
++   -0x8 is SYS_GPON_VCC_NTRFS_MASK (0x7) inverted, and -4014 is OPTIC_STATUS_INVAL.
++   ⭐ The bound 7 is not arbitrary: the header defines exactly SEVEN NTRFS values
++   (8k=0, 512k, 1024k, 1536k, 2048k, 4096k, 8192k=6), so the oracle is rejecting
++   everything outside the enum. Another datasheet/silicon agreement.
++*/
++enum optic_errorcode optic_ll_sys_gpon_ntr_freq_set ( const uint32_t freq )
++{
++	if ( freq > SYS_GPON_VCC_NTRFS_8192k )
++		return OPTIC_STATUS_INVAL;
++
++	sys_gpon_w32_mask ( SYS_GPON_VCC_NTRFS_MASK,
++			    freq << SYS_GPON_VCC_NTRFS_OFFSET, vcc );
++
++	return OPTIC_STATUS_OK;
++}
++
+ /*! @} */
+ /*! @} */
+--- a/src/drv_optic_ll_sys_gpon.h	2026-08-01 12:50:27.993258812 +0100
++++ b/src/drv_optic_ll_sys_gpon.h	2026-08-01 12:51:05.073336705 +0100
+@@ -34,6 +34,17 @@
+ enum optic_errorcode optic_ll_sys_gpon_gtc_rx_reset ( void );
+ enum optic_errorcode optic_ll_sys_gpon_dump ( void );
+ 
++/* 7.5.1 NTR (Network Timing Reference) clock-output control. All three write the
++   SYS_GPON Voice Clock Control register (vcc, +0xBC), whose header comment in
++   drv_optic_reg_sys_gpon.h already states it "Controls the clock outputs NTR and
++   SIF_CLK" — an independent confirmation of the register the oracle picked.
++   Oracle: optic_ll_sys_gpon_ntr_output_enable   @0x14b20 (48 B)
++           optic_ll_sys_gpon_ntr8k_output_enable @0x14af0 (48 B)
++           optic_ll_sys_gpon_ntr_freq_set        @0x14b50 (56 B) */
++enum optic_errorcode optic_ll_sys_gpon_ntr_output_enable ( const uint32_t enable );
++enum optic_errorcode optic_ll_sys_gpon_ntr8k_output_enable ( const uint32_t enable );
++enum optic_errorcode optic_ll_sys_gpon_ntr_freq_set ( const uint32_t freq );
++
+ 
+ /*! @} */
+ 

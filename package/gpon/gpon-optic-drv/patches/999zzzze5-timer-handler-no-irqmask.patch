@@ -1,0 +1,91 @@
+optic_timer_handler: drop the interrupt mask the oracle does not have — the blocker for the ota_calibration fan-in
+
+The oracle's `optic_timer_handler` @0x1a70c is a bare 3-way demux with tail calls and NO locking and
+NO interrupt masking in its 16 instructions: id 0 -> `optic_timer_measure`, id 1 ->
+`optic_timer_dcdc_apd_adapt`, id 2 -> `optic_mpd_ota_calibration`. Ours wrapped its two arms in
+`local_irq_save`/`local_irq_restore` — unexplained 4.5.0-lineage code with no comment and no ticket.
+
+🔴 WHY THIS IS NOT TIDYING. `optic_mpd_ota_calibration` holds a mutex across four calibrations whose
+`optic_ll_mpd_*` helpers busy-wait for minutes, and 7.5.1 dispatches it from THIS handler on timer
+id 2, armed at 1000 ms by `optic_bosa_powerlevel_set` (`optic_timer_start(2, 0x3e8)` @0xfd58 —
+verified). Adding that arm while the mask was here would have run a multi-minute, mutex-holding,
+`udelay`-chained calibration WITH INTERRUPTS DISABLED — the one combination CLAUDE.md names as
+forbidden. So the mask is the blocker for the whole six-row fan-in, and it goes first so the two
+changes stay separately attributable.
+
+⚠ SAFE FOR THE TWO ARMS THAT EXIST TODAY, not merely faithful: both already run in softirq (a
+`timer_list` callback) and the oracle runs the same two functions from the same context with
+interrupts enabled. `optic_timer_measure` posts to the worker FIFO, which takes its own lock;
+`optic_timer_dcdc_apd_adapt` is an 8-byte wrapper in the oracle. `local_irq_save` occurs nowhere else
+in our timer path, so nothing depended on this handler being atomic.
+
+⬜ THE id-2 ARM IS DELIBERATELY NOT ADDED HERE. Adding it means replacing our
+`optic_mpd_calibrate_level` + `optic_mpd_codeword_calc` decomposition with `optic_mpd_ota_calibration`
+at all SEVEN oracle call sites at once — `bosa_dualloop_ctrl`'s drift arm, `optic_bosa_powerlevel_set`
+(which calls it DIRECTLY @0xfd1c and also arms the timer), `bert_enable`, `bert_disable`,
+`cal_mpd_ref_codeword_set`, `cal_mpd_dbg_ref_codeword_set`, `cal_mpd_level_find`. ⭐ That is ONE
+architectural substitution repeated seven times, not seven independent gaps — which is the useful
+thing this decode established. Doing it piecemeal would run the laser calibration from the timer AND
+from the ioctl path at once, the same two-thread hazard the bosa restructure had to resolve.
+
+
+⚠ TREE-STATE NOTE: this is a DELETION-ONLY patch, so it has no code token to hand
+`patch_gen`'s already-patched guard (whose contract is "a string THIS patch ADDS"). Generated with
+`guard=None` and the tree state verified by `patch -p1 --dry-run` instead; the limitation is now
+recorded in patch_gen.py's docstring so the next deletion-only patch does not hunt for a needle.
+
+diff -urN a/src/drv_optic_linux.c b/src/drv_optic_linux.c
+--- a/src/drv_optic_linux.c	2026-08-23 17:56:49.912035848 +0100
++++ b/src/drv_optic_linux.c	2026-08-23 17:56:49.912401045 +0100
+@@ -1850,18 +1850,48 @@
+ 
+    \param timer Indicates the timer index
+ */
++/* #FAITHFUL-PORT 7.5.1 `optic_timer_handler` @0x1a70c (64 B).  The oracle's handler is a BARE
++   3-way demux on the timer id with TAIL CALLS and NO LOCKING AND NO INTERRUPT MASKING of any
++   kind:  id 0 -> optic_timer_measure, id 1 -> optic_timer_dcdc_apd_adapt,
++   id 2 -> optic_mpd_ota_calibration.  Decoded instruction by instruction; there is no `di`, no
++   `mtc0` and no lock primitive in its 16 instructions.
++
++   🔴🔴 THE `local_irq_save`/`local_irq_restore` PAIR IS DELETED, AND IT IS NOT TIDYING — IT IS
++   THE BLOCKER FOR THE WHOLE optic_mpd_ota_calibration FAN-IN.  It was unexplained 4.5.0-lineage
++   code (no comment, no ticket).  7.5.1 dispatches `optic_mpd_ota_calibration` from THIS handler
++   on timer id 2, armed with 1000 ms by `optic_bosa_powerlevel_set` (`optic_timer_start(2,
++   0x3e8)` @0xfd58) — and that function holds a mutex across FOUR calibrations whose
++   `optic_ll_mpd_*` helpers busy-wait for MINUTES.  Adding the id-2 arm while this pair was
++   here would have run a multi-minute, mutex-holding, `udelay`-chained calibration WITH
++   INTERRUPTS DISABLED, which is the single combination CLAUDE.md names as forbidden.
++   ⇒ The mask had to go BEFORE or WITH that arm, and it goes first so the two changes stay
++   separately attributable.
++
++   ⚠ WHY REMOVING IT IS SAFE FOR THE TWO ARMS THAT EXIST TODAY, rather than merely faithful:
++   both are already softirq context (a `timer_list` callback), and the oracle runs the SAME two
++   functions from the SAME context with interrupts enabled.  Neither touches a data structure
++   that this handler was the only masker of — `optic_timer_measure` posts to the worker FIFO,
++   which takes its own lock, and `optic_timer_dcdc_apd_adapt` is an 8-byte wrapper in the
++   oracle.  Nothing else in our tree relies on this handler running atomically: `local_irq_save`
++   appears here and nowhere else in drv_optic_linux.c's timer path.
++
++   ⬜ THE id-2 ARM IS DELIBERATELY NOT ADDED IN THIS PATCH.  Adding it means replacing our
++   `optic_mpd_calibrate_level` + `optic_mpd_codeword_calc` decomposition with
++   `optic_mpd_ota_calibration` at all SEVEN oracle call sites AT ONCE — bosa_dualloop_ctrl's
++   drift arm, optic_bosa_powerlevel_set (which calls it directly @0xfd1c AND arms the timer),
++   bert_enable, bert_disable, cal_mpd_ref_codeword_set, cal_mpd_dbg_ref_codeword_set and
++   cal_mpd_level_find.  Doing it piecemeal would run the laser calibration from the timer AND
++   from the ioctl path simultaneously — the same two-thread hazard the bosa restructure had to
++   resolve.  It is one atomic change and it is filed as such. */
+ STATIC void optic_timer_handler(struct timer_list *t)
+ {
+ 	struct optic_control *ctrl = &optic_ctrl[0];
+ 	unsigned long timer_no = t - optic_timer;
+-	unsigned long flags;
+ 
+-	local_irq_save(flags);
+ 	if (timer_no == OPTIC_TIMER_ID_MEASURE)
+ 		optic_timer_measure (ctrl);
+ 	if (timer_no == OPTIC_TIMER_ID_APD_ADAPT)
+ 		optic_timer_dcdc_apd_adapt (ctrl);
+-	local_irq_restore(flags);
+ }
+ 
+ /**

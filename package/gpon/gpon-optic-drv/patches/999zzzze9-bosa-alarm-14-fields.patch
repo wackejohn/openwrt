@@ -1,0 +1,211 @@
+FIO_BOSA_ALARM_STATUS_GET: 8 bytes where 7.5.1 declares 56 — a 48-byte short write, and a big-endian type defect underneath it
+
+`bosa_function_table[14]` declares `size_out = sizeof(struct optic_bosa_alarm)`, and
+`optic_table_dump` measures the ORACLE at **56** against our **8**. `copy_to_user` uses the TABLE's
+`size_out`, so stock userland's 56-byte buffer received 8 bytes and kept 48 bytes of whatever it had
+there. TWO independent errors produced the 8:
+
+  (a) **SIX OF THE FOURTEEN FIELDS WERE MISSING** — `rogue_onu_p0`/`p1` and the four threshold flags;
+  (b) the eight that existed were **`bool` (1 byte) where the oracle stores a `u32` per field**.
+
+⚠ (b) ALONE WOULD HAVE BEEN THE #186 DEFECT. A `bool` at offset 0 read by userland as a `u32` on
+BIG-ENDIAN lands in the HIGH byte, so every field would have read 0 or 2^24 — the exact shape
+CLAUDE.md records for `RSSI_autolevel` (patches 820/830). Fixing only (a) would have left it.
+
+THE FIELD ORDER IS THE ORACLE'S STORE-DISPLACEMENT ORDER (W73 §A2), which paired the 14 `ext` bits
+to the 14 out displacements in `bosa_alarm_status_get` @0xf064 and cross-checked them against that
+verb's own CLI help text at `.rodata` file offset 0x2f294:
+  0x00 loss_of_signal(29) · 0x04 loss_of_lock(28) · 0x08 rx_overload(31) · 0x0c bias_overload(16)
+  0x10 modulation_overload(15) · 0x14 laser_overload(27) · 0x18 rogue_ont_p0(22)
+  0x1c rogue_ont_p1(21) · 0x20 rogue_onu_p0(18) · 0x24 rogue_onu_p1(17)
+  0x28 rx_threshold_high(26) · 0x2c rx_threshold_low(25) · 0x30 tx_threshold_high(24)
+  0x34 tx_threshold_low(23)
+14 × 4 = 56, exactly the oracle's declared `size_out` — layout and size agree from two directions.
+
+⭐⭐ W73 PAIRED BY STORE DISPLACEMENT, NOT READ ORDER, AND SAYS PAIRING BY READ ORDER WOULD HAVE
+MIS-NAMED FOUR BITS. The oracle reads the last four in a different order than it stores them. That
+distinction is the whole reason this patch can be written at all.
+
+⭐ AND OUR EXISTING EIGHT WERE ALREADY RIGHT — same order (0x00..0x1c) and the same
+`optic_interrupts` members W73 derived independently from the oracle. That is an eight-way
+pre-existing confirmation of the bit map rather than a coincidence, and it is why only the tail
+needed adding: bits 18/17 are the INTRABURST pair, and 26/25/24/23 are the thresholds patches 690
+and 770 already maintain.
+
+⚠ `rogue_p0`/`rogue_p1` are RENAMED to the oracle's `rogue_ont_p0`/`rogue_ont_p1`, because the struct
+now also carries `rogue_onu_p0`/`rogue_onu_p1`. ONT and ONU differ by ONE LETTER and sit adjacent —
+precisely the shape that gets transcribed one off. Both internal users (`drv_optic_bosa.c` and the
+CLI's help text and `sprintf`) are updated here.
+
+🔴🔴 CORRECTION APPLIED AFTER THE FIRST BUILD, from W73's per-bit census: **bits 17, 18, 19 and 21 are
+NEVER WRITTEN by the oracle.** `rogue_onu_p0` (bit 18) and `rogue_onu_p1` (bit 17) are readable and
+announceable but nothing sets them, so alarm codes 13 and 14 are UNREACHABLE in 7.5.1 and stock ALWAYS
+reports 0 in those two fields. My first draft assigned them from `tx_p{0,1}_intraburst_alarm`, which
+was wrong twice over: stock reports 0 there, AND the intraburst alarm is oracle bit **20**, whose own
+string is "P0 Intraburst Alarm -> TX Disabled" and which has **no ABI field at all**. Both fields are
+now left at the `memset`'s zero. ⭐ ONT and ONU differ by one letter and sit at adjacent
+displacements (0x18/0x1c vs 0x20/0x24) — the exact confusion the rename above was meant to prevent,
+which I then walked into anyway on the very next line.
+⬜ `rogue_ont_p1` (bit 21) is also never written by the oracle; its assignment is PRE-EXISTING in our
+tree (formerly `param->rogue_p1`) and is left alone rather than silently changed inside a wire-layout
+patch — filed as a known ours-only publish.
+
+diff -urN a/src/drv_optic_bosa.c b/src/drv_optic_bosa.c
+--- a/src/drv_optic_bosa.c	2026-08-23 18:39:58.237480464 +0100
++++ b/src/drv_optic_bosa.c	2026-08-23 18:39:58.238108764 +0100
+@@ -856,8 +856,38 @@
+ 	param->laser_overload = p_ctrl->state.interrupts.tx_overcurrent;
+ 	param->bias_overload = p_ctrl->state.interrupts.tx_bias_limit;
+ 	param->modulation_overload = p_ctrl->state.interrupts.tx_mod_limit;
+-	param->rogue_p0 = p_ctrl->state.interrupts.tx_p0_interburst_alarm;
+-	param->rogue_p1 = p_ctrl->state.interrupts.tx_p1_interburst_alarm;
++	/* #FAITHFUL-PORT all FOURTEEN fields, in the oracle's store order.  Ours filled EIGHT; the
++	   other six were absent from the struct entirely (see the header note).  Every member on the
++	   right is the pairing our own tree already used for the first eight, extended to the tail
++	   with W73's bit map — bits 18/17 are the INTRABURST pair and 26/25/24/23 the thresholds
++	   patches 690 and 770 already maintain. */
++	param->rogue_ont_p0 = p_ctrl->state.interrupts.tx_p0_interburst_alarm;
++	param->rogue_ont_p1 = p_ctrl->state.interrupts.tx_p1_interburst_alarm;
++
++	/* 🔴🔴 rogue_onu_p0 (bit 18) AND rogue_onu_p1 (bit 17) ARE DELIBERATELY LEFT AT ZERO, and
++	   this correction arrived AFTER this patch was already written and built.  W73's per-bit
++	   census (method + span stated, absence verified over all 8 writers) finds that the oracle
++	   NEVER WRITES bits 17, 18, 19 or 21: they are readable and announceable but nothing sets
++	   them, so alarm codes 13 and 14 are UNREACHABLE in 7.5.1 and stock ALWAYS reports 0 in
++	   these two fields.  The `memset' above already produces that.
++	   ⛔ MY FIRST DRAFT ASSIGNED THEM FROM `tx_p{0,1}_intraburst_alarm', which was wrong TWICE:
++	     (a) stock reports 0 here, so any non-zero value we publish is a divergence; and
++	     (b) the INTRABURST alarm is oracle bit **20**, whose own string is
++	         "P0 Intraburst Alarm -> TX Disabled" and which has **NO ABI FIELD AT ALL** — so it
++	         does not belong in this struct under any name.
++	   ⭐ ONT vs ONU differ by one letter and sit at adjacent displacements (0x18/0x1c vs
++	     0x20/0x24); that is exactly the confusion this note exists to stop recurring.
++	   ⬜ `rogue_ont_p1` (bit 21) is ALSO never written by the oracle.  Its assignment above is
++	     PRE-EXISTING in our tree (it was `param->rogue_p1`), so it is left alone rather than
++	     silently changed inside a wire-layout patch — but it is a KNOWN ours-only publish and is
++	     filed as such. */
++
++	/* the four thresholds ARE written by the oracle, two-sided, by optic_check_rx_alarm
++	   (bits 26/25) and optic_check_tx_alarm (bits 24/23) — patches 690 and 770 maintain them */
++	param->rx_threshold_high = p_ctrl->state.interrupts.rx_threshold_high;
++	param->rx_threshold_low = p_ctrl->state.interrupts.rx_threshold_low;
++	param->tx_threshold_high = p_ctrl->state.interrupts.tx_threshold_high;
++	param->tx_threshold_low = p_ctrl->state.interrupts.tx_threshold_low;
+ 
+ 	return OPTIC_STATUS_OK;
+ }
+diff -urN a/src/drv_optic_cli.c b/src/drv_optic_cli.c
+--- a/src/drv_optic_cli.c	2026-08-23 18:39:58.237621068 +0100
++++ b/src/drv_optic_cli.c	2026-08-23 18:39:58.250621314 +0100
+@@ -3377,8 +3377,14 @@
+ 		"- bool bias_overload \n   false = 0\n   true = 1" OPTIC_CRLF
+ 		"- bool modulation_overload \n   false = 0\n   true = 1" OPTIC_CRLF
+ 		"- bool laser_overload \n   false = 0\n   true = 1" OPTIC_CRLF
+-		"- bool rogue_p0 \n   false = 0\n   true = 1" OPTIC_CRLF
+-		"- bool rogue_p1 \n   false = 0\n   true = 1" OPTIC_CRLF
++		"- uint32_t rogue_ont_p0 \n   false = 0\n   true = 1" OPTIC_CRLF
++		"- uint32_t rogue_ont_p1 \n   false = 0\n   true = 1" OPTIC_CRLF
++		"- uint32_t rogue_onu_p0 \n   false = 0\n   true = 1" OPTIC_CRLF
++		"- uint32_t rogue_onu_p1 \n   false = 0\n   true = 1" OPTIC_CRLF
++		"- uint32_t rx_threshold_high \n   false = 0\n   true = 1" OPTIC_CRLF
++		"- uint32_t rx_threshold_low \n   false = 0\n   true = 1" OPTIC_CRLF
++		"- uint32_t tx_threshold_high \n   false = 0\n   true = 1" OPTIC_CRLF
++		"- uint32_t tx_threshold_low \n   false = 0\n   true = 1" OPTIC_CRLF
+ 		OPTIC_CRLF;
+ #else
+ #undef usage
+@@ -3389,7 +3395,7 @@
+ 		return ret;
+ 	}
+ 	fct_ret = bosa_alarm_status_get(p_dev, &param);
+-	return sprintf(p_out, "errorcode=%d loss_of_signal=%u loss_of_lock=%u rx_overload=%u bias_overload=%u modulation_overload=%u laser_overload=%u rogue_p0=%u rogue_p1=%u " OPTIC_CRLF, (int)fct_ret, param.loss_of_signal, param.loss_of_lock, param.rx_overload, param.bias_overload, param.modulation_overload, param.laser_overload, param.rogue_p0, param.rogue_p1);
++	return sprintf(p_out, "errorcode=%d loss_of_signal=%u loss_of_lock=%u rx_overload=%u bias_overload=%u modulation_overload=%u laser_overload=%u rogue_ont_p0=%u rogue_ont_p1=%u rogue_onu_p0=%u rogue_onu_p1=%u rx_threshold_high=%u rx_threshold_low=%u tx_threshold_high=%u tx_threshold_low=%u " OPTIC_CRLF, (int)fct_ret, param.loss_of_signal, param.loss_of_lock, param.rx_overload, param.bias_overload, param.modulation_overload, param.laser_overload, param.rogue_ont_p0, param.rogue_ont_p1, param.rogue_onu_p0, param.rogue_onu_p1, param.rx_threshold_high, param.rx_threshold_low, param.tx_threshold_high, param.tx_threshold_low);
+ }
+ 
+ /** Handle command
+diff -urN a/src/include/drv_optic_bosa_interface.h b/src/include/drv_optic_bosa_interface.h
+--- a/src/include/drv_optic_bosa_interface.h	2026-08-23 18:39:58.237367680 +0100
++++ b/src/include/drv_optic_bosa_interface.h	2026-08-23 18:39:58.237833502 +0100
+@@ -276,25 +276,64 @@
+ /** BOSA alarm status information. Used by \ref FIO_BOSA_ALARM_STATUS_GET.
+     Alarm indications are set true if alarm has been detected since the
+     last call to \ref FIO_BOSA_ALARM_STATUS_CLEAR. */
++/* 🔴🔴 #FAITHFUL-PORT — THIS STRUCT WAS 8 BYTES AND 7.5.1's IS 56, A 48-BYTE SHORT WRITE.
++   `bosa_function_table[14] FIO_BOSA_ALARM_STATUS_GET` declares `size_out = sizeof(this struct)`,
++   and optic_table_dump measured the ORACLE at **56** against our **8**.  `copy_to_user` uses the
++   TABLE's size_out, so stock userland's 56-byte buffer got 8 bytes and kept 48 bytes of whatever
++   it had there.  Two independent errors made the 8:
++     (a) SIX OF THE FOURTEEN FIELDS WERE MISSING — rogue_onu_p0/p1 and the four threshold flags;
++     (b) the six that existed were `bool` (1 byte) where the oracle stores **u32** per field.
++   ⚠ (b) alone would have been the #186 defect on its own: a `bool` at offset 0 read by userland
++   as a u32 on BIG-ENDIAN lands in the HIGH byte, so every field would have read 0 or 2^24.
++
++   THE FIELD ORDER IS THE ORACLE'S STORE-DISPLACEMENT ORDER, from W73 §A2, which paired the 14
++   `ext` bits to the 14 out displacements in `bosa_alarm_status_get` @0xf064 and cross-checked
++   them against that verb's own CLI help text at .rodata file offset 0x2f294:
++     0x00 loss_of_signal(29)  0x04 loss_of_lock(28)  0x08 rx_overload(31)
++     0x0c bias_overload(16)   0x10 modulation_overload(15)  0x14 laser_overload(27)
++     0x18 rogue_ont_p0(22)    0x1c rogue_ont_p1(21)
++     0x20 rogue_onu_p0(18)    0x24 rogue_onu_p1(17)
++     0x28 rx_threshold_high(26)  0x2c rx_threshold_low(25)
++     0x30 tx_threshold_high(24)  0x34 tx_threshold_low(23)
++   14 x 4 = 56, which is exactly the oracle's declared size_out — the layout and the size agree
++   from two directions.
++   ⭐ OUR EXISTING EIGHT WERE ALREADY IN THE RIGHT ORDER (0x00..0x1c), and our own
++   `bosa_alarm_status_get` already paired them to the same `optic_interrupts` members W73 derived
++   independently.  That is an eight-way pre-existing confirmation of the bit map, not a
++   coincidence — it is why only the tail needed adding.
++   ⚠ `rogue_p0`/`rogue_p1` are RENAMED to the oracle's `rogue_ont_p0`/`rogue_ont_p1` because the
++   struct now also carries `rogue_onu_p0`/`rogue_onu_p1`: ONT and ONU differ by one letter and
++   sit adjacent, which is exactly the shape that gets transcribed one off.  The two internal
++   users (drv_optic_bosa.c, drv_optic_cli.c) are updated in this patch. */
+ struct optic_bosa_alarm {
+-	/** LOS (loss of signal). */
+-	bool loss_of_signal;
+-	/** LOL (loss of lock). */
+-	bool loss_of_lock;
+-	/** Receiver overload. */
+-	bool rx_overload;
+-	/** Bias over-current. */
+-	bool bias_overload;
+-	/** Modulation over-current. */
+-	bool modulation_overload;
+-	/** Laser current over-current (sum of bias and modulation current. )*/
+-	bool laser_overload;
+-	/** Rogue P0 alarm (invalid signal detected during level 0
+-	    transmission). */
+-	bool rogue_p0;
+-	/** Rogue P1 alarm (invalid signal detected during level 1
+-	    transmission). */
+-	bool rogue_p1;
++	/** LOS (loss of signal). Oracle ctrl+0x8f4 bit 29. */
++	uint32_t loss_of_signal;
++	/** LOL (loss of lock). Bit 28. */
++	uint32_t loss_of_lock;
++	/** Receiver overload. Bit 31. */
++	uint32_t rx_overload;
++	/** Bias over-current. Bit 16. */
++	uint32_t bias_overload;
++	/** Modulation over-current. Bit 15. */
++	uint32_t modulation_overload;
++	/** Laser current over-current (sum of bias and modulation current). Bit 27. */
++	uint32_t laser_overload;
++	/** Rogue ONT P0 alarm (invalid signal during level 0 transmission). Bit 22. */
++	uint32_t rogue_ont_p0;
++	/** Rogue ONT P1 alarm (invalid signal during level 1 transmission). Bit 21. */
++	uint32_t rogue_ont_p1;
++	/** Rogue ONU P0 alarm. Bit 18. */
++	uint32_t rogue_onu_p0;
++	/** Rogue ONU P1 alarm. Bit 17. */
++	uint32_t rogue_onu_p1;
++	/** RX optical power above the high threshold. Bit 26. */
++	uint32_t rx_threshold_high;
++	/** RX optical power below the low threshold. Bit 25. */
++	uint32_t rx_threshold_low;
++	/** TX current above the high threshold. Bit 24. */
++	uint32_t tx_threshold_high;
++	/** TX current below the low threshold. Bit 23. */
++	uint32_t tx_threshold_low;
+ } __PACKED__;
+ 
+ /** Integration coefficient for bias and modulation current integration.

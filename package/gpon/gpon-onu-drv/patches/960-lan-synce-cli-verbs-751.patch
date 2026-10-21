@@ -1,0 +1,372 @@
+#143: the five SyncE ABI ids are STOCK'S OWN NUMBERING — the defect is our HOLLOW CLI, not the table.
+
+=== THE RESUME BOX ASKED THE RIGHT QUESTION AND THE ANSWER FLIPPED THE TASK ===
+It said: "VERIFY THE ORACLE'S OWN IDS FIRST — if stock also has magic 4, omcid uses the broken
+numbers and it is a faithfulness question, not a fix. CHECK, do not assume."
+CHECKED. Stock has magic 4. So does its dispatcher's ordering. Nothing here gets "fixed".
+
+MEASURED, row by row, ours vs port_scoping/oracle_751/abi_onu_751.json (id + size_in + size_out):
+  lan_function_table nr46..50  ours 0x8008042e/0x4008042f/0x80080430/0x40080431/0x40040432
+                               oracle IDENTICAL on all five, all three fields.
+And the ORACLE'S DISPATCHER has the same shape and the same order, disassembled at
+0x4c27c..0x4c400: type 1 common -> 6 ploam -> 3 gtc -> 8 psm -> **4 gpe** -> 5 gpe_table ->
+**7 lan**, guarded only by `lbu $2,0x3($5)` (the id's LSB = nr) compared against the request's nr.
+GPE is tested before LAN in stock exactly as in ours, and gpe_function_table really does have rows
+at nr 46..50 ⇒ **stock aliases these five ioctls to the GPE table too.** Inherited, reproduced.
+
+=== SO WHY DOES SYNCE WORK ON STOCK? BECAUSE THE IOCTLS ARE NOT THE ROUTE — THE CLI IS ===
+The oracle registers all five verbs and each wrapper calls its handler DIRECTLY:
+  .text+0x1478c  add("lanspcs","lan_synce_pin_cfg_set", .text+0x119c) -> jal @0x1224
+  .text+0x147a8  add("lanspcg","lan_synce_pin_cfg_get", .text+0x1120) -> jal @0x1154
+  .text+0x147c4  add("lanscs" ,"lan_synce_cfg_set"    , .text+0x1054) -> jal @0x10dc
+  .text+0x147e0  add("lanscg" ,"lan_synce_cfg_get"    , .text+0xfd8 ) -> jal @0x100c
+  .text+0x147fc  add("lanssg" ,"lan_synce_status_get" , .text+0xf64 ) -> jal @0xf98
+(All five relocations are against the NAMED handler symbols. ⚠ My first search was for the
+RESOLVED-address form `jal 0x45d84` and found ZERO callers, which read as "unreachable even by
+CLI" — the mirror image of ko_audit blind spot 4. Search BOTH forms.)
+Nothing in the 7.5.1 userland issues FIO_LAN_SYNCE_*; the dead ioctl ids are why the vendor never
+tripped over their own aliasing.
+
+=== OURS: 2 HOLLOW SETTERS + 3 UNREGISTERED GETTERS = patch 570's defect, called every boot ===
+  cli_lan_synce_cfg_set      parsed 2 tokens, `(void)param; (void)p_dev;`, printed errorcode=0
+  cli_lan_synce_pin_cfg_set  same
+  lanscg / lanspcg / lanssg  never registered at all -> "unknown command"
+Stock lan.sh calls BOTH setters by long form on every boot (lines 495 and 500 of our own copy,
+byte-identical to stock's apart from two documented bench additions):
+      onu lan_synce_pin_cfg_set $nGPIO_ExtPLL_LD $nGPIO_ExtPLL_CF
+      onu lan_synce_cfg_set     $nSyncE_Mode     $bSyncE_SGMII_Squelch
+gated on `[ -f /etc/config/synce ]`, which EXISTS on stock and on ours (both files byte-identical:
+nSyncE_Mode=1, bSyncE_SGMII_Squelch=0; /etc/config/synce_pins is EMPTY on both, so both pins
+resolve to -1). So stock's boot really does drive these two handlers and ours silently did not.
+
+⚠ CLAUDE.md CALLED THE HOLLOWNESS "load-bearing because lan.sh calls both every boot". That was
+  RIGHT about lan.sh and BACKWARDS about the conclusion. It was load-bearing only while these
+  handlers still funnelled into onu_abi751_stub_p1 (an 8192-byte memset into its argument): a CLI
+  wrapper passing `&param` would have wiped ~8180 bytes of kernel stack — patch 580's panic.
+  Patch 930 gave lan_synce_cfg_set a real body, patch 940 gave lan_synce_pin_cfg_set one, and 950
+  took LANDMINES to 0. The hazard is gone; the hollowness is now just the defect.
+
+=== BOOT BEHAVIOUR AFTER THIS PATCH — DERIVED, NOT HOPED FOR ===
+  onu lan_synce_pin_cfg_set -1 -1 : memcmp vs the zeroed store differs -> proceed; capability is 0
+      so no gpio release; gate cleared; store <- {-1,-1}; TS<0 -> return OK with the GATE STILL 0.
+  onu lan_synce_cfg_set 1 0       : capability == 0 -> one debug line, return OK, touches nothing.
+⇒ NO hardware is configured on the boot path, no gpio is requested, and this is bit-for-bit what
+  stock does with an empty synce_pins. The datapath cannot be affected.
+⇒ The value is that `onu lanspcs <ld> <ts>` with REAL pins now opens the capability gate, which is
+  the only in-band route to patch 930's body — owed since r80 and impossible via the ioctl.
+
+=== WHAT ELSE THE SWEEP FOUND (the resume box asked for it; it found 3 MORE rows) ===
+8 mis-magicked rows exist across the 7 live tables, ALL byte-identical to the oracle, NONE invented
+by us: ploam nr7/nr8 (magic 3 -> gtc_func_tbl), gpe_table nr53 (magic 7 -> lan_function_table), and
+lan nr46..50 (magic 4 -> gpe_function_table). common/gtc/gpe/psm are clean.
+⚠ The two directions are NOT symmetric and only one can overflow: the IN copy is bounded by the
+caller's own exchange->length (ours drv_onu_linux.c:651, oracle 0x4bf44), the OUT copy is NOT
+bounded at all (ours :733, oracle 0x4c130) — so it is size_out, never size_in, that writes past a
+caller's buffer. Full table + the +52/+36/+24/+32 figures: the banner on lan_function_table[].
+
+LANDED
+  drv_onu_cli.c              un-hollow the 2 setters; add the 3 getter wrappers + registrations;
+                             5 local-extern declarations (this file does not include abi751.h)
+  include/drv_onu_cli_751.h  enum synce_status + struct lan_synce_status_751 (4 B), and the
+                             LD-before-TS field-order warning on lan_synce_pin_cfg_751
+  drv_onu_abi751_tables.c    the ⛔ DO-NOT-FIX banner on lan_function_table[] (comment only)
+Every output format and every short name is lifted VERBATIM from the oracle's own strings:
+  errorcode=%d gpio_fx700_ld=%d gpio_fx700_ts=%d
+  errorcode=%d synce_mode=%u sgmii_squelch_enable=%u
+  errorcode=%d synce_lock_status=%u
+⛔ THE IOCTL IDS ARE UNCHANGED AND MUST STAY UNCHANGED.
+
+--- a/src/include/drv_onu_cli_751.h
++++ b/src/include/drv_onu_cli_751.h
+@@ -90,12 +90,34 @@
+ 	uint32_t sgmii_squelch_enable;
+ };
+ 
+-/** 7.5.1 lan_synce_pin_cfg_set / lanspcs parameter set (2 tokens). */
++/** 7.5.1 lan_synce_pin_cfg_set / lanspcs parameter set (2 tokens).
++    ⚠ FIELD ORDER IS LOAD-BEARING AND SILENT IF WRONG: the handler reads synce_pin_store[0] as the
++    LD pin (onu_irq_fx700_lol_set / onu_gpio_fx700_ld_cfg) and synce_pin_store[4] as the TS pin
++    (onu_gpio_fx700_ts_cfg / onu_gpio_dir_input_set). LD FIRST. Confirmed three ways: the oracle's
++    own CLI help lists `int32_t gpio_fx700_ld` then `int32_t gpio_fx700_ts` in wire order; stock
++    lan.sh passes `$nGPIO_ExtPLL_LD $nGPIO_ExtPLL_CF` in that order; and four oracle call sites
++    agree (patch 940's banner in drv_onu_gpe.c). */
+ struct lan_synce_pin_cfg_751 {
+ 	int32_t gpio_fx700_ld;
+ 	int32_t gpio_fx700_ts;
+ };
+ 
++/** Synchronous Ethernet lock status (7.5.1 lan_synce_status_get / lanssg).
++    Values lifted VERBATIM from the oracle's own `usage[]` help text
++    (`strings -n 3 mod_onu.ko | grep -A6 'Long Form: lan_synce_status_get'`). */
++enum synce_status {
++	SYNCE_NOT_SYNCHRONIZED = 0,
++	SYNCE_SYNCHRONIZING = 1,
++	SYNCE_SYNCHRONIZED = 2
++};
++
++/** 7.5.1 lan_synce_status_get / lanssg parameter set (output only, 4 B).
++    The handler is `*(uint32_t *)buf = synce_status_word` (oracle @0x42ab4), and
++    FIO_LAN_SYNCE_STATUS_GET declares size_out = 4, so this struct must stay 4 bytes. */
++struct lan_synce_status_751 {
++	enum synce_status synce_lock_status;
++};
++
+ /** 7.5.1 lan_pause_mac_cfg_set parameter set (7 tokens). */
+ struct lan_pause_mac_cfg_751 {
+ 	uint8_t individual_macsa_enable;
+--- a/src/drv_onu_cli.c
++++ b/src/drv_onu_cli.c
+@@ -11137,6 +11137,18 @@
+ 	return sprintf(p_out, "errorcode=%d " ONU_CRLF, (int)fct_ret);
+ }
+ 
++/* The five SyncE handlers live in drv_onu_gpe.c and are declared in drv_onu_abi751.h:91-95, which
++   this file does not include — same local-extern idiom as lan_total_counter_get above.
++   #FAITHFUL-960 (task #143): all five are reachable in stock ONLY through these CLI verbs. Their
++   ioctl ids are DEAD ON ARRIVAL because all five carry GPE_MAGIC(4) instead of LAN_MAGIC(7) and so
++   alias gpe_function_table rows 46..50 — a vendor defect we reproduce byte-for-byte, documented at
++   the head of lan_function_table[] in drv_onu_abi751_tables.c. */
++extern enum onu_errorcode lan_synce_pin_cfg_set(struct onu_device *p_dev, void *buf);
++extern enum onu_errorcode lan_synce_pin_cfg_get(struct onu_device *p_dev, void *buf);
++extern enum onu_errorcode lan_synce_cfg_set(struct onu_device *p_dev, void *buf);
++extern enum onu_errorcode lan_synce_cfg_get(struct onu_device *p_dev, void *buf);
++extern enum onu_errorcode lan_synce_status_get(struct onu_device *p_dev, void *buf);
++
+ static int cli_lan_synce_cfg_set(
+ 	struct onu_device *p_dev,
+ 	const char *p_cmd,
+@@ -11174,11 +11186,61 @@
+ 	if (ret != 2) {
+ 		return onu_cli_check_help("-h", usage, bufsize_max, p_out);
+ 	}
+-	(void)param;
+-	(void)p_dev;
++	/* #FAITHFUL-960 (task #143): this wrapper was HOLLOW — it parsed its two tokens, threw them
++	   away and printed errorcode=0, i.e. patch 570's defect exactly. Stock lan.sh drives it every
++	   boot (`onu lan_synce_cfg_set $nSyncE_Mode $bSyncE_SGMII_Squelch`, line 488, long form), so
++	   the config never reached the driver. The ORACLE's wrapper is at .text+0x1054 and does
++	   `jal lan_synce_cfg_set` at 0x10dc — verified from the relocation, not inferred.
++	   ⚠ The hollowness USED to be load-bearing and is not any more: while lan_synce_cfg_set still
++	   funnelled into onu_abi751_stub_p1 (an 8192-byte memset into its argument), calling it with
++	   `&param` would have smashed the kernel stack — patch 580's panic. Patch 930 gave it a real
++	   body and patch 940 landed its capability writer, so the hazard is gone. */
++	fct_ret = lan_synce_cfg_set(p_dev, &param);
+ 	return sprintf(p_out, "errorcode=%d " ONU_CRLF, (int)fct_ret);
+ }
+ 
++/** Handle command
++
++   \param[in] p_dev     ONU device pointer
++   \param[in] p_cmd     Input commands
++   \param[in] p_out     Output FD
++*/
++static int cli_lan_synce_cfg_get(
++	struct onu_device *p_dev,
++	const char *p_cmd,
++	const uint32_t bufsize_max,
++	char *p_out)
++{
++	int ret = 0;
++	enum onu_errorcode fct_ret = (enum onu_errorcode) 0;
++	struct lan_synce_cfg_751 param;
++
++#ifndef ONU_DEBUG_DISABLE
++	static const char usage[] =
++		"Long Form: lan_synce_cfg_get" ONU_CRLF
++		"Short Form: lanscg" ONU_CRLF
++		ONU_CRLF
++		"Output Parameter" ONU_CRLF
++		"- enum onu_errorcode errorcode" ONU_CRLF
++		"- enum synce_modes synce_mode" ONU_CRLF
++		"   SYNCE_MODE_DISABLED = 0" "\n"
++		"   SYNCE_MODE_ENABLED = 1" "\n"
++		"   SYNCE_MODE_TEST = 2" "\n"
++		"- uint32_t sgmii_squelch_enable" ONU_CRLF
++		ONU_CRLF;
++#else
++#undef usage
++#define usage ""
++#endif
++
++	if ((ret = onu_cli_check_help(p_cmd, usage, bufsize_max, p_out)) >= 0) {
++		return ret;
++	}
++	fct_ret = lan_synce_cfg_get(p_dev, &param);
++	return sprintf(p_out, "errorcode=%d synce_mode=%u sgmii_squelch_enable=%u " ONU_CRLF,
++		       (int)fct_ret, param.synce_mode, param.sgmii_squelch_enable);
++}
++
+ static int cli_lan_synce_pin_cfg_set(
+ 	struct onu_device *p_dev,
+ 	const char *p_cmd,
+@@ -11213,11 +11275,98 @@
+ 	if (ret != 2) {
+ 		return onu_cli_check_help("-h", usage, bufsize_max, p_out);
+ 	}
+-	(void)param;
+-	(void)p_dev;
++	/* #FAITHFUL-960 (task #143): was HOLLOW, same shape as cli_lan_synce_cfg_set above. Stock
++	   lan.sh line 495 calls it every boot (`onu lan_synce_pin_cfg_set -1 -1` when /etc/config/
++	   synce_pins is empty, which it is on stock AND on ours — both files are byte-identical).
++	   ORACLE wrapper .text+0x119c, `jal lan_synce_pin_cfg_set` at 0x1224.
++	   ⚠ With (-1,-1) the handler writes the store and returns OK with the capability gate still 0,
++	   so lan_synce_cfg_set below then takes its "SyncE not initialized" early return. That is
++	   EXACTLY what stock does — the boot path touches no hardware. Real pins (e.g. `onu lanspcs
++	   13 14`) are what opens the gate and exercises patch 930's body. */
++	fct_ret = lan_synce_pin_cfg_set(p_dev, &param);
+ 	return sprintf(p_out, "errorcode=%d " ONU_CRLF, (int)fct_ret);
+ }
+ 
++/** Handle command
++
++   \param[in] p_dev     ONU device pointer
++   \param[in] p_cmd     Input commands
++   \param[in] p_out     Output FD
++*/
++static int cli_lan_synce_pin_cfg_get(
++	struct onu_device *p_dev,
++	const char *p_cmd,
++	const uint32_t bufsize_max,
++	char *p_out)
++{
++	int ret = 0;
++	enum onu_errorcode fct_ret = (enum onu_errorcode) 0;
++	struct lan_synce_pin_cfg_751 param;
++
++#ifndef ONU_DEBUG_DISABLE
++	static const char usage[] =
++		"Long Form: lan_synce_pin_cfg_get" ONU_CRLF
++		"Short Form: lanspcg" ONU_CRLF
++		ONU_CRLF
++		"Output Parameter" ONU_CRLF
++		"- enum onu_errorcode errorcode" ONU_CRLF
++		"- int32_t gpio_fx700_ld" ONU_CRLF
++		"- int32_t gpio_fx700_ts" ONU_CRLF
++		ONU_CRLF;
++#else
++#undef usage
++#define usage ""
++#endif
++
++	if ((ret = onu_cli_check_help(p_cmd, usage, bufsize_max, p_out)) >= 0) {
++		return ret;
++	}
++	fct_ret = lan_synce_pin_cfg_get(p_dev, &param);
++	return sprintf(p_out, "errorcode=%d gpio_fx700_ld=%d gpio_fx700_ts=%d " ONU_CRLF,
++		       (int)fct_ret, param.gpio_fx700_ld, param.gpio_fx700_ts);
++}
++
++/** Handle command
++
++   \param[in] p_dev     ONU device pointer
++   \param[in] p_cmd     Input commands
++   \param[in] p_out     Output FD
++*/
++static int cli_lan_synce_status_get(
++	struct onu_device *p_dev,
++	const char *p_cmd,
++	const uint32_t bufsize_max,
++	char *p_out)
++{
++	int ret = 0;
++	enum onu_errorcode fct_ret = (enum onu_errorcode) 0;
++	struct lan_synce_status_751 param;
++
++#ifndef ONU_DEBUG_DISABLE
++	static const char usage[] =
++		"Long Form: lan_synce_status_get" ONU_CRLF
++		"Short Form: lanssg" ONU_CRLF
++		ONU_CRLF
++		"Output Parameter" ONU_CRLF
++		"- enum onu_errorcode errorcode" ONU_CRLF
++		"- enum synce_status synce_lock_status" ONU_CRLF
++		"   SYNCE_NOT_SYNCHRONIZED = 0" "\n"
++		"   SYNCE_SYNCHRONIZING = 1" "\n"
++		"   SYNCE_SYNCHRONIZED = 2" "\n"
++		ONU_CRLF;
++#else
++#undef usage
++#define usage ""
++#endif
++
++	if ((ret = onu_cli_check_help(p_cmd, usage, bufsize_max, p_out)) >= 0) {
++		return ret;
++	}
++	fct_ret = lan_synce_status_get(p_dev, &param);
++	return sprintf(p_out, "errorcode=%d synce_lock_status=%u " ONU_CRLF,
++		       (int)fct_ret, param.synce_lock_status);
++}
++
+ static int cli_psm_cfg_set(
+ 	struct onu_device *p_dev,
+ 	const char *p_cmd,
+@@ -11286,6 +11435,14 @@
+ onu_cli_command_add("lanpmcs", "lan_port_mac_cfg_set", cli_lan_port_mac_cfg_set);
+ onu_cli_command_add("lanscs", "lan_synce_cfg_set", cli_lan_synce_cfg_set);
+ onu_cli_command_add("lanspcs", "lan_synce_pin_cfg_set", cli_lan_synce_pin_cfg_set);
++/* #FAITHFUL-960 (task #143): the three SyncE GETTERS were never registered, so `onu lanscg` /
++   `lanspcg` / `lanssg` answered "unknown command" — the oracle registers all five (short+long) at
++   .text+0x1478c..0x147fc. Without them there is no read-back for patches 930/940 and no in-band
++   route to their bodies at all, since the ioctl ids alias the GPE table (see the extern block
++   above). Short names lifted from the oracle's own usage[] help text. */
++onu_cli_command_add("lanscg", "lan_synce_cfg_get", cli_lan_synce_cfg_get);
++onu_cli_command_add("lanspcg", "lan_synce_pin_cfg_get", cli_lan_synce_pin_cfg_get);
++onu_cli_command_add("lanssg", "lan_synce_status_get", cli_lan_synce_status_get);
+ onu_cli_command_add("psmcs", "psm_cfg_set", cli_psm_cfg_set);
+ onu_cli_command_add("gtci", "gtc_init", cli_gtc_init);
+ onu_cli_command_add("gtccs", "gtc_cfg_set", cli_gtc_cfg_set);
+--- a/src/drv_onu_abi751_tables.c
++++ b/src/drv_onu_abi751_tables.c
+@@ -337,6 +337,52 @@
+ };
+ const unsigned int gpe_table_function_table_size = ARRAY_SIZE(gpe_table_function_table);
+ 
++/* ⛔⛔ INHERITED VENDOR ABI DEFECT — DO NOT "FIX" THE FIVE SYNCE IDS BELOW (task #143).
++   ============================================================================================
++   Rows nr 46..50 (the FIO_LAN_SYNCE_* group) carry _IOC_TYPE == 4 (GPE_MAGIC) instead of 7
++   (LAN_MAGIC). They are BYTE-IDENTICAL to the oracle: verified row by row against
++   port_scoping/oracle_751/abi_onu_751.json (id, size_in, size_out all equal), so this is stock's
++   numbering, not ours, and correcting it would be a DIVERGENCE.
++
++   WHAT IT COSTS. onu_ioctl() selects a table by _IOC_TYPE and then guards only with
++   `nr == _IOC_NR(table[nr].id)`. The oracle's dispatcher does exactly the same, in the same
++   order — measured at 0x4c27c..0x4c400: type 1 common, 6 ploam, 3 gtc, 8 psm, **4 gpe**,
++   5 gpe_table, **7 lan** — with the identical one-byte guard (`lbu $2,0x3($5)`, the id's LSB).
++   Because gpe_function_table has real rows at nr 46..50, magic 4 selects the GPE table, the
++   guard PASSES, and the call lands on the wrong handler.
++   ⚠ THE TWO DIRECTIONS ARE NOT SYMMETRIC, and only one of them can overflow. The IN copy is
++   bounded by the caller's own declared length (`min(exchange->length, size_in)`, drv_onu_linux.c
++   :651, and the oracle does the same at 0x4bf44 `sltu $3,$2,$6`), so a wrong-but-larger size_in
++   reads nothing extra. The OUT copy is `copy_to_user(p_data, buf, table->size_out)` with NO
++   comparison against exchange->length — ours at :733, the oracle identically at 0x4c130 (`lw $6,
++   0xc($17)` = size_out, straight into __copy_user). So the wrong row's size_out is written into a
++   buffer the caller sized for the RIGHT row:
++       nr46 SYNCE_PIN_CFG_SET -> GPE_BACKPRESSURE_CFG_GET        out 0  vs 52  => +52 B WRITTEN
++       nr47 SYNCE_PIN_CFG_GET -> GPE_GEM_COUNTER_GET             out 8  vs 44  => +36 B overflow
++       nr48 SYNCE_CFG_SET     -> GPE_GEM_COUNTER_THRESHOLD_SET   out 0  vs 0   => no write
++       nr49 SYNCE_CFG_GET     -> GPE_GEM_COUNTER_THRESHOLD_GET   out 8  vs 32  => +24 B overflow
++       nr50 SYNCE_STATUS_GET  -> GPE_GEM_TCA_GET                 out 4  vs 36  => +32 B overflow
++   (nr46 is the nastiest: the LAN row declares _IOC_WRITE/out=0 so a caller passes a write-only
++   8-byte buffer, and the GPE row it lands on is _IOC_READ/out=52.)
++   MEASURED, not theorised: port_scoping/synce_tod_probe_950.c had its return address smashed and
++   died with SIGSEGV epc=0 ra=0.
++
++   WHY IT IS HARMLESS IN PRACTICE, AND WHY STOCK NEVER NOTICED. The five handlers are reached in
++   stock ONLY through the CLI, never through these ioctls: the oracle registers all five verbs
++   (lanspcs/lanspcg/lanscs/lanscg/lanssg at .text+0x1478c..0x147fc) and each wrapper `jal`s its
++   handler directly (e.g. .text+0x1224 -> lan_synce_pin_cfg_set). Nothing in the 7.5.1 userland
++   issues FIO_LAN_SYNCE_*. Patch 960 restores that CLI route on our side.
++
++   THE SWEEP IS COMPLETE — 8 such rows exist across the 7 live tables, all byte-identical to the
++   oracle, and there are none we invented:
++       ploam_function_table     nr7  FIO_PLOAM_FSM_ACTIVE_SET   magic 3 -> gtc_func_tbl
++       ploam_function_table     nr8  FIO_PLOAM_FSM_ACTIVE_GET   magic 3 -> gtc_func_tbl  (+16 B)
++       gpe_table_function_table nr53 FIO_GPE_GEM_LOOP_CFG_GET   magic 7 -> lan_function_table
++       lan_function_table       nr46..50 (this block)            magic 4 -> gpe_function_table
++   common_function_table, gtc_func_tbl, gpe_function_table and psm_func_tbl are clean.
++   ⚠ abi_wire_check.py compares payload SIZES and was structurally blind to the magic byte; it now
++   asserts per-table `_IOC_TYPE(id) == table magic` with these 8 rows LEDGERED as oracle-faithful,
++   so a NEW one fails the build while these stay put. */
+ const struct onu_entry lan_function_table[] = {
+ 	GE(0x20000700, "FIO_LAN_INIT", 0, 0, lan_init, 0, 0),  /* nr 0 */
+ 	GE(0x80100701, "FIO_LAN_CFG_SET", 16, 0, 0, lan_cfg_set, 0),  /* nr 1 */

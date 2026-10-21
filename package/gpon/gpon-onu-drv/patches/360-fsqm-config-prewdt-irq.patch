@@ -1,0 +1,132 @@
+IRQ parity: register fsqm(83)/fsqm_err(147), config(92), pre_wdt(65) as real ICU IRQs.
+Stock 7.5.1 mod_onu registers fsqm+fsqm_err+pre_wdt at init_module and arms config_break
+in onu_line_enable_set (0xCB). onu_irq_mask_set already ICU-maps every table entry.
+pre_wdt ISR deviates from stock (log+dump_stack): on 6.12 the unpetted level IRQ storms,
+starving procd -> SoC WDT reset; we log once + disable_irq_nosync (ramboot-verified safe).
+---
+--- a/src/drv_onu_common.c
++++ b/src/drv_onu_common.c
+@@ -830,7 +830,8 @@
+ 		ploam_state_set(p_dev, &fsm);
+ 		onu_timer_start(ONU_TIMER_TO0, 1);
+ 		onu_irq_enable(ctrl, IRQ_TMU_FLAG |
+-			       IRQ_GTC_US_FlAG | IRQ_GTC_DS_FLAG | IRQ_LINK_FLAG);
++			       IRQ_GTC_US_FlAG | IRQ_GTC_DS_FLAG | IRQ_LINK_FLAG |
++			       IRQ_CONFIG_BREAK_FLAG);
+ 	} else {
+ 		onu_irq_enable(ctrl, IRQ_TMU_FLAG | IRQ_LINK_FLAG);
+ 		gtc_tx_enable(false);
+--- a/src/drv_onu_linux.c
++++ b/src/drv_onu_linux.c
+@@ -154,6 +154,8 @@
+ STATIC irqreturn_t onu_isr_config_break(int irq, void *ctrl);
+ STATIC irqreturn_t onu_isr_tod(int irq, void *ctrl);
+ STATIC irqreturn_t onu_isr_link(int irq, void *ctrl);
++STATIC irqreturn_t onu_isr_fsqm(int irq, void *ctrl);
++STATIC irqreturn_t onu_isr_pre_watchdog(int irq, void *ctrl);
+ 
+ struct onu_irq_table onu_irq_tbl[] = {
+ 	{FALCON_IRQ_GTC_DS,	  "gtc_ds",  onu_isr_gtc_ds,	   false, 0},
+@@ -162,7 +164,10 @@
+ 	{FALCON_IRQ_TMU,    	  "tmu",     onu_isr_tmu,	   false, 0},
+ 	{FALCON_IRQ_CONFIG_BREAK, "cfg_brk", onu_isr_config_break, false, 0},
+ 	{FALCON_IRQ_TOD,    	  "tod",     onu_isr_tod,	   false, 0},
+-	{FALCON_IRQ_LINK1,    	  "link",    onu_isr_link,	   false, 0}
++	{FALCON_IRQ_LINK1,    	  "link",    onu_isr_link,	   false, 0},
++	{FALCON_IRQ_FSQM,	  "fsqm",     onu_isr_fsqm,	   false, 0},
++	{FALCON_IRQ_FSQM_ERR,	  "fsqm_err", onu_isr_fsqm,	   false, 0},
++	{FALCON_IRQ_PRE_WDT,	  "pre_wdt",  onu_isr_pre_watchdog, false, 0}
+ };
+ 
+ static struct class *gpon_class;
+@@ -1186,6 +1191,37 @@
+ 	return IRQ_HANDLED;
+ }
+ 
++STATIC irqreturn_t onu_isr_fsqm(int irq, void *ctrl)
++{
++	unsigned long t = jiffies;
++	uint32_t cr;
++
++	(void)irq;
++	(void)ctrl;
++
++	cr = fsqm_r32(irncr);
++	if (cr) {
++		ONU_DEBUG_MSG("fsqm irq: irncr=0x%08x", cr);
++		fsqm_w32(cr, irncr);   /* W1C acknowledge, as stock does */
++	}
++	isr_statistics_update(7, t);
++	return IRQ_HANDLED;
++}
++
++STATIC irqreturn_t onu_isr_pre_watchdog(int irq, void *ctrl)
++{
++	(void)ctrl;
++	/* Falcon pre-timeout watchdog IRQ. Stock 7.5.1 logs + dump_stack and
++	   relies on the WDT being petted so this never recurs (live count=0).
++	   On our 6.12 clone it is LEVEL-triggered and not petted here, so a
++	   dump_stack per fire is an IRQ storm that hangs/resets the box. Keep the
++	   line registered (parity), log ONCE, and MASK it so it cannot storm.
++	   Proper WDT petting (so it stays count=0 like stock) is a follow-up. */
++	printk_ratelimited(KERN_WARNING "[onu] pre_watchdog irq %d: masking to avoid storm\n", irq);
++	disable_irq_nosync(irq);
++	return IRQ_HANDLED;
++}
++
+ /** Timer Handler
+ 
+    \param timer_no Indicates the timer index
+@@ -1208,6 +1244,13 @@
+ 	bool force_free = mask == 0 ? true : false;
+ 	uint32_t i;
+ 
++	/* fsqm(83)/fsqm_err(147) are registered at module init and kept
++	   always-on (stock registers them in init_module, outside the line-enable
++	   mask). onu_irq_enable() OVERWRITES irq_enabled_mask on every line up/down,
++	   so re-assert the fsqm bits for any non-zero mask. mask==0 (unload) frees. */
++	if (mask)
++		mask |= IRQ_FSQM_FLAG | IRQ_FSQM_ERR_FLAG | IRQ_PRE_WDT_FLAG;
++
+ 	/* map the table's falcon hardware IRQ numbers through the ICU
+ 	   irqdomain once (6.12: virq != hwirq; unmapped request_irq fails) */
+ 	{
+@@ -1970,6 +2013,12 @@
+ 		sema_init(&onu_control[i].irq_mask_sema, 1);
+ 	}
+ 
++	/* Register FSQM interrupts at module init, as stock 7.5.1 mod_onu does in
++	   init_module (hwirq 83 + 147, shared always-on handler, outside the mask).
++	   Makes them appear in /proc/interrupts from boot, count 0 until the FSQM
++	   block irnen asserts (matches the live unit). */
++	onu_irq_add(&onu_control[0], IRQ_FSQM_FLAG | IRQ_FSQM_ERR_FLAG | IRQ_PRE_WDT_FLAG);
++
+ #ifdef INCLUDE_CLI_SUPPORT
+ 	onu_cli_init();
+ #endif
+--- a/src/drv_onu_api.h
++++ b/src/drv_onu_api.h
+@@ -644,6 +644,12 @@
+ #define IRQ_TOD_FLAG			(1<<5)
+ /** Link interface interrupt enable/disable flag */
+ #define IRQ_LINK_FLAG			(1<<6)
++/** FSQM interrupt enable/disable flag (table idx 7) */
++#define IRQ_FSQM_FLAG			(1<<7)
++/** FSQM error interrupt enable/disable flag (table idx 8) */
++#define IRQ_FSQM_ERR_FLAG		(1<<8)
++/** Pre-timeout watchdog interrupt enable/disable flag (table idx 9) */
++#define IRQ_PRE_WDT_FLAG		(1<<9)
+ 
+ /** common timer handler */
+ enum onu_errorcode onu_timer_exec(struct onu_control *ctrl, ulong_t timer_no);
+--- a/src/include/falcon/sysctrl.h
++++ b/src/include/falcon/sysctrl.h
+@@ -53,5 +53,8 @@
+ #define FALCON_IRQ_CONFIG_BREAK  92
+ #define FALCON_IRQ_TOD           87   /* TODO verify */
+ #define FALCON_IRQ_LINK1         86
++#define FALCON_IRQ_FSQM          83   /* oracle init_module li a0,83  */
++#define FALCON_IRQ_FSQM_ERR      147  /* oracle init_module li a0,147 */
++#define FALCON_IRQ_PRE_WDT       65   /* oracle init_module li a0,65 (pre_wdt) */
+ #endif
+ #endif /* _falcon_sysctrl_compat_h */

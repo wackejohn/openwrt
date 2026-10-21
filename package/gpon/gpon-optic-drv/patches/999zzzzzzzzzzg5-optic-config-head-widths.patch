@@ -1,0 +1,211 @@
+Subject: [999zzzzzzzzzzg5] optic_config head: the three members 7.5.1 stores NARROW (task #378, W308)
+
+WHAT THE ORACLE DOES (mod_optic.ko, llvm-objdump-18 -d -r; all offsets are .text-relative, all
+displacements are off optic_control, which goi_cfg_set loads with `lw $4,0x1460($4)` @0x70dc):
+
+  goi_cfg_set @0x70cc (300 B)          goi_cfg_get @0x71f8 (276 B)
+    0x70f0  sh  $2, 0x5d0($4)   u16      0x7224  lhu $3, 0x5d0($17)   -> wire 0x00 (u32)
+    0x70fc  sb  $2, 0x5d2($4)   u8       0x7234  lbu $3, 0x5d2($17)   -> wire 0x04 (u32)
+    0x7108  sh  $2, 0x5d4($4)   u16      0x7240  lhu $3, 0x5d4($17)   -> wire 0x08 (u32)
+  Each store is fed by a FULL 32-bit `lwl/lwr` pair off the wire (0x70e0/0x70ec, 0x70f4/0x70f8,
+  0x7100/0x7104), so the truncation is deliberate: the wire is 32 bits, the storage is not.
+
+EVERY OTHER READER/WRITER IN THE MODULE (method: llvm-objdump -d -r over all three executable
+sections, then grep every load/store/addiu with displacement 0x5d0/0x5d2/0x5d4 and resolve the
+enclosing symbol; 11 sites total, positive control 0x554 -> 10 sites, 0x5d8 -> 7):
+    0x5d0  optic_thread_measure @0x3d0  `lhu $4` -> optic_div_round_i32(field, ctrl+0x8f8)
+           optic_thread_measure @0x470  `lhu $3` -> `addiu $4,$zero,0x2710` / `div $zero,$4,$3`
+                                          i.e. the 10000/temperature_check_time limiter (#321)
+    0x5d2  bosa_dualloop_ctrl   @0xff48  `lbu $4` -> `sll $4,$4,0x4`, vs |0x574-0x576|
+           bosa_singleloop_ctrl @0x10250 `lbu $4` -> `sll $4,$4,0x4`, same predicate
+    0x5d4  optic_thread_measure @0x4b4  `lhu $2` -> two `divu`s of calibrate.timestamp (0x554)
+  ⇒ THE ANSWER TO "does anything see the untruncated value": NO. Every load on both machines'
+  side of the ABI is lhu/lbu/lhu; the value is truncated at STORE time and every consumer of
+  7.5.1 sees the truncated value. Ours stored 32 bits and three of our own use sites carried
+  hand-written compensations (`uint16_t _chk`, `uint16_t check_time`, two `& 0xFF`) — i.e. the
+  truncation was already known to be right, it was just applied at the wrong end.
+
+OBSERVABLE (unprivileged ioctl round-trip, and not only a reporting difference):
+  `optic goics 70000 ...` then `optic goicg` reports 70000 here and 4464 (70000 & 0xffff) on
+  7.5.1. The same field is optic_thread_measure's divisor, so 70000 gave divisor 0 on ours
+  (the `uint16_t _chk` guard then substitutes 100) where stock computes 10000/4464 = 2.
+  temperature_thres_mpdcorr >= 256 selects a different MPD drift threshold than stock; and
+  update_laser_age >= 65536 changes when the laser-age FIFO event fires.
+
+CHANGE: `temperature_check_time` u32 -> uint16_t, `temperature_thres_mpdcorr` u32 -> uint8_t,
+`update_laser_age` u32 -> uint16_t. THE WIRE IS NOT TOUCHED: `struct optic_goi_config` keeps all
+three as `uint32_t` (payload 0x00/0x04/0x08 of the 50-byte 7.5.1 wire, patch 820, #186) and its
+50-byte compile-time assert is untouched. goi_cfg_set/goi_cfg_get keep their plain C scalar
+assignments, and a C narrowing conversion keeps the LOW bits on every endianness, which is what
+`sh`/`sb` do. The two now-redundant `& 0xFF` masks at the servo use sites are removed, and the
+three comments that justified the wide storage are rewritten (they conflated the WIRE width with
+the STORAGE width, which is why this sat open).
+
+⚠ NOT the patch-820 big-endian hazard. That defect was a u16 field OVERLAID ON the wire buffer,
+where offset 0x00 of a big-endian u32 1000 reads the HIGH half = 0. Nothing here overlays.
+
+DATA-FIRST LAYOUT (struct_offset.py on port_scoping/snapshots/mod_optic.r506.ko; config base is
+optic_control+0x5dc and does NOT move — nothing before it changes size). AFTER column is COMPUTED
+from C alignment rules and positive-controlled: the same generator reproduces the BEFORE column
+from the real DWARF exactly.
+    member                       cfg    ctrl BEFORE  ctrl AFTER   oracle ctrl
+    temperature_check_time       0x00     0x5dc        0x5dc        0x5d0 u16
+    temperature_thres_mpdcorr    0x02     0x5e0        0x5de        0x5d2 u8
+    update_laser_age             0x04     0x5e4        0x5e0        0x5d4 u16
+    tx_level_check_interval      0x08     0x5e8        0x5e4        0x5f8 u16 (see RESIDUAL)
+    rogue_onu_threshold_p0/p1  0x0c/0d  0x5ec/ed     0x5e8/e9     0x5fa/0x5fb i8
+    delay_tx_enable              0x0e     0x5ee        0x5ea        0x5dc s16
+    delay_tx_disable             0x10     0x5f0        0x5ec        (internal, no anchor)
+    size_tx_fifo                 0x12     0x5f2        0x5ee        (internal, no anchor)
+    temp_ref                     0x14     0x5f4        0x5f0        0x5e2 u16 (gate 2dy pins it)
+    rx_polarity_regular          0x16     0x5f6        0x5f2        0x5e4 u32 (see RESIDUAL)
+    temp_alarm_yellow_set        0x1a     0x5fa        0x5f6        0x5f0 u16
+    mode                         0x24     0x604        0x600        0x5fc u32
+  sizeof(optic_config) 528 -> 524; sizeof(optic_control) 2444 -> 2440.
+  ⭐ The three members land at config+0x00/0x02/0x04 — the oracle's own config-relative offsets.
+  ⛔ ABSOLUTE offsets still differ by +12 (our optic_calibrate is 12 B larger; #377 closed that
+  NO-OBSERVABLE) and the members past config+0x08 differ by ORDER, not width: the oracle keeps
+  dcdc_apd.enable at 0x5d8 and tx_level_check_interval at 0x5f8, i.e. its config head interleaves
+  members we group into sub-structs. Making the whole struct offset-identical is a reorder with
+  no observable, and this patch does not attempt it. See W308 §3.
+
+BLAST RADIUS:
+  - WIRE: none. wire_layout_check (6p) and ioc_size_check (6z) read `struct optic_goi_config`
+    and the _IOC_SIZE words; neither changes. Re-run both — a green run is the assertion.
+  - struct_offset pins: gate 2dy resolves `optic_control.config.temp_ref` from OUR DWARF at run
+    time, so it follows the field to 0x5f0 by itself; it needs no re-aim. Any OTHER clause that
+    hardcodes a config-relative or ctrl-absolute number above config+0x02 must be re-aimed.
+  - getter_field_check (--module optic): exits 1 on this tree by contract (4 known-debt baseline
+    rows); the discriminating line is "no NEW rows".
+  - EMISSION: the two `& 0xFF` removals fold to nothing (a uint8_t promoted to int and shifted
+    left 4 is already <= 4080), so no instruction should change at those two sites. Our
+    goi_cfg_set/goi_cfg_get should gain `sh`/`sb`/`sh` and `lhu`/`lbu`/`lhu` where they had
+    `sw`/`lw`. ko_audit/byte_account move on goi_cfg_set, goi_cfg_get, optic_thread_measure and
+    the two servo workers.
+
+GATE 2gi (two-binary) — see W308 §4 for the paste-ready text and the pre-registered numbers.
+
+RESIDUAL, stated not hidden (W308 §5, filed for the orchestrator, NOT changed here):
+  1. `tx_level_check_interval` is `uint32_t` here and u16 on 7.5.1 (`sh $3,0x5f8($4)` @0x71ac,
+     `lhu $3,0x5f8($17)` @0x72cc, `lhu $4,0x5f8($16)` @0x404) — the same defect class, same
+     function, still live. Left out because #378 names three members and a fourth width change
+     would move the six offsets this patch pre-registers.
+  2. The three polarity members are `_Bool` here and `uint32_t` on 7.5.1 (`sw 0x5e4/0x5e8/0x5ec`
+     @0x7134/0x7140/0x714c, `lw` in the getter, and omu_init/bosa_init pass the full word on).
+     A round-trip of polarity_rx=2 reports 2 on stock and 1 here.
+  3. optic_control residual after this patch: 2440 vs the oracle's 2356 = +84 (was +88).
+
+diff -urN a/src/drv_optic_common.c b/src/drv_optic_common.c
+--- a/src/drv_optic_common.c	2026-09-10 01:19:52.831257339 +0100
++++ b/src/drv_optic_common.c	2026-09-10 01:19:52.853163253 +0100
+@@ -2058,9 +2058,12 @@
+ 	0x10d2 gives 0x10d0, clearing it from 0x10d1 leaves 0x10d1.
+ 
+ 	⚠ THE DRIFT THRESHOLD IS A BYTE LOAD.  @0x10250 `lbu $4,0x5d2($16)` then `sll $4,$4,4`.
+-	Our `config.temperature_thres_mpdcorr` is wider, so it is masked at the use site rather than
+-	narrowed in the header — the member sits inside our largest sub-struct and narrowing it
+-	would move every following field (the 820/830 class of defect).  The shift is the existing
++	Our `config.temperature_thres_mpdcorr` IS a `uint8_t` since 999zzzzzzzzzzg5 (#378), so no mask
++	is needed here any more and the `& 0xFF` that used to stand in for the narrowing is gone.
++	(This comment used to say the member could not be narrowed because it "sits inside our largest
++	sub-struct".  That was wrong twice: it is a direct member of `struct optic_config`, not of a
++	sub-struct, and the 820/830 hazard is not a reason never to narrow — it is a reason to pin the
++	neighbours first, which W308 §2 did with struct_offset.py --expect.)  The shift is the existing
+ 	`OPTIC_FLOAT2INTSHIFT_TEMPERATURE` (== 4), which is what `dualloop()` already uses for the
+ 	same field, so this is one constant with one meaning.
+ 
+@@ -2108,7 +2111,7 @@
+ 		 - (int32_t) p_ctrl->calibrate.temperature_int_ota;
+ 	if (drift < 0)
+ 		drift = -drift;
+-	thresh = (int32_t) ((p_ctrl->config.temperature_thres_mpdcorr & 0xFF)
++	thresh = (int32_t) (p_ctrl->config.temperature_thres_mpdcorr
+ 			    << OPTIC_FLOAT2INTSHIFT_TEMPERATURE);
+ 	if (drift >= thresh) {
+ 		(void) optic_mpd_ota_calibration ( p_ctrl );
+@@ -2354,11 +2357,13 @@
+ 
+ 	   ⭐ THE GATE IS COPIED FROM OUR OWN bosa_singleloop_ctrl, NOT RE-DERIVED.  W78 SS16.5 proves
+ 	   the predicate is byte-for-byte identical in the two servos (differing only in register
+-	   allocation), and e2 already ported it there -- including the `& 0xFF', which matters because
+-	   the oracle loads the threshold with `lbu' (u8 at ctrl+0x5d2) while our
+-	   config.temperature_thres_mpdcorr is a uint32_t.  Masking at the use site rather than
+-	   narrowing the member is deliberate: the member sits inside our largest sub-struct and
+-	   narrowing it would move every following field (the 820/830 defect class).
++	   allocation), and e2 already ported it there.  The oracle loads the threshold with `lbu'
++	   (u8 at ctrl+0x5d2); our config.temperature_thres_mpdcorr is now a `uint8_t' too
++	   (999zzzzzzzzzzg5, #378), so the `& 0xFF' that used to compensate here has been removed.
++	   ⚠ The 820/830 defect class (narrowing a member silently moves every following field) is
++	   still real — it is why W308 §2 pinned the six neighbours with struct_offset.py --expect
++	   before and after, and why gate 2gi pins them permanently.  It is not a reason to leave a
++	   member wider than the binary it is being ported from.
+ 	   ⛔ WHAT IS **NOT** COPIED FROM singleloop IS ITS OTHER ARM.  W78 SS16.5 warns that the two
+ 	   servos share the gate and DIFFER in the non-drift path -- singleloop does
+ 	   `biasmod_update(BIAS)' then the temp_ext check, dualloop does the temp_ext check then
+@@ -2395,7 +2400,7 @@
+ 		 - (int32_t) p_ctrl->calibrate.temperature_int_ota;
+ 	if (drift < 0)
+ 		drift = -drift;
+-	thresh = (int32_t) ((p_ctrl->config.temperature_thres_mpdcorr & 0xFF)
++	thresh = (int32_t) (p_ctrl->config.temperature_thres_mpdcorr
+ 			    << OPTIC_FLOAT2INTSHIFT_TEMPERATURE);
+ 	if (drift >= thresh) {
+ 		(void) optic_mpd_ota_calibration ( p_ctrl );
+diff -urN a/src/drv_optic_common.h b/src/drv_optic_common.h
+--- a/src/drv_optic_common.h	2026-09-10 01:19:52.831110784 +0100
++++ b/src/drv_optic_common.h	2026-09-10 01:19:52.831720279 +0100
+@@ -1304,16 +1304,45 @@
+    writer, so it stays 0 by construction — see the wire struct's comment. */
+ struct optic_config {
+ 	/** time interval to check for a temperature change in ms.
+-	   🔴 uint32_t, NOT uint16_t: this is field 0 of the 7.5.1 wire payload and it is 32
+-	   bits wide there. Narrowing it here re-introduces the big-endian truncation that
+-	   patch 820 fixed (a u16 read of a big-endian u32 1000 yields 0, which underflowed
+-	   optic_measure_thread's cnt_temp to 255 and disabled optic_mm_control entirely). */
+-	uint32_t temperature_check_time;
+-	/** threshold to force MPD offset cancelation and gain correction */
+-	uint32_t temperature_thres_mpdcorr;
++	   🔴 THE WIRE IS 32 BITS, THE STORAGE IS 16 (999zzzzzzzzzzg5, task #378, W308 §1).
++	   These are two different fields and this comment used to conflate them, which is why
++	   the member sat four bytes wide for three months. The 7.5.1 WIRE field
++	   (`optic_goi_config.temp_monitor_interval`, payload 0x00) IS `uint32_t` and MUST STAY
++	   `uint32_t` — that is what patch 820 fixed and nothing here touches it. The oracle's
++	   STORAGE is half that width and it truncates on the way in:
++	     goi_cfg_set @.text+0x70e0/0x70ec `lwl/lwr $2,0x0/0x3($5)` reads the full 32-bit wire
++	                 @0x70f0            `sh   $2,0x5d0($4)`      ← 16-BIT STORE
++	     goi_cfg_get @0x7224            `lhu  $3,0x5d0($17)`     ← 16-bit load, widened back
++	   ⚠ THE BIG-ENDIAN HAZARD THIS COMMENT WARNED ABOUT DOES NOT APPLY TO A NARROW MEMBER.
++	   Patch 820's defect was a u16 field OVERLAID ON the wire buffer: reading offset 0x00 of
++	   a big-endian u32 1000 takes the HIGH half = 0. Here the copy is a C SCALAR ASSIGNMENT
++	   (`config->temperature_check_time = param->temp_monitor_interval;`), and a C narrowing
++	   conversion keeps the LOW bits on every endianness — which is exactly what `sh` does.
++	   1000 still arrives as 1000; only ≥ 65536 truncates, and truncating is stock's behaviour.
++	   ⭐ OBSERVABLE: `optic goics 70000 …` then `optic goicg` reports 4464 on 7.5.1
++	   (70000 & 0xffff) and reported 70000 here. It is not only a reporting difference —
++	   optic_thread_measure's limiter divides by this field (oracle @0x470-0x47c:
++	   `lhu $3,0x5d0($16)` / `addiu $4,$zero,0x2710` / `div $zero,$4,$3`), so 70000 gave
++	   divisor 0 on ours where stock gets 10000/4464. */
++	uint16_t temperature_check_time;
++	/** threshold to force MPD offset cancelation and gain correction.
++	   🔴 ONE BYTE (999zzzzzzzzzzg5, #378): goi_cfg_set @0x70fc `sb $2,0x5d2($4)`,
++	   goi_cfg_get @0x7234 `lbu $3,0x5d2($17)`, and BOTH servo workers load it as a byte and
++	   shift it left 4 — bosa_dualloop_ctrl @0xff48 and bosa_singleloop_ctrl @0x10250, each
++	   `lbu $4,0x5d2($16)` then `sll $4,$4,0x4`. A value ≥ 256 therefore selects a DIFFERENT
++	   drift threshold on ours than on stock, which changes when optic_mpd_ota_calibration
++	   runs. The two use sites used to carry a compensating `& 0xFF`; they no longer need one
++	   and it has been removed with this change. */
++	uint8_t temperature_thres_mpdcorr;
+ 
+-	/** laser age update cycle [seconds] */
+-	uint32_t update_laser_age;
++	/** laser age update cycle [seconds].
++	   🔴 TWO BYTES (999zzzzzzzzzzg5, #378): goi_cfg_set @0x7108 `sh $2,0x5d4($4)`,
++	   goi_cfg_get @0x7240 `lhu $3,0x5d4($17)`, and it is a DIVISOR in
++	   optic_thread_measure @0x4b4-0x4c8 (`lhu $2,0x5d4($16)` feeding two `divu`s of
++	   calibrate.timestamp), so the truncated value is what decides when the laser-age
++	   FIFO event is posted. Every reader in the module is `lhu`; nothing anywhere sees
++	   more than 16 bits, on either machine. */
++	uint16_t update_laser_age;
+ 
+ 	/** time interval to check the transmit power level in ms (7.5.1 wire, patch 820) */
+ 	uint32_t tx_level_check_interval;

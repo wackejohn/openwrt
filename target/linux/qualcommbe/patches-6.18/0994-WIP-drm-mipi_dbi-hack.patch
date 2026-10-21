@@ -1,0 +1,128 @@
+diff -uNr linux-6.18.28_orig/drivers/gpu/drm/drm_mipi_dbi.c linux-6.18.28/drivers/gpu/drm/drm_mipi_dbi.c
+--- linux-6.18.28_orig/drivers/gpu/drm/drm_mipi_dbi.c	2026-05-08 14:40:23.000000000 +0800
++++ linux-6.18.28/drivers/gpu/drm/drm_mipi_dbi.c	2026-05-11 10:40:46.974069192 +0800
+@@ -285,6 +285,7 @@
+ 	size_t len;
+ 	bool full;
+ 	void *tr;
++	bool locked_here = false;
+ 
+ 	full = width == fb->width && height == fb->height;
+ 
+@@ -300,6 +301,12 @@
+ 		tr = src->vaddr; /* TODO: Use mapping abstraction properly */
+ 	}
+ 
++	if (!dbi->spi_locked) {
++		spi_bus_lock(dbi->spi->controller);
++		dbi->spi_locked = true;
++		locked_here = true;
++	}
++
+ 	mipi_dbi_set_window_address(dbidev, rect->x1, rect->x2 - 1, rect->y1,
+ 				    rect->y2 - 1);
+ 
+@@ -310,6 +317,11 @@
+ 	len = drm_format_info_min_pitch(dst_format, 0, width) * height;
+ 
+ 	ret = mipi_dbi_command_buf(dbi, MIPI_DCS_WRITE_MEMORY_START, tr, len);
++
++	if (locked_here) {
++		dbi->spi_locked = false;
++		spi_bus_unlock(dbi->spi->controller);
++	}
+ err_msg:
+ 	if (ret)
+ 		drm_err_once(fb->dev, "Failed to update display %d\n", ret);
+@@ -1172,12 +1184,14 @@
+ 
+ 	tr[1].rx_buf = buf;
+ 
+-	spi_bus_lock(spi->controller);
++	if (!dbi->spi_locked)
++		spi_bus_lock(spi->controller);
+ 	gpiod_set_value_cansleep(dbi->dc, 0);
+ 
+ 	spi_message_init_with_transfers(&m, tr, ARRAY_SIZE(tr));
+ 	ret = spi_sync_locked(spi, &m);
+-	spi_bus_unlock(spi->controller);
++	if (!dbi->spi_locked)
++		spi_bus_unlock(spi->controller);
+ 	if (ret)
+ 		goto err_free;
+ 
+@@ -1211,22 +1225,26 @@
+ 
+ 	MIPI_DBI_DEBUG_COMMAND(*cmd, par, num);
+ 
+-	spi_bus_lock(spi->controller);
++	if (!dbi->spi_locked)
++		spi_bus_lock(spi->controller);
+ 	gpiod_set_value_cansleep(dbi->dc, 0);
+ 	speed_hz = mipi_dbi_spi_cmd_max_speed(spi, 1);
+ 	ret = mipi_dbi_spi_transfer(spi, speed_hz, 8, cmd, 1);
+-	spi_bus_unlock(spi->controller);
+-	if (ret || !num)
++	if (ret || !num) {
++		if (!dbi->spi_locked)
++			spi_bus_unlock(spi->controller);
++
+ 		return ret;
++	}
+ 
+ 	if (*cmd == MIPI_DCS_WRITE_MEMORY_START)
+ 		bpw = dbi->write_memory_bpw;
+ 
+-	spi_bus_lock(spi->controller);
+ 	gpiod_set_value_cansleep(dbi->dc, 1);
+ 	speed_hz = mipi_dbi_spi_cmd_max_speed(spi, num);
+ 	ret = mipi_dbi_spi_transfer(spi, speed_hz, bpw, par, num);
+-	spi_bus_unlock(spi->controller);
++	if (!dbi->spi_locked)
++		spi_bus_unlock(spi->controller);
+ 
+ 	return ret;
+ }
+@@ -1511,6 +1529,8 @@
+ 		mode |= S_IRUGO;
+ 	debugfs_create_file("command", mode, minor->debugfs_root, dbidev,
+ 			    &mipi_dbi_debugfs_command_fops);
++
++	debugfs_create_u32("max_speed_hz", 0644, minor->debugfs_root, &dbidev->dbi.spi->max_speed_hz);
+ }
+ EXPORT_SYMBOL(mipi_dbi_debugfs_init);
+ 
+diff -uNr linux-6.18.28_orig/drivers/gpu/drm/tiny/panel-mipi-dbi.c linux-6.18.28/drivers/gpu/drm/tiny/panel-mipi-dbi.c
+--- linux-6.18.28_orig/drivers/gpu/drm/tiny/panel-mipi-dbi.c	2026-05-08 14:40:23.000000000 +0800
++++ linux-6.18.28/drivers/gpu/drm/tiny/panel-mipi-dbi.c	2026-05-11 10:33:15.449803905 +0800
+@@ -245,6 +245,9 @@
+ 
+ 	drm_dbg(pipe->crtc.dev, "\n");
+ 
++	spi_bus_lock(dbi->spi->controller);
++	dbi->spi_locked = true;
++
+ 	ret = mipi_dbi_poweron_conditional_reset(dbidev);
+ 	if (ret < 0)
+ 		goto out_exit;
+@@ -253,6 +256,8 @@
+ 
+ 	mipi_dbi_enable_flush(dbidev, crtc_state, plane_state);
+ out_exit:
++	dbi->spi_locked = false;
++	spi_bus_unlock(dbi->spi->controller);
+ 	drm_dev_exit(idx);
+ }
+ 
+diff -uNr linux-6.18.28_orig/include/drm/drm_mipi_dbi.h linux-6.18.28/include/drm/drm_mipi_dbi.h
+--- linux-6.18.28_orig/include/drm/drm_mipi_dbi.h	2026-05-08 14:40:23.000000000 +0800
++++ linux-6.18.28/include/drm/drm_mipi_dbi.h	2026-05-11 10:33:15.449746865 +0800
+@@ -75,6 +75,8 @@
+ 	 * @tx_buf9_len: Size of tx_buf9.
+ 	 */
+ 	size_t tx_buf9_len;
++
++	bool spi_locked;
+ };
+ 
+ /**

@@ -1,0 +1,95 @@
+mod_onu_netdev: drop the OURS-ONLY .ndo_tx_timeout slot -- it arms a watchdog stock never arms
+
+WHAT THE ORACLE DOES.  net_device_ops base = .rodata+0xcc (the named OBJECT onu_ethtool_ops at
+.rodata+0x14 is 184 B and ends exactly there; .text+0x408/0x40c stores .rodata+0xcc into
+net_device+0xe8).  3.10's ndo_tx_timeout is base+0x38 = .rodata+0x104, and .rel.rodata has NO
+relocation anywhere in 0xf8..0x11f -> the slot is NULL.  Method for the absence claim: .rel.rodata
+has exactly 20 entries and all 20 are accounted for -- 0x1c/0x38/0x3c (3 ethtool slots, one of them
+the kernel-generic ethtool_op_get_link), 0xb8 (ethtool get_ts_info), 0xd4/0xd8/0xdc/0xe4/0xec/0xf4
+(the 6 live netdev_ops slots), 0x16c/0x170 (the 2 cb_ops slots) and 0x174..0x190 (the 8 port-name
+strings).  Nothing is left over for a tx_timeout.
+
+WHAT OURS DID.  `.ndo_tx_timeout = onu_netdev_if_tx_timeout` plus an empty handler (our .text+0x28,
+8 B: `jr $ra; nop` -- SW_DBG compiles away).  The empty body is why this looked harmless, and the
+body is not where the cost is.  On 6.12 __netdev_watchdog_up() (net/sched/sch_generic.c) reads:
+        if (dev->netdev_ops->ndo_tx_timeout) {
+                if (dev->watchdog_timeo <= 0) dev->watchdog_timeo = 5*HZ;
+                if (!mod_timer(&dev->watchdog_timer, round_jiffies(jiffies + dev->watchdog_timeo)))
+                        netdev_hold(...);
+        }
+-- so populating the slot ARMS a 5 s per-netdev watchdog timer (we never set watchdog_timeo in the
+modern probe path; a \todo on line 79 of drv_onu_netdev.c says so), and with it dev_watchdog()'s
+tx_errors++ / netif_tx_wake_queue path.  Stock arms none of that, on any of its 8 netdevs.
+
+WHY THIS IS FAITHFUL.  Removing a slot the oracle leaves NULL is the definition of it.  The handler
+and its forward declaration go with the slot: STATIC is `static' in a debug build
+(src/drv_onu_debug.h:97) and an orphaned static would warn (and could break -Werror).
+
+GATE (proposed, read-only, two-binary).  Clause 2fj, an ops-table SLOT-SET assertion:
+  ORACLE: over .rel.rodata, the set of offsets carrying an R_MIPS_32 into .text, expressed relative
+          to the netdev_ops base 0xcc, must be exactly {0x08,0x0c,0x10,0x18,0x20,0x28}.
+  OURS:   over .rel.rodata, the same relative to the onu_netdev_ops OBJECT (readelf -sW gives its
+          st_value), must be exactly {0x08,0x0c,0x10,0x1c,0x24,0x30} -- the SAME six slots under
+          6.12's layout: ndo_open, ndo_stop, ndo_start_xmit, ndo_change_rx_flags,
+          ndo_set_mac_address, ndo_eth_ioctl (3.10's ndo_do_ioctl, renamed -- row 7).
+Assert the SLOT SET on both sides, never a raw offset equality: the displacements differ because the
+struct grew, and that difference is row-7 kernel-API, not a finding.  This clause also pins the two
+NULLs W162 calls out (ndo_validate_addr, ndo_set_rx_mode) without naming them separately.
+
+BLAST RADIUS.  mod_onu_netdev only.  One FUNC symbol disappears (onu_netdev_if_tx_timeout, 8 B), so
+any symbol-keyed instrument that enumerates this module's functions moves by one -- ko_audit,
+byte_account and coverage_ledger all REFUSE this module by design (rc 3 / no ledger / <25% named-FUNC
+BROKEN-PROBE refusal), so no baseline row moves in practice.  .rodata shrinks by one relocation.  No
+import change, no MMIO (this module makes none, W273 SS2.4), no locking change.
+RESIDUAL, deliberately not touched: the dead `#if LINUX_VERSION_CODE < KERNEL_VERSION(2,6,30)` branch
+at ~line 720 still names onu_netdev_if_tx_timeout and ONU_TX_TIMEOUT.  That branch is already
+unbuildable on 6.12 (it assigns dev->open / dev->hard_start_xmit, fields that no longer exist), so
+removing one more dead reference from it is cosmetic and is left out to keep this patch minimal.
+diff -urN a/netdev/drv_onu_netdev.c b/netdev/drv_onu_netdev.c
+--- a/netdev/drv_onu_netdev.c	2026-09-09 08:00:43.961249819 +0100
++++ b/netdev/drv_onu_netdev.c	2026-09-09 08:00:43.963747420 +0100
+@@ -55,7 +55,6 @@
+ STATIC void onu_netdev_if_change_rx_flags(struct net_device *dev, int change);
+ STATIC int onu_netdev_if_do_ioctl(struct net_device *dev, struct ifreq *rq,
+ 				  int cmd);
+-STATIC void onu_netdev_if_tx_timeout(struct net_device *dev, unsigned int txqueue);
+ STATIC int onu_netdev_if_set_mac_address(struct net_device *dev, void *p);
+ 
+ extern u32 onu_gpon_link_status_get(void);
+@@ -76,7 +75,23 @@
+ 	   NULL, which is the decoy that hid the gap for months. */
+ 	.ndo_change_rx_flags = onu_netdev_if_change_rx_flags,
+ 	.ndo_eth_ioctl = onu_netdev_if_do_ioctl,
+-	.ndo_tx_timeout = onu_netdev_if_tx_timeout,
++	/* #FAITHFUL-999zzzzn1: NO .ndo_tx_timeout.  The oracle's net_device_ops base is
++	   .rodata+0xcc, so ndo_tx_timeout (3.10 offset +0x38) would be .rodata+0x104 --
++	   and `readelf -rW mod_onu_netdev.ko` has NO relocation anywhere in .rodata
++	   0xf8..0x11f, i.e. the slot is a literal NULL, like every slot from +0x2c to
++	   +0x9c (W162 SS3.2 tiles the same 24 zero words).  Method for this absence claim:
++	   the whole .rel.rodata is 20 entries and every one is accounted for -- 3 ethtool
++	   slots, 6 netdev_ops slots (+0x08/+0x0c/+0x10/+0x18/+0x20/+0x28), 2 cb_ops slots
++	   and 8 port-name strings.
++	   OURS populated it, and on 6.12 that is not cosmetic: __netdev_watchdog_up()
++	   (net/sched/sch_generic.c) arms dev->watchdog_timer if and only if
++	   `dev->netdev_ops->ndo_tx_timeout` is non-NULL, defaulting watchdog_timeo to 5*HZ
++	   when unset -- which ours never sets.  So we ran a per-netdev 5 s watchdog, plus a
++	   dev_watchdog() -> tx_errors++/netif_tx_wake_queue path, that stock never arms at
++	   all.  The handler itself was an empty SW_DBG no-op (our .text+0x28: `jr $ra; nop`),
++	   which is exactly why the divergence was invisible: the cost was the TIMER, not the
++	   body.  Handler and forward declaration removed with the slot -- STATIC is `static'
++	   in a debug build (drv_onu_debug.h:97) and an orphaned static would warn. */
+ 	.ndo_set_mac_address = onu_netdev_if_set_mac_address
+ };
+ 
+@@ -594,11 +609,6 @@
+ 	return 0;
+ }
+ 
+-STATIC void onu_netdev_if_tx_timeout(struct net_device *dev, unsigned int txqueue)
+-{
+-	SW_DBG("TX timeout on %s\n", dev->name);
+-}
+-
+ /* #FAITHFUL 999zzzq — oracle mod_onu_netdev.ko .text+0x658, a TAIL `j` so it is void:
+ 	 658  andi  $5,$5,0x100      ; the CHANGED-flags ARGUMENT & IFF_PROMISC
+ 	 65c  beqz  $5,0x688         ; not a promisc change -> return

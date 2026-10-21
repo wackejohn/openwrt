@@ -1,0 +1,87 @@
+--- a/src/drv_onu_lan.c
++++ b/src/drv_onu_lan.c
+@@ -668,22 +668,59 @@
+ 	return ret;
+ }
+ 
++/* #FAITHFUL-PORT (#178, patch 999zx) — the LPI wrapper: FOUR divergences, one function.
++   ORACLE: the name-stripped static @0x47c00 (llvm-objdump labels it `lan_loop_cfg_set+0x2fc`
++   — the COMPANION TRAP; lan_loop_cfg_set ends well before it). Decoded instruction by
++   instruction and personally re-verified against the .ko:
++
++     47c00  sltiu $2,$4,0x4   ; 47c04 beqz -> 47c70: `jr $ra` + `addiu $2,$zero,-0x1`
++     47c14  addiu $16,$zero,0x3
++     47c18  subu  $16,$16,$4        <-- lane = 3 - port
++     47c2c  jal   eim_mac_lpi_enable(lane, enable)
++     47c38  jal   tmu_low_power_idle_cfg_get(lane, sp+0x10)     <-- READ-MODIFY-WRITE
++     47c40  addiu $2,$zero,0x2
++     47c44  movz  $2,$zero,$17      <-- movz moves when $17 == 0: enable ? 2 : 0
++     47c50  jal   tmu_low_power_idle_cfg_set(lane, sp+0x10)
++     47c54  sw    $2,0x10($sp)      <-- DELAY SLOT, UNCONDITIONAL: thx (struct offset 0)
++
++   WHAT WAS WRONG HERE, all four measured against that:
++     1. NO LANE INVERSION. We passed the LOGICAL uni index straight through, so LPI was
++        programmed on the WRONG LANE (0<->3, 1<->2). ⭐ Our own tree already applies this
++        exact Option-B inversion, with oracle citations, at `eim_duplex_mode_set(3 - port_num)`
++        / `eim_speed_mode_set(3 - port_num)` / `iqm_iqueue_enable_set(3-port)` /
++        `ictrll_pcnt_get(3 - idx)` — this call site simply never got it.
++     2. NO RANGE CHECK. The oracle returns literal -1 (= ONU_STATUS_ERR) for port >= 4; we
++        returned OK unconditionally. `eim_mac_lpi_enable` then masks with `andi 0x3` and
++        silently programs a wrapped lane.
++     3. THE TMU STRUCT WAS BUILT FROM SCRATCH, NOT READ-MODIFY-WRITTEN. The oracle calls
++        tmu_low_power_idle_cfg_get FIRST and overwrites ONLY `thx`, PRESERVING tof/ton as the
++        hardware has them. We overwrote all three with 4.5.0 constants, so enabling LPI also
++        silently rewrote two timers stock never touches here.
++     4. thx WAS 1, THE ORACLE USES 2 (`addiu $2,$zero,0x2` + `movz`).
++
++   ⚠ `movz rd,rs,rt` moves WHEN rt IS ZERO — inverting it would flip the enable sense. The
++   store at 47c54 is in a BRANCH DELAY SLOT and is therefore UNCONDITIONAL.
++   ⚠ NOT a bug in ours: `struct tmu_low_pwr_idle_params` has exactly three fields and the old
++   code set all three, so there was never an uninitialised-stack read here — checked, refuted. */
+ STATIC enum onu_errorcode lan_port_lpi_enable(struct onu_control *ctrl,
+ 					      const uint8_t port_num,
+ 					      const bool enable)
+ {
+-	enum onu_errorcode ret = ONU_STATUS_OK;
+ 	struct tmu_low_pwr_idle_params lpi;
++	uint8_t lane;
+ 
+-	eim_mac_lpi_enable(port_num, enable);
++	if (port_num >= ONU_GPE_MAX_ETH_UNI)
++		return ONU_STATUS_ERR;
+ 
+-	lpi.thx = enable ? ONU_TMU_LPI_THX : 0;
+-	lpi.tof = ONU_TMU_LPI_TOF;
+-	lpi.ton = ONU_TMU_LPI_TON;
++	lane = (uint8_t)(ONU_GPE_MAX_ETH_UNI - 1 - port_num);
+ 
+-	tmu_low_power_idle_cfg_set(port_num, &lpi);
++	eim_mac_lpi_enable(lane, enable);
+ 
+-	return ret;
++	tmu_low_power_idle_cfg_get(lane, &lpi);
++	lpi.thx = enable ? ONU_TMU_LPI_THX : 0;
++	tmu_low_power_idle_cfg_set(lane, &lpi);
++
++	return ONU_STATUS_OK;
+ }
+ 
+ STATIC enum onu_errorcode fephy_port_enable(struct onu_control *ctrl,
+--- a/src/drv_onu_ll_tmu.h
++++ b/src/drv_onu_ll_tmu.h
+@@ -44,9 +44,12 @@
+     subsequent TBS. */
+ #define TMU_TOKEN_ACC_PERIOD_DEFAULT		0
+ 
+-#define ONU_TMU_LPI_THX			1
+-#define ONU_TMU_LPI_TOF			0
+-#define ONU_TMU_LPI_TON			0xFFF
++/* ORACLE @0x47c40: `addiu $2,$zero,0x2` + `movz $2,$zero,$17` => thx = enable ? 2 : 0.
++   Was 1 here (a 4.5.0 value). ⛔ ONU_TMU_LPI_TOF/TON are DELETED, not merely unused:
++   the oracle READ-MODIFY-WRITES the TMU struct (tmu_low_power_idle_cfg_get first) and
++   never assigns tof/ton on this path, so any constant for them would be a value stock
++   does not write. Leaving them defined would invite exactly the bug 999zx removes. */
++#define ONU_TMU_LPI_THX			2
+ 
+ /**
+    This structure is used to set the modes and drop thresholds

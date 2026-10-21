@@ -1,0 +1,392 @@
+diff -urN a/src/drv_onu_gpe_api.h b/src/drv_onu_gpe_api.h
+--- a/src/drv_onu_gpe_api.h	2026-08-28 14:46:25.329446803 +0100
++++ b/src/drv_onu_gpe_api.h	2026-08-28 14:46:25.332070661 +0100
+@@ -185,6 +185,12 @@
+ gpe_token_bucket_shaper_status_get(struct onu_device *p_dev,
+ 				   const struct gpe_token_bucket_shaper_idx *in,
+ 				   struct gpe_token_bucket_shaper_status *out);
++/* #FAITHFUL-999zzzx1 (W133 §3.1) */
++enum onu_errorcode gpe_shaper_create(struct onu_device *p_dev,
++				     uint32_t tbs_scheduler_block_input,
++				     uint32_t pir, uint32_t cir,
++				     uint32_t pbs, uint32_t cbs,
++				     uint16_t *out_index);
+ 
+ enum onu_errorcode gpe_meter_create(struct onu_device *p_dev,
+ 				    struct gpe_meter *param);
+diff -urN a/src/drv_onu_gpe.c b/src/drv_onu_gpe.c
+--- a/src/drv_onu_gpe.c	2026-08-28 14:46:25.329501815 +0100
++++ b/src/drv_onu_gpe.c	2026-08-28 14:46:25.333566771 +0100
+@@ -10790,6 +10790,129 @@
+ 	return ONU_STATUS_NOT_IMPLEMENTED;
+ }
+ 
++/** #FAITHFUL-PORT gpe_shaper_create — ORACLE mod_onu.ko @0x29778, 280 B, [0x29778,0x29890).
++    Instruction-complete decode: W119 §Q1 (body, pool, free test, return set, the two on-stack
++    structs); the three callees' own wire structs and rate maths: W124 §Q1/§Q2/§Q3.
++    3 named callees, 0 LOCAL .text callees, 0 jalr, and the function contains NO MMIO, NO lock
++    and NOT ONE LITERAL OF ITS OWN beyond the scan bounds (W119 §Q2: 0 onu_register_* and 0
++    HI16/LO16 relocations over the whole 280 B, positive-controlled against tmu_tbst_read's 13
++    and 20).  Everything it does is: allocate an index by linear scan, then call three functions
++    we already have.
++
++    SEVEN ARGUMENTS (W119 §Q1 signature, DATA for the registers/slots, abi_string for the names —
++    pir/cir/pbs/cbs come from the oracle's OWN .rodata.str1.4 range-check strings, cross-checked
++    THREE independent ways in W119 §R9):
++        a0 = ctx (only forwarded, never dereferenced)   a1 = tbs_scheduler_block_input
++        a2 = pir   a3 = cir   [sp+0x70] = pbs   [sp+0x74] = cbs   [sp+0x78] = uint16_t *out_index
++
++    🔴 THE ARGUMENT ORDER AND THE STRUCT ORDER DIFFER WITHIN EACH PAIR (W119 §Q1, and it is the
++    single most dangerous line in this port): `pir` is argument 3 but sits at cfg+0x10, while
++    `cir` is argument 4 at cfg+0x0c; `pbs` is argument 5 at cfg+0x18 while `cbs` is argument 6 at
++    cfg+0x14.  A port that assigns them POSITIONALLY silently swaps CIR/PIR and CBS/PBS.  Every
++    assignment below is BY FIELD NAME, which removes the hazard structurally rather than by care.
++
++    🔴 TWO ORACLE DEFECTS THIS FUNCTION MUST REPRODUCE, NOT FIX.
++    (a) EXHAUSTION IS COMPLETELY UNREPORTED (W119 §Q1, "THE HEADLINE FINDING", re-derived and
++        CONFIRMED in W124 §Q7.1(a)).  `found.index` is pre-set to 0 @0x297ac and is written ONLY
++        on the success arm @0x297f4.  If all 192 candidates are busy the loop simply falls out and
++        the function goes on to create/reconfigure SHAPER 0 — a slot outside its own pool — and
++        returns 0.  There is no -5, no sentinel, no distinguishable value: a caller cannot tell
++        "allocated 0" from "pool exhausted".  Absence method quoted in W119: the whole 280-byte
++        span scanned, `grep -cE 'addiu \$N, \$zero, -0x'` = 0, positive control = 1 over
++        gpe_token_bucket_shaper_get.
++    (b) THE POOL NEVER RECLAIMS.  `tmu_init` seeds every one of the 256 TBST entries with link ==
++        1023 (W119 §Q1, upgraded from INFERENCE to DATA by finding the seeding loop), and the free
++        test is `link == 1023` — but `tmu_token_bucket_shaper_delete` writes **0x3F = 63**, which
++        the test does not accept.  ⇒ the 192-slot pool is ONE-SHOT and the two defects compound:
++        the 193rd create silently reprograms shaper 0.
++        ✅ VERIFIED ALREADY PRESENT IN OUR TREE, so nothing to do: `drv_onu_ll_tmu.c`'s
++        `tmu_token_bucket_shaper_delete` does `set_val(tbst[0], 0x3F, TMU_TBSTR0_SBIN_MASK, …)`
++        and `tmu_token_bucket_shaper_table_init` seeds `NULL_SCHEDULER_INPUT_ID` (= 1023,
++        drv_onu_ll_tmu.h:36).  ⛔ Do NOT "fix" _delete to write 1023: it is ioctl-reachable
++        (FIO_GPE_TOKEN_BUCKET_SHAPER_DELETE, nr 71) and would need a written BENCH_DEVIATION.
++
++    ⚠ RETURN SET (W119 §Q1): {0} plus the three callees' rc propagated verbatim. This function has
++    zero literals of its own, and the ONLY non-zero value its whole subtree can produce is the
++    literal -5, at 8 named range-check sites — none of which the scan can reach, because every
++    index it passes is < ONU_GPE_MAX_SHAPER by construction.
++*/
++enum onu_errorcode gpe_shaper_create(struct onu_device *p_dev,
++				     uint32_t tbs_scheduler_block_input,
++				     uint32_t pir, uint32_t cir,
++				     uint32_t pbs, uint32_t cbs,
++				     uint16_t *out_index)
++{
++	/* ORACLE @0x297b8: the scan STARTS at 0x40. Indices 0..63 are deliberately not scanned;
++	   W119 §Q1 marks WHY as INFERENCE ("a statically-reserved sub-range; nothing in this
++	   function says what for"), so this stays a named literal rather than a derived one. */
++	const uint32_t pool_first = 0x40;
++	struct gpe_token_bucket_shaper probe;
++	struct gpe_token_bucket_shaper found;
++	struct gpe_token_bucket_shaper_cfg cfg;
++	enum onu_errorcode ret;
++	uint32_t i;
++
++	found.index                     = 0;	/* ORACLE @0x297ac — THE EXHAUSTION DEFAULT, (a) */
++	found.tbs_scheduler_block_input = 0;	/* ORACLE @0x297b0 */
++	probe.tbs_scheduler_block_input = 0;	/* ORACLE @0x297b4 */
++
++	for (i = pool_first; i < ONU_GPE_MAX_SHAPER; i++) {
++		probe.index = i;
++		/* ORACLE @0x297c8-0x297d4: a1 == a2 == &probe — ONE 8-byte object for both in and
++		   out, with the candidate index written in the jal's DELAY SLOT so the callee sees
++		   it.  W124 §Q2.2 proves the aliasing is BENIGN (in[+0x04] is never read, and
++		   out[+0x00] = in[+0x00] is idempotent) and states what it FORBIDS: no
++		   memset(param_out,...) prologue, and no write past +0x08.  Our
++		   gpe_token_bucket_shaper_get has neither — it writes exactly
++		   out->tbs_scheduler_block_input then out->index and nothing else (re-read to
++		   confirm).  W124 also records that the OTHER caller (the CLI wrapper @0xd5b0)
++		   passes DISJOINT pointers, so both shapes must work; they do. */
++		ret = gpe_token_bucket_shaper_get(p_dev,
++				(const struct gpe_token_bucket_shaper_idx *)&probe,
++				&probe);
++		if (ret != ONU_STATUS_OK)
++			return ret;		/* ORACLE @0x297d8 — propagated verbatim */
++
++		/* ORACLE @0x297e4 `bne $2,$18` with $18 = 0x3ff: a slot is FREE iff its link reads
++		   1023.  NULL_SCHEDULER_INPUT_ID is the same constant tmu_token_bucket_shaper_
++		   table_init() seeds, so the marker and the seed cannot drift apart. */
++		if (probe.tbs_scheduler_block_input == NULL_SCHEDULER_INPUT_ID) {
++			found.index = i;	/* ORACLE @0x297f4 */
++			break;
++		}
++	}
++	/* ORACLE @0x297f8 falls through here with found.index STILL 0 when nothing is free.
++	   ⇒ defect (a). Deliberate. Do not add an error return. */
++
++	/* ORACLE @0x2980c (the jal's delay slot). */
++	found.tbs_scheduler_block_input = tbs_scheduler_block_input;
++	ret = gpe_token_bucket_shaper_create(p_dev, &found);
++	if (ret != ONU_STATUS_OK)
++		return ret;			/* ORACLE @0x29810 */
++
++	/* ORACLE @0x29818-0x2984c.  enable and mode are HARDCODED (1 and 0); the four rates come
++	   from the caller.  Assigned BY NAME — see the 🔴 argument/struct-order note above. */
++	cfg.index  = found.index;		/* @0x29824 */
++	cfg.enable = 1;				/* @0x2982c — ALWAYS 1 */
++	cfg.mode   = 0;				/* @0x29834 — ALWAYS 0 */
++	cfg.cir    = cir;			/* @0x29844, cfg+0x0c */
++	cfg.pir    = pir;			/* @0x29838, cfg+0x10 */
++	cfg.cbs    = cbs;			/* @0x2984c, cfg+0x14 (delay slot) */
++	cfg.pbs    = pbs;			/* @0x2983c, cfg+0x18 */
++	ret = gpe_token_bucket_shaper_cfg_set(p_dev, &cfg);
++	if (ret != ONU_STATUS_OK)
++		return ret;			/* ORACLE @0x29850 */
++
++	/* ORACLE @0x29858-0x29864: out_index is NULL-CHECKED and the store is 16-BIT (`sh`).
++	   ⚠ W119 §"The sole caller": the only oracle call site passes out_index = NULL, so this
++	   write-back is dead code in 7.5.1 as shipped.  Port it anyway — it is 3 lines, and a new
++	   caller that DOES read it inherits defect (a) and needs to know that. */
++	if (out_index != NULL)
++		*out_index = (uint16_t)found.index;
++
++	return ONU_STATUS_OK;
++}
++
+ /** The gpe_shared_buffer_cfg_set function is used to configure the
+     gpe shared segment buffer global thresholds for ingress and egress
+     queuing.
+diff -urN a/src/drv_onu_gpe_tables_api.h b/src/drv_onu_gpe_tables_api.h
+--- a/src/drv_onu_gpe_tables_api.h	2026-08-28 14:46:25.329208682 +0100
++++ b/src/drv_onu_gpe_tables_api.h	2026-08-28 14:46:25.330497008 +0100
+@@ -162,6 +162,11 @@
+ enum onu_errorcode gpe_table_entry_do(struct onu_device *p_dev,
+ 				      struct gpe_table_entry *param,
+ 				      uint32_t instruction_id);
++/* #FAITHFUL-999zzzx1 (W133 §2, §4.2) */
++void gpe_table_raw_swap(const uint32_t *src, void *dst, uint8_t n);
++enum onu_errorcode gpe_table_raw_do(struct onu_device *p_dev,
++				    const struct gpe_table_raw *in,
++				    struct gpe_table_raw *out);
+ enum onu_errorcode gpe_table_entry_read(struct onu_device *p_dev,
+ 					const struct gpe_table *in,
+ 					struct gpe_table_entry *out);
+diff -urN a/src/drv_onu_gpe_tables.c b/src/drv_onu_gpe_tables.c
+--- a/src/drv_onu_gpe_tables.c	2026-08-28 14:46:25.329305932 +0100
++++ b/src/drv_onu_gpe_tables.c	2026-08-28 14:46:25.331765526 +0100
+@@ -1137,6 +1137,14 @@
+ 	uint32_t cop_id, table_id;
+ 	enum cop_errorcode cop_ret;
+ 
++	/* #FAITHFUL-DEVIATION(raw_do request zeroing) — 999zzzx1, W133 §4.3(2).
++	   `entry` is a stack object and `entry.hashdata` (+0x30) is written on NO path here, so a
++	   HASH-table id (2/9/26) sent the uninitialised bytes to the COP. W118 §2.6(b) names that
++	   exact offset as the oracle's own equivalent read, so this is a DEVIATION, not a
++	   restoration — stock has the bug too. It was unreachable until gpe_table_raw_do exposed
++	   the HASH ids, and it is a no-op for all six pre-existing callers (all LLIST). */
++	memset(&entry, 0, sizeof(entry));
++
+ 	cop_id = GPE_TABLE_COP(param->id);
+ 	table_id = GPE_TABLE_ID(param->id);
+ 
+@@ -1159,6 +1167,150 @@
+ 	return cop_to_onu_errorcode(cop_ret, param);
+ }
+ 
++/** #FAITHFUL-PORT gpe_table_raw_swap — ORACLE mod_onu.ko @0x32b3c, 192 B, [0x32b3c,0x32bfc).
++    Instruction-complete decode: W118 §1.2; semantics: W118 §Q4.  A LEAF: 0 callees, 0 jalr.
++
++    Arithmetic, exactly (W118 §Q4):
++        n = a2 & 0xFF
++        tmp[i] = src[n-1-i]   for i in [0,n)
++        tmp[i] = 0            for i in [n,8)     <- THE ZERO TAIL IS PART OF THE CONTRACT
++        dst[0..7] = tmp[0..7]                    <- ALWAYS 32 BYTES OUT, never n words
++
++    ⚠ THE DESTINATION MAY BE UNALIGNED and the source may not.  The oracle reads the source with
++    plain aligned `lw` @0x32b80 but writes the destination through eight `swl`/`swr` PAIRS
++    @0x32b94-0x32bf0 (W118 §1.2, and §"strongest ways this could be wrong" item 4 confirms all
++    eight pairs are the ordinary big-endian unaligned-store idiom with ASCENDING byte offsets —
++    no pair reverses bytes).  ⇒ `dst` is `void *` and the copy-out is a memcpy; do NOT type it
++    `uint32_t *`.
++
++    ⚠ NO RETURN VALUE.  W118 §1.2: `$2` at `jr $ra` holds `tmp[7]` — register residue, not a
++    result. Both `raw_do` call sites prove the caller does not read it (each reuses `$2` in the
++    jal's delay slot for an unrelated store).
++
++    🔴 #FAITHFUL-DEVIATION(raw_swap n bound) — ONE SITE, and it prevents caller-frame corruption.
++    W118 §1.2 makes a bounded absence claim with a stated method and a positive control
++    (`grep -cE '(slti|sltiu|slt|sltu)'` over [0x32b3c,0x32bfc) = 0; controls: raw_do 2,
++    anon@0x2c6a4 1, cop_exec 2): `n` IS UNBOUNDED in the oracle.  For n > 8 the loop writes
++    tmp[8..n-1] at sp+0x20 upward, i.e. INTO THE CALLER'S FRAME — up to 988 bytes at n = 255 —
++    and reads src[8..n-1] past the end of an 8-word source.  Both oracle call sites pass the
++    LITERAL 8 (`addiu $6,$zero,0x8` @0x32ce4 and @0x32c80), so n > 8 is unreachable in 7.5.1 and
++    the deviation costs nothing observable.
++    ⇒ We clamp n to 8.  IN-RANGE (n <= 8) BEHAVIOUR IS BYTE-IDENTICAL.  Residual, stated rather
++    than hidden: for n > 8 stock produces tmp[i] = src[n-1-i] and smashes its caller's stack,
++    while we produce tmp[i] = src[7-i] and do not.  Same class as the two sanctioned bound
++    deviations already in this tree (`#FAITHFUL-DEVIATION(sfp_i2c bound)` and `(gainbank bound)`).
++    ⛔ Do NOT "restore faithfulness" here.
++*/
++void gpe_table_raw_swap(const uint32_t *src, void *dst, uint8_t n)
++{
++	uint32_t tmp[8];
++	uint32_t i;
++
++	/* ORACLE @0x32b3c `andi $6,$6,0xff` — the only masking the oracle performs. Ours is
++	   implicit in the uint8_t parameter; kept as a comment, not as dead code. */
++	if (n > 8)
++		n = 8;				/* #FAITHFUL-DEVIATION(raw_swap n bound) */
++
++	/* ORACLE @0x32b58-0x32b74: eight explicit `sw $zero` — all 8 scratch words, by hand. */
++	for (i = 0; i < 8; i++)
++		tmp[i] = 0;
++
++	/* ORACLE @0x32b80-0x32b90: src cursor DESCENDS from &src[n-1], dst cursor ASCENDS. */
++	for (i = 0; i < n; i++)
++		tmp[i] = src[n - 1 - i];
++
++	/* ORACLE @0x32b94-0x32bf0: all EIGHT words stored, unaligned-safe. */
++	memcpy(dst, tmp, sizeof(tmp));
++}
++
++/** #FAITHFUL-PORT gpe_table_raw_do — ORACLE mod_onu.ko @0x32bfc, 300 B, [0x32bfc,0x32d28).
++    Instruction-complete decode: W118 §1.3; the helper it calls is W118 §Q2; reachability §Q5;
++    the concurrency it inherits is §Q6.
++
++    ⚠ ITS OWN BODY IS CLEAN BUT THE CALL IS NOT.  W118 §6.1 corrects W105 on exactly this: the
++    300 bytes take no lock, do no MMIO and contain no loop, but four levels down `cop_message`
++    takes global_onu_locks+0xa8 at MODE 4 (= local_bh_disable — NOT a spinlock; no atomic
++    anywhere in its 80 bytes) and busy-polls link+0x220 for up to 2 x 1000 MMIO reads with
++    softirqs off.  ⇒ this is an MMIO-touching, lock-taking, busy-waiting call.  Do NOT put a
++    mutex above it and do NOT call it from hard IRQ context expecting bounded latency.
++    ✅ No board-hang shape: both polls are counter-bounded at 1000 and return 32 -> -4032
++    (W118 §6.3 L4/L8).  The one residual is cop_message_receive's UNCOUNTED trace-drain loop
++    (§6.4) — a livelock, not a deadlock, gated on the COP being in trace mode.  That loop is in
++    the shared COP layer, not here, and capping it is a separate row.
++
++    ⚠ a0 IS IGNORED BY THE ORACLE (W118 §1.3: `$4` is never read in the 300-byte span).  Ours
++    needs p_dev only to reach gpe_table_entry_do; nothing else uses it.
++*/
++enum onu_errorcode gpe_table_raw_do(struct onu_device *p_dev,
++				    const struct gpe_table_raw *in,
++				    struct gpe_table_raw *out)
++{
++	/* 🔴 THE ORACLE'S IF_LABEL_MAX IS 26; OUR drv_onu_ll_cop.h SAYS 19, AND USING THE MACRO
++	   WOULD REJECT SEVEN LABEL IDS STOCK ACCEPTS.  W118 §1.3 is DATA: the emitted check is
++	   `addiu $2,$2,-0x1` @0x32c14 + `sltiu $2,$2,0x19` @0x32c18, i.e. accept label_id in
++	   [1,25], and the oracle's own error string names the source expression
++	   "in->label_id >= IF_LABEL_MAX || in->label_id == IF_NONE" ⇒ its IF_LABEL_MAX == 26.
++	   Our IF_LABEL_MAX (19) is the 4.5.0 label list, which genuinely has 19 names (0..18);
++	   7.5.1's firmware has more.  Do NOT "fix" the shared macro — its other two users
++	   (drv_onu_gpe.c's label dump and drv_onu_gpe_tables.c's label loop) iterate OUR label
++	   NAME list and would run off the end.  Bound this check to the oracle's own literal. */
++#define GPE_TABLE_RAW_IF_LABEL_MAX	26	/* ORACLE, NOT our IF_LABEL_MAX */
++	struct gpe_table_entry entry;
++	enum onu_errorcode ret;
++
++	/* ORACLE @0x32c10-0x32c50, LINE 924.  The print is level 2 through the module-wide
++	   "%s [%d] : %s" format; mod_onu runs at ONU_DBG_ERR, so ERR is the level that reaches
++	   the log — same convention as patch 999zzzr's gpe_exception_profile_cfg_set print. */
++	if ((in->label_id - 1u) >= (GPE_TABLE_RAW_IF_LABEL_MAX - 1u)) {
++		ONU_DEBUG_ERR("in->label_id >= IF_LABEL_MAX || in->label_id == IF_NONE");
++		return ONU751_VALUE_RANGE_ERR;	/* literal -5, ORACLE @0x32c50 */
++	}
++
++	/* ORACLE @0x32c54-0x32cc4, LINE 925: `sltiu $2,$2,0x40`.  The oracle's own error string
++	   names the source expression, and our GPE_TABLE_COP() IS that function — it returns
++	   ONU_GPE_COP_NONE (255) for id >= GPE_TABLE_PE_MIN_ID (64), which is also the exact
++	   value the oracle's PE arm stuffs into req+0x04 (W118 §3.1).  So this is the oracle's
++	   source line, not a re-encoding of its constant. */
++	if (GPE_TABLE_COP(in->id) == ONU_GPE_COP_NONE) {
++		ONU_DEBUG_ERR("GPE_TABLE_COP(in->id) == ONU_GPE_COP_NONE");
++		return ONU751_VALUE_RANGE_ERR;	/* literal -5, ORACLE @0x32cc4 */
++	}
++
++	/* ORACLE @0x32cd0: memset(&entry, 0, 0x54).  sizeof == 84 is _Static_assert'ed in
++	   drv_onu_gpe_tables.h and W118 §1.3 forces it from two independent sites (the memset
++	   length, and the callee's `result` store at entry+0x50 == data[16]).
++	   The memset is what leaves entry+0x04 (instance) and entry+0x0c (nil) at 0, matching
++	   W118 §1.3's table ("only the memset (stays 0)"). */
++	memset(&entry, 0, sizeof(entry));
++	entry.id    = in->id;			/* ORACLE @0x32cec, entry+0x00 */
++	entry.index = in->index;		/* ORACLE @0x32cf4 — IN A DELAY SLOT, see below */
++
++	/* ORACLE @0x32ce8-0x32cf0: raw_swap(&in->tbl_raw_data[0], &entry.data[0], 8). */
++	gpe_table_raw_swap(&in->tbl_raw_data[0], &entry.data.message.data[0], 8);
++
++	/* ORACLE @0x32cfc: jal anon@0x2c6a4 — OUR gpe_table_entry_do (identity established field
++	   for field in W133's opening table).  Its rc is PROPAGATED VERBATIM, no rewrite
++	   (@0x32d08 `move $17,$2`), and it already implements the `st == 8 IS A SUCCESS` mapper
++	   via cop_to_onu_errorcode — W118 §2.4 calls that "the single most easily-mis-ported line
++	   in the function", and we get it by reuse rather than by re-writing it. */
++	ret = gpe_table_entry_do(p_dev, &entry, in->label_id);
++	if (ret != ONU_STATUS_OK)
++		return ret;
++
++	/* ORACLE @0x32c6c-0x32c90, reached ONLY when rc == 0.
++	   🔴 TWO DELAY SLOTS IN THIS BLOCK CARRY PRE-CALL VALUES AND MIS-READING EITHER SWAPS A
++	   FIELD (W118 §1.3): `sw $2,0x20($sp)` @0x32cf4 stores in->index, NOT raw_swap's return;
++	   `sw $2,0x8($18)` @0x32c90 stores in->label_id, NOT the 2nd raw_swap's return.
++	   ⇒ out->label_id comes from *in*, not from entry. */
++	out->id       = entry.id;		/* @0x32c78 — unchanged from in->id; see §4.3(1) */
++	out->index    = entry.index;		/* @0x32c84 — UPDATED by the COP reply */
++	out->label_id = in->label_id;		/* @0x32c90 — FROM `in` */
++	gpe_table_raw_swap(&entry.data.message.data[0], &out->tbl_raw_data[0], 8);
++
++	return ONU_STATUS_OK;
++#undef GPE_TABLE_RAW_IF_LABEL_MAX
++}
++
+ /** The gpe_table_entry_write function is used to write an
+ 	entry to a selected configuration table,
+ 	It shall be used for debugging purposes only.
+diff -urN a/src/drv_onu_ll_cop.c b/src/drv_onu_ll_cop.c
+--- a/src/drv_onu_ll_cop.c	2026-08-28 14:46:25.329938574 +0100
++++ b/src/drv_onu_ll_cop.c	2026-08-28 14:46:25.331999119 +0100
+@@ -2052,6 +2052,21 @@
+ 	struct cop_message message;
+ 	uint32_t command;
+ 	uint32_t key_words, start, wordsize, tabletype, filling = 0;
++
++	/* #FAITHFUL-999zzzx1 — a RESTORATION, not a new bound (W118 §3.3 / W133 §4.3(3)): the
++	   oracle's cop_exec bounds the COP id as its FIRST act. Without it, ids 48..63 reach the
++	   mailbox with cop 6 or 7 instead of failing; with it they return -3995 through
++	   cop_to_onu_errorcode, which is what stock returns.
++	   ⚠ `enum cop_errorcode` has only non-negative enumerators, so GCC gives it an UNSIGNED
++	   underlying type. The -5 survives anyway because cop_to_onu_errorcode casts:
++	   `-4000 - (int)st` with st == 0xFFFFFFFB yields -3995, and (st & ~COP_STATUS_SUCCESS) != 0
++	   so it is never mistaken for success. Adding a signed enumerator instead would force a
++	   signed underlying type tree-wide — a much wider blast radius for the same behaviour.
++	   ⚠ No-op for the other four callers; every one passes a cop < 6. */
++	if (entry->instance >= ONU_GPE_NUMBER_OF_COPWMC) {
++		ONU_DEBUG_ERR(COP "Invalid COP ID %u on cop_exec()", entry->instance);
++		return (enum cop_errorcode)-5;
++	}
+ 	uint32_t * srcdatapnt;
+ 	uint32_t instruction;
+ 
+diff -urN a/src/include/drv_onu_gpe_tables.h b/src/include/drv_onu_gpe_tables.h
+--- a/src/include/drv_onu_gpe_tables.h	2026-08-28 14:46:25.329811629 +0100
++++ b/src/include/drv_onu_gpe_tables.h	2026-08-28 14:46:25.330366987 +0100
+@@ -5135,6 +5135,30 @@
+ _Static_assert(sizeof(struct gpe_table_entry) == 84,
+ 	"struct gpe_table_entry must be 84 bytes to match the 7.5.1 ioctl ABI");
+ 
++/* #FAITHFUL-999zzzx1 (W133 §4.1) */
++/** Raw COP table access payload — the CLI verb `gpetrd` / `gpe_table_raw_do`.
++    ORACLE layout, lifted from 7.5.1's OWN usage[] text at .rodata+0x10988 (W118 §5.3,
++    abi_string grade) and independently confirmed twice: the sscanf destinations are
++    sp+0x6c/+0x70/+0x74/+0x78 = +0x00/+0x04/+0x08/+0x0c from `in`, and the required
++    conversion count is 11 == 3 + 8.  44 bytes.
++    ⚠ The usage text lists a LEADING `enum onu_errorcode errorcode` on the OUTPUT side; that is
++    the CLI's printed return value, NOT a struct member.  W118 §1.3 is DATA on this point:
++    gpe_table_raw_do writes `out->id` at offset +0x00 (`sw $2,0x0($18)` @0x32c78), so in and out
++    share ONE 44-byte layout.  Do not add an errorcode word. */
++struct gpe_table_raw {
++	/** Composite COP table ID (ONU_GPE_<name>_TABLE_ID). Must be < GPE_TABLE_PE_MIN_ID. */
++	uint32_t id;
++	/** Table index */
++	uint32_t index;
++	/** Microcode label ID to execute (IF_*). 0 and >= 26 are rejected. */
++	uint32_t label_id;
++	/** Row payload, MSW-first on the wire; gpe_table_raw_swap() adapts it. */
++	uint32_t tbl_raw_data[8];
++} __PACKED__;
++
++_Static_assert(sizeof(struct gpe_table_raw) == 44,
++	"struct gpe_table_raw must be 44 bytes to match the 7.5.1 gpetrd payload");
++
+ EXTERN_C_END
+ 
+ /*! @} */
