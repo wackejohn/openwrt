@@ -260,9 +260,6 @@ int qca_ppe_vlan_setup(struct dsa_switch *ds)
 	for (i = 0; i < ds->num_ports; i++) {
 		bool user = dsa_is_user_port(ds, i);
 		u32 mode = user ? PPE_EG_UNMODIFIED : PPE_EG_UNTOUCHED;
-		u32 mask = PPE_PORT_EG_VLAN_CTAG_MODE |
-			   PPE_PORT_EG_VLAN_STAG_MODE;
-
 		/* VSI_TAG_EN resets set; only a filtering port takes it. */
 		regmap_update_bits(priv->regmap, PPE_PORT_EG_VLAN(i),
 				   PPE_PORT_EG_VLAN_CTAG_MODE |

@@ -1103,8 +1103,14 @@ static int qca_uniphy_probe(struct platform_device *pdev)
 
 	platform_set_drvdata(pdev, uniphy);
 
+#if LINUX_VERSION_CODE < KERNEL_VERSION(6, 18, 0)
 	return fwnode_pcs_add_provider(dev_fwnode(dev), qca_uniphy_get,
 				       uniphy);
+#else
+	return PTR_ERR_OR_ZERO(devm_fwnode_pcs_add_provider(dev, dev_fwnode(dev),
+							    qca_uniphy_get,
+							    uniphy));
+#endif
 }
 
 static struct platform_driver qca_uniphy_driver = {

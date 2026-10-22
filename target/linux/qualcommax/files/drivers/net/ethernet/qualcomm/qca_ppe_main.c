@@ -1842,19 +1842,18 @@ static int qca_ppe_fill_available_pcs(struct phylink_config *config,
 	struct dsa_port *dp = dsa_phylink_to_port(config);
 
 	return fwnode_phylink_pcs_parse(of_fwnode_handle(dp->dn), available_pcs,
-					&num_available_pcs);
+					num_available_pcs);
 }
 
 static void qca_ppe_phylink_get_caps(struct dsa_switch *ds, int port,
 				     struct phylink_config *config)
 {
 	struct dsa_port *dp = dsa_to_port(ds, port);
-	int ret;
 
 	if (port != 0) {
-		ret = fwnode_phylink_pcs_parse(of_fwnode_handle(dp->dn), NULL,
-					       &config->num_available_pcs);
-		if (ret)
+		config->num_possible_pcs =
+			fwnode_phylink_pcs_count(of_fwnode_handle(dp->dn));
+		if (!config->num_possible_pcs)
 			return;
 
 		config->fill_available_pcs = qca_ppe_fill_available_pcs;
@@ -2904,6 +2903,12 @@ static void qca_ppe_get_stats64(struct dsa_switch *ds, int port,
 	s->tx_dropped = stats[PPE_MIB_TX_DROP].total +
 			stats[PPE_MIB_TX_QUEUE_DROP].total;
 
+	/* The MIB cannot see a frame dropped on its way to the MAC, and under
+	 * the NSS data plane those are the only record of a refused transmit.
+	 */
+	if (dsa_to_port(ds, port)->user)
+		s->tx_dropped += dsa_to_port(ds, port)->user->stats.tx_dropped;
+
 	spin_unlock_bh(&priv->mib_lock);
 }
 
@@ -3039,11 +3044,6 @@ static void qca_ppe_get_pause_stats(struct dsa_switch *ds, int port,
 	s->rx_pause_frames = MIB(RXPAUSE);
 
 	spin_unlock_bh(&priv->mib_lock);
-
-	/* The MIB cannot see a frame dropped on its way to the MAC, and under
-	 * the NSS data plane those are the only record of a refused transmit.
-	 */
-	s->tx_dropped = dsa_to_port(ds, port)->user->stats.tx_dropped;
 }
 
 #undef MIB

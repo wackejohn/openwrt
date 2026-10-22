@@ -21,6 +21,7 @@
 #include <linux/property.h>
 #include <linux/regmap.h>
 #include <linux/reset.h>
+#include <linux/soc/qcom/qca_edma.h>
 #include <net/netdev_queues.h>
 
 #include "qca_edma.h"
@@ -1377,6 +1378,46 @@ static int edma_hw_init(struct edma_priv *priv)
 	return 0;
 }
 
+/*
+ * Serializes owner table mutation and injectable state across all
+ * conduits, and is held across every revoke/grant callback: an owner is
+ * never released while one of its callbacks runs, and claim-time grant,
+ * transition revoke/grant and release order totally.
+ */
+static DEFINE_MUTEX(edma_dp_lock);
+
+/* A receive ring below the host's is enabled only by the NSS firmware, which
+ * shares this block. Rebuilding the rings resets the block and takes that ring
+ * down under it.
+ */
+static bool edma_shared(struct edma_priv *priv)
+{
+	u32 val;
+	int i;
+
+	for (i = 0; i <= priv->soc->rxdesc_ring - priv->max_queues; i++) {
+		regmap_read(priv->regmap, EDMA_REG_RXDESC_CTRL(i), &val);
+		if (val & EDMA_RXDESC_RX_EN)
+			return true;
+	}
+
+	return false;
+}
+
+static bool edma_fw_owns_rings(struct edma_priv *priv)
+{
+	unsigned int port;
+
+	if (edma_shared(priv))
+		return true;
+
+	for (port = 0; port <= QCA_EDMA_DP_MAX_PORT; port++)
+		if (rcu_access_pointer(priv->dp_owner[port]))
+			return true;
+
+	return false;
+}
+
 static void edma_get_ringparam(struct net_device *netdev,
 			       struct ethtool_ringparam *ring,
 			       struct kernel_ethtool_ringparam *kernel_ring,
@@ -1421,23 +1462,35 @@ static int edma_set_ringparam(struct net_device *netdev,
 	    ring->rx_pending == priv->rx_ring_size)
 		return 0;
 
+	if (edma_fw_owns_rings(priv)) {
+		NL_SET_ERR_MSG_MOD(extack, "the NSS firmware shares the rings");
+		return -EBUSY;
+	}
+
 	return edma_reconfigure(priv, priv->rx_page_order, priv->num_queues,
 				ring->tx_pending, ring->rx_pending);
 }
 
-/* The rebuild asserts the block's reset line, so it is the DMA reset too. */
+/* The rebuild asserts the block's reset line, so it is the DMA reset too.
+ * While the NSS firmware shares the block, only a request for the shared
+ * component resets it.
+ */
 static int edma_reset(struct net_device *netdev, u32 *flags)
 {
 	struct edma_priv *priv = netdev_priv(netdev);
+	u32 shared = ETH_RESET_DMA << ETH_RESET_SHARED_SHIFT;
 	int ret;
 
-	if (!(*flags & ETH_RESET_DMA))
+	if (!(*flags & (ETH_RESET_DMA | shared)))
 		return -EINVAL;
+
+	if (!(*flags & shared) && edma_fw_owns_rings(priv))
+		return -EBUSY;
 
 	ret = edma_reconfigure(priv, priv->rx_page_order, priv->num_queues,
 			       priv->tx_ring_size, priv->rx_ring_size);
 	if (!ret)
-		*flags &= ~ETH_RESET_DMA;
+		*flags &= ~(ETH_RESET_DMA | shared);
 
 	return ret;
 }
@@ -1677,6 +1730,9 @@ static int edma_set_channels(struct net_device *netdev,
 	if (ch->combined_count == priv->num_queues)
 		return 0;
 
+	if (edma_fw_owns_rings(priv))
+		return -EBUSY;
+
 	return edma_reconfigure(priv, priv->rx_page_order, ch->combined_count,
 				priv->tx_ring_size, priv->rx_ring_size);
 }
@@ -1879,7 +1935,30 @@ static netdev_tx_t edma_ndo_xmit(struct sk_buff *skb, struct net_device *netdev)
 {
 	struct edma_priv *priv = netdev_priv(netdev);
 	const struct edma_soc_data *soc = priv->soc;
+	struct dsa_oob_tag_info *tag_info;
+	struct edma_dp_owner *rd;
 	u32 nhead;
+
+	tag_info = skb_ext_find(skb, SKB_EXT_DSA_OOB);
+	if (tag_info && tag_info->port <= QCA_EDMA_DP_MAX_PORT) {
+		netdev_tx_t ret;
+
+		rcu_read_lock();
+		rd = rcu_dereference(priv->dp_owner[tag_info->port]);
+		if (rd) {
+			if (unlikely(!READ_ONCE(priv->dp_injectable[tag_info->port]))) {
+				rcu_read_unlock();
+				dev_kfree_skb_any(skb);
+				atomic64_inc(&priv->dp_tx_ungranted[tag_info->port]);
+				DEV_STATS_INC(netdev, tx_dropped);
+				return NETDEV_TX_OK;
+			}
+			ret = rd->ops->xmit(skb, rd->ctx);
+			rcu_read_unlock();
+			return ret;
+		}
+		rcu_read_unlock();
+	}
 
 	if (skb->len < ETH_HLEN)
 		goto drop;
@@ -1923,6 +2002,268 @@ static const struct net_device_ops edma_netdev_ops = {
 	.ndo_validate_addr = eth_validate_addr,
 	.ndo_get_stats64 = dev_get_tstats64,
 };
+
+bool qca_edma_netdev_is_conduit(const struct net_device *netdev)
+{
+	return netdev && netdev->netdev_ops == &edma_netdev_ops;
+}
+EXPORT_SYMBOL_GPL(qca_edma_netdev_is_conduit);
+
+/*
+ * Restore the EDMA registers the NSS firmware reprograms when it takes
+ * over CPU-port delivery: the QID2RID table (CPU-port queues back to the
+ * host rx ring), the firmware-range ring enables, and the shared
+ * ring-map registers. This returns the block to the host-only baseline
+ * programmed by edma_hw_init(), so host RX resumes as soon as the
+ * firmware data plane detaches and a later firmware boot starts from
+ * the same state as a cold boot. The caller must guarantee the
+ * firmware is stopped (qca-ppe-nss calls this with the NSS cores held
+ * in reset), because the firmware-owned ring range is written.
+ */
+int qca_edma_fw_baseline_restore(struct net_device *conduit)
+{
+	const struct edma_soc_data *soc;
+	struct edma_priv *priv;
+	int i;
+
+	if (!qca_edma_netdev_is_conduit(conduit))
+		return -EINVAL;
+
+	priv = netdev_priv(conduit);
+	soc = priv->soc;
+
+	edma_rings_disable(priv);
+
+	/* Queue 0 to the host rx ring, every other entry parked at 0 */
+	regmap_write(priv->regmap, EDMA_QID2RID_TABLE_MEM(0),
+		     soc->rxdesc_ring & EDMA_QID2RID_RING_MASK);
+	for (i = 1; i < EDMA_QID2RID_DEPTH; i++)
+		regmap_write(priv->regmap, EDMA_QID2RID_TABLE_MEM(i), 0);
+
+	regmap_write(priv->regmap, EDMA_REG_RXDESC2FILL_MAP_0, 0);
+	regmap_write(priv->regmap, EDMA_REG_RXDESC2FILL_MAP_1,
+		     (soc->rxfill_ring & 0x7)
+			<< ((soc->rxdesc_ring % 10) * 3));
+
+	if (soc->txcmpl_ring != soc->txdesc_ring) {
+		int map_idx = soc->txdesc_ring / 10;
+		int bit_pos = (soc->txdesc_ring % 10) * 3;
+
+		for (i = 0; i < 3; i++)
+			regmap_write(priv->regmap,
+				     EDMA_REG_TXDESC2CMPL_MAP(i), 0);
+		regmap_set_bits(priv->regmap,
+				EDMA_REG_TXDESC2CMPL_MAP(map_idx),
+				(soc->txcmpl_ring & 0x7) << bit_pos);
+	}
+
+	edma_rings_enable(priv);
+
+	return 0;
+}
+EXPORT_SYMBOL_GPL(qca_edma_fw_baseline_restore);
+
+int qca_edma_port_dp_claim(struct net_device *conduit, unsigned int port,
+			   const struct qca_edma_dp_owner *owner, void *ctx)
+{
+	struct edma_dp_owner *rd;
+	struct edma_priv *priv;
+	int ret = 0;
+
+	if (!qca_edma_netdev_is_conduit(conduit) || !owner || !owner->xmit ||
+	    !owner->revoke || !owner->grant || port > QCA_EDMA_DP_MAX_PORT)
+		return -EINVAL;
+
+	priv = netdev_priv(conduit);
+
+	rd = kzalloc(sizeof(*rd), GFP_KERNEL);
+	if (!rd)
+		return -ENOMEM;
+
+	rd->ops = owner;
+	rd->ctx = ctx;
+
+	mutex_lock(&edma_dp_lock);
+	if (rcu_dereference_protected(priv->dp_owner[port],
+				      lockdep_is_held(&edma_dp_lock))) {
+		kfree(rd);
+		ret = -EBUSY;
+	} else {
+		bool was_open = priv->dp_injectable[port];
+
+		/*
+		 * Publishing the owner while the port is still marked
+		 * injectable hands it conduit TX before the grant has told
+		 * the firmware the port is up, and the firmware discards
+		 * frames for a port it believes is down. Close the port
+		 * across the claim instead: until the owner is published the
+		 * frames still take the host path, after it they are dropped
+		 * and counted against the port, so at no point are they given
+		 * to an owner that cannot send them. Reopen only on a granted
+		 * claim, leaving a refused one to the next transition.
+		 */
+		if (was_open)
+			WRITE_ONCE(priv->dp_injectable[port], false);
+		rcu_assign_pointer(priv->dp_owner[port], rd);
+		if (was_open && !owner->grant(ctx))
+			WRITE_ONCE(priv->dp_injectable[port], true);
+	}
+	mutex_unlock(&edma_dp_lock);
+
+	return ret;
+}
+EXPORT_SYMBOL_GPL(qca_edma_port_dp_claim);
+
+int qca_edma_port_dp_release(struct net_device *conduit, unsigned int port)
+{
+	struct edma_dp_owner *rd;
+	struct edma_priv *priv;
+
+	if (!qca_edma_netdev_is_conduit(conduit) ||
+	    port > QCA_EDMA_DP_MAX_PORT)
+		return -EINVAL;
+
+	priv = netdev_priv(conduit);
+
+	mutex_lock(&edma_dp_lock);
+	rd = rcu_replace_pointer(priv->dp_owner[port], NULL,
+				 lockdep_is_held(&edma_dp_lock));
+	mutex_unlock(&edma_dp_lock);
+
+	if (!rd)
+		return -ENOENT;
+
+	/* No handler invocation is in flight once this returns. */
+	synchronize_net();
+	kfree(rd);
+
+	return 0;
+}
+EXPORT_SYMBOL_GPL(qca_edma_port_dp_release);
+
+void qca_edma_port_transition_begin(struct net_device *conduit,
+				    unsigned int port)
+{
+	struct edma_dp_owner *rd;
+	struct edma_priv *priv;
+
+	if (!qca_edma_netdev_is_conduit(conduit) ||
+	    port > QCA_EDMA_DP_MAX_PORT)
+		return;
+
+	priv = netdev_priv(conduit);
+
+	mutex_lock(&edma_dp_lock);
+	if (priv->dp_injectable[port]) {
+		WRITE_ONCE(priv->dp_injectable[port], false);
+		rd = rcu_dereference_protected(priv->dp_owner[port],
+					       lockdep_is_held(&edma_dp_lock));
+		if (rd)
+			rd->ops->revoke(rd->ctx);
+	}
+	mutex_unlock(&edma_dp_lock);
+}
+EXPORT_SYMBOL_GPL(qca_edma_port_transition_begin);
+
+void qca_edma_port_transition_end(struct net_device *conduit,
+				  unsigned int port)
+{
+	struct edma_dp_owner *rd;
+	struct edma_priv *priv;
+
+	if (!qca_edma_netdev_is_conduit(conduit) ||
+	    port > QCA_EDMA_DP_MAX_PORT)
+		return;
+
+	priv = netdev_priv(conduit);
+
+	mutex_lock(&edma_dp_lock);
+	if (!priv->dp_injectable[port]) {
+		rd = rcu_dereference_protected(priv->dp_owner[port],
+					       lockdep_is_held(&edma_dp_lock));
+		/*
+		 * Only open the port once the owner confirms it can carry the
+		 * traffic, and leave the flag clear if it cannot.
+		 */
+		if (!rd || !rd->ops->grant(rd->ctx))
+			WRITE_ONCE(priv->dp_injectable[port], true);
+	}
+	mutex_unlock(&edma_dp_lock);
+}
+EXPORT_SYMBOL_GPL(qca_edma_port_transition_end);
+
+u64 qca_edma_port_dp_tx_ungranted(struct net_device *conduit, unsigned int port)
+{
+	struct edma_priv *priv;
+
+	if (!qca_edma_netdev_is_conduit(conduit) ||
+	    port > QCA_EDMA_DP_MAX_PORT)
+		return 0;
+
+	priv = netdev_priv(conduit);
+
+	return atomic64_read(&priv->dp_tx_ungranted[port]);
+}
+EXPORT_SYMBOL_GPL(qca_edma_port_dp_tx_ungranted);
+
+bool qca_edma_port_dp_injectable(struct net_device *conduit, unsigned int port)
+{
+	struct edma_priv *priv;
+
+	if (!qca_edma_netdev_is_conduit(conduit) ||
+	    port > QCA_EDMA_DP_MAX_PORT)
+		return false;
+
+	priv = netdev_priv(conduit);
+
+	return READ_ONCE(priv->dp_injectable[port]);
+}
+EXPORT_SYMBOL_GPL(qca_edma_port_dp_injectable);
+
+/* Point every CPU-port queue back at the host receive ring while the NSS
+ * firmware runs. Once written, the table reads back unchanged for as long as
+ * the firmware runs.
+ */
+int qca_edma_cpu_queues_to_host(struct net_device *conduit)
+{
+	if (!conduit || conduit->netdev_ops != &edma_netdev_ops)
+		return -EINVAL;
+
+	edma_qid2rid_set(netdev_priv(conduit));
+
+	return 0;
+}
+EXPORT_SYMBOL_GPL(qca_edma_cpu_queues_to_host);
+
+/* Point every CPU-port queue at receive ring @ring, one the NSS firmware
+ * drains. The firmware writes its own table and then enables its rings, so
+ * this waits for @ring to be enabled first.
+ */
+int qca_edma_cpu_queues_to_ring(struct net_device *conduit, unsigned int ring)
+{
+	struct edma_priv *priv;
+	unsigned int i;
+	u32 val;
+	int ret;
+
+	if (!conduit || conduit->netdev_ops != &edma_netdev_ops ||
+	    ring > EDMA_QID2RID_RING_MASK)
+		return -EINVAL;
+
+	priv = netdev_priv(conduit);
+	ret = regmap_read_poll_timeout(priv->regmap, EDMA_REG_RXDESC_CTRL(ring),
+				       val, val & EDMA_RXDESC_RX_EN,
+				       100, 5 * USEC_PER_SEC);
+	if (ret)
+		return ret;
+
+	for (i = 0; i < EDMA_CPU_QUEUES / EDMA_QID2RID_QUEUES_PER_ENTRY; i++)
+		regmap_write(priv->regmap, EDMA_QID2RID_TABLE_MEM(i),
+			     ring * 0x11111111);
+
+	return 0;
+}
+EXPORT_SYMBOL_GPL(qca_edma_cpu_queues_to_ring);
 
 /* The first ring set's three interrupts come before the misc one, and every
  * further set's three follow it, so a tree that names one set describes the
@@ -2161,9 +2502,15 @@ static int edma_ndo_change_mtu(struct net_device *netdev, int new_mtu)
 	u8 order = edma_rx_page_order(new_mtu);
 	int ret = 0;
 
-	if (order != priv->rx_page_order)
+	if (order != priv->rx_page_order) {
+		if (edma_fw_owns_rings(priv)) {
+			netdev_warn(netdev, "the NSS firmware shares the rings\n");
+			return -EBUSY;
+		}
+
 		ret = edma_reconfigure(priv, order, priv->num_queues,
 				       priv->tx_ring_size, priv->rx_ring_size);
+	}
 	if (!ret)
 		WRITE_ONCE(netdev->mtu, new_mtu);
 
@@ -2370,9 +2717,21 @@ static void edma_remove(struct platform_device *pdev)
 {
 	struct edma_priv *priv = platform_get_drvdata(pdev);
 	struct page_pool *pools[EDMA_MAX_QUEUES];
+	struct edma_dp_owner *rd;
 	unsigned int i;
 
 	unregister_netdev(priv->netdev);
+
+	/* Datapath owners detach on NETDEV_UNREGISTER; mop up stragglers */
+	mutex_lock(&edma_dp_lock);
+	for (i = 0; i <= QCA_EDMA_DP_MAX_PORT; i++) {
+		rd = rcu_replace_pointer(priv->dp_owner[i], NULL,
+					 lockdep_is_held(&edma_dp_lock));
+		if (rd)
+			kfree_rcu(rd, rcu);
+	}
+	mutex_unlock(&edma_dp_lock);
+
 	for (i = 0; i < priv->max_queues; i++) {
 		netif_napi_del(&priv->q[i].napi);
 		pools[i] = priv->q[i].page_pool;

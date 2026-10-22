@@ -58,6 +58,8 @@ void qca_edma_port_transition_end(struct net_device *conduit,
 				  unsigned int port);
 bool qca_edma_port_dp_injectable(struct net_device *conduit, unsigned int port);
 u64 qca_edma_port_dp_tx_ungranted(struct net_device *conduit, unsigned int port);
+int qca_edma_cpu_queues_to_host(struct net_device *conduit);
+int qca_edma_cpu_queues_to_ring(struct net_device *conduit, unsigned int ring);
 #else
 static inline bool qca_edma_netdev_is_conduit(const struct net_device *netdev)
 {
@@ -103,6 +105,17 @@ static inline u64 qca_edma_port_dp_tx_ungranted(struct net_device *conduit,
 						unsigned int port)
 {
 	return 0;
+}
+
+static inline int qca_edma_cpu_queues_to_host(struct net_device *conduit)
+{
+	return -ENODEV;
+}
+
+static inline int qca_edma_cpu_queues_to_ring(struct net_device *conduit,
+					      unsigned int ring)
+{
+	return -ENODEV;
 }
 #endif
 
