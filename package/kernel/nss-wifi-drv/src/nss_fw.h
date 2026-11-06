@@ -535,6 +535,7 @@ struct nss_ipv6_msg {
 #define NSS_WIFILI_PEER_SECURITY_TYPE_MSG	21
 #define NSS_WIFILI_RADIO_BUF_CFG		23
 #define NSS_WIFILI_STATS_V2_CFG_MSG		32
+#define NSS_WIFILI_ISOLATION_MSG		39
 #define NSS_WIFILI_PEER_UPDATE_AUTH_FLAG	44
 #define NSS_WIFILI_SEND_MESH_CAPABILITY_INFO	45
 
@@ -562,12 +563,14 @@ struct nss_wifili_hal_srng_soc_msg {
 	u32 lmac_rings_start_id;
 };
 
+#define NSS_WIFILI_TX_DESC_PAGES	32
+
 struct nss_wifili_tx_desc_init_msg {
 	u32 num_tx_desc;
 	u32 num_tx_desc_ext;
 	u32 num_pool;
-	u32 memory_addr[32];
-	u32 memory_size[32];
+	u32 memory_addr[NSS_WIFILI_TX_DESC_PAGES];
+	u32 memory_size[NSS_WIFILI_TX_DESC_PAGES];
 	u32 num_memaddr;
 	u32 ext_desc_page_num;
 	u32 num_tx_desc_2;
@@ -643,6 +646,11 @@ struct nss_wifili_peer_update_auth_flag {
 	u16 peer_id;
 	u8 auth_flag;
 	u8 reserved;
+};
+
+struct nss_wifili_peer_isolation_msg {
+	u16 peer_id;
+	u16 isolation;
 };
 
 struct nss_wifili_rx_reo_ring_stats {
