@@ -47,8 +47,7 @@ has the throughput and router CPU of every flow class measured on the AX3600.
 
 | Branch | Contents |
 |---|---|
-| `ppe-nss` | The default. `ppe-flow-offload` plus the NSS Wi-Fi series. |
-| `ppe-flow-offload` | [openwrt/openwrt](https://github.com/openwrt/openwrt) `main` plus the PPE flowtable, tc and switchdev offload ([openwrt/openwrt#24806](https://github.com/openwrt/openwrt/pull/24806); its first commits are [#25700](https://github.com/openwrt/openwrt/pull/25700)). No NSS. |
+| `ppe-nss` | The default. [openwrt/openwrt](https://github.com/openwrt/openwrt) `main`, which carries the PPE flowtable, tc and switchdev offload since [openwrt/openwrt#24806](https://github.com/openwrt/openwrt/pull/24806), plus the NSS Wi-Fi series. |
 | `nss-edma-rework` | Archived. The vendor NSS stack (qca-nss-drv, ECM, NSS qdiscs). Final state: tag `archive/nss-edma-rework-final`. |
 
 The NSS Wi-Fi series on `ppe-nss` adds the NSS device tree nodes, the
