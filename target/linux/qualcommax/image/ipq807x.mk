@@ -510,7 +510,7 @@ define Device/tplink_tl-er2260t
 	PAGESIZE := 2048
 	DEVICE_DTS_CONFIG := config@hk07
 	SOC := ipq8070
-	DEVICE_PACKAGES := kmod-usb-ledtrig-usbport
+	DEVICE_PACKAGES := kmod-usb-ledtrig-usbport kmod-sfp kmod-i2c-mux-gpio
 endef
 TARGET_DEVICES += tplink_tl-er2260t
 
@@ -523,7 +523,7 @@ define Device/tplink_tl-er2260t-1g
 	PAGESIZE := 2048
 	DEVICE_DTS_CONFIG := config@hk07
 	SOC := ipq8070
-	DEVICE_PACKAGES := kmod-usb-ledtrig-usbport
+	DEVICE_PACKAGES := kmod-usb-ledtrig-usbport kmod-sfp kmod-i2c-mux-gpio
 endef
 TARGET_DEVICES += tplink_tl-er2260t-1g
 

@@ -36,4 +36,9 @@ int qca_ppe_port_vlan_vsi_get(struct net_device *netdev, u16 vid);
 int qca_ppe_port_vlan_vsi_refresh(struct net_device *netdev, u16 vid);
 int qca_ppe_port_vlan_vsi_put(struct net_device *netdev, u16 vid);
 
+int qca_ppe_fw_booted(struct net_device *conduit);
+int qca_ppe_fw_ports_set(struct net_device *conduit);
+int qca_ppe_fw_carrier_set(struct net_device *conduit,
+			   bool (*carries)(int ifindex));
+
 #endif /* __LINUX_SOC_QCOM_QCA_PPE_H__ */

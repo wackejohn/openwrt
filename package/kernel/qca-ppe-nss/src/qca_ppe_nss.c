@@ -349,6 +349,10 @@ static int ppe_nss_port_start(struct ppe_nss_port *port)
 	port->state = PPE_NSS_PORT_STARTED;
 	netdev_info(netdev, "qca-ppe-nss: port %d on NSS fw data plane (vsi %d)\n",
 		    port->if_num, port->fw_vsi);
+
+	if (netif_carrier_ok(netdev))
+		qca_edma_port_transition_end(port->conduit, port->if_num);
+
 	return 0;
 
 err_vsi:
@@ -937,6 +941,14 @@ static int ppe_nss_netdev_event(struct notifier_block *nb,
 		break;
 	case NETDEV_DOWN:
 		ppe_nss_port_unwind(port, PPE_NSS_PORT_OVERRIDDEN, true);
+		break;
+	case NETDEV_CHANGE:
+		if (port->state == PPE_NSS_PORT_STARTED) {
+			if (netif_carrier_ok(dev))
+				qca_edma_port_transition_end(port->conduit, port->if_num);
+			else
+				qca_edma_port_transition_begin(port->conduit, port->if_num);
+		}
 		break;
 	case NETDEV_CHANGEMTU:
 		if (port->state == PPE_NSS_PORT_STARTED &&

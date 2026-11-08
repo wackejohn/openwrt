@@ -6,10 +6,6 @@
 
 #include "qca_ppe.h"
 
-int qca_ppe_port_vlan_vsi_get(struct net_device *netdev, u16 vid);
-int qca_ppe_port_vlan_vsi_refresh(struct net_device *netdev, u16 vid);
-int qca_ppe_port_vlan_vsi_put(struct net_device *netdev, u16 vid);
-
 int ppe_xlt_idx_alloc(struct qca_ppe_priv *priv)
 {
 	int idx;
@@ -57,11 +53,17 @@ static void ppe_xlt_rule_set(struct qca_ppe_priv *priv, int idx,
 /* Classify into the VLAN's VSI and leave the tag alone: the VSI carries the
  * domain from here on, while the tag still has to reach the CPU for the software
  * bridge and survive to a port that egresses this VLAN tagged. Which ports strip
- * it is EG_VSI_TAG's decision, not this rule's.
+ * it is EG_VSI_TAG's decision, not this rule's. A frame the PVID classifies has
+ * no tag to keep, so it is given the VLAN's: a port that egresses the VLAN
+ * tagged writes the frame's VID, which would otherwise be 0.
  */
-static void ppe_xlt_action_set(struct qca_ppe_priv *priv, int idx, u32 vsi)
+static void ppe_xlt_action_set(struct qca_ppe_priv *priv, int idx, u32 vsi,
+			       u16 pvid)
 {
-	regmap_write(priv->regmap, PPE_XLT_ACTION_TBL(idx), 0);
+	regmap_write(priv->regmap, PPE_XLT_ACTION_TBL(idx),
+		     pvid ? FIELD_PREP(PPE_XLT_CVID_CMD,
+				       PPE_XLT_CVID_ADDORREPLACE) |
+			    FIELD_PREP(PPE_XLT_CVID, pvid) : 0);
 	regmap_write(priv->regmap, PPE_XLT_ACTION_W1(idx),
 		     PPE_XLT_VSI_CMD | FIELD_PREP(PPE_XLT_VSI, vsi));
 }
@@ -101,29 +103,29 @@ static void ppe_eg_xlt_set(struct qca_ppe_priv *priv, int idx, int port,
 {
 	u32 w0;
 
-	w0 = PPE_EG_XLT_RULE_VALID |
-	     FIELD_PREP(PPE_EG_XLT_RULE_PORT_BMP, BIT(port)) |
-	     PPE_EG_XLT_RULE_VSI_INCL |
-	     FIELD_PREP(PPE_EG_XLT_RULE_VSI, vsi) |
-	     PPE_EG_XLT_RULE_VSI_VALID |
-	     FIELD_PREP(PPE_EG_XLT_RULE_SKEY_FMT, 0x7);
+	w0 = PPE_EG_XLT_VALID |
+	     FIELD_PREP(PPE_EG_XLT_PORT_BMP, BIT(port)) |
+	     PPE_EG_XLT_VSI_INCL |
+	     FIELD_PREP(PPE_EG_XLT_VSI, vsi) |
+	     PPE_EG_XLT_VSI_VALID |
+	     FIELD_PREP(PPE_EG_XLT_SKEY_FMT, 0x7);
 	regmap_write(priv->regmap, PPE_EG_XLT_RULE(idx), w0);
-	regmap_write(priv->regmap, PPE_EG_XLT_RULE(idx) + 0x4,
-		     FIELD_PREP(PPE_EG_XLT_RULE_CKEY_FMT_W1, 0x7));
+	regmap_write(priv->regmap, PPE_EG_XLT_RULE_W1(idx),
+		     FIELD_PREP(PPE_EG_XLT_CKEY_FMT, 0x7));
 
 	regmap_write(priv->regmap, PPE_EG_XLT_ACTION(idx),
 		     FIELD_PREP(PPE_EG_XLT_CVID_CMD,
-				PPE_EG_XLT_CVID_ADDORREPLACE) |
+				PPE_EG_XLT_CVID_ADD) |
 		     FIELD_PREP(PPE_EG_XLT_CVID, vid));
-	regmap_write(priv->regmap, PPE_EG_XLT_ACTION(idx) + 0x4, 0);
+	regmap_write(priv->regmap, PPE_EG_XLT_ACTION_W1(idx), 0);
 }
 
 static void ppe_eg_xlt_idx_free(struct qca_ppe_priv *priv, int *idx)
 {
 	regmap_write(priv->regmap, PPE_EG_XLT_RULE(*idx), 0);
-	regmap_write(priv->regmap, PPE_EG_XLT_RULE(*idx) + 0x4, 0);
+	regmap_write(priv->regmap, PPE_EG_XLT_RULE_W1(*idx), 0);
 	regmap_write(priv->regmap, PPE_EG_XLT_ACTION(*idx), 0);
-	regmap_write(priv->regmap, PPE_EG_XLT_ACTION(*idx) + 0x4, 0);
+	regmap_write(priv->regmap, PPE_EG_XLT_ACTION_W1(*idx), 0);
 	clear_bit(*idx, priv->eg_xlt_bitmap);
 	*idx = -1;
 }
@@ -258,8 +260,9 @@ int qca_ppe_vlan_setup(struct dsa_switch *ds)
 	int i;
 
 	for (i = 0; i < ds->num_ports; i++) {
-		bool user = dsa_is_user_port(ds, i);
-		u32 mode = user ? PPE_EG_UNMODIFIED : PPE_EG_UNTOUCHED;
+		u32 mode = dsa_is_user_port(ds, i) ?
+			   PPE_EG_UNMODIFIED : PPE_EG_UNTOUCHED;
+
 		/* VSI_TAG_EN resets set; only a filtering port takes it. */
 		regmap_update_bits(priv->regmap, PPE_PORT_EG_VLAN(i),
 				   PPE_PORT_EG_VLAN_CTAG_MODE |
@@ -299,9 +302,7 @@ int qca_ppe_port_vlan_filtering(struct dsa_switch *ds, int port,
 	regmap_update_bits(priv->regmap, PPE_PORT_VLAN_CFG(port),
 			   PPE_VLAN_XLT_MISS_FWD,
 			   vlan_filtering ?
-			   FIELD_PREP(PPE_VLAN_XLT_MISS_FWD,
-				      ppe_drop_cmd(priv, PPE_TRAP_VLAN_FILTER)) :
-			   0);
+			   FIELD_PREP(PPE_VLAN_XLT_MISS_FWD, PPE_XLT_MISS_DROP) : 0);
 
 	if (vlan_filtering)
 		priv->vlan_filtering |= BIT(port);
@@ -395,7 +396,7 @@ int qca_ppe_port_vlan_add(struct dsa_switch *ds, int port,
 	 * first: a rule made live over the action of whichever VLAN held the
 	 * index before would bridge the frame in that VLAN's domain.
 	 */
-	ppe_xlt_action_set(priv, entry->xlt_idx, entry->vsi);
+	ppe_xlt_action_set(priv, entry->xlt_idx, entry->vsi, 0);
 	ppe_xlt_rule_set(priv, entry->xlt_idx, ppe_vlan_ports(priv, entry), vid,
 			 false);
 
@@ -423,7 +424,7 @@ int qca_ppe_port_vlan_add(struct dsa_switch *ds, int port,
 		priv->port_pvid[port] = vid;
 		entry->pvid_ports |= BIT(port);
 
-		ppe_xlt_action_set(priv, entry->xlt_pvid_idx, entry->vsi);
+		ppe_xlt_action_set(priv, entry->xlt_pvid_idx, entry->vsi, vid);
 		ppe_xlt_rule_set(priv, entry->xlt_pvid_idx,
 				 entry->pvid_ports & priv->vlan_filtering,
 				 0, true);
@@ -466,21 +467,6 @@ int qca_ppe_port_vlan_del(struct dsa_switch *ds, int port,
 	ppe_vlan_port_remove(priv, entry, port);
 
 	return 0;
-}
-
-void ppe_vlan_xlt_miss_apply(struct qca_ppe_priv *priv)
-{
-	unsigned long ports;
-	int port;
-
-	guard(mutex)(&priv->vlan_lock);
-	ports = priv->vlan_filtering;
-	for_each_set_bit(port, &ports, QCA_PPE_MAX_PORTS)
-		regmap_update_bits(priv->regmap, PPE_PORT_VLAN_CFG(port),
-				   PPE_VLAN_XLT_MISS_FWD,
-				   FIELD_PREP(PPE_VLAN_XLT_MISS_FWD,
-					      ppe_drop_cmd(priv,
-							   PPE_TRAP_VLAN_FILTER)));
 }
 
 static void ppe_port_vlan_vsi_members_set(struct qca_ppe_priv *priv,
@@ -544,7 +530,7 @@ int qca_ppe_port_vlan_vsi_get(struct net_device *netdev, u16 vid)
 	entry->eg_xlt_idx = idx;
 
 	ppe_xlt_rule_set_allfmt(priv, entry->xlt_idx, BIT(port), vid);
-	ppe_xlt_action_set(priv, entry->xlt_idx, entry->vsi);
+	ppe_xlt_action_set(priv, entry->xlt_idx, entry->vsi, 0);
 	/* The firmware reads the VLAN from the interface it registered, not
 	 * from the tag, and the CPU port re-tags on egress from its own mode,
 	 * so this rule deletes the C-tag where the bridge VLAN rule keeps it.
