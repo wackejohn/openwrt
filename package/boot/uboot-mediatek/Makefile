@@ -2,7 +2,7 @@ include $(TOPDIR)/rules.mk
 include $(INCLUDE_DIR)/kernel.mk
 
 PKG_VERSION:=2026.07
-PKG_RELEASE:=4
+PKG_RELEASE:=5
 PKG_HASH:=78e8bfc382fe388f9b55aa1daf8c563522a037779b5d4c349d1415e381f1243e
 PKG_BUILD_DEPENDS:=!(TARGET_ramips||TARGET_mediatek_mt7623):arm-trusted-firmware-tools/host
 PKG_PARALLEL_VARIANTS:=1
@@ -577,6 +577,11 @@ define U-Boot/mt7981_keenetic_kn-1012
   NAME:=Keenetic KN-1012 (chainload)
   BUILD_SUBTARGET:=filogic
   BUILD_DEVICES:=keenetic_kn-1012 netcraze_nc-1012
+  DEFAULT:=y if (TARGET_mediatek_filogic_Default || IB \
+	|| TARGET_mediatek_filogic_DEVICE_keenetic_kn-1012 \
+	|| TARGET_mediatek_filogic_DEVICE_netcraze_nc-1012 \
+	|| TARGET_DEVICE_mediatek_filogic_DEVICE_keenetic_kn-1012 \
+	|| TARGET_DEVICE_mediatek_filogic_DEVICE_netcraze_nc-1012)
   UBOOT_CONFIG:=mt7981_keenetic_kn-1012
   UBOOT_IMAGE:=u-boot.bin
 endef
