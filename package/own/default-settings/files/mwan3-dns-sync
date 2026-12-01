@@ -1,0 +1,215 @@
+#!/bin/sh
+# UCI-driven mwan3 <-> Unbound DNS & ISP nftset synchronization script
+# Compatible with multi-ISP failover routers (e.g. 192.168.1.1 and 192.168.10.1)
+
+. /lib/functions.sh
+
+LOCK_FILE="/var/lock/mwan3-dns-sync.lock"
+STATE_DIR="/tmp/mwan3_dns_state"
+TAG="mwan3-dns-sync"
+
+# Acquire exclusive lock to prevent concurrent races from simultaneous iface events
+exec 200>"$LOCK_FILE"
+flock -x 200
+
+mkdir -p "$STATE_DIR"
+
+config_load mwan3_dns
+
+config_get_bool ENABLED main enabled 1
+[ "$ENABLED" = "1" ] || exit 0
+
+config_get UNBOUND_CTL main unbound_control "/usr/sbin/unbound-control"
+config_get RESOLV_AUTO main resolv_auto "/tmp/resolv.conf.d/resolv.conf.auto"
+config_get GLOBAL_FALLBACK_DNS main fallback_dns "223.5.5.5 119.29.29.29 2400:3200::1 240c::6666"
+config_get GFW_ZONE main gfw_zone "gfw."
+config_get GFW_PORT main gfw_port "6054"
+config_get GFW_DNS main gfw_dns "8.8.8.8 8.8.4.4"
+
+MWAN3_JSON="$(ubus call mwan3 status 2>/dev/null)"
+
+is_iface_online() {
+	local iface="$1"
+	local st
+	if [ -n "$MWAN3_JSON" ]; then
+		st="$(printf '%s' "$MWAN3_JSON" | jsonfilter -e "@.interfaces['${iface}'].status" 2>/dev/null)"
+		[ "$st" = "online" ] && return 0
+		st="$(printf '%s' "$MWAN3_JSON" | jsonfilter -e "@.interfaces['${iface}_6'].status" 2>/dev/null)"
+		[ "$st" = "online" ] && return 0
+		return 1
+	fi
+	# Fallback if mwan3 ubus is not ready yet
+	st="$(ubus call "network.interface.${iface}" status 2>/dev/null | jsonfilter -e '@.up' 2>/dev/null)"
+	[ "$st" = "true" ] && return 0
+	return 1
+}
+
+get_iface_dns() {
+	local iface="$1"
+	[ -f "$RESOLV_AUTO" ] || return 0
+	awk -v target="$iface" '
+		/^# Interface / {
+			cur = $3
+			active = (cur == target || cur == target "_6") ? 1 : 0
+			next
+		}
+		active && /^nameserver[ \t]+/ {
+			print $2
+		}
+	' "$RESOLV_AUTO"
+}
+
+dedup_words() {
+	awk '{
+		for (i = 1; i <= NF; i++) {
+			if (!seen[$i]++) {
+				out = (out == "" ? $i : out " " $i)
+			}
+		}
+	} END { print out }'
+}
+
+is_nft_set_loaded() {
+	local set_name="$1"
+	nft list set inet mwan3 "$set_name" 2>/dev/null | grep -q 'elements ='
+}
+
+sync_nft_set() {
+	local set_name="$1"
+	local file_path="$2"
+	local want_loaded="$3"
+	local is_v6="ipv4_addr"
+	local tmp_nft
+
+	[ -n "$set_name" ] || return 0
+
+	if [ "$want_loaded" = "1" ]; then
+		[ -f "$file_path" ] && [ -s "$file_path" ] || return 0
+		if ! is_nft_set_loaded "$set_name"; then
+			echo "$set_name" | grep -qE 'v?6$' && is_v6="ipv6_addr"
+			logger -t "$TAG" "Loading nft set $set_name from $file_path"
+			nft add set inet mwan3 "$set_name" "{ type $is_v6; flags interval; auto-merge; }" 2>/dev/null
+			tmp_nft="/tmp/load_${set_name}.nft"
+			{
+				echo "add element inet mwan3 $set_name {"
+				sed -E '/^$/d; s/\r$//; s/$/,/' "$file_path"
+				echo "}"
+			} > "$tmp_nft"
+			nft -f "$tmp_nft" 2>/dev/null
+			rm -f "$tmp_nft"
+		fi
+	else
+		if nft list set inet mwan3 "$set_name" >/dev/null 2>&1; then
+			logger -t "$TAG" "Destroying offline nft set $set_name"
+			nft flush set inet mwan3 "$set_name" 2>/dev/null
+			nft delete set inet mwan3 "$set_name" 2>/dev/null
+		fi
+	fi
+}
+
+update_unbound_zone() {
+	local state_key="$1"
+	local zone_name="$2"
+	local flush_port="$3"
+	local dns_list="$4"
+	local state_file="${STATE_DIR}/${state_key}.state"
+	local prev_dns=""
+
+	[ -x "$UNBOUND_CTL" ] || return 0
+	[ -n "$zone_name" ] && [ -n "$dns_list" ] || return 0
+
+	[ -f "$state_file" ] && prev_dns="$(cat "$state_file")"
+	if [ "$prev_dns" != "$dns_list" ]; then
+		logger -t "$TAG" "Updating Unbound zone [$zone_name] (port $flush_port) -> $dns_list"
+		if "$UNBOUND_CTL" forward_add +i "$zone_name" $dns_list >/dev/null 2>&1; then
+			if [ -n "$flush_port" ]; then
+				"$UNBOUND_CTL" flush_port "$flush_port" >/dev/null 2>&1
+			fi
+			printf '%s' "$dns_list" > "$state_file"
+		else
+			logger -t "$TAG" "Failed to update Unbound zone [$zone_name] via unbound-control"
+		fi
+	fi
+}
+
+PRIMARY_PRIO=999999
+PRIMARY_ISP=""
+PRIMARY_DNS=""
+
+ISP_SECTIONS=""
+
+collect_isp_section() {
+	ISP_SECTIONS="$ISP_SECTIONS $1"
+}
+config_foreach collect_isp_section isp
+
+# Pass 1: Evaluate online status and DNS for each ISP, determine primary ISP
+for sec in $ISP_SECTIONS; do
+	config_get prio "$sec" priority "100"
+	config_get ifaces "$sec" interface ""
+	config_get fb_dns "$sec" fallback_dns ""
+
+	isp_online=0
+	isp_dns=""
+	for iface in $ifaces; do
+		if is_iface_online "$iface"; then
+			isp_online=1
+			d="$(get_iface_dns "$iface")"
+			[ -n "$d" ] && isp_dns="$isp_dns $d"
+		fi
+	done
+
+	isp_dns="$(printf '%s' "$isp_dns" | tr '\n' ' ' | dedup_words)"
+	if [ "$isp_online" = "1" ] && [ -z "$isp_dns" ]; then
+		isp_dns="$fb_dns"
+	fi
+
+	eval "ISP_ONLINE_${sec}=$isp_online"
+	eval "ISP_DNS_${sec}=\"\$isp_dns\""
+
+	if [ "$isp_online" = "1" ] && [ -n "$isp_dns" ]; then
+		if [ "$prio" -lt "$PRIMARY_PRIO" ]; then
+			PRIMARY_PRIO="$prio"
+			PRIMARY_ISP="$sec"
+			PRIMARY_DNS="$isp_dns"
+		fi
+	fi
+done
+
+if [ -z "$PRIMARY_DNS" ]; then
+	PRIMARY_ISP="fallback"
+	PRIMARY_DNS="$GLOBAL_FALLBACK_DNS"
+fi
+
+# Update primary default zone ('.' on port 0 / 6053)
+update_unbound_zone "primary" "." "0" "$PRIMARY_DNS"
+
+# Pass 2: Update dedicated ISP zones (e.g. cu., cm.) and ISP nftsets
+for sec in $ISP_SECTIONS; do
+	eval "isp_online=\$ISP_ONLINE_${sec}"
+	eval "isp_dns=\$ISP_DNS_${sec}"
+
+	config_get fwd_zone "$sec" fwd_zone ""
+	config_get fwd_port "$sec" fwd_port ""
+	if [ -n "$fwd_zone" ] && [ "$fwd_zone" != "." ]; then
+		if [ "$isp_online" = "1" ] && [ -n "$isp_dns" ]; then
+			update_unbound_zone "isp_${sec}" "$fwd_zone" "$fwd_port" "$isp_dns"
+		else
+			update_unbound_zone "isp_${sec}" "$fwd_zone" "$fwd_port" "$PRIMARY_DNS"
+		fi
+	fi
+
+	config_get nft_v4 "$sec" nftset_v4 ""
+	config_get file_v4 "$sec" nftfile_v4 ""
+	config_get nft_v6 "$sec" nftset_v6 ""
+	config_get file_v6 "$sec" nftfile_v6 ""
+	sync_nft_set "$nft_v4" "$file_v4" "$isp_online"
+	sync_nft_set "$nft_v6" "$file_v6" "$isp_online"
+done
+
+# Ensure GFW zone is configured if unbound restarted
+if [ -n "$GFW_ZONE" ] && [ -n "$GFW_DNS" ]; then
+	update_unbound_zone "gfw" "$GFW_ZONE" "$GFW_PORT" "$GFW_DNS"
+fi
+
+exit 0

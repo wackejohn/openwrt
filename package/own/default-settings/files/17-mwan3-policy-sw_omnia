@@ -1,0 +1,177 @@
+#!/bin/sh
+
+[ "${INTERFACE}" == "wan1" ] || [ "${INTERFACE}" == "wan2" ] || [ "${INTERFACE}" == "wan3" ] || [ "${INTERFACE}" == "wan4" ] || exit 0
+
+ct_interface="wan1 wan2"
+cm_interface="wan3 wan4"
+
+cmipset="cmcc"
+cmipset6="cmccv6"
+
+is_nft_set_loaded() {
+	local set_name=$1
+	if nft list set inet mwan3 "$set_name" 2>/dev/null | grep -q 'elements ='; then
+		echo "1"
+	else
+		echo "0"
+	fi
+}
+
+create_nft_set() {
+	local set_name=$1
+	local is_v6="ipv4_addr"
+	[ "$(echo "$set_name" | grep -c 'v6$')" -eq 1 ] && is_v6="ipv6_addr"
+
+	nft add set inet mwan3 "$set_name" "{ type $is_v6; flags interval; auto-merge; }" 2>/dev/null
+}
+
+load_nft_set() {
+	local set_name=$1
+	local file_path=$2
+	if [ -f "$file_path" ] && [ -s "$file_path" ]; then
+		echo "add element inet mwan3 $set_name {" > /tmp/load_${set_name}.nft
+		sed -E '/^$/d; s/\r$//; s/$/,/' "$file_path" >> /tmp/load_${set_name}.nft
+		echo "}" >> /tmp/load_${set_name}.nft
+
+		nft -f /tmp/load_${set_name}.nft
+		rm -f /tmp/load_${set_name}.nft
+	fi
+}
+
+destroy_nft_set() {
+	local set_name=$1
+	nft flush set inet mwan3 "$set_name" 2>/dev/null
+	nft delete set inet mwan3 "$set_name" 2>/dev/null
+}
+
+if [ -f "/tmp/ct_interface_state" ]; then
+	ct_interface_state=$(cat /tmp/ct_interface_state)
+else
+	sleep 15
+	ct_interface_state=0
+fi
+
+if [ -f "/tmp/cm_interface_state" ]; then
+	cm_interface_state=$(cat /tmp/cm_interface_state)
+else
+	sleep 15
+	cm_interface_state=0
+fi
+
+hotplug_state=$(cat /tmp/${INTERFACE}_hotplug_state 2>/dev/null || echo 0)
+
+cat /tmp/resolv.conf.d/resolv.conf.auto | grep -A 2 "${INTERFACE}" | grep nameserver | sed 's/nameserver //g' | sed 's/[[:space:]]//g' > /tmp/resolv.conf.d/resolv.conf.custom
+echo 1.2.4.8 >> /tmp/resolv.conf.d/resolv.conf.custom
+echo 210.2.4.8 >> /tmp/resolv.conf.d/resolv.conf.custom
+echo 2400:3200::1 >> /tmp/resolv.conf.d/resolv.conf.custom
+echo 2400:3200:baba::1 >> /tmp/resolv.conf.d/resolv.conf.custom
+echo 240c::6666 >> /tmp/resolv.conf.d/resolv.conf.custom
+echo 240c::6644 >> /tmp/resolv.conf.d/resolv.conf.custom
+
+dns=$(cat /tmp/resolv.conf.d/resolv.conf.custom)
+
+if [ $(echo $ct_interface | grep -c ${INTERFACE} ) == "1" ]; then
+	isp_interface=chinatelecom
+elif [ $(echo $cm_interface | grep -c ${INTERFACE} ) == "1" ]; then
+	isp_interface=chinamobile
+else
+	logger -t "mwan3-policy-sw" "Something wrong."
+fi
+
+if [ "${ACTION}" = "ifup" ]; then
+	echo 0 > /tmp/${INTERFACE}_hotplug_state
+	case $isp_interface in
+		chinatelecom)
+		let ct_interface_state++
+		echo $ct_interface_state > /tmp/ct_interface_state
+		cat /tmp/resolv.conf.d/resolv.conf.auto | grep -A 2 "${INTERFACE}" | grep nameserver | sed 's/nameserver //g' | sed 's/[[:space:]]//g' | head -n 1 > /tmp/resolv.conf.d/resolv.conf.ct
+		dns_info=$(cat /tmp/resolv.conf.d/resolv.conf.ct)
+		if [ "$ct_interface_state" != "0" ]; then
+			logger -t "mwan3-policy-sw" "ChinaTelecom interface ($(echo ${INTERFACE} | tr a-z A-Z)) online detected, checking DNS status ..."
+			if [ $(uci show unbound.@zone[0].server | grep -c "${dns_info}") == "0" ]; then
+				logger -t "mwan3-policy-sw" "ChinaTelecom DNS removed detected, adding ChinaTelecom DNS ..."
+				uci del unbound.@zone[0].server
+				for i in $dns; do
+					uci add_list unbound.@zone[0].server=${i}
+				done
+				uci commit unbound
+				/etc/init.d/unbound restart
+			fi
+		fi
+		;;
+		chinamobile)
+		let cm_interface_state++
+		echo $cm_interface_state > /tmp/cm_interface_state
+		cat /tmp/resolv.conf.d/resolv.conf.auto | grep -A 2 "${INTERFACE}" | grep nameserver | sed 's/nameserver //g' | sed 's/[[:space:]]//g' | head -n 1 > /tmp/resolv.conf.d/resolv.conf.cm
+		dns_info=$(cat /tmp/resolv.conf.d/resolv.conf.cm)
+		if [ "$cm_interface_state" != "0" ]; then
+			logger -t "mwan3-policy-sw" "ChinaMobile interface ($(echo ${INTERFACE} | tr a-z A-Z)) online detected, checking NFT Set status ..."
+			if [ "$(is_nft_set_loaded $cmipset)" == "0" ]; then
+				logger -t "mwan3-policy-sw" "Creating and loading ChinaMobile NFT Set v4 ..."
+				create_nft_set "$cmipset"
+				load_nft_set "$cmipset" "/etc/mwan3nftset/cmcc.txt"
+			fi
+			if [ "$(is_nft_set_loaded $cmipset6)" == "0" ]; then
+				logger -t "mwan3-policy-sw" "Creating and loading ChinaMobile NFT Set v6 ..."
+				create_nft_set "$cmipset6"
+				load_nft_set "$cmipset6" "/etc/mwan3nftset/cmcc6.txt"
+			fi
+		fi
+		if [ "$ct_interface_state" == "0" ]; then
+			logger -t "mwan3-policy-sw" "All ChinaTelecom interfaces are offline, checking DNS status ..."
+			if [ $(uci show unbound.@zone[0].server | grep -c "${dns_info}") == "0" ]; then
+				logger -t "mwan3-policy-sw" "Chinamobile DNS removed detected, adding Chinamobile DNS ..."
+				uci del unbound.@zone[0].server
+				for i in $dns; do
+					uci add_list unbound.@zone[0].server=${i}
+				done
+				uci commit unbound
+				/etc/init.d/unbound restart
+			fi
+		fi
+		;;
+	esac
+fi
+
+if ( [ "${ACTION}" = "ifdown" ] || [ "${ACTION}" = "ifup-failed" ] ) && [ ${hotplug_state} -lt 2 ]; then
+	let hotplug_state++
+	echo $hotplug_state > /tmp/${INTERFACE}_hotplug_state
+	case $isp_interface in
+		chinatelecom)
+		if [ ${ct_interface_state} -gt 0 ]; then
+			let ct_interface_state--
+		fi
+		echo $ct_interface_state > /tmp/ct_interface_state
+		dns_info=$(cat /tmp/resolv.conf.d/resolv.conf.ct)
+		if [ "$ct_interface_state" == "0" ]; then
+			logger -t "mwan3-policy-sw" "All ChinaTelecom interfaces are offline, checking DNS status ..."
+			if [ $(uci show unbound.@zone[0].server | grep -c "${dns_info}") == "1" ]; then
+				logger -t "mwan3-policy-sw" "ChinaTelecom DNS existed detected, Removing ChinaTelecom DNS ..."
+				uci del unbound.@zone[0].server
+				uci commit unbound
+				/etc/init.d/unbound restart
+			fi
+		fi
+		;;
+		chinamobile)
+		if [ ${cm_interface_state} -gt 0 ]; then
+			let cm_interface_state--
+		fi
+		echo $cm_interface_state > /tmp/cm_interface_state
+		dns_info=$(cat /tmp/resolv.conf.d/resolv.conf.cm)
+		if [ "$cm_interface_state" == "0" ]; then
+			logger -t "mwan3-policy-sw" "ChinaMobile interfaces are all offline, destroying NFT Sets..."
+
+			destroy_nft_set "$cmipset"
+			destroy_nft_set "$cmipset6"
+
+			if [ $(uci show unbound.@zone[0].server | grep -c "${dns_info}") == "1" ]; then
+				logger -t "mwan3-policy-sw" "Chinamobile DNS existed detected, Removing Chinamobile DNS ..."
+				uci del unbound.@zone[0].server
+				uci commit unbound
+				/etc/init.d/unbound restart
+			fi
+		fi
+		;;
+	esac
+fi
