@@ -15,6 +15,7 @@
 #include <linux/types.h>
 #include <linux/wait.h>
 #include <linux/io.h>
+#include <linux/qca_edma.h>
 #include <net/dsa.h>
 
 #define QCA_PPE_MAX_PORTS		8
@@ -241,6 +242,10 @@
 /* --- IPR: the ingress parser (base 0x002000; 0x1e0000 only on APPE) --- */
 #define PPE_IPR_BASE			0x002000
 
+/* Whether the parser reads a port's outer 802.1ad tag as an S-tag (core) */
+#define PPE_PORT_PARSING(port)		(PPE_IPR_BASE + (port) * 0x4)
+#define   PPE_PORT_PARSING_CORE		BIT(0)
+
 /* Eight TCP flag patterns, two to a register; a packet whose flags match a
  * pattern under its mask raises exception PPE_EXCEP_TCP_FLAGS(n).
  */
@@ -289,6 +294,8 @@
 #define   PPE_XLT_PORT_BMP		GENMASK(8, 1)
 #define   PPE_XLT_SKEY_FMT		GENMASK(11, 9)
 #define   PPE_XLT_SKEY_UNTAGGED		1
+#define   PPE_XLT_SKEY_VID_INCL		BIT(12)
+#define   PPE_XLT_SKEY_VID		GENMASK(24, 13)
 #define   PPE_XLT_CKEY_FMT_0		BIT(31)
 
 #define PPE_XLT_RULE_W1(idx)		(PPE_IVLAN_BASE + 0x2000 + (idx) * 0x10 + 0x4)
@@ -297,6 +304,7 @@
 #define   PPE_XLT_CKEY_VID		GENMASK(14, 3)
 
 #define PPE_XLT_ACTION_TBL(idx)		(PPE_IVLAN_BASE + 0x4000 + (idx) * 0x10)
+#define   PPE_XLT_SVID_CMD		GENMASK(2, 1)
 #define   PPE_XLT_CVID_CMD		GENMASK(16, 15)
 #define   PPE_XLT_CVID			GENMASK(28, 17)
 
@@ -322,6 +330,8 @@
 #define   PPE_EG_XLT_CKEY_FMT		GENMASK(8, 6)
 
 #define PPE_EG_XLT_ACTION(idx)		(PPE_PTX_BASE + 0xd000 + (idx) * 0x8)
+#define   PPE_EG_XLT_SVID_CMD		GENMASK(2, 1)
+#define   PPE_EG_XLT_SVID		GENMASK(14, 3)
 #define   PPE_EG_XLT_CVID_CMD		GENMASK(16, 15)
 #define   PPE_EG_XLT_CVID		GENMASK(28, 17)
 #define   PPE_EG_XLT_CVID_ADD		1
@@ -344,6 +354,7 @@
 #define   PPE_EG_QUEUE_CNT_EN		BIT(2)
 
 #define PPE_PORT_EG_VLAN(port)		(PPE_PTX_BASE + 0x420 + (port) * 0x4)
+#define   PPE_PORT_EG_VLAN_CORE		BIT(0)
 #define   PPE_PORT_EG_VLAN_CTAG_MODE	GENMASK(2, 1)
 #define   PPE_PORT_EG_VLAN_STAG_MODE	GENMASK(4, 3)
 #define   PPE_PORT_EG_VSI_TAG_EN	BIT(5)
@@ -542,6 +553,14 @@
 #define PPE_FDB_RD_OP_DATA0		(PPE_L2_BASE + 0x260)
 #define PPE_FDB_RD_OP_DATA1		(PPE_L2_BASE + 0x264)
 #define PPE_FDB_RD_OP_DATA2		(PPE_L2_BASE + 0x268)
+
+/* Per service code: a valid port names the frame's destination, or with
+ * DIR_SRC its source.
+ */
+#define PPE_IN_L2_SERVICE_TBL(sc)	(PPE_L2_BASE + 0x4000 + (sc) * 0x10)
+#define   PPE_IN_L2_SC_DST_VALID	BIT(0)
+#define   PPE_IN_L2_SC_DST_PORT		GENMASK(4, 1)
+#define   PPE_IN_L2_SC_DIR_SRC		BIT(5)
 
 #define PPE_MIRROR_ANALYZER		(PPE_L2_BASE + 0x40)
 #define   PPE_MIRROR_IN_ANALYZER	GENMASK(5, 0)
@@ -831,6 +850,8 @@
 #define   PPE_FLOW_E_IPV6_OFF		140
 #define   PPE_FLOW_E_PRI_PROFILE_OFF	63
 #define   PPE_FLOW_E_PRI_PROFILE_LEN	5
+#define   PPE_FLOW_E_SERVICE_CODE_OFF	68
+#define   PPE_FLOW_E_SERVICE_CODE_LEN	8
 
 #define   PPE_FLOW_E_TYPE_IPV6		BIT(1)
 #define PPE_IN_NEXTHOP_TBL(i)		(PPE_L3_BASE + 0x60000 + (i) * 0x10)
@@ -842,6 +863,10 @@
 #define   PPE_NEXTHOP_PORT_LEN		8
 #define   PPE_NEXTHOP_POST_L3_IF_OFF	9
 #define   PPE_NEXTHOP_POST_L3_IF_LEN	8
+#define   PPE_NEXTHOP_STAG_FMT_OFF	18
+#define   PPE_NEXTHOP_STAG_FMT_LEN	1
+#define   PPE_NEXTHOP_SVID_OFF		19
+#define   PPE_NEXTHOP_SVID_LEN		12
 #define   PPE_NEXTHOP_CTAG_FMT_OFF	31
 #define   PPE_NEXTHOP_CTAG_FMT_LEN	1
 #define   PPE_NEXTHOP_CVID_OFF		32
@@ -1248,6 +1273,14 @@
 #define PPE_EG_UNMODIFIED		2
 
 #define PPE_MAX_SERVICE_CODES		256
+/* The service code of the frames a flow entry routes to the CPU port for
+ * ppe_flow_xmit(). Its L2 entry names the CPU port as the destination, and the
+ * queue map puts the frames on the CPU port's flow queues, QCA_EDMA_FLOW_QUEUE
+ * on, apart from the rest of the CPU port's traffic. QCA's nss-ppe gives code
+ * 17 the same use, a flow redirected to a host core with the CPU port as its
+ * destination; nothing else in this driver sets it.
+ */
+#define PPE_SC_HOST_FLOW		17
 #define PPE_MAX_CPU_CODES		256
 #define PPE_MAX_VPORT			256
 
@@ -1324,10 +1357,35 @@ struct ppe_res {
 struct ppe_uplink {
 	u16 ref;
 	u16 vid;
+	/* The S-tag VID the uplink is keyed on, the C-tag inside being vid
+	 * or none, or 0 for an uplink keyed on the C-tag alone.
+	 */
+	u16 svid;
 	u8 port;
 	s8 vsi;
 	s8 mymac;
 	int xlt;
+};
+
+/* A user port of another switch whose tagger is built on tag_8021q, and whose
+ * conduit is a port of this switch. On the conduit its frames are 802.1Q
+ * frames in a VLAN of the switch's tag_8021q plan, so for the flow code the
+ * port is a VLAN on that port of this switch.
+ *
+ * @vid: the tag_8021q VLAN of the port: its standalone VID, or the bridge VID
+ *	 while it is in a bridge. A VLAN-aware bridge carries its own VLANs
+ *	 instead (ppe_sw_port_vid()).
+ * @br: ifindex of the bridge the port is in, or 0.
+ * @port: the port of this switch the conduit is.
+ * @stag: the tagger sends the VLAN in an 802.1ad tag, the S-tag, with a
+ *	  user's 802.1Q VLAN inside as the C-tag; the conduit's port is then a
+ *	  core port (ppe_sw_core_set()).
+ */
+struct ppe_sw_port {
+	u16 vid;
+	int br;
+	u8 port;
+	bool stag;
 };
 
 struct ppe_pppoe_session {
@@ -1504,8 +1562,11 @@ struct qca_ppe_priv {
 	 */
 	struct ppe_flow_entry __rcu **flow_slot;
 	atomic_t flow_xmit_drop;
-	/* frames whose index names a flow they are not of */
-	atomic_t flow_xmit_stale;
+	/* frames whose index names a flow whose tuple they do not carry,
+	 * and frames whose headers end before the tuple
+	 */
+	atomic_t flow_xmit_other_flow;
+	atomic_t flow_xmit_unparsed;
 	/* frames meant for the download shaper that found no device to pass */
 	atomic_t flow_shaper_miss;
 	/* The shaper devices this driver created for a direction, download
@@ -1536,19 +1597,48 @@ struct qca_ppe_priv {
 	char uplink_name[IFNAMSIZ];
 	/* Where the uplink device meets the switch: the port, and the VLAN and
 	 * PPPoE session on it, zero for none. ul_port is -1 while the path is
-	 * not known. Written under flow_lock.
+	 * not known. ul_tpid is the VLAN's protocol, zero when the port
+	 * carries more than one tag. ul_dev is the uplink_dev the path was resolved
+	 * for, zero when the upload shaper's device stood in. Written under
+	 * flow_lock and ul_seq.
 	 */
+	int ul_dev;
 	int ul_port;
 	u16 ul_vid;
+	__be16 ul_tpid;
 	u16 ul_sid;
+	/* The tag_8021q switch port (struct ppe_sw_port) the path ends at,
+	 * by ifindex, or 0; ul_port is -1 while the port's VID cannot be
+	 * taken for the uplink's. Written under flow_lock.
+	 */
+	int ul_sw;
+	/* The path is walked again before a flow is built: it ended at a
+	 * bridged ul_sw, or such a walk stopped short of any port since.
+	 */
+	bool ul_br_walk;
+	/* The VLAN above ul_sw on the path, and the S-tag VID of the uplink
+	 * when ul_sw's switch tags in 802.1ad (ul_vid is then the C-tag's).
+	 */
+	u16 ul_sw_vlan;
+	u16 ul_svid;
 	/* The PPPoE peer's address and the uplink's own, as u64, for upload
-	 * frames the shaper device builds itself; read locklessly.
+	 * frames the shaper device builds itself.
 	 */
 	u64 ul_h_dest;
 	u64 ul_h_source;
+	/* Lets the shaper's transmit path, which does not take flow_lock, read
+	 * the uplink's path above as one.
+	 */
+	seqlock_t ul_seq;
 	u16 l3_if_ref[PPE_VSI_MAX];
 	struct ppe_uplink uplink[PPE_PPPOE_SESSIONS];
 	struct ppe_pppoe_session pppoe[PPE_PPPOE_SESSIONS];
+	/* The tag_8021q switch ports behind ports of this switch, by ifindex;
+	 * written from the netdev notifier under rtnl and both flow locks.
+	 */
+	struct xarray sw_ports;
+	/* How many of them an 802.1ad tagging switch has behind each port */
+	u8 sw_core[QCA_PPE_MAX_PORTS];
 	u32 flow_reject[PPE_REJECT_MAX];
 	/* Which devices the NSS firmware forwards to, while it runs. */
 	bool (__rcu *fw_carries)(int ifindex);

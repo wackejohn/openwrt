@@ -305,8 +305,10 @@ static int ppe_offload_show(struct seq_file *s, void *data)
 	seq_printf(s, "%-24s %u\n", "stale", priv->flow_stale);
 	seq_printf(s, "%-24s %u\n", "xmit_drop",
 		   atomic_read(&priv->flow_xmit_drop));
-	seq_printf(s, "%-24s %u\n", "xmit_stale",
-		   atomic_read(&priv->flow_xmit_stale));
+	seq_printf(s, "%-24s %u\n", "xmit_other_flow",
+		   atomic_read(&priv->flow_xmit_other_flow));
+	seq_printf(s, "%-24s %u\n", "xmit_unparsed",
+		   atomic_read(&priv->flow_xmit_unparsed));
 	seq_printf(s, "%-24s %u\n", "shaper_miss",
 		   atomic_read(&priv->flow_shaper_miss));
 	seq_printf(s, "%-24s %u\n", "shaper_busy",
@@ -325,12 +327,16 @@ static int ppe_offload_show(struct seq_file *s, void *data)
 	guard(mutex)(&priv->vlan_lock);
 	for (i = 0; i < PPE_PPPOE_SESSIONS; i++) {
 		const struct ppe_uplink *up = &priv->uplink[i];
-		char name[24];
+		char name[36];
 
 		if (!up->ref)
 			continue;
-		snprintf(name, sizeof(name), "uplink_port%u_vid%u", up->port,
-			 up->vid);
+		if (up->svid)
+			snprintf(name, sizeof(name), "uplink_port%u_svid%u_vid%u",
+				 up->port, up->svid, up->vid);
+		else
+			snprintf(name, sizeof(name), "uplink_port%u_vid%u",
+				 up->port, up->vid);
 		seq_printf(s, "%-24s %u\n", name, up->ref);
 	}
 
