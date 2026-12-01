@@ -198,6 +198,10 @@ define Package/libpthread/config
 	endmenu
 endef
 
+define Package/libpthread/extra_provides
+    echo "libpthread.so.0"
+endef
+
 
 define Package/libthread-db
 $(call Package/libc/Default)
@@ -249,6 +253,10 @@ define Package/librt/config
 		default "./lib/librt{-*.so,.so.*}"
 
 	endmenu
+endef
+
+define Package/librt/extra_provides
+	echo "librt.so.0"
 endef
 
 
@@ -441,6 +449,12 @@ ifeq ($(CONFIG_EXTERNAL_TOOLCHAIN),)
 		$(TOOLCHAIN_DIR)/lib/libc.so.* \
 		$(TOOLCHAIN_DIR)/lib/libuClibc-$(LIBC_SO_VERSION).so \
 		$(1)/lib/
+	for file in libcrypt libdl libm libutil; do \
+		$(CP) \
+			$(TOOLCHAIN_DIR)/lib/$$$$file.so.* \
+			$(TOOLCHAIN_DIR)/lib/$$$$file-$(LIBC_SO_VERSION).so \
+			$(1)/lib/; \
+	done
 	$(CP) \
 		$(PKG_BUILD_DIR)/libuClibc-* \
 		$(1)/lib/
@@ -474,12 +488,10 @@ ifeq ($(CONFIG_EXTERNAL_TOOLCHAIN),)
 
   define Package/libpthread/install
 	$(INSTALL_DIR) $(1)/lib
-  ifneq ($(CONFIG_USE_MUSL)$(CONFIG_USE_UCLIBC),y)
 	$(CP) \
 		$(TOOLCHAIN_DIR)/lib/libpthread.so.* \
 		$(TOOLCHAIN_DIR)/lib/libpthread-$(LIBC_SO_VERSION).so \
 		$(1)/lib/
-  endif
   endef
 
   define Package/libthread-db/install
@@ -499,12 +511,10 @@ ifeq ($(CONFIG_EXTERNAL_TOOLCHAIN),)
 
   define Package/librt/install
 	$(INSTALL_DIR) $(1)/lib
-  ifneq ($(CONFIG_USE_MUSL)$(CONFIG_USE_UCLIBC),y)
 	$(CP) \
 		$(TOOLCHAIN_DIR)/lib/librt.so.* \
 		$(TOOLCHAIN_DIR)/lib/librt-$(LIBC_SO_VERSION).so \
 		$(1)/lib/
-  endif
   endef
 
   define Package/ldd/install

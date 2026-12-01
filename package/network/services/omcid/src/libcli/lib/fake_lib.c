@@ -1,0 +1,10 @@
+int cli_core_setup__file() { return 0; }
+int cli_pipe_init() { return 0; }
+int cli_console_run() { return 0; }
+int cli_dummy_if_start() { return 0; }
+int cli_pipe_release() { return 0; }
+int cli_core_release() { return 0; }
+int cli_core_cmd_arg_exec__file() { return 0; }
+int cli_check_help__file() { return 0; }
+int cli_sscanf() { return 0; }
+int cli_core_key_add__file() { return 0; }

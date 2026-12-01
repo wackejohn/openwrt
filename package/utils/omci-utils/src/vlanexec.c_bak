@@ -1,0 +1,1250 @@
+/*
+ * vlanexec.c - vlanexec.sh 1:1 C 实现
+ * OLT IOP. uClibc 0.9.33, GCC 5.5, OpenWrt 19.07 Lantiq
+ * 使用 /opt/lantiq/bin/omci_pipe (C 版)
+ */
+
+/* [关键] 启用 POSIX 扩展功能 (包括 usleep, popen 等) */
+#define _POSIX_C_SOURCE 200809L
+#define _DEFAULT_SOURCE
+#define _BSD_SOURCE
+#include "shell_str.h"
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <unistd.h>
+#include <ctype.h>
+
+#define ONU            "/opt/lantiq/bin/onu"
+#define UCI            "/sbin/uci"
+#define OMCI           "/opt/lantiq/bin/omci_pipe"
+#define OMCI_SIMULATE  "/opt/lantiq/bin/omci_simulate_sh"
+#define GTOP           "/opt/lantiq/bin/gtop"
+#define OTOP           "/opt/lantiq/bin/otop"
+#define OPTIC          "/opt/lantiq/bin/optic"
+
+/* ---------- 全局状态（对应脚本变量） ---------- */
+int initflag;
+int totalizerflag;
+int collectflag;
+int stateflag;
+int logflag;
+int rebootwaitnum;
+int reboottrynum;
+char tryreboot[32];
+char totalrebootwait[32];
+char totalreboottry[32];
+char rebootlog[32];
+char uvlan[64];
+char mtvlan[64];
+char tvlan[256];
+char mvlan[64];
+char mvlansource[64];
+char igmpversion[32];
+char forcemerule[32];
+char forceme309[32];
+char forceuvlan[32];
+char vlandebug[32];
+char olt_type[32];
+int pptp_uni_bridge;
+int me171;           /* 当前 ME171 实例，-1 表示未设置 */
+int me309;           /* 当前 ME309 实例，-1 表示未设置 */
+
+static char cmd_buf[SHELL_CMD_BUF];
+static char line_buf[SHELL_LINE_MAX];
+static char small_buf[128];
+
+static void logger_vlanexec(const char *msg)
+{
+    snprintf(cmd_buf, sizeof(cmd_buf), "logger -t \"[vlanexec]\" \"%s\"", msg);
+    shell_run_cmd_no_capture(cmd_buf);
+}
+
+static void logger_vlan(const char *msg)
+{
+    snprintf(cmd_buf, sizeof(cmd_buf), "logger -t \"[vlan]\" \"%s\"", msg);
+    shell_run_cmd_no_capture(cmd_buf);
+}
+
+/* ---------- status ---------- */
+/* 解析 onu ploamsg 输出中的 curr_state=N，返回 '0'..'9'；未找到则退回 cut -b 24 */
+static char status_char(void)
+{
+	snprintf(cmd_buf, sizeof(cmd_buf), "%s ploamsg", ONU);
+	if (shell_run_cmd(cmd_buf, cmd_buf, sizeof(cmd_buf)) != 0) {
+		logger_vlanexec("Error executing ploamsg");
+		return 0;
+	}
+	const char *p = strstr(cmd_buf, "curr_state=");
+	if (p) {
+		p += 11; /* skip "curr_state=" */
+		if (*p >= '0' && *p <= '9')
+		return *p;
+	}
+	return shell_char_at(cmd_buf, 24);
+}
+
+static char optic_char(void)
+{
+	snprintf(cmd_buf, sizeof(cmd_buf), "%s bosa_rx_status_get", OPTIC);
+	if (shell_run_cmd(cmd_buf, cmd_buf, sizeof(cmd_buf)) != 0) {
+		logger_vlanexec("Error executing bosa_rx_status_get");
+		return 0;
+	}
+	const char *p = strstr(cmd_buf, "loss_of_signal=");
+	if (p) {
+		p += 15; /* skip "loss_of_signal=" */
+		if (*p >= '0' && *p <= '2')
+		return *p;
+	}
+	return shell_char_at(cmd_buf, 166);
+}
+
+/* ---------- reboottry ---------- */
+static void reboottry_fn(void)
+{
+    int total_try = atoi(totalreboottry);
+    if (reboottrynum >= total_try) return;
+    if (rebootlog[0] && strcmp(rebootlog, "1") == 0) {
+        shell_run_cmd_no_capture("/opt/lantiq/bin/debug");
+        shell_run_cmd_no_capture("cp /tmp/log/one_click /root 2>/dev/null");
+    }
+    reboottrynum++;
+    snprintf(cmd_buf, sizeof(cmd_buf), "fw_setenv reboottry %d", reboottrynum);
+    shell_run_cmd_no_capture(cmd_buf);
+    shell_run_cmd_no_capture("fw_setenv rebootcause 1");
+    shell_run_cmd_no_capture("reboot -f");
+    exit(0);
+}
+
+/* ---------- resetreboottry ---------- */
+static void resetreboottry(void)
+{
+    shell_run_cmd_no_capture("fw_setenv reboottry 0");
+}
+
+/* ---------- rest ---------- */
+static void rest(void)
+{
+    int time_sec = (stateflag < 20) ? 5 : 15;
+    sleep((unsigned)time_sec);
+}
+
+/* ---------- resetrebootwait ---------- */
+static void resetrebootwait_fn(void)
+{
+    rebootwaitnum = 0;
+}
+
+/* ---------- resetlogflag ---------- */
+static void resetlogflag_fn(void)
+{
+    logflag = 0;
+}
+
+/* ---------- oltstatus1 ---------- */
+/* ---------- oltstatus1 ---------- */
+static void oltstatus1_fn(void)
+{
+    if (!shell_file_exists("/tmp/oltstatus1"))
+        shell_write_file("/tmp/oltstatus1", "0");
+    shell_read_file("/tmp/oltstatus1", line_buf, sizeof(line_buf));
+    shell_trim(line_buf);
+
+    // [修正] 加上 " || true"，防止 grep 没找到时返回 1 导致报错
+    shell_run_cmd("dmesg | grep -c \"FSM O5\" || true", cmd_buf, sizeof(cmd_buf));
+
+    shell_trim(cmd_buf);
+    if (strcmp(line_buf, cmd_buf) != 0) {
+        logger_vlanexec("FSM O5 detected ...");
+        totalizerflag++;
+    }
+    shell_write_file("/tmp/oltstatus1", cmd_buf);
+}
+
+/* ---------- oltstatus2 ---------- */
+static void oltstatus2_fn(void)
+{
+    if (!shell_file_exists("/tmp/oltstatus2"))
+        shell_write_file("/tmp/oltstatus2", "0");
+    shell_read_file("/tmp/oltstatus2", line_buf, sizeof(line_buf));
+    shell_trim(line_buf);
+    shell_run_cmd("dmesg | grep -c \"PLOAM Rx - message lost\" || true", cmd_buf, sizeof(cmd_buf));
+    shell_trim(cmd_buf);
+    if (strcmp(line_buf, cmd_buf) != 0) {
+        logger_vlanexec("PLOAM Rx - message lost detected ...");
+        totalizerflag++;
+    }
+    shell_write_file("/tmp/oltstatus2", cmd_buf);
+}
+
+/* ---------- resetparameter ---------- */
+static void resetparameter(void)
+{
+    initflag = 0;
+    totalizerflag = 0;
+    stateflag = 0;
+    shell_ls_grep("/tmp", "uvlandata", small_buf, sizeof(small_buf));
+    if (small_buf[0]) {
+        snprintf(cmd_buf, sizeof(cmd_buf), "rm -f /tmp/uvlandata");
+        shell_run_cmd_no_capture(cmd_buf);
+    }
+    shell_ls_grep("/tmp", "mvlandata", small_buf, sizeof(small_buf));
+    if (small_buf[0]) {
+        shell_run_cmd_no_capture("rm -f /tmp/mvlandata");
+    }
+    shell_ls_grep("/tmp", "mvlansourcedata", small_buf, sizeof(small_buf));
+    if (small_buf[0]) {
+        shell_run_cmd_no_capture("rm -f /tmp/mvlansourcedata");
+    }
+    shell_ls_grep("/tmp", "mibcounter", small_buf, sizeof(small_buf));
+    if (small_buf[0]) {
+        shell_run_cmd_no_capture("rm -f /tmp/mibcounter");
+    }
+    int tvlannum = shell_count_char(tvlan, ':');
+    for (int i = 1; i <= tvlannum; i++) {
+        int tvlanseqa = i;
+        int tvlanseqb = i;
+        snprintf(small_buf, sizeof(small_buf), "vlan%d", tvlanseqa);
+        shell_ls_grep("/tmp", small_buf, line_buf, sizeof(line_buf));
+        if (!line_buf[0]) {
+            snprintf(small_buf, sizeof(small_buf), "vlan%d", tvlanseqb);
+            shell_ls_grep("/tmp", small_buf, line_buf, sizeof(line_buf));
+        }
+        if (line_buf[0]) {
+            snprintf(cmd_buf, sizeof(cmd_buf), "rm -f /tmp/vlan%d /tmp/vlan%d", tvlanseqa, tvlanseqb);
+            shell_run_cmd_no_capture(cmd_buf);
+        }
+    }
+}
+
+/* ---------- olttype ---------- */
+static void olttype_fn(void)
+{
+    for (int i = 0; i < 30; i++) {
+        snprintf(cmd_buf, sizeof(cmd_buf), "%s meadg 131 0 1", OMCI);
+        shell_run_cmd(cmd_buf, cmd_buf, sizeof(cmd_buf));
+        /* 取第一行并解析 attr_data */
+        shell_line_n(cmd_buf, 1, line_buf, sizeof(line_buf));
+        shell_meadg_attr(line_buf, olt_type, sizeof(olt_type));
+        shell_remove_whitespace(olt_type);
+        if (!olt_type[0]) strcpy(olt_type, "20202020");
+
+        snprintf(cmd_buf, sizeof(cmd_buf), "%s meadg 45 1 1", OMCI);
+        shell_run_cmd(cmd_buf, cmd_buf, sizeof(cmd_buf));
+        shell_line_n(cmd_buf, 1, line_buf, sizeof(line_buf));
+        shell_meadg_attr(line_buf, small_buf, sizeof(small_buf));
+        shell_remove_whitespace(small_buf);
+
+        if (strcmp(olt_type, "20202020") != 0 && small_buf[0]) {
+            break;
+        }
+        logger_vlanexec("olt type and spanning tree not detected, waiting ...");
+        sleep(2);
+    }
+    snprintf(cmd_buf, sizeof(cmd_buf), "olt type:%s", olt_type);
+    shell_write_file("/tmp/collect", cmd_buf);
+}
+
+/* ---------- extendvlan ---------- */
+static void extendvlan_fn(void)
+{
+    snprintf(cmd_buf, sizeof(cmd_buf), "%s md", OMCI);
+    shell_run_cmd(cmd_buf, cmd_buf, sizeof(cmd_buf));
+    shell_grep_first_line(cmd_buf, "Extended VLAN conf data", line_buf, sizeof(line_buf));
+    if (!line_buf[0]) {
+        shell_append_file("/tmp/collect", "\nextendvlan null");
+        return;
+    }
+    shell_md_instance(line_buf, small_buf, sizeof(small_buf));
+    shell_trim(small_buf);
+    snprintf(line_buf, sizeof(line_buf), "\nextendvlan instance:%s", small_buf[0] ? small_buf : "?");
+    shell_append_file("/tmp/collect", line_buf);
+}
+
+/* ---------- bridgeget ---------- */
+static void bridgeget_fn(void)
+{
+    static char md_buf[SHELL_CMD_BUF];
+    snprintf(cmd_buf, sizeof(cmd_buf), "%s md", OMCI);
+    shell_run_cmd(cmd_buf, md_buf, sizeof(md_buf));
+    int number = shell_grep_count(md_buf, "Bridge config data");
+    snprintf(line_buf, sizeof(line_buf), "\nbridge number is:%d", number);
+    shell_append_file("/tmp/collect", line_buf);
+
+    const char *p = md_buf;
+    while (*p) {
+        const char *eol = strchr(p, '\n');
+        size_t len = eol ? (size_t)(eol - p) : strlen(p);
+        if (len >= sizeof(line_buf)) len = sizeof(line_buf) - 1;
+        memcpy(line_buf, p, len);
+        line_buf[len] = '\0';
+        if (strstr(line_buf, "Bridge port config data")) {
+            shell_md_instance(line_buf, small_buf, sizeof(small_buf));
+            shell_trim(small_buf);
+            if (!small_buf[0]) { if (eol) p = eol + 1; else break; continue; }
+            int inst = atoi(small_buf);
+            snprintf(cmd_buf, sizeof(cmd_buf), "%s meadg 47 %d 3", OMCI, inst);
+            shell_run_cmd(cmd_buf, cmd_buf, sizeof(cmd_buf));
+            shell_line_n(cmd_buf, 1, line_buf, sizeof(line_buf));
+            shell_meadg_attr(line_buf, small_buf, sizeof(small_buf));
+            shell_remove_whitespace(small_buf);
+            char me47_tptype[32];
+            strncpy(me47_tptype, small_buf, sizeof(me47_tptype) - 1);
+            me47_tptype[sizeof(me47_tptype)-1] = '\0';
+
+            snprintf(cmd_buf, sizeof(cmd_buf), "%s meadg 47 %d 4", OMCI, inst);
+            shell_run_cmd(cmd_buf, cmd_buf, sizeof(cmd_buf));
+            shell_line_n(cmd_buf, 1, line_buf, sizeof(line_buf));
+            shell_meadg_attr(line_buf, small_buf, sizeof(small_buf));
+            shell_remove_whitespace(small_buf);
+            char me47_tpptr[32];
+            strncpy(me47_tpptr, small_buf, sizeof(me47_tpptr) - 1);
+            me47_tpptr[sizeof(me47_tpptr)-1] = '\0';
+
+            snprintf(line_buf, sizeof(line_buf), "\nBridge port config data:%s,%s", me47_tptype, me47_tpptr);
+            shell_append_file("/tmp/collect", line_buf);
+            if (strcmp(me47_tptype, "01") == 0 && strcmp(me47_tpptr, "0101") == 0) {
+                shell_append_file("/tmp/collect", "\npptp uni brige port already created");
+                return;
+            }
+            if (strcmp(me47_tptype, "0b") == 0) {
+                shell_append_file("/tmp/collect", "\nveip bridge port created");
+                return;
+            }
+        }
+        if (!eol) break;
+        p = eol + 1;
+    }
+    shell_append_file("/tmp/collect", "\nwarning: pptp uni brige port or veip bridge port not created!!!!");
+}
+
+/* ---------- collect ---------- */
+static void collect_fn(void)
+{
+    olttype_fn();
+    extendvlan_fn();
+    bridgeget_fn();
+}
+
+/* ---------- mibdata ---------- */
+static void mibdata_fn(void)
+{
+    shell_ls_grep("/tmp", "mibcounter", small_buf, sizeof(small_buf));
+    if (!small_buf[0]) {
+        snprintf(cmd_buf, sizeof(cmd_buf), "%s meadg 2 0 1", OMCI);
+        shell_run_cmd(cmd_buf, cmd_buf, sizeof(cmd_buf));
+        shell_line_n(cmd_buf, 1, line_buf, sizeof(line_buf));
+        shell_meadg_attr(line_buf, small_buf, sizeof(small_buf));
+        shell_remove_whitespace(small_buf);
+        shell_write_file("/tmp/mibcounter", small_buf);
+    } else {
+        snprintf(cmd_buf, sizeof(cmd_buf), "%s meadg 2 0 1", OMCI);
+        shell_run_cmd(cmd_buf, cmd_buf, sizeof(cmd_buf));
+        shell_line_n(cmd_buf, 1, line_buf, sizeof(line_buf));
+        shell_meadg_attr(line_buf, small_buf, sizeof(small_buf));
+        shell_remove_whitespace(small_buf);
+        shell_read_file("/tmp/mibcounter", line_buf, sizeof(line_buf));
+        shell_trim(line_buf);
+        if (strcmp(small_buf, line_buf) != 0) {
+            logger_vlanexec("mib data unsync");
+            shell_write_file("/tmp/mibcounter", small_buf);
+            totalizerflag++;
+        }
+    }
+}
+
+/* ---------- mecounter ---------- */
+static void mecounter_fn(void)
+{
+    snprintf(cmd_buf, sizeof(cmd_buf), "%s meadg 2 0 1", OMCI);
+    shell_run_cmd(cmd_buf, cmd_buf, sizeof(cmd_buf));
+    shell_line_n(cmd_buf, 1, line_buf, sizeof(line_buf));
+    shell_meadg_attr(line_buf, small_buf, sizeof(small_buf));
+    shell_remove_whitespace(small_buf);
+
+    long current_1 = shell_hex_to_long(small_buf);
+    if (current_1 < 0) return;
+
+    // [修正] 防止下溢：如果当前值小于 3，则不减或重置为 0
+    unsigned long current_4;
+    if (current_1 >= 3) {
+        current_4 = (unsigned long)current_1 - 3;
+    } else {
+        current_4 = 0; // 或者保持原值，视具体需求而定，这里安全起见设为0
+    }
+
+    shell_hex((uint32_t)current_4, small_buf, sizeof(small_buf));
+    snprintf(cmd_buf, sizeof(cmd_buf), "%s meads 2 0 1 %s", OMCI, small_buf);
+    shell_run_cmd_no_capture(cmd_buf);
+
+    if (vlandebug[0]) {
+        snprintf(line_buf, sizeof(line_buf), "meconunter: %s .", small_buf);
+        logger_vlan(line_buf);
+    }
+}
+
+/* ---------- me171create ---------- */
+static void me171create_fn(int createflag)
+{
+    snprintf(cmd_buf, sizeof(cmd_buf), "%s md", OMCI);
+    shell_run_cmd(cmd_buf, cmd_buf, sizeof(cmd_buf));
+    shell_grep_first_line(cmd_buf, "Extended VLAN conf data", line_buf, sizeof(line_buf));
+    if (line_buf[0]) {
+        shell_md_instance(line_buf, small_buf, sizeof(small_buf));
+        shell_trim(small_buf);
+        me171 = small_buf[0] ? atoi(small_buf) : -1;
+    } else {
+        me171 = -1;
+    }
+    int me171_line = shell_grep_count(cmd_buf, "Extended VLAN conf data");
+    if (me171_line > 1 && me171 >= 0) {
+        snprintf(cmd_buf, sizeof(cmd_buf), "%s meadg 171 %d 7", OMCI, me171);
+        shell_run_cmd(cmd_buf, cmd_buf, sizeof(cmd_buf));
+        shell_line_n(cmd_buf, 1, line_buf, sizeof(line_buf));
+        shell_meadg_attr(line_buf, small_buf, sizeof(small_buf));
+        shell_remove_whitespace(small_buf);
+        if (strcmp(small_buf, "0101") == 0) {
+            if (vlandebug[0]) {
+                snprintf(line_buf, sizeof(line_buf), "me171 value: %d", me171);
+                logger_vlan(line_buf);
+            }
+        }
+    }
+    int me47_instance = pptp_uni_bridge;
+    if (createflag == 0) {
+        if (me171 < 0 && vlandebug[0])
+            logger_vlan("me171 value should not be null.");
+    } else if (createflag == 1) {
+        if (me171 < 0) {
+            char me171_instance_2[8], me171_instance_3[32];
+            shell_hex4((uint32_t)me47_instance, me171_instance_2, sizeof(me171_instance_2));
+            shell_hex_to_spaced(me171_instance_2, me171_instance_3, sizeof(me171_instance_3));
+            shell_trim(me171_instance_3);
+            char src[32], dst[32];
+            if (shell_read_file_line_n("/etc/me171", 2, line_buf, sizeof(line_buf)) != 0)
+                return;
+            shell_substr(line_buf, 43, 50, src, sizeof(src));
+            snprintf(dst, sizeof(dst), "ab %s", me171_instance_3);
+            shell_file_replace_first("/etc/me171", src, dst);
+            snprintf(cmd_buf, sizeof(cmd_buf), "%s /etc/me171", OMCI_SIMULATE);
+            shell_run_cmd_no_capture(cmd_buf);
+            sleep(5);
+            mecounter_fn();
+            if (vlandebug[0]) {
+                // [修正] 使用 snprintf 格式化整数变量
+                snprintf(line_buf, sizeof(line_buf), "me171 value: %d, creating ...", me47_instance);
+                logger_vlan(line_buf);
+            }
+            me171 = me47_instance;
+        }
+    } else {
+        if (vlandebug[0])
+            logger_vlan("create me171 value error.");
+    }
+}
+
+/* ---------- me47pptpunibridge ---------- */
+/* vlanexec.c */
+
+static void me47pptpunibridge_fn(void)
+{
+    // 定义足够大的缓冲区存放 md 命令的完整输出
+    static char md_buf2[SHELL_CMD_BUF];
+
+    // 定义用于收集所有实例 ID 的字符串缓冲区
+    char instance_list[256] = {0};
+
+    // 标记是否找到目标实例，-1 表示未找到
+    int found_target_id = -1;
+
+    // 1. 获取 Spanning Tree (生成树) 配置，后续配置需要用到
+    snprintf(cmd_buf, sizeof(cmd_buf), "%s meadg 45 1 1", OMCI);
+    shell_run_cmd(cmd_buf, line_buf, sizeof(line_buf));
+    shell_line_n(line_buf, 1, line_buf, sizeof(line_buf));
+    shell_meadg_attr(line_buf, small_buf, sizeof(small_buf));
+    shell_remove_whitespace(small_buf);
+
+    char spanning_tree[64];
+    strncpy(spanning_tree, small_buf, sizeof(spanning_tree) - 1);
+    spanning_tree[sizeof(spanning_tree)-1] = '\0';
+
+    // 2. 获取所有 MAC Bridge Port Config Data (ME 47) 的列表
+    snprintf(cmd_buf, sizeof(cmd_buf), "%s md", OMCI);
+    shell_run_cmd(cmd_buf, md_buf2, sizeof(md_buf2));
+
+    // 3. 遍历 MD 表输出
+    const char *p = md_buf2;
+    while (*p) {
+        // 提取一行
+        const char *eol = strchr(p, '\n');
+        size_t len = eol ? (size_t)(eol - p) : strlen(p);
+        if (len >= sizeof(line_buf)) len = sizeof(line_buf) - 1;
+
+        memcpy(line_buf, p, len);
+        line_buf[len] = '\0';
+
+        // 检查是否是 ME 47 的数据行
+        if (strstr(line_buf, "Bridge port config data")) {
+            // 解析实例 ID
+            shell_md_instance(line_buf, small_buf, sizeof(small_buf));
+            shell_trim(small_buf);
+
+            // 如果解析失败或为空，跳过
+            if (!small_buf[0]) {
+                if (!eol) break;
+                p = eol + 1;
+                continue;
+            }
+
+            // [核心修改] 将实例 ID 追加到列表字符串中 (模仿 shell 的 `echo $ids`)
+            // 格式: "1 257 511"
+            if (strlen(instance_list) + strlen(small_buf) + 2 < sizeof(instance_list)) {
+                if (instance_list[0]) strcat(instance_list, " ");
+                strcat(instance_list, small_buf);
+            }
+
+            int i = atoi(small_buf);
+
+            // 如果尚未找到目标 PPTP UNI 端口，则查询该实例的详细信息
+            // 优化：如果已经找到了 (found_target_id != -1)，就不必再查其他端口的类型了，
+            // 但仍需继续循环以收集剩余的实例 ID 用于日志显示。
+            if (found_target_id == -1) {
+                // 查询 TP Type (Attribute 3)
+                snprintf(cmd_buf, sizeof(cmd_buf), "%s meadg 47 %d 3", OMCI, i);
+                shell_run_cmd(cmd_buf, cmd_buf, sizeof(cmd_buf));
+                shell_line_n(cmd_buf, 1, line_buf, sizeof(line_buf));
+                shell_meadg_attr(line_buf, small_buf, sizeof(small_buf));
+                shell_remove_whitespace(small_buf);
+
+                char me47_tptype[8];
+                strncpy(me47_tptype, small_buf, 7); me47_tptype[7] = '\0';
+
+                // 查询 TP Pointer (Attribute 4)
+                snprintf(cmd_buf, sizeof(cmd_buf), "%s meadg 47 %d 4", OMCI, i);
+                shell_run_cmd(cmd_buf, cmd_buf, sizeof(cmd_buf));
+                shell_line_n(cmd_buf, 1, line_buf, sizeof(line_buf));
+                shell_meadg_attr(line_buf, small_buf, sizeof(small_buf));
+                shell_remove_whitespace(small_buf);
+
+                char me47_tpptr[8];
+                strncpy(me47_tpptr, small_buf, 7); me47_tpptr[7] = '\0';
+
+                // 匹配条件: TP Type == 1 (PPTP UNI) 且 TP Pointer == 0101
+                if (strcmp(me47_tptype, "01") == 0 && strcmp(me47_tpptr, "0101") == 0) {
+                    found_target_id = i;
+                    // 注意：这里不 return，也不 break，继续循环以收集完整列表
+                }
+            }
+        }
+
+        if (!eol) break;
+        p = eol + 1;
+    }
+
+    // [核心修改] 循环结束后，统一打印所有实例 ID
+    if (vlandebug[0]) {
+        snprintf(line_buf, sizeof(line_buf), "me47_instance_number: %s", instance_list);
+        logger_vlan(line_buf);
+    }
+
+    // 4. 根据查找结果进行处理
+    if (found_target_id != -1) {
+        // 找到了 PPTP UNI
+        if (vlandebug[0]) {
+            snprintf(line_buf, sizeof(line_buf), "pptp uni bridge port: %d existed.", found_target_id);
+            logger_vlan(line_buf);
+        }
+        pptp_uni_bridge = found_target_id;
+
+        // 强制刷新配置，确保参数正确
+        snprintf(cmd_buf, sizeof(cmd_buf), "%s meads 47 %d 3 1", OMCI, found_target_id);
+        shell_run_cmd_no_capture(cmd_buf);
+        snprintf(cmd_buf, sizeof(cmd_buf), "%s meads 47 %d 4 01 01", OMCI, found_target_id);
+        shell_run_cmd_no_capture(cmd_buf);
+        snprintf(cmd_buf, sizeof(cmd_buf), "%s meads 47 %d 7 %s", OMCI, found_target_id, spanning_tree);
+        shell_run_cmd_no_capture(cmd_buf);
+        return; // 处理完毕，返回
+    }
+
+    // 5. 如果没找到，尝试清理无效实例并创建新实例 (Fallback 逻辑)
+
+    // 检查是否存在实例 1，如果存在但前面没匹配上(说明它不是PPTP UNI)，则删除它
+    snprintf(cmd_buf, sizeof(cmd_buf), "%s meadg 47 1 3", OMCI);
+    shell_run_cmd(cmd_buf, cmd_buf, sizeof(cmd_buf));
+    shell_line_n(cmd_buf, 1, line_buf, sizeof(line_buf));
+    shell_meadg_attr(line_buf, small_buf, sizeof(small_buf));
+    if (small_buf[0]) {
+        snprintf(cmd_buf, sizeof(cmd_buf), "%s med 47 1", OMCI);
+        shell_run_cmd_no_capture(cmd_buf);
+    }
+
+    // 查找 Bridge Service Profile 实例 ID (用于关联)
+    snprintf(cmd_buf, sizeof(cmd_buf), "%s md", OMCI);
+    shell_run_cmd(cmd_buf, cmd_buf, sizeof(cmd_buf));
+    shell_grep_last_line(cmd_buf, "Bridge config data", line_buf, sizeof(line_buf));
+    shell_md_instance(line_buf, small_buf, sizeof(small_buf));
+    shell_trim(small_buf);
+
+    int bridge_instance = atoi(small_buf);
+    if (bridge_instance <= 0) bridge_instance = 1;
+
+    if (vlandebug[0])
+        logger_vlan("no pptp uni bridge port, creating it and instance is fixed 1.");
+
+    // 处理 spanning tree 参数格式 (取中间部分)
+    char st2[8];
+    shell_substr(spanning_tree, 2, 3, st2, sizeof(st2));
+    if (!st2[0]) strcpy(st2, "00");
+
+    // 创建 ME 47 实例 1
+    snprintf(cmd_buf, sizeof(cmd_buf), "%s mec 47 1 %d 1 1 257 0 1 %s 1 1", OMCI, bridge_instance, st2);
+    shell_run_cmd_no_capture(cmd_buf);
+
+    pptp_uni_bridge = 1;
+}
+
+/* ---------- tptypealcl ---------- */
+static void tptypealcl_fn(void)
+{
+    snprintf(cmd_buf, sizeof(cmd_buf), "%s md", OMCI);
+    shell_run_cmd(cmd_buf, cmd_buf, sizeof(cmd_buf));
+    snprintf(line_buf, sizeof(line_buf), "%s meadg 45 1 1", OMCI);
+    shell_run_cmd(line_buf, line_buf, sizeof(line_buf));
+    shell_line_n(line_buf, 1, line_buf, sizeof(line_buf));
+    shell_meadg_attr(line_buf, small_buf, sizeof(small_buf));
+    shell_remove_whitespace(small_buf);
+    char spanning_tree[64];
+    strncpy(spanning_tree, small_buf, sizeof(spanning_tree) - 1);
+    spanning_tree[sizeof(spanning_tree)-1] = '\0';
+
+    snprintf(cmd_buf, sizeof(cmd_buf), "%s md", OMCI);
+    shell_run_cmd(cmd_buf, cmd_buf, sizeof(cmd_buf));
+    const char *p = cmd_buf;
+    while (*p) {
+        const char *eol = strchr(p, '\n');
+        size_t len = eol ? (size_t)(eol - p) : strlen(p);
+        if (len >= sizeof(line_buf)) len = sizeof(line_buf) - 1;
+        memcpy(line_buf, p, len);
+        line_buf[len] = '\0';
+        if (strstr(line_buf, "Bridge port config data")) {
+            shell_md_instance(line_buf, small_buf, sizeof(small_buf));
+            int i = atoi(small_buf);
+            snprintf(cmd_buf, sizeof(cmd_buf), "%s meadg 47 %d 3", OMCI, i);
+            shell_run_cmd(cmd_buf, cmd_buf, sizeof(cmd_buf));
+            shell_line_n(cmd_buf, 1, line_buf, sizeof(line_buf));
+            shell_meadg_attr(line_buf, small_buf, sizeof(small_buf));
+            shell_remove_whitespace(small_buf);
+            char me47_tptype[8], me47_tpptr[8];
+            strncpy(me47_tptype, small_buf, 7); me47_tptype[7] = '\0';
+            snprintf(cmd_buf, sizeof(cmd_buf), "%s meadg 47 %d 4", OMCI, i);
+            shell_run_cmd(cmd_buf, cmd_buf, sizeof(cmd_buf));
+            shell_line_n(cmd_buf, 1, line_buf, sizeof(line_buf));
+            shell_meadg_attr(line_buf, small_buf, sizeof(small_buf));
+            strncpy(me47_tpptr, small_buf, 7); me47_tpptr[7] = '\0';
+            if (strcmp(me47_tptype, "01") == 0 && strcmp(me47_tpptr, "0101") == 0) {
+                if (vlandebug[0]) {
+                    snprintf(line_buf, sizeof(line_buf), "pptp uni bridge port: %d existed.", i);
+                    logger_vlan(line_buf);
+                }
+                if (forcemerule[0]) {
+                    snprintf(cmd_buf, sizeof(cmd_buf), "%s meads 47 %d 3 1", OMCI, i);
+                    shell_run_cmd_no_capture(cmd_buf);
+                    snprintf(cmd_buf, sizeof(cmd_buf), "%s meads 47 %d 4 01 01", OMCI, i);
+                    shell_run_cmd_no_capture(cmd_buf);
+                }
+                snprintf(cmd_buf, sizeof(cmd_buf), "%s meads 47 %d 7 %s", OMCI, i, spanning_tree);
+                shell_run_cmd_no_capture(cmd_buf);
+                pptp_uni_bridge = i;
+                return;
+            }
+            if (strcmp(me47_tptype, "0b") == 0) {
+                snprintf(cmd_buf, sizeof(cmd_buf), "%s meads 47 %d 3 1", OMCI, i);
+                shell_run_cmd_no_capture(cmd_buf);
+                snprintf(cmd_buf, sizeof(cmd_buf), "%s meads 47 %d 4 01 01", OMCI, i);
+                shell_run_cmd_no_capture(cmd_buf);
+                snprintf(cmd_buf, sizeof(cmd_buf), "%s meads 47 %d 7 %s", OMCI, i, spanning_tree);
+                shell_run_cmd_no_capture(cmd_buf);
+                pptp_uni_bridge = i;
+                return;
+            }
+        }
+        if (!eol) break;
+        p = eol + 1;
+    }
+}
+
+/* ---------- me309create ---------- */
+static void me309create_fn(void)
+{
+    snprintf(cmd_buf, sizeof(cmd_buf), "%s md", OMCI);
+    shell_run_cmd(cmd_buf, cmd_buf, sizeof(cmd_buf));
+    shell_grep_first_line(cmd_buf, "309", line_buf, sizeof(line_buf));
+    shell_md_instance(line_buf, small_buf, sizeof(small_buf));
+    shell_trim(small_buf);
+    int me309line = shell_grep_count(cmd_buf, "309");
+    if (!small_buf[0] || (forceme309[0] && me309line != 2)) {
+        if (vlandebug[0])
+            logger_vlan("creating me309 ...");
+        int igmp = igmpversion[0] ? atoi(igmpversion) : 3;
+        me309 = pptp_uni_bridge;
+        snprintf(cmd_buf, sizeof(cmd_buf), "%s mec 309 %d %d 0 1 0 0 32", OMCI, me309, igmp);
+        shell_run_cmd_no_capture(cmd_buf);
+        snprintf(cmd_buf, sizeof(cmd_buf), "%s meads 309 %d 10 02", OMCI, me309);
+        shell_run_cmd_no_capture(cmd_buf);
+        snprintf(cmd_buf, sizeof(cmd_buf), "%s meads 309 %d 12 00 00 00 7d", OMCI, me309);
+        shell_run_cmd_no_capture(cmd_buf);
+        snprintf(cmd_buf, sizeof(cmd_buf), "%s meads 309 %d 13 00 00 00 64", OMCI, me309);
+        shell_run_cmd_no_capture(cmd_buf);
+        snprintf(cmd_buf, sizeof(cmd_buf), "%s meads 309 %d 15 01", OMCI, me309);
+        shell_run_cmd_no_capture(cmd_buf);
+        snprintf(cmd_buf, sizeof(cmd_buf), "%s mec 310 %d 0 %d 64 0 1", OMCI, me309, me309);
+        shell_run_cmd_no_capture(cmd_buf);
+        snprintf(cmd_buf, sizeof(cmd_buf), "%s mec 311 %d 0", OMCI, me309);
+        shell_run_cmd_no_capture(cmd_buf);
+        sleep(5);
+    } else {
+        if (vlandebug[0])
+            logger_vlan("me309 rule existed.");
+        me309 = atoi(small_buf);
+        int igmp = igmpversion[0] ? atoi(igmpversion) : 3;
+        snprintf(cmd_buf, sizeof(cmd_buf), "%s meads 309 %d 1 0%d", OMCI, me309, igmp);
+        shell_run_cmd_no_capture(cmd_buf);
+    }
+}
+
+/*
+ * 纯 C 实现脚本 pipeline:
+ *   sed -n '/^ 5 RX frame VLAN table/,$p' | sed '/^ 6 Associated ME ptr/,$d' |
+ *   grep '^   0x' | grep -v '0xf8 0x00 0x00 0x00 0xe8' | grep -v '0xe8 0x00 0x00 0x00 0xe8' |
+ *   sed 's/^   //g' | sed 's/0x//g'
+ * 将 meg 输出中“5 RX frame VLAN table”到“6 Associated ME ptr”之间、
+ * 以“   0x”开头的行（排除两种默认规则）去掉前导三空格和所有 0x，写入 path，每行一条规则。
+ * 返回写入的行数。
+ */
+static int me171_rule_extract(const char *meg_output, const char *path)
+{
+    FILE *f = fopen(path, "w");
+    if (!f) return 0;
+    const char *excl1 = "0xf8 0x00 0x00 0x00 0xe8";
+    const char *excl2 = "0xe8 0x00 0x00 0x00 0xe8";
+    const char *start_mark = " 5 RX frame VLAN table";
+    const char *end_mark   = " 6 Associated ME ptr";
+    int in_section = 0;
+    int count = 0;
+    char out_line[SHELL_LINE_MAX];
+    const char *p = meg_output;
+    while (*p) {
+        const char *eol = strchr(p, '\n');
+        size_t len = eol ? (size_t)(eol - p) : strlen(p);
+        if (len >= sizeof(line_buf)) len = sizeof(line_buf) - 1;
+        memcpy(line_buf, p, len);
+        line_buf[len] = '\0';
+        if (strstr(line_buf, start_mark)) in_section = 1;
+        if (in_section && strstr(line_buf, end_mark)) in_section = 0;
+        /* grep '^   0x'：行首 4 个空格后接 0x */
+        if (in_section && len >= 6 && line_buf[0]==' ' && line_buf[1]==' ' && line_buf[2]==' ' && line_buf[3]==' ' && line_buf[4]=='0' && (line_buf[5]=='x'||line_buf[5]=='X')) {
+            if (strstr(line_buf, excl1) || strstr(line_buf, excl2))
+                goto next_line;
+            /* sed 's/^   //g': 仅去掉行首三个空格 */
+            const char *r = (len >= 3 && line_buf[0]==' ' && line_buf[1]==' ' && line_buf[2]==' ') ? line_buf + 3 : line_buf;
+            /* sed 's/0x//g': 去掉所有 0x，写入 out_line */
+            size_t j = 0;
+            while (*r && j < sizeof(out_line) - 1) {
+                if (r[0] == '0' && (r[1] == 'x' || r[1] == 'X')) {
+                    r += 2;
+                    continue;
+                }
+                out_line[j++] = *r++;
+            }
+            out_line[j] = '\0';
+            shell_trim(out_line);
+            if (out_line[0]) {
+                fprintf(f, "%s\n", out_line);
+                count++;
+            }
+        }
+next_line:
+        if (!eol) break;
+        p = eol + 1;
+    }
+    fclose(f);
+    return count;
+}
+
+/* ---------- me171rulecheck ---------- */
+static void me171rulecheck_fn(void)
+{
+    snprintf(cmd_buf, sizeof(cmd_buf), "%s meg 171 %d", OMCI, me171);
+    shell_run_cmd(cmd_buf, cmd_buf, sizeof(cmd_buf));
+    shell_grep_last_line(cmd_buf, "0xf8 0x00 0x00 0x00 0xe8", line_buf, sizeof(line_buf));
+    shell_remove_whitespace(line_buf);
+    const char *me171_singtag = "0xf80x000x000x000xe80x000x000x000x000x0f0x000x000x000x0f0x000x00";
+    int sing_match = (strcmp(line_buf, me171_singtag) == 0);
+    snprintf(cmd_buf, sizeof(cmd_buf), "%s meg 171 %d", OMCI, me171);
+    shell_run_cmd(cmd_buf, cmd_buf, sizeof(cmd_buf));
+    shell_grep_last_line(cmd_buf, "0xe8 0x00 0x00 0x00 0xe8", line_buf, sizeof(line_buf));
+    shell_remove_whitespace(line_buf);
+    const char *me171_doubletag = "0xe80x000x000x000xe80x000x000x000x000x0f0x000x000x000x0f0x000x00";
+    int double_match = (strcmp(line_buf, me171_doubletag) == 0);
+
+    /* 纯 C 解析 meg 输出，生成 /tmp/me171_rule（无 sed/grep） */
+    snprintf(cmd_buf, sizeof(cmd_buf), "%s meg 171 %d", OMCI, me171);
+    shell_run_cmd(cmd_buf, cmd_buf, sizeof(cmd_buf));
+    int me171_rule_line = me171_rule_extract(cmd_buf, "/tmp/me171_rule");
+
+    if (!sing_match || !double_match || forcemerule[0]) {
+        if (vlandebug[0])
+            logger_vlan("defualt rule not match or forcemerule enabled, creating ...");
+        snprintf(cmd_buf, sizeof(cmd_buf), "%s meads 171 %d 6 f8 00 00 00 e8 00 00 00 00 0f 00 00 00 0f 00 00", OMCI, me171);
+        shell_run_cmd_no_capture(cmd_buf);
+        snprintf(cmd_buf, sizeof(cmd_buf), "%s meads 171 %d 6 e8 00 00 00 e8 00 00 00 00 0f 00 00 00 0f 00 00", OMCI, me171);
+        shell_run_cmd_no_capture(cmd_buf);
+        shell_read_file("/tmp/me171_rule", cmd_buf, sizeof(cmd_buf));
+        for (int i = 1; i <= me171_rule_line; i++) {
+            shell_line_n(cmd_buf, me171_rule_line - i + 1, line_buf, sizeof(line_buf));
+            shell_trim(line_buf);
+            if (line_buf[0]) {
+                snprintf(cmd_buf, sizeof(cmd_buf), "%s meads 171 %d 6 %s", OMCI, me171, line_buf);
+                shell_run_cmd_no_capture(cmd_buf);
+            }
+        }
+    }
+}
+
+/* ---------- meruleset ---------- */
+static void meruleset_fn(void)
+{
+    const char *hw = "48575443";
+    const char *alcl = "414c434c";
+    const char *zte = "5a544547";
+    if (strcmp(olt_type, "20202020") == 0) {
+        snprintf(cmd_buf, sizeof(cmd_buf), "%s meadg 131 0 1", OMCI);
+        shell_run_cmd(cmd_buf, cmd_buf, sizeof(cmd_buf));
+        shell_line_n(cmd_buf, 1, line_buf, sizeof(line_buf));
+        shell_meadg_attr(line_buf, olt_type, sizeof(olt_type));
+        shell_remove_whitespace(olt_type);
+        snprintf(cmd_buf, sizeof(cmd_buf), "olt type:%s", olt_type);
+        shell_write_file("/tmp/collect", cmd_buf);
+    }
+    if (vlandebug[0]) {
+        snprintf(line_buf, sizeof(line_buf), "olt type:%s", olt_type);
+        logger_vlan(line_buf);
+    }
+    if (strcmp(olt_type, hw) == 0) {
+        me47pptpunibridge_fn();
+        me171create_fn(0);
+        me171rulecheck_fn();
+    } else if (strcmp(olt_type, alcl) == 0) {
+        tptypealcl_fn();
+        me171create_fn(1);
+    } else if (strcmp(olt_type, zte) == 0) {
+        me47pptpunibridge_fn();
+        me171create_fn(1);
+    } else {
+        me47pptpunibridge_fn();
+        me171create_fn(1);
+    }
+}
+
+/* ---------- uvlanset ---------- */
+static void uvlanset_fn(void)
+{
+    if (!uvlan[0]) {
+        if (vlandebug[0])
+            logger_vlan("no uvlan configed.");
+        snprintf(cmd_buf, sizeof(cmd_buf), "%s meads 171 %d 6 f8 00 00 00 f8 00 00 00 c0 0f 00 00 00 0f 00 00", OMCI, me171);
+        shell_run_cmd_no_capture(cmd_buf);
+        return;
+    }
+    int has_u = shell_contains_u(uvlan);
+    int exact_u = shell_match_exact_u(uvlan);
+    if (has_u && !exact_u) {
+        if (vlandebug[0]) {
+            snprintf(line_buf, sizeof(line_buf), "uvlan %s configuration error.", uvlan);
+            logger_vlan(line_buf);
+        }
+        return;
+    }
+    if (!has_u) {
+        int uv = atoi(uvlan);
+        if (uv > 4094 || !shell_match_positive_int(uvlan)) {
+            if (vlandebug[0]) {
+                snprintf(line_buf, sizeof(line_buf), "uvlan %s configuration error.", uvlan);
+                logger_vlan(line_buf);
+            }
+            return;
+        }
+    }
+    char match171[128];
+    if (strcmp(uvlan, "u") == 0) {
+        logger_vlan("untagged configed.");
+        strcpy(match171, "f8 00 00 00 f8 00 00 00 00 0f 00 00 00 0f 00 00");
+    } else {
+        int tmp171 = atoi(uvlan) * 8 + 4;
+        char a171[8], b171[16];
+        shell_hex4((uint32_t)tmp171, a171, sizeof(a171));
+        shell_hex_to_spaced(a171, b171, sizeof(b171));
+        snprintf(match171, sizeof(match171), "f8 00 00 00 f8 00 00 00 00 0f 80 00 00 00 %s", b171);
+    }
+    /* word_171: 去空格再每两字加 0x 每四字加空格，用于 grep */
+    char word_171[256];
+    strncpy(word_171, match171, sizeof(word_171)-1);
+    word_171[sizeof(word_171)-1] = '\0';
+    shell_remove_whitespace(word_171);
+    /* 简化：直接比较 meg 输出是否含 match171 的字节形式 */
+    snprintf(cmd_buf, sizeof(cmd_buf), "%s meg 171 %d", OMCI, me171);
+    shell_run_cmd(cmd_buf, cmd_buf, sizeof(cmd_buf));
+    int found = (strstr(cmd_buf, match171) != NULL);
+    if (found && !forceuvlan[0]) {
+        if (vlandebug[0])
+            logger_vlan("uvlan rule match or force uvlan not enabled.");
+    } else {
+        if (vlandebug[0])
+            logger_vlan("uvlan configuring ...");
+        snprintf(cmd_buf, sizeof(cmd_buf), "%s meads 171 %d 6 %s", OMCI, me171, match171);
+        shell_run_cmd_no_capture(cmd_buf);
+    }
+}
+
+/* ---------- mvlanset ---------- */
+static void mvlanset_fn(void)
+{
+    if (!mvlan[0]) {
+        if (vlandebug[0])
+            logger_vlan("no mvlan configed.");
+        return;
+    }
+    int mv = atoi(mvlan);
+    if (mv > 4094 || !shell_match_positive_int(mvlan)) {
+        if (vlandebug[0]) {
+            snprintf(line_buf, sizeof(line_buf), "mvlan %s configuration error.", mvlan);
+            logger_vlan(line_buf);
+        }
+        return;
+    }
+    me309create_fn();
+    char a309[8], b309[16];
+    shell_hex4((uint32_t)mv, a309, sizeof(a309));
+    shell_hex_to_spaced(a309, b309, sizeof(b309));
+    snprintf(line_buf, sizeof(line_buf), "04 %s", b309);
+    snprintf(cmd_buf, sizeof(cmd_buf), "%s meadg 309 %d 16 2>/dev/null", OMCI, me309);
+    shell_run_cmd(cmd_buf, cmd_buf, sizeof(cmd_buf));
+    shell_field(cmd_buf, '=', 3, small_buf, sizeof(small_buf));
+    shell_trim(small_buf);
+    if (strcmp(small_buf, line_buf) == 0) {
+        if (vlandebug[0])
+            logger_vlan("mvlan rule match.");
+    } else {
+        if (vlandebug[0])
+            logger_vlan("mvlan configuring.");
+        snprintf(cmd_buf, sizeof(cmd_buf), "%s meads 309 %d 16 %s", OMCI, me309, line_buf);
+        shell_run_cmd_no_capture(cmd_buf);
+    }
+    if (!mvlansource[0]) {
+        if (vlandebug[0])
+            logger_vlan("no mvlansource configed.");
+        return;
+    }
+    int mvs = atoi(mvlansource);
+    if (mvs > 4094 || !shell_match_positive_int(mvlansource)) {
+        if (vlandebug[0]) {
+            snprintf(line_buf, sizeof(line_buf), "mvlansource %s configuration error.", mvlansource);
+            logger_vlan(line_buf);
+        }
+        return;
+    }
+    char sa309[8], sb309[16];
+    shell_hex4((uint32_t)mvs, sa309, sizeof(sa309));
+    shell_hex_to_spaced(sa309, sb309, sizeof(sb309));
+    snprintf(cmd_buf, sizeof(cmd_buf), "%s md", OMCI);
+    shell_run_cmd(cmd_buf, cmd_buf, sizeof(cmd_buf));
+    shell_grep_first_line(cmd_buf, "Multicast GEM TP", line_buf, sizeof(line_buf));
+    shell_md_instance(line_buf, small_buf, sizeof(small_buf));
+    shell_remove_whitespace(small_buf);
+    if (small_buf[0]) {
+        snprintf(cmd_buf, sizeof(cmd_buf), "%s meadg 281 %s 1", OMCI, small_buf);
+        shell_run_cmd(cmd_buf, cmd_buf, sizeof(cmd_buf));
+        shell_line_n(cmd_buf, 1, line_buf, sizeof(line_buf));
+        shell_meadg_attr(line_buf, small_buf, sizeof(small_buf));
+        shell_remove_whitespace(small_buf);
+        snprintf(cmd_buf, sizeof(cmd_buf), "%s meadg 268 0x%s 1", OMCI, small_buf);
+        shell_run_cmd(cmd_buf, cmd_buf, sizeof(cmd_buf));
+        shell_field(cmd_buf, '=', 3, line_buf, sizeof(line_buf));
+        shell_trim(line_buf);
+        if (vlandebug[0]) {
+            snprintf(cmd_buf, sizeof(cmd_buf), "got muticast gem tp, muticast port: %s, configuring ...", line_buf);
+            logger_vlan(cmd_buf);
+        }
+        snprintf(cmd_buf, sizeof(cmd_buf), "%s meads 309 %d 7 40 00 %s %s 00 00 00 00 e0 00 01 00 ef ff ff ff 00 00 00 00 00 00", OMCI, me309, line_buf, sb309);
+        shell_run_cmd_no_capture(cmd_buf);
+    }
+}
+
+/* ---------- mtvlanset ---------- */
+static void mtvlanset_fn(void)
+{
+    shell_run_cmd(GTOP " -b -g \"GPE DS GEM port\"", cmd_buf, sizeof(cmd_buf));
+    int gpe_vlanmode = (mtvlan[0] && strcmp(mtvlan, "1") == 0) ? 1 : 0;
+    if (vlandebug[0]) {
+        logger_vlan(gpe_vlanmode ? "multi vlan trans enabled." : "multi vlan trans disabled.");
+    }
+    const char *p = cmd_buf;
+    int line_no = 0;
+    while (*p) {
+        const char *eol = strchr(p, '\n');
+        size_t len = eol ? (size_t)(eol - p) : strlen(p);
+        if (len >= sizeof(line_buf)) len = sizeof(line_buf) - 1;
+        memcpy(line_buf, p, len);
+        line_buf[len] = '\0';
+        line_no++;
+        if (line_no > 5) {
+            shell_field(line_buf, ';', 1, small_buf, sizeof(small_buf));
+            shell_remove_whitespace(small_buf);
+            if (small_buf[0]) {
+                snprintf(cmd_buf, sizeof(cmd_buf), "%s gpe_vlan_mode_set %s 0 %d", ONU, small_buf, gpe_vlanmode);
+                shell_run_cmd_no_capture(cmd_buf);
+            }
+        }
+        if (!eol) break;
+        p = eol + 1;
+    }
+}
+
+/* ---------- vlantransset ---------- */
+static void vlantransset_fn(void)
+{
+    int tvlannum = shell_count_char(tvlan, ':');
+    for (int i = 1; i <= tvlannum; i++) {
+        char vlana[32], vlanb[32], prioritya[32], priorityb[32];
+        shell_field2(tvlan, ',', i, ':', 1, vlana, sizeof(vlana));
+        shell_trim(vlana);
+        shell_field(vlana, '@', 1, vlana, sizeof(vlana));
+        shell_field2(tvlan, ',', i, ':', 2, vlanb, sizeof(vlanb));
+        shell_trim(vlanb);
+        shell_field(vlanb, '@', 1, vlanb, sizeof(vlanb));
+        shell_field2(tvlan, ',', i, ':', 1, line_buf, sizeof(line_buf));
+        if (strchr(line_buf, '@'))
+            shell_field(line_buf, '@', 2, prioritya, sizeof(prioritya));
+        else
+            prioritya[0] = '\0';
+        shell_field2(tvlan, ',', i, ':', 2, line_buf, sizeof(line_buf));
+        if (strchr(line_buf, '@'))
+            shell_field(line_buf, '@', 2, priorityb, sizeof(priorityb));
+        else
+            priorityb[0] = '\0';
+
+        if (!vlana[0] || atoi(vlana) > 4094 || !shell_match_positive_int(vlana) ||
+            !vlanb[0] || !shell_match_u_or_positive(vlanb)) {
+            if (vlandebug[0]) {
+                snprintf(line_buf, sizeof(line_buf), "vlantrans%d %s:%s configuration error.", i, vlana, vlanb);
+                logger_vlan(line_buf);
+            }
+            continue;
+        }
+        if (shell_contains_u(vlanb) && !shell_match_exact_u(vlanb)) {
+            if (vlandebug[0]) {
+                snprintf(line_buf, sizeof(line_buf), "vlantrans%d %s:%s configuration error.", i, vlana, vlanb);
+                logger_vlan(line_buf);
+            }
+            continue;
+        }
+        if (!shell_contains_u(vlanb) && atoi(vlanb) > 4094) {
+            if (vlandebug[0]) {
+                snprintf(line_buf, sizeof(line_buf), "vlantrans%d %s:%s configuration error.", i, vlana, vlanb);
+                logger_vlan(line_buf);
+            }
+            continue;
+        }
+        int pa = prioritya[0] ? atoi(prioritya) : 8;
+        int pb = priorityb[0] ? atoi(priorityb) : 8;
+        if ((prioritya[0] && !shell_match_0_7(prioritya)) || (priorityb[0] && !shell_match_0_7(priorityb))) {
+            if (vlandebug[0]) {
+                snprintf(line_buf, sizeof(line_buf), "vlantrans%d %s@%s:%s@%s priority configuration error.", i, vlana, prioritya, vlanb, priorityb);
+                logger_vlan(line_buf);
+            }
+            continue;
+        }
+
+        int va = atoi(vlana), vb = strcmp(vlanb, "u") == 0 ? -1 : atoi(vlanb);
+        char word2[32], word4[32];
+
+        // 构建 word2 (Filter Rule)
+        char filter_inner_2[8];
+        shell_hex4((uint32_t)(va * 8), filter_inner_2, sizeof(filter_inner_2));
+        char word2_raw[16];
+        snprintf(word2_raw, sizeof(word2_raw), "%d%s0", pa, filter_inner_2);
+        shell_hex_to_spaced(word2_raw, word2, sizeof(word2));
+
+        // 构建 word4 (Treatment Rule)
+        if (vb >= 0) {
+            char treate_inner_3[8];
+            shell_hex4((uint32_t)(vb * 8), treate_inner_3, sizeof(treate_inner_3));
+            char treate_inner_3_spaced[16];
+            shell_hex_to_spaced(treate_inner_3, treate_inner_3_spaced, sizeof(treate_inner_3_spaced));
+            snprintf(word4, sizeof(word4), "00 0%d %s", pb, treate_inner_3_spaced);
+        } else {
+            strcpy(word4, "00 0f 00 00");
+        }
+
+        // 构建最终的 command string
+        char wordset[256];
+        snprintf(wordset, sizeof(wordset), "f8 00 00 00 %s 00 40 0f 00 00 %s", word2, word4);
+
+        // 获取当前配置
+        snprintf(cmd_buf, sizeof(cmd_buf), "%s meg 171 %d", OMCI, me171);
+        shell_run_cmd(cmd_buf, cmd_buf, sizeof(cmd_buf));
+
+        // [FIX START]
+        // 简单暴力法：将 cmd_buf (meg输出) 中的 '0x' 全部去掉，再比较
+        char clean_buf[SHELL_CMD_BUF];
+        // 借用 shell_replace_first 的逻辑或手写循环去掉 0x
+        // 这里为了简单，我们手写一个简单的清洗逻辑
+        size_t j = 0;
+        for (size_t k = 0; cmd_buf[k] && j < sizeof(clean_buf)-1; k++) {
+            if (cmd_buf[k] == '0' && (cmd_buf[k+1] == 'x' || cmd_buf[k+1] == 'X')) {
+                k++; // 跳过 '0'，循环会自动跳过 'x'
+                continue;
+            }
+            clean_buf[j++] = cmd_buf[k];
+        }
+        clean_buf[j] = '\0';
+
+        // 现在 clean_buf 里是 "f8 00 ...", wordset 也是 "f8 00 ..."
+        int wordget = (strstr(clean_buf, wordset) != NULL);
+        // [FIX END]
+
+        if (wordget) {
+            if (vlandebug[0]) {
+                snprintf(line_buf, sizeof(line_buf), "vlantrans%d %s:%s rule match.", i, vlana, vlanb);
+                logger_vlan(line_buf);
+            }
+        } else {
+            if (vlandebug[0]) {
+                snprintf(line_buf, sizeof(line_buf), "vlantrans%d %s:%s configuring ...", i, vlana, vlanb);
+                logger_vlan(line_buf);
+            }
+            snprintf(cmd_buf, sizeof(cmd_buf), "%s meads 171 %d 6 %s", OMCI, me171, wordset);
+            shell_run_cmd_no_capture(cmd_buf);
+        }
+    }
+}
+
+/* ---------- main_loop (脚本 main) ---------- */
+static void main_loop(void)
+{
+    char state = status_char();
+    char sigstate = optic_char();
+
+    // 状态检查
+    if (state != '5') {
+        resetparameter();
+
+        // 尝试重启逻辑
+        int total_wait = atoi(totalrebootwait);
+        int total_try = atoi(totalreboottry);
+        int try_reboot_enabled = (tryreboot[0] && strcmp(tryreboot, "1") == 0);
+
+        if (try_reboot_enabled && total_wait > 0 && total_try > 0 && sigstate != '1' && reboottrynum < total_try) {
+            if (rebootwaitnum >= total_wait) { // 使用 >= 更稳健
+                 snprintf(line_buf, sizeof(line_buf), "reboot try enabled, total rebootwait times reached, current reboot try times: %d, rebooting ...", reboottrynum);
+                 logger_vlanexec(line_buf);
+                 reboottry_fn();
+            } else {
+                 snprintf(line_buf, sizeof(line_buf), "reboot try enabled, current reboot wait times: %d, waiting for reboot ...", rebootwaitnum);
+                 logger_vlanexec(line_buf);
+                 rebootwaitnum++;
+                 rest();
+            }
+        } else {
+            // 不满足重启条件时的日志记录
+            if (logflag < 1) {
+                if (sigstate == '1') {
+                    snprintf(line_buf, sizeof(line_buf), "current loss_of_signal state: %c, waiting ...", sigstate);
+                } else if (!try_reboot_enabled || total_wait <= 0 || total_try <= 0) {
+                     snprintf(line_buf, sizeof(line_buf), "reboot try not enabled or params not set, waiting ...");
+                } else {
+                     snprintf(line_buf, sizeof(line_buf), "reboot try limit reached, current reboot try times: %d, giving up ...", reboottrynum);
+                }
+                logger_vlanexec(line_buf);
+                logflag++;
+            }
+            rest();
+        }
+        return;
+    }
+
+    // 状态为 5 (Operation State)
+    if (stateflag <= 20) stateflag++;
+
+    // 再次确认状态 (因为 sleep 后状态可能改变)
+    state = status_char();
+    if (state == '5') {
+        if (collectflag < 2) {
+            collect_fn();
+            collectflag++;
+        }
+        resetlogflag_fn();
+        resetrebootwait_fn();
+        resetreboottry(); // 注意：原脚本在此处是否重置 reboottry 取决于具体逻辑，建议保留或根据需求修改
+
+        mibdata_fn();
+        oltstatus1_fn();
+        oltstatus2_fn();
+
+        if (initflag < 5) {
+            meruleset_fn();
+            uvlanset_fn();
+            mvlanset_fn();
+            mtvlanset_fn();
+            vlantransset_fn();
+            initflag++;
+        } else if (totalizerflag >= 1) {
+            meruleset_fn();
+            uvlanset_fn();
+            mvlanset_fn();
+            mtvlanset_fn();
+            vlantransset_fn();
+            totalizerflag = 0;
+        }
+        rest();
+    }
+}
+
+int main(int argc, char **argv)
+{
+    (void)argc;
+    (void)argv;
+    initflag = 0;
+    totalizerflag = 0;
+    collectflag = 0;
+    stateflag = 0;
+    logflag = 0;
+    rebootwaitnum = 0;
+    me171 = -1;
+    me309 = -1;
+    pptp_uni_bridge = 0;
+
+    shell_read_file("/tmp/reboottrynum", small_buf, sizeof(small_buf));
+    shell_trim(small_buf);
+    reboottrynum = small_buf[0] ? atoi(small_buf) : 0;
+
+    shell_uci_get("gpon.onu.tryreboot", tryreboot, sizeof(tryreboot));
+    shell_uci_get("gpon.onu.totalrebootwait", totalrebootwait, sizeof(totalrebootwait));
+    shell_uci_get("gpon.onu.totalreboottry", totalreboottry, sizeof(totalreboottry));
+    shell_uci_get("gpon.onu.rebootlog", rebootlog, sizeof(rebootlog));
+    shell_uci_get("gpon.onu.uvlan", uvlan, sizeof(uvlan));
+    shell_uci_get("gpon.onu.mtvlan", mtvlan, sizeof(mtvlan));
+    shell_uci_get("gpon.onu.tvlan", tvlan, sizeof(tvlan));
+    shell_uci_get("gpon.onu.mvlan", mvlan, sizeof(mvlan));
+    shell_uci_get("gpon.onu.mvlansource", mvlansource, sizeof(mvlansource));
+    shell_uci_get("gpon.onu.igmp_version", igmpversion, sizeof(igmpversion));
+    shell_uci_get("gpon.onu.forcemerule", forcemerule, sizeof(forcemerule));
+    shell_uci_get("gpon.onu.forceme309", forceme309, sizeof(forceme309));
+    shell_uci_get("gpon.onu.forceuvlan", forceuvlan, sizeof(forceuvlan));
+    shell_uci_get("gpon.onu.vlandebug", vlandebug, sizeof(vlandebug));
+
+    for (;;)
+        main_loop();
+    return 0;
+}

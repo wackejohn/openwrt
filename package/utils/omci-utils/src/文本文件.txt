@@ -1,0 +1,543 @@
+/*
+ * shell_str.c - C 实现 shell 字符串操作等价函数
+ * uClibc 0.9.33, GCC 5.5, OpenWrt 19.07 Lantiq
+ */
+
+#define _POSIX_C_SOURCE 200809L
+#define _DEFAULT_SOURCE
+#define _BSD_SOURCE
+#include "shell_str.h"
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <ctype.h>
+#include <unistd.h>
+#include <dirent.h>
+#include <errno.h>
+#include <syslog.h>
+#include <sys/wait.h>
+
+/* 外部调试开关 */
+extern char vlandebug[32];
+
+/* ---------- 基础工具 ---------- */
+
+void shell_trim(char *buf)
+{
+    if (!buf) return;
+    char *p = buf;
+    while (*p && isspace((unsigned char)*p)) p++;
+    if (p != buf) memmove(buf, p, strlen(p) + 1);
+    p = buf + strlen(buf);
+    while (p > buf && isspace((unsigned char)*(p - 1))) p--;
+    *p = '\0';
+}
+
+void shell_remove_whitespace(char *buf)
+{
+    if (!buf) return;
+    char *src = buf, *dst = buf;
+    while (*src) {
+        if (!isspace((unsigned char)*src)) *dst++ = *src;
+        src++;
+    }
+    *dst = '\0';
+}
+
+/* ---------- 字符串切片/提取 ---------- */
+
+char shell_char_at(const char *str, int pos)
+{
+    if (!str || pos < 1) return 0;
+    size_t len = strlen(str);
+    if ((size_t)pos > len) return 0;
+    return str[pos - 1];
+}
+
+void shell_substr(const char *str, int start, int end, char *out, size_t out_size)
+{
+    if (!str || !out || out_size == 0) return;
+    out[0] = '\0';
+    size_t len = strlen(str);
+    if (start < 1) start = 1;
+    if ((size_t)start > len) return;
+    size_t copy_len = (size_t)(end - start + 1);
+    if (start + copy_len - 1 > len) copy_len = len - start + 1;
+    if (copy_len >= out_size) copy_len = out_size - 1;
+    strncpy(out, str + start - 1, copy_len);
+    out[copy_len] = '\0';
+}
+
+void shell_field(const char *str, char delim, int field, char *out, size_t out_size)
+{
+    if (!str || !out || out_size == 0) return;
+    out[0] = '\0';
+    int current_field = 1;
+    const char *p = str;
+    const char *start = p;
+    while (*p) {
+        if (*p == delim) {
+            if (current_field == field) break;
+            current_field++;
+            start = p + 1;
+        }
+        p++;
+    }
+    if (current_field == field) {
+        size_t len = (size_t)(p - start);
+        if (len >= out_size) len = out_size - 1;
+        memcpy(out, start, len);
+        out[len] = '\0';
+    }
+}
+
+void shell_field2(const char *str, char delim1, int field1, char delim2, int field2, char *out, size_t out_size)
+{
+    char tmp[SHELL_LINE_MAX];
+    shell_field(str, delim1, field1, tmp, sizeof(tmp));
+    shell_field(tmp, delim2, field2, out, out_size);
+}
+
+void shell_line_n(const char *multiline, int n, char *out, size_t out_size)
+{
+    if (!multiline || !out || out_size == 0) return;
+    out[0] = '\0';
+    int current_line = 1;
+    const char *p = multiline;
+    while (*p) {
+        const char *eol = strchr(p, '\n');
+        size_t len = eol ? (size_t)(eol - p) : strlen(p);
+        if (current_line == n) {
+            if (len >= out_size) len = out_size - 1;
+            memcpy(out, p, len);
+            out[len] = '\0';
+            return;
+        }
+        if (!eol) break;
+        p = eol + 1;
+        current_line++;
+    }
+}
+
+void shell_grep_first_line(const char *multiline, const char *substr, char *out, size_t out_size)
+{
+    if (!multiline || !substr || !out || out_size == 0) { if (out) out[0] = '\0'; return; }
+    out[0] = '\0';
+    const char *p = multiline;
+    while (*p) {
+        const char *eol = strchr(p, '\n');
+        size_t len = eol ? (size_t)(eol - p) : strlen(p);
+        char line[SHELL_LINE_MAX];
+        size_t copy_len = len < sizeof(line) ? len : sizeof(line)-1;
+        memcpy(line, p, copy_len);
+        line[copy_len] = '\0';
+
+        if (strstr(line, substr)) {
+            if (len >= out_size) len = out_size - 1;
+            memcpy(out, p, len);
+            out[len] = '\0';
+            return;
+        }
+        if (!eol) break;
+        p = eol + 1;
+    }
+}
+
+void shell_grep_last_line(const char *multiline, const char *substr, char *out, size_t out_size)
+{
+    if (!multiline || !substr || !out || out_size == 0) { if (out) out[0] = '\0'; return; }
+    out[0] = '\0';
+    const char *last = NULL;
+    size_t last_len = 0;
+    const char *p = multiline;
+    for (;;) {
+        const char *eol = strchr(p, '\n');
+        size_t len = eol ? (size_t)(eol - p) : strlen(p);
+        char line[SHELL_LINE_MAX];
+        size_t copy_len = len < sizeof(line) ? len : sizeof(line)-1;
+        memcpy(line, p, copy_len);
+        line[copy_len] = '\0';
+
+        if (strstr(line, substr)) {
+            last = p;
+            last_len = len;
+        }
+        if (!eol) break;
+        p = eol + 1;
+    }
+    if (last) {
+        if (last_len >= out_size) last_len = out_size - 1;
+        memcpy(out, last, last_len);
+        out[last_len] = '\0';
+    }
+}
+
+/* [核心新增] 内存缓冲区 grep 计数 */
+int shell_grep_count(const char *multiline, const char *substr)
+{
+    if (!multiline || !substr) return 0;
+    int count = 0;
+    const char *p = multiline;
+    char line[SHELL_LINE_MAX];
+    while (*p) {
+        const char *eol = strchr(p, '\n');
+        size_t len = eol ? (size_t)(eol - p) : strlen(p);
+        if (len >= sizeof(line)) len = sizeof(line) - 1;
+        memcpy(line, p, len);
+        line[len] = '\0';
+        if (strstr(line, substr)) count++;
+        if (!eol) break;
+        p = eol + 1;
+    }
+    return count;
+}
+
+/* [核心新增] 命令执行 grep 计数 */
+int shell_cmd_grep_count(const char *cmd, const char *substr)
+{
+    if (!cmd || !substr) return 0;
+    if (vlandebug[0]) syslog(LOG_DEBUG, "[shell_grep] executing: '%s' (seeking: '%s')", cmd, substr);
+    FILE *fp = popen(cmd, "r");
+    if (!fp) return 0;
+    char line[SHELL_LINE_MAX];
+    int count = 0;
+    while (fgets(line, sizeof(line), fp)) {
+        if (strstr(line, substr)) count++;
+    }
+    pclose(fp);
+    if (count > 0 && vlandebug[0]) syslog(LOG_DEBUG, "[shell_grep] matches: %d", count);
+    return count;
+}
+
+/* ---------- 目录 ---------- */
+
+void shell_ls_grep(const char *dir, const char *pattern, char *out, size_t out_size)
+{
+    if (!dir || !out || out_size == 0) return;
+    out[0] = '\0';
+    DIR *d = opendir(dir);
+    if (!d) return;
+    struct dirent *ent;
+    while ((ent = readdir(d)) != NULL) {
+        if (ent->d_name[0] == '.') continue;
+        if (strstr(ent->d_name, pattern)) {
+            strncpy(out, ent->d_name, out_size - 1);
+            out[out_size - 1] = '\0';
+            break;
+        }
+    }
+    closedir(d);
+}
+
+int shell_file_exists(const char *path)
+{
+    return (access(path, F_OK) == 0);
+}
+
+/* ---------- 命令执行 ---------- */
+
+int shell_run_cmd(const char *cmd, char *buf, size_t buf_size)
+{
+    if (!cmd || !buf || buf_size == 0) return -1;
+    if (vlandebug[0]) syslog(LOG_DEBUG, "[vlanexec cmd] executing: '%s'", cmd);
+
+    FILE *fp = popen(cmd, "r");
+    if (!fp) {
+        buf[0] = '\0';
+        return -1;
+    }
+    size_t len = fread(buf, 1, buf_size - 1, fp);
+    buf[len] = '\0';
+    int status = pclose(fp);
+    int ret = (status == -1) ? -1 : WEXITSTATUS(status);
+
+    if (ret != 0 && vlandebug[0]) {
+         // 简单的错误日志，去除换行符
+         char tmp[128];
+         strncpy(tmp, buf, sizeof(tmp)-1); tmp[sizeof(tmp)-1] = '\0';
+         for(int i=0; tmp[i]; i++) if(tmp[i]=='\n') tmp[i]=' ';
+         syslog(LOG_WARNING, "[vlanexec fail] ret=%d out='%s' cmd='%s'", ret, tmp, cmd);
+    }
+    return ret;
+}
+
+int shell_run_cmd_no_capture(const char *cmd)
+{
+    if (!cmd || !cmd[0]) return 0;
+    if (vlandebug[0]) syslog(LOG_DEBUG, "[vlanexec cmd] executing: '%s'", cmd);
+
+    char quiet_cmd[SHELL_CMD_BUF];
+    if (strchr(cmd, '>') == NULL)
+        snprintf(quiet_cmd, sizeof(quiet_cmd), "%s > /dev/null", cmd);
+    else
+        strncpy(quiet_cmd, cmd, sizeof(quiet_cmd));
+    quiet_cmd[sizeof(quiet_cmd)-1] = '\0';
+
+    int status = system(quiet_cmd);
+    int ret = (status == -1) ? -1 : WEXITSTATUS(status);
+    if (ret != 0 && vlandebug[0])
+        syslog(LOG_WARNING, "[vlanexec fail] ret=%d cmd='%s'", ret, cmd);
+    return ret;
+}
+
+/* ---------- UCI 统一接口 ---------- */
+
+int shell_uci_get(const char *key, char *out, size_t out_size)
+{
+    if (!key || !out) return -1;
+    char cmd[SHELL_CMD_BUF];
+    snprintf(cmd, sizeof(cmd), "/sbin/uci -q get %s 2>/dev/null", key);
+    char buf[SHELL_CMD_BUF];
+    int ret = shell_run_cmd(cmd, buf, sizeof(buf));
+    if (ret == 0) {
+        shell_trim(buf);
+        strncpy(out, buf, out_size - 1);
+        out[out_size - 1] = '\0';
+    } else {
+        out[0] = '\0';
+    }
+    return ret;
+}
+
+int shell_uci_set(const char *key, const char *val)
+{
+    char cmd[SHELL_CMD_BUF];
+    snprintf(cmd, sizeof(cmd), "/sbin/uci -q set %s=%s", key, val);
+    return shell_run_cmd_no_capture(cmd);
+}
+
+int shell_uci_commit(const char *config)
+{
+    char cmd[SHELL_CMD_BUF];
+    snprintf(cmd, sizeof(cmd), "/sbin/uci -q commit %s", config);
+    return shell_run_cmd_no_capture(cmd);
+}
+
+int shell_uci_delete(const char *key)
+{
+    char cmd[SHELL_CMD_BUF];
+    snprintf(cmd, sizeof(cmd), "/sbin/uci -q delete %s", key);
+    return shell_run_cmd_no_capture(cmd);
+}
+
+int shell_is_enabled(const char *val)
+{
+    return (val && val[0] == '1' && val[1] == '\0');
+}
+
+/* ---------- 16进制转换与辅助 ---------- */
+
+void shell_hex4(uint32_t val, char *out, size_t out_size)
+{
+    snprintf(out, out_size, "%04x", val);
+}
+
+void shell_hex(uint32_t val, char *out, size_t out_size)
+{
+    snprintf(out, out_size, "%x", val);
+}
+
+void shell_hex_to_spaced(const char *hex, char *out, size_t out_size)
+{
+    if (!hex || !out || out_size == 0) return;
+    out[0] = '\0';
+    size_t len = strlen(hex);
+    size_t j = 0;
+    for (size_t i = 0; i < len; i += 2) {
+        if (j >= out_size - 1) break;
+        if (i > 0) out[j++] = ' ';
+        out[j++] = hex[i];
+        if (i + 1 < len) out[j++] = hex[i+1];
+        else out[j++] = '0'; // padding if odd
+    }
+    out[j] = '\0';
+}
+
+long shell_hex_to_long(const char *hex)
+{
+    if (!hex) return -1;
+    return strtol(hex, NULL, 16);
+}
+
+int shell_count_char(const char *str, char c)
+{
+    int cnt = 0;
+    if (!str) return 0;
+    while (*str) {
+        if (*str++ == c) cnt++;
+    }
+    return cnt;
+}
+
+/* ---------- 杂项 ---------- */
+
+int shell_match_positive_int(const char *str)
+{
+    if (!str || !*str) return 0;
+    while (*str) {
+        if (!isdigit((unsigned char)*str)) return 0;
+        str++;
+    }
+    return 1;
+}
+
+int shell_match_u_or_positive(const char *str)
+{
+    if (!str) return 0;
+    if (strcmp(str, "u") == 0) return 1;
+    return shell_match_positive_int(str);
+}
+
+int shell_contains_u(const char *str)
+{
+    return (str && strchr(str, 'u'));
+}
+
+int shell_match_exact_u(const char *str)
+{
+    return (str && strcmp(str, "u") == 0);
+}
+
+int shell_match_0_7(const char *str)
+{
+    if (!str || strlen(str) != 1) return 0;
+    return (*str >= '0' && *str <= '7');
+}
+
+void shell_md_instance(const char *line, char *out, size_t out_size)
+{
+    shell_field(line, '|', 3, out, out_size);
+    // 取 (0x...) 前面的数字
+    char *p = strchr(out, '(');
+    if (p) *p = '\0';
+    shell_trim(out);
+}
+
+void shell_meadg_attr(const char *line, char *out, size_t out_size)
+{
+    char *p = strstr(line, "attr_data=");
+    if (!p) { if(out) out[0]='\0'; return; }
+    p += 10;
+    char tmp[SHELL_LINE_MAX];
+    strncpy(tmp, p, sizeof(tmp)-1); tmp[sizeof(tmp)-1]='\0';
+    shell_trim(tmp);
+    shell_remove_whitespace(tmp);
+    strncpy(out, tmp, out_size-1); out[out_size-1]='\0';
+}
+
+int shell_read_file(const char *path, char *buf, size_t buf_size)
+{
+    FILE *f = fopen(path, "r");
+    if (!f) return -1;
+    size_t len = fread(buf, 1, buf_size - 1, f);
+    buf[len] = '\0';
+    fclose(f);
+    return 0;
+}
+
+int shell_read_file_line_n(const char *path, int n, char *out, size_t out_size)
+{
+    FILE *f = fopen(path, "r");
+    if (!f) return -1;
+    char line[SHELL_LINE_MAX];
+    int cur = 1;
+    int found = 0;
+    while (fgets(line, sizeof(line), f)) {
+        if (cur == n) {
+            strncpy(out, line, out_size - 1);
+            out[out_size - 1] = '\0';
+            found = 1;
+            break;
+        }
+        cur++;
+    }
+    fclose(f);
+    return found ? 0 : -1;
+}
+
+int shell_write_file(const char *path, const char *buf)
+{
+    FILE *f = fopen(path, "w");
+    if (!f) return -1;
+    fprintf(f, "%s", buf);
+    fclose(f);
+    return 0;
+}
+
+int shell_append_file(const char *path, const char *buf)
+{
+    FILE *f = fopen(path, "a");
+    if (!f) return -1;
+    fprintf(f, "%s", buf);
+    fclose(f);
+    return 0;
+}
+
+int shell_file_replace_first(const char *path, const char *old, const char *new)
+{
+    // 简易实现：读入全文件，内存替换，写回
+    // 注意：如果文件巨大，建议改用流式处理。此处假设配置文件较小。
+    FILE *f = fopen(path, "r");
+    if (!f) return -1;
+    fseek(f, 0, SEEK_END);
+    long sz = ftell(f);
+    fseek(f, 0, SEEK_SET);
+    char *buf = malloc(sz + 1);
+    if (!buf) { fclose(f); return -1; }
+    fread(buf, 1, sz, f);
+    buf[sz] = '\0';
+    fclose(f);
+
+    char *pos = strstr(buf, old);
+    if (!pos) {
+        free(buf);
+        return 0; // 无需替换
+    }
+
+    // 计算新 buffer 大小
+    size_t new_len = sz - strlen(old) + strlen(new) + 1;
+    char *new_buf = malloc(new_len);
+    if (!new_buf) { free(buf); return -1; }
+
+    // 拼接
+    size_t prefix_len = pos - buf;
+    memcpy(new_buf, buf, prefix_len);
+    strcpy(new_buf + prefix_len, new);
+    strcpy(new_buf + prefix_len + strlen(new), pos + strlen(old));
+
+    f = fopen(path, "w");
+    if (f) {
+        fwrite(new_buf, 1, strlen(new_buf), f);
+        fclose(f);
+    }
+    free(buf);
+    free(new_buf);
+    return 0;
+}
+
+void shell_replace_first(const char *src, const char *old, const char *new, char *out, size_t out_size)
+{
+    if (!src || !old || !new || !out || out_size == 0) return;
+    const char *pos = strstr(src, old);
+    if (!pos) {
+        strncpy(out, src, out_size - 1);
+        out[out_size - 1] = '\0';
+        return;
+    }
+    size_t prefix_len = pos - src;
+    if (prefix_len >= out_size) prefix_len = out_size - 1;
+    memcpy(out, src, prefix_len);
+    out[prefix_len] = '\0';
+
+    // 追加 new
+    size_t current_len = strlen(out);
+    if (current_len < out_size - 1) {
+        strncat(out, new, out_size - current_len - 1);
+    }
+
+    // 追加剩余
+    current_len = strlen(out);
+    if (current_len < out_size - 1) {
+        strncat(out, pos + strlen(old), out_size - current_len - 1);
+    }
+}

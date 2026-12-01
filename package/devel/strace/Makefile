@@ -47,7 +47,7 @@ define Package/strace
   SECTION:=utils
   CATEGORY:=Utilities
   TITLE:=System call tracer
-  DEPENDS:=+STRACE_LIBDW:libdw +STRACE_LIBUNWIND:libunwind
+  DEPENDS:=+STRACE_LIBDW:libdw +STRACE_LIBUNWIND:libunwind +librt
   URL:=http://strace.sourceforge.net/
 endef
 
