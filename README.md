@@ -51,7 +51,7 @@
 | **`mvebu` (Cortex-A9)** | Turris Omnia、RTNASv3 (`armada-370-rtnasv3` / `mvsw`) |
 | **`lantiq` (Falcon GPON)** | Huawei MA5671A / Lantiq Falcon SFP GPON 光猫棒（含 16MB Flash、低内存优化与 GPON 协议栈） |
 | **`rockchip` (ARMv8)** | RK3399 TVI3315A (`rk3399-tvi3315a`) |
-| **`kirkwood`** | 奇智通 501M v2 (`kirkwood-qizhitong-501m-v2`) |
+| **`kirkwood`** | 企智通 501M v2 (`kirkwood-qizhitong-501m-v2`) |
 | **`ath79`** | Belkin F9K1115 v2 (`qca9558_belkin_f9x-v2`) |
 
 ---
