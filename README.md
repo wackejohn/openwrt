@@ -20,12 +20,6 @@
   - `ath11k` + `nss-wifi-drv` Wi-Fi NSS 固件卸载（含 QCN9074、160MHz、桥接 VLAN 卸载及异常恢复）；
   - 内置 `ppe-help` 卸载诊断工具与 `ramoops` pstore 崩溃日志取证。
 
-### 3. 其他内核补丁
-- `650-netfilter-add-xt_FLOWOFFLOAD-target.patch`：Netfilter Flow Offload 支持；
-- `710-net-sched-sch_cake-configure-sync_time-via-debugfs.patch`：CAKE QoS `sync_time` debugfs 可调；
-- `941-enable_mlc_ubifs.patch`：MLC NAND UBIFS 支持；
-- `262-lib-crypto-unhide.patch`：Linux 6.18 加密库符号暴露。
-
 ---
 
 ## 核心软件栈定制（配套 `packages:wacke` & `luci:wacke`）
