@@ -756,92 +756,13 @@ endif
 
 ifeq ($(SUBTARGET),falcon)
 
-define Device/lantiq_easy98000-nor
-  IMAGE_SIZE := 3904k
-  DEVICE_DTS := EASY98000NOR
-  DEVICE_TITLE := EASY98000 - Lantiq Falcon Eval Board NOR
-  DEVICE_PACKAGES := kmod-dm9000 kmod-i2c-lantiq kmod-eeprom-at24
-endef
-TARGET_DEVICES += lantiq_easy98000-nor
-
-define Device/lantiq_easy98000-nand
-  IMAGE_SIZE := 3904k
-  DEVICE_DTS := EASY98000NAND
-  DEVICE_TITLE := EASY98000 - Lantiq Falcon Eval Board NAND
-  DEVICE_PACKAGES := kmod-dm9000 kmod-i2c-lantiq kmod-eeprom-at24
-endef
-TARGET_DEVICES += lantiq_easy98000-nand
-
-define Device/lantiq_easy98000-sflash
-  IMAGE_SIZE := 7424k
-  DEVICE_DTS := EASY98000SFLASH
-  DEVICE_TITLE := EASY98000 - Lantiq Falcon Eval Board SFLASH
-  DEVICE_PACKAGES := kmod-dm9000 kmod-i2c-lantiq kmod-eeprom-at24
-endef
-TARGET_DEVICES += lantiq_easy98000-sflash
-
-define Device/lantiq_falcon-mdu
-  IMAGE_SIZE := 7424k
-  DEVICE_DTS := FALCON-MDU
-  DEVICE_TITLE := MDU - Lantiq Falcon / VINAXdp MDU Board
-endef
-TARGET_DEVICES += lantiq_falcon-mdu
-
-define Device/lantiq_easy88388
-  IMAGE_SIZE := 7424k
-  DEVICE_DTS := EASY88388
-  DEVICE_TITLE := EASY88388 - Lantiq Falcon FTTDP8 Reference Board
-endef
-TARGET_DEVICES += lantiq_easy88388
-
-define Device/lantiq_easy88444
-  IMAGE_SIZE := 7424k
-  DEVICE_DTS := EASY88444
-  DEVICE_TITLE := EASY88444 - Lantiq Falcon FTTdp G.FAST Reference Board
-endef
-TARGET_DEVICES += lantiq_easy88444
-
 define Device/lantiq_falcon-sfp
   IMAGE_SIZE := 7424k
-  DEVICE_DTS := FALCON-SFP
+  DEVICE_DTS := lantiq_falcon-sfp
   DEVICE_TITLE := SFP - Lantiq Falcon SFP Stick
+  SUPPORTED_DEVICES += SFP
 endef
 TARGET_DEVICES += lantiq_falcon-sfp
-
-define Device/lantiq_easy98035synce
-  IMAGE_SIZE := 7424k
-  DEVICE_DTS := EASY98035SYNCE
-  DEVICE_TITLE := EASY98035SYNCE - Lantiq Falcon SFP Stick with Synchronous Ethernet
-endef
-TARGET_DEVICES += lantiq_easy98035synce
-
-define Device/lantiq_easy98035synce1588
-  IMAGE_SIZE := 7424k
-  DEVICE_DTS := EASY98035SYNCE1588
-  DEVICE_TITLE := EASY98035SYNCE1588 - Lantiq Falcon SFP Stick with SyncE and IEEE1588
-endef
-TARGET_DEVICES += lantiq_easy98035synce1588
-
-define Device/lantiq_easy98020
-  IMAGE_SIZE := 7424k
-  DEVICE_DTS := EASY98020
-  DEVICE_TITLE := EASY98020 - Lantiq Falcon SFU Reference Board
-endef
-TARGET_DEVICES += lantiq_easy98020
-
-define Device/lantiq_easy98020-v18
-  IMAGE_SIZE := 7424k
-  DEVICE_DTS := EASY98020V18
-  DEVICE_TITLE := EASY98020V18 - Lantiq Falcon SFU Reference Board V1.8
-endef
-TARGET_DEVICES += lantiq_easy98020-v18
-
-define Device/lantiq_easy98021
-  IMAGE_SIZE := 7424k
-  DEVICE_DTS := EASY98021
-  DEVICE_TITLE := EASY98021 - Lantiq Falcon HGU Reference Board
-endef
-TARGET_DEVICES += lantiq_easy98021
 
 endif
 
