@@ -1,10 +1,10 @@
-# OpenWrt Personal Build (`mine` 分支)
+# OpenWrt Personal Build (`wacke` 分支)
 
 基于 OpenWrt 官方 `main`（Linux 6.18）与 `JuliusBairaktaris/openwrt-nss-edma` (`ppe-nss`) 深度定制的个人路由器固件源码树。
 
-配套定制 Feeds（已在 `feeds.conf.default` 中默认指向 `mine` 分支）：
-- **packages**: https://github.com/wackejohn/packages/tree/mine
-- **luci**: https://github.com/wackejohn/luci/tree/mine
+配套定制 Feeds（已在 `feeds.conf.default` 中默认指向 `wacke` 分支）：
+- **packages**: https://github.com/wackejohn/packages/tree/wacke
+- **luci**: https://github.com/wackejohn/luci/tree/wacke
 
 ---
 
@@ -28,7 +28,7 @@
 
 ---
 
-## 核心软件栈定制（配套 `packages:mine` & `luci:mine`）
+## 核心软件栈定制（配套 `packages:wacke` & `luci:wacke`）
 
 ### 1. 新版 nftables `mwan3` 多线负载均衡 + 原生双栈 + 无 NAT66
 - **原生双栈配置（`option family 'both'`）**：通过 `/lib/mwan3/mwan3-expand-dualstack.uc` 运行时展开，`/etc/config/mwan3` 中每条双栈 WAN 仅需 1 份 `interface` / `member` / `policy`，底层保留 IPv4/IPv6 独立健康探测与故障切换，配套 LuCI 双栈合并管理视图。
@@ -43,7 +43,7 @@
 - 集成并增强 `luci-app-sms-manager`（基于 `mmcli`）：支持收发/删除短信、USSD、AT 指令；
 - 新增 `/etc/init.d/sms_archive` 后台 `procd` 守护进程与 **本地短信归档** LuCI 页面：自动将短信按 **收件箱**（`/etc/sms_archive/inbox.json`）与 **已发送**（`/etc/sms_archive/sent.json`）持久化保存到路由器本地，确认落盘后自动清理 Modem 存储，支持搜索与 JSON/CSV 导出。
 
-### 4. 自有扩展软件包（已拆分整合至 `packages:mine` & `luci:mine`）
+### 4. 自有扩展软件包（已拆分整合至 `packages:wacke` & `luci:wacke`）
 - 含 `mosdns 5.3.4` + `luci-app-mosdns`、`luci-app-passwall2 26.11.23-1`、`luci-theme-argon 3.2.0`、`OpenAppFilter v7.0.2`、`hysteria 2.14.0`、`chinadns-ng 2025.08.09`、`v2ray-plugin 5.57.0`、`xray-plugin 1.8.24`、`xt_wgobfs 0.6.2`、`luci-app-partexp`、`luci-app-tailscale`、`default-settings` 等。
 
 ---
@@ -65,7 +65,7 @@
 ## 快速编译
 
 ```bash
-git clone -b mine https://github.com/wackejohn/openwrt.git
+git clone -b wacke https://github.com/wackejohn/openwrt.git
 cd openwrt
 ./scripts/feeds update -a
 ./scripts/feeds install -a
@@ -78,5 +78,5 @@ make -j$(nproc)
 ```bash
 git fetch origin
 git merge -X ours origin/main
-git push mine mine
+git push wacke wacke
 ```
