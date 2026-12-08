@@ -116,6 +116,12 @@ struct rtldsa_ets {
 	struct rtldsa_red queue_red[MAX_PRIOS];
 };
 
+struct otto_dsa_red_cfg {
+	u16 min;
+	u16 max;
+	u16 rate;
+};
+
 struct otto_dsa_queue {
 	u64 drops;
 	u16 drops_hw;
@@ -137,18 +143,21 @@ struct rtldsa_port {
 	bool ets_offloaded;
 	struct otto_dsa_qdisc_stats ets_stats;
 	struct rtldsa_tbf tbf;
+	struct rtldsa_tbf tbf_prev;
 	struct rtldsa_tbf queue_tbf[MAX_PRIOS];
+	struct rtldsa_tbf queue_tbf_prev[MAX_PRIOS];
 	struct rtldsa_red red;
 	struct rtldsa_red red_prev;
 	struct rtldsa_red queue_red[MAX_PRIOS];
 	struct rtldsa_red queue_red_prev[MAX_PRIOS];
 	struct rtldsa_ets ets_prev;
-	u32 red_cfg[MAX_PRIOS];
+	struct otto_dsa_red_cfg red_cfg[MAX_PRIOS];
 	struct otto_dsa_queue queues[MAX_PRIOS];
 	unsigned long cached_flags;
 	u64 pm;
 	u16 pvid;
 	bool eee_enabled;
+	bool eee_tx_lpi;
 	bool has_pcs;
 	bool inband;
 	int led_set;
@@ -456,6 +465,7 @@ struct rtldsa_config {
 	void (*stp_set)(struct otto_dsa_priv *priv, u16 msti, int port, int state);
 	int mac_link_sts;
 	struct rtldsa_mac_force_mode_cfg mac_force_mode;
+	u32 mac_force_mode_eee_mask;
 	int  (*mac_force_mode_ctrl)(int port);
 	int  (*mac_port_ctrl)(int port);
 	int (*mac_link_state_source_set)(struct otto_dsa_priv *priv,
@@ -512,8 +522,9 @@ struct rtldsa_config {
 	void (*write_cam)(int idx, struct otto_l2_entry *e);
 	int rma_bpdu_fld_pmask;
 	int spcl_trap_eapol_ctrl;
-	void (*init_eee)(struct otto_dsa_priv *priv, bool enable);
-	void (*set_mac_eee)(struct otto_dsa_priv *priv, int port, bool enable);
+	/* EEE operations are called with reg_mutex held */
+	void (*mac_init_eee)(struct otto_dsa_priv *priv, bool enable);
+	void (*mac_set_eee)(struct otto_dsa_priv *priv, int port, bool enable);
 	u64 (*l2_hash_seed)(u64 mac, u32 vid);
 	u32 (*l2_hash_key)(struct otto_dsa_priv *priv, u64 seed);
 	u64 (*read_mcast_pmask)(int idx);
@@ -609,7 +620,7 @@ struct otto_dsa_priv {
 	u64 red_ports;
 
 	/** @red_cfg: RED setting of each queue, shared by all ports in @red_ports */
-	u32 red_cfg[MAX_PRIOS];
+	struct otto_dsa_red_cfg red_cfg[MAX_PRIOS];
 
 	/** @drops_ports: Port (bit) has the drop counters of its queues polled */
 	u64 drops_ports;
