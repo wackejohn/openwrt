@@ -16,18 +16,6 @@ struct dsa_switch;
 #define QCA_EDMA_FLOW_QUEUES	12
 
 /**
- * struct qca_edma_gso - what the egress of a flow takes whole
- * @features: the features of every device the frame passes before it leaves
- * @max_segs: the most segments of one GSO frame the devices take unsplit
- * @max_size: the largest GSO frame, in bytes
- */
-struct qca_edma_gso {
-	netdev_features_t features;
-	unsigned int max_segs;
-	unsigned int max_size;
-};
-
-/**
  * struct qca_edma_switch_ops - what the switch behind the conduit provides
  * @flow_gso: fill @gso with what the egress of flow @flow, as the frame @skb
  *	would take it, takes as a GSO frame; returns false when @flow has no
@@ -109,5 +97,11 @@ void qca_edma_src_stats(struct net_device *conduit,
 bool qca_ppe_vp_flow_tso(const struct net_device *dev, const u8 *dest, bool v6,
 			 const void *saddr, const void *daddr, __be16 sport,
 			 __be16 dport);
+
+/* The service code of a frame the host sends out of a named switch port. The
+ * host has already forwarded it, so the switch programs the code to keep it
+ * out of the flow lookup.
+ */
+#define QCA_EDMA_SC_PORT_TX	18
 
 #endif
