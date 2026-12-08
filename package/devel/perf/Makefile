@@ -60,6 +60,7 @@ MAKE_FLAGS = \
 	NO_LIBCAP=1 \
 	NO_JEVENTS=1 \
 	NO_SHELLCHECK=1 \
+	NO_RUST=1 \
 	BUILD_BPF_SKEL= \
 	CROSS_COMPILE="$(TARGET_CROSS)" \
 	CC="$(TARGET_CC)" \
@@ -75,10 +76,6 @@ MAKE_FLAGS = \
 	WERROR=0 \
 	O=$(PKG_BUILD_DIR) \
 	prefix=/usr
-
-ifneq ($(filter $(LINUX_KARCH),powerpc mips),)
-	MAKE_FLAGS += NO_AUXTRACE=1
-endif
 
 define Build/Compile
 	+$(MAKE) $(PKG_JOBS) $(MAKE_FLAGS) \

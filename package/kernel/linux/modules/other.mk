@@ -42,6 +42,46 @@ endef
 $(eval $(call KernelPackage,dma-buf))
 
 
+define KernelPackage/dma-buf-heaps
+  SUBMENU:=$(OTHER_MENU)
+  TITLE:=DMA-BUF userland memory heaps
+  HIDDEN:=1
+  DEPENDS:=+kmod-dma-buf
+  KCONFIG:=CONFIG_DMABUF_HEAPS
+  ifeq ($(strip $(CONFIG_EXTERNAL_KERNEL_TREE)),"")
+    ifeq ($(strip $(CONFIG_KERNEL_GIT_CLONE_URI)),"")
+      FILES:=$(LINUX_DIR)/drivers/dma-buf/dma-heap.ko
+    endif
+  endif
+  AUTOLOAD:=$(call AutoProbe,dma-heap)
+endef
+
+define KernelPackage/dma-buf-heaps/description
+  Framework exposing DMA-BUF heaps as character devices in /dev/dma_heap,
+  from which userspace allocates buffers to share between devices.
+endef
+
+$(eval $(call KernelPackage,dma-buf-heaps))
+
+
+define KernelPackage/dma-buf-heap-system
+  SUBMENU:=$(OTHER_MENU)
+  TITLE:=DMA-BUF system heap
+  DEPENDS:=video-support +kmod-dma-buf +kmod-dma-buf-heaps
+  KCONFIG:=CONFIG_DMABUF_HEAPS_SYSTEM
+  FILES:=$(LINUX_DIR)/drivers/dma-buf/heaps/system_heap.ko
+  AUTOLOAD:=$(call AutoProbe,system_heap)
+endef
+
+define KernelPackage/dma-buf-heap-system/description
+  DMA-BUF heap backed by pages from the buddy allocator, exposed as
+  /dev/dma_heap/system. Media players use it to allocate frame buffers
+  for software-decoded video shown on a display plane.
+endef
+
+$(eval $(call KernelPackage,dma-buf-heap-system))
+
+
 define KernelPackage/eeprom-93cx6
   SUBMENU:=$(OTHER_MENU)
   TITLE:=EEPROM 93CX6 support
@@ -62,7 +102,8 @@ define KernelPackage/eeprom-at24
   TITLE:=EEPROM AT24 support
   KCONFIG:=CONFIG_EEPROM_AT24
   DEPENDS:=+kmod-i2c-core +kmod-regmap-i2c
-  FILES:=$(LINUX_DIR)/drivers/misc/eeprom/at24.ko
+  FILES:=$(LINUX_DIR)/drivers/misc/eeprom/at24.ko@lt7.3 \
+	$(LINUX_DIR)/drivers/nvmem/at24.ko@ge7.3
   AUTOLOAD:=$(call AutoProbe,at24)
 endef
 
@@ -77,7 +118,8 @@ define KernelPackage/eeprom-at25
   SUBMENU:=$(OTHER_MENU)
   TITLE:=EEPROM AT25 support
   KCONFIG:=CONFIG_EEPROM_AT25
-  FILES:=$(LINUX_DIR)/drivers/misc/eeprom/at25.ko
+  FILES:=$(LINUX_DIR)/drivers/misc/eeprom/at25.ko@lt7.3 \
+	$(LINUX_DIR)/drivers/nvmem/at25.ko@ge7.3
   AUTOLOAD:=$(call AutoProbe,at25)
 endef
 
@@ -970,7 +1012,7 @@ $(eval $(call KernelPackage,thermal))
 define KernelPackage/tee
   SUBMENU:=$(OTHER_MENU)
   TITLE:=Trusted Execution Environment (TEE) support
-  DEPENDS:=+kmod-dma-buf
+  DEPENDS:=+kmod-dma-buf +PACKAGE_kmod-dma-buf-heaps:kmod-dma-buf-heaps
   KCONFIG:=CONFIG_TEE
   FILES:=$(LINUX_DIR)/drivers/tee/tee.ko
   AUTOLOAD:=$(call AutoLoad,20,tee,1)

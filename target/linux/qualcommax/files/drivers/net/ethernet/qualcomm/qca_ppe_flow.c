@@ -20,6 +20,7 @@
 #include <linux/bitfield.h>
 #include <linux/clk.h>
 #include <linux/debugfs.h>
+#include <linux/qca_edma.h>
 #include <linux/regmap.h>
 #include <linux/seq_file.h>
 #include <net/tcp.h>
@@ -286,10 +287,13 @@ static const char * const ppe_flow_reject_name[] = {
 	[PPE_REJECT_ACTION]		= "unsupported_action",
 	[PPE_REJECT_L2]			= "no_egress_l2_header",
 	[PPE_REJECT_EGRESS_PORT]	= "egress_not_switch_port",
+	[PPE_REJECT_VP_EGRESS]		= "vp_ingress_to_cpu_egress",
 	[PPE_REJECT_NAT_BOTH]		= "snat_and_dnat",
 	[PPE_REJECT_NAT_IPV6]		= "ipv6_nat",
 	[PPE_REJECT_RESOURCE]		= "table_full",
 	[PPE_REJECT_HW_OP]		= "hardware_op_failed",
+	[PPE_REJECT_HOST_QDISC]		= "port_host_qdisc",
+	[PPE_REJECT_FW_FLOW]		= "nss_firmware_flow",
 };
 
 static int ppe_offload_show(struct seq_file *s, void *data)
@@ -313,6 +317,12 @@ static int ppe_offload_show(struct seq_file *s, void *data)
 		   atomic_read(&priv->flow_shaper_miss));
 	seq_printf(s, "%-24s %u\n", "shaper_busy",
 		   atomic_read(&priv->shaper_busy));
+	seq_printf(s, "%-24s %u\n", "ul_aggs",
+		   atomic_read(&priv->flow_ul_aggs));
+	seq_printf(s, "%-24s %u\n", "ul_agg_segs",
+		   atomic_read(&priv->flow_ul_agg_segs));
+	seq_printf(s, "%-24s %u\n", "shaper_pppoe_len",
+		   atomic_read(&priv->shaper_pppoe_len));
 	seq_printf(s, "%-24s %d\n", "ul_port", READ_ONCE(priv->ul_port));
 	seq_printf(s, "%-24s %u\n", "sparse_promoted",
 		   priv->flow_sparse_promoted);
@@ -344,12 +354,53 @@ static int ppe_offload_show(struct seq_file *s, void *data)
 }
 DEFINE_SHOW_ATTRIBUTE(ppe_offload);
 
+static void ppe_port_l3_if_words(struct seq_file *s, const char *name, u32 reg,
+				 int n)
+{
+	struct qca_ppe_priv *priv = s->private;
+	u32 val;
+	int i;
+
+	seq_printf(s, " %s", name);
+	for (i = 0; i < n; i++) {
+		regmap_read(priv->regmap, reg + i * 4, &val);
+		seq_printf(s, " %08x", val);
+	}
+}
+
+/* What a standalone port's untagged frames route on, as the hardware holds
+ * it: the port's binding and its own interface.
+ */
+static int ppe_port_l3_if_show(struct seq_file *s, void *data)
+{
+	struct qca_ppe_priv *priv = s->private;
+	struct dsa_port *dp;
+
+	guard(mutex)(&priv->vlan_lock);
+
+	dsa_switch_for_each_user_port(dp, &priv->ds) {
+		int port = dp->index;
+
+		seq_printf(s, "port%d", port);
+		ppe_port_l3_if_words(s, "l3_vp_port", PPE_L3_VP_PORT_TBL(port),
+				     3);
+		ppe_port_l3_if_words(s, "in_l3_if",
+				     PPE_IN_L3_IF_TBL(PPE_PORT_L3_IF(port)), 2);
+		seq_putc(s, '\n');
+	}
+
+	return 0;
+}
+DEFINE_SHOW_ATTRIBUTE(ppe_port_l3_if);
+
 void ppe_flow_debugfs_init(struct qca_ppe_priv *priv)
 {
 	debugfs_create_file("flows", 0400, priv->debugfs, priv,
 			    &ppe_flows_fops);
 	debugfs_create_file("offload", 0400, priv->debugfs, priv,
 			    &ppe_offload_fops);
+	debugfs_create_file("port_l3_if", 0400, priv->debugfs, priv,
+			    &ppe_port_l3_if_fops);
 }
 
 /* The entry's two-bit age field counts down one step per age period, so an
@@ -454,6 +505,17 @@ void ppe_flow_init(struct qca_ppe_priv *priv)
 	}
 
 	ppe_flow_excep_init(priv);
+
+	/* A frame the host sends out of a named port has been forwarded
+	 * already. Looked up again as arriving on the CPU port, an IPv6 frame
+	 * the switch routed to the CPU port for a flow, unchanged by NAT,
+	 * matches that flow a second time and is counted twice.
+	 */
+	regmap_write(priv->regmap, PPE_SERVICE_TBL(QCA_EDMA_SC_PORT_TX),
+		     PPE_SC_BYP_FLOW_LOOKUP | PPE_SC_BYP_FLOW_ACTION |
+		     PPE_SC_BYP_FLOW_SERVICE_CODE);
+	/* The entry commits on the write to its second word. */
+	regmap_write(priv->regmap, PPE_SERVICE_TBL(QCA_EDMA_SC_PORT_TX) + 4, 0);
 
 	/* Both hash blocks are searched on every op, so both bucket functions
 	 * place the entries here and both are set explicitly rather than

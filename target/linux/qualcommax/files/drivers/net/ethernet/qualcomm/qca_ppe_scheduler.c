@@ -6,6 +6,7 @@
 #include <linux/math64.h>
 #include <linux/seq_file.h>
 #include <linux/string.h>
+#include <linux/version.h>
 #include <net/dcbnl.h>
 #include <net/flow_offload.h>
 #include <net/pkt_cls.h>
@@ -3006,6 +3007,8 @@ int qca_ppe_setup_tc_mqprio(struct qca_ppe_priv *priv, int port,
 	netdev_reset_tc(dev);
 
 	if (!q->num_tc) {
+		if (priv->shaper[port].mqprio_users)
+			ppe_flow_root_gone(priv, port);
 		priv->shaper[port].mqprio_users = 0;
 		return 0;
 	}
@@ -3211,8 +3214,10 @@ int qca_ppe_setup_tc_ets(struct qca_ppe_priv *priv, int port,
 		}
 		return 0;
 	case TC_ETS_DESTROY:
-		if (qopt->handle == sh->bands_handle)
+		if (qopt->handle == sh->bands_handle) {
 			sh->bands_handle = 0;
+			ppe_flow_root_gone(priv, port);
+		}
 		if (p && qopt->handle == sh->drr_handle) {
 			ppe_bands_drr_set(priv, p, 0, 0);
 			sh->drr_handle = 0;
@@ -3245,8 +3250,10 @@ int qca_ppe_setup_tc_prio(struct qca_ppe_priv *priv, int port,
 					 qopt->replace_params.bands,
 					 qopt->replace_params.priomap);
 	case TC_PRIO_DESTROY:
-		if (qopt->handle == sh->bands_handle)
+		if (qopt->handle == sh->bands_handle) {
 			sh->bands_handle = 0;
+			ppe_flow_root_gone(priv, port);
+		}
 		return 0;
 	case TC_PRIO_STATS:
 		if (!sh->bands_handle || qopt->handle != sh->bands_handle)
@@ -3764,7 +3771,9 @@ int qca_ppe_setup_tc_tbf(struct qca_ppe_priv *priv, int port,
 			return 0;
 
 		priv->shaper[port].tbf_handle = 0;
-		return ppe_port_shaper_set(priv, port, 0, 0);
+		ret = ppe_port_shaper_set(priv, port, 0, 0);
+		ppe_flow_root_gone(priv, port);
+		return ret;
 	case TC_TBF_STATS:
 		if (!priv->shaper[port].tbf_handle ||
 		    qopt->handle != priv->shaper[port].tbf_handle)
@@ -3791,6 +3800,8 @@ int qca_ppe_setup_tc(struct dsa_switch *ds, int port, enum tc_setup_type type,
 	switch (type) {
 	case TC_SETUP_FT:
 		return ppe_setup_ft_block(priv, type_data);
+	case TC_SETUP_ROOT_QDISC:
+		return ppe_flow_root_qdisc(priv, port, type_data);
 	case TC_SETUP_QDISC_TBF:
 		return qca_ppe_setup_tc_tbf(priv, port, type_data);
 	case TC_SETUP_QDISC_ETS:
@@ -3886,8 +3897,26 @@ static int ppe_cpu_port_dl_set(struct qca_ppe_priv *priv, u64 rate_bps)
 	return 0;
 }
 
+/*
+ * devlink param get() takes an extack since 6.19, validate() takes the value
+ * by pointer since 7.2.
+ */
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 19, 0)
+#define PPE_DL_GET_ARGS struct devlink_param_gset_ctx *ctx, \
+			struct netlink_ext_ack *extack
+#else
+#define PPE_DL_GET_ARGS struct devlink_param_gset_ctx *ctx
+#endif
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(7, 2, 0)
+#define PPE_DL_VALIDATE_ARG union devlink_param_value *val
+#define PPE_DL_VSTR (val->vstr)
+#else
+#define PPE_DL_VALIDATE_ARG union devlink_param_value val
+#define PPE_DL_VSTR (val.vstr)
+#endif
+
 static int ppe_cpu_port_rate_get(struct devlink *dl, u32 id,
-				 struct devlink_param_gset_ctx *ctx)
+				 PPE_DL_GET_ARGS)
 {
 	struct qca_ppe_priv *priv = ds_to_priv(dsa_devlink_to_ds(dl));
 
@@ -3913,7 +3942,7 @@ enum {
 };
 
 static int ppe_uplink_param_get(struct devlink *dl, u32 id,
-				struct devlink_param_gset_ctx *ctx)
+				PPE_DL_GET_ARGS)
 {
 	struct qca_ppe_priv *priv = ds_to_priv(dsa_devlink_to_ds(dl));
 
@@ -3931,7 +3960,7 @@ static int ppe_uplink_param_set(struct devlink *dl, u32 id,
 }
 
 static int ppe_ct_dscp_get(struct devlink *dl, u32 id,
-			   struct devlink_param_gset_ctx *ctx)
+			   PPE_DL_GET_ARGS)
 {
 	struct qca_ppe_priv *priv = ds_to_priv(dsa_devlink_to_ds(dl));
 
@@ -3950,7 +3979,7 @@ static int ppe_ct_dscp_set(struct devlink *dl, u32 id,
 }
 
 static int ppe_shaper_get(struct devlink *dl, u32 id,
-			  struct devlink_param_gset_ctx *ctx)
+			  PPE_DL_GET_ARGS)
 {
 	struct qca_ppe_priv *priv = ds_to_priv(dsa_devlink_to_ds(dl));
 
@@ -3970,10 +3999,10 @@ static int ppe_shaper_set(struct devlink *dl, u32 id,
 }
 
 static int ppe_shaper_validate(struct devlink *dl, u32 id,
-			       union devlink_param_value val,
+			       PPE_DL_VALIDATE_ARG,
 			       struct netlink_ext_ack *extack)
 {
-	if (strnlen(val.vstr, sizeof(val.vstr)) >= IFNAMSIZ) {
+	if (strnlen(PPE_DL_VSTR, sizeof(PPE_DL_VSTR)) >= IFNAMSIZ) {
 		NL_SET_ERR_MSG_MOD(extack, "not a device name");
 		return -EINVAL;
 	}
