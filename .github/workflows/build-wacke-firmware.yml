@@ -1,0 +1,216 @@
+name: Build Wacke OpenWrt Firmware
+
+on:
+  workflow_dispatch:
+    inputs:
+      target:
+        description: 'Target hardware to build'
+        required: true
+        default: 'all'
+        type: choice
+        options:
+          - all
+          - ipq95xx-omnia-ng
+          - mvebu-omnia
+          - ipq807x-ap8220
+      publish_release:
+        description: 'Publish firmware to GitHub Releases'
+        required: false
+        default: true
+        type: boolean
+      enable_ccache:
+        description: 'Enable ccache for faster rebuilds'
+        required: false
+        default: true
+        type: boolean
+  schedule:
+    # Every Sunday at 02:00 UTC (10:00 CST)
+    - cron: '0 2 * * 0'
+
+permissions:
+  contents: write
+
+concurrency:
+  group: build-wacke-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  prepare-matrix:
+    runs-on: ubuntu-24.04
+    outputs:
+      matrix: ${{ steps.set-matrix.outputs.matrix }}
+      release_tag: ${{ steps.set-matrix.outputs.release_tag }}
+    steps:
+      - name: Build target matrix
+        id: set-matrix
+        shell: bash
+        run: |
+          SELECTED="${{ github.event.inputs.target || 'all' }}"
+          TAG="wacke-$(date -u +%Y%m%d)"
+          echo "release_tag=${TAG}" >> "$GITHUB_OUTPUT"
+
+          ALL_JSON='[
+            {"id":"ipq95xx-omnia-ng","name":"Turris Omnia NG (qualcommbe/ipq95xx)","config":"configs/qualcommbe-ipq95xx-omnia-ng.config","board":"qualcommbe","subtarget":"ipq95xx"},
+            {"id":"mvebu-omnia","name":"Turris Omnia (mvebu/cortexa9)","config":"configs/mvebu-cortexa9-omnia.config","board":"mvebu","subtarget":"cortexa9"},
+            {"id":"ipq807x-ap8220","name":"Aliyun AP8220 (qualcommax/ipq807x)","config":"configs/qualcommax-ipq807x.config","board":"qualcommax","subtarget":"ipq807x"}
+          ]'
+
+          if [ "$SELECTED" = "all" ]; then
+            MATRIX=$(echo "$ALL_JSON" | jq -c '{include: .}')
+          else
+            MATRIX=$(echo "$ALL_JSON" | jq -c --arg id "$SELECTED" '{include: [.[] | select(.id == $id)]}')
+          fi
+          echo "matrix=${MATRIX}" >> "$GITHUB_OUTPUT"
+          echo "Selected matrix: $MATRIX"
+
+  build:
+    needs: prepare-matrix
+    runs-on: ubuntu-24.04
+    timeout-minutes: 350
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJson(needs.prepare-matrix.outputs.matrix) }}
+    name: Build ${{ matrix.name }}
+
+    steps:
+      - name: Checkout openwrt (wacke)
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+
+      - name: Free disk space
+        run: |
+          df -h
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL /usr/local/share/boost /usr/local/share/chromium /usr/local/.ghcup
+          sudo docker image prune --all --force || true
+          sudo apt-get clean
+          df -h
+
+      - name: Install build dependencies
+        env:
+          DEBIAN_FRONTEND: noninteractive
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            antlr3 asciidoc autoconf automake autopoint binutils bison build-essential \
+            bzip2 ccache clang cmake cpio curl device-tree-compiler ecj fastjar file \
+            flex g++-multilib gawk gcc-multilib genisoimage gettext git gperf haveged \
+            help2man intltool jq lib32gcc-s1 libc6-dev-i386 libelf-dev libfuse-dev \
+            libglib2.0-dev libgmp3-dev libltdl-dev libmpc-dev libmpfr-dev libncurses-dev \
+            libpython3-dev libreadline-dev libssl-dev libtool libyaml-dev libz-dev lrzsz \
+            mkisofs msmtp nano ninja-build p7zip p7zip-full patch pkgconf python3 \
+            python3-cryptography python3-docutils python3-matplotlib python3-pip \
+            python3-ply python3-pyelftools python3-requests python3-setuptools \
+            qemu-utils rsync scons squashfs-tools subversion swig texinfo uglifyjs \
+            unzip vim wget xmlto xxd zlib1g-dev zstd
+
+      - name: Update and install feeds
+        run: |
+          ./scripts/feeds update -a
+          ./scripts/feeds install -a
+
+      - name: Load seed configuration
+        run: |
+          cp "${{ matrix.config }}" .config
+          if [ "${{ github.event.inputs.enable_ccache || 'true' }}" = "true" ]; then
+            echo "CONFIG_CCACHE=y" >> .config
+          fi
+          make defconfig
+
+      - name: Restore ccache
+        if: ${{ (github.event.inputs.enable_ccache || 'true') == 'true' }}
+        uses: actions/cache@v4
+        with:
+          path: |
+            .ccache
+          key: ccache-${{ matrix.id }}-${{ hashFiles(matrix.config) }}-${{ github.run_id }}
+          restore-keys: |
+            ccache-${{ matrix.id }}-${{ hashFiles(matrix.config) }}-
+            ccache-${{ matrix.id }}-
+
+      - name: Download package sources
+        run: |
+          make download -j8 || make download -j1 V=s
+          find dl -size -1024c -exec ls -l {} \;
+          find dl -size -1024c -exec rm -f {} \;
+
+      - name: Compile firmware
+        run: |
+          echo "Using $(nproc) threads"
+          make -j$(nproc) || make -j1 V=s
+
+      - name: Collect firmware artifacts
+        id: collect
+        run: |
+          OUT_DIR="${{ github.workspace }}/release_out/${{ matrix.id }}"
+          TARGET_DIR="bin/targets/${{ matrix.board }}/${{ matrix.subtarget }}"
+          mkdir -p "$OUT_DIR"
+
+          find "$TARGET_DIR" -maxdepth 1 -type f \( \
+            -name "*.bin" -o -name "*.img" -o -name "*.img.gz" -o \
+            -name "*.itb" -o -name "*.ubi" -o -name "*.tar" -o -name "*.tar.gz" -o \
+            -name "*.manifest" -o -name "sha256sums" -o -name "config.buildinfo" \
+          \) -exec cp -v {} "$OUT_DIR/" \;
+
+          # Prefix metadata files with target id so multi-target releases do not collide
+          for meta in sha256sums config.buildinfo; do
+            if [ -f "$OUT_DIR/$meta" ]; then
+              mv "$OUT_DIR/$meta" "$OUT_DIR/${{ matrix.id }}-${meta}"
+            fi
+          done
+
+          ls -lh "$OUT_DIR"
+
+          OPENWRT_SHA=$(git rev-parse --short HEAD)
+          PKGS_SHA=$(git -C feeds/packages rev-parse --short HEAD 2>/dev/null || echo "n/a")
+          LUCI_SHA=$(git -C feeds/luci rev-parse --short HEAD 2>/dev/null || echo "n/a")
+          NSS_SHA=$(git -C feeds/nss rev-parse --short HEAD 2>/dev/null || echo "n/a")
+          echo "openwrt_sha=${OPENWRT_SHA}" >> "$GITHUB_OUTPUT"
+          echo "pkgs_sha=${PKGS_SHA}" >> "$GITHUB_OUTPUT"
+          echo "luci_sha=${LUCI_SHA}" >> "$GITHUB_OUTPUT"
+          echo "nss_sha=${NSS_SHA}" >> "$GITHUB_OUTPUT"
+
+      - name: Upload workflow artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: firmware-${{ matrix.id }}
+          path: ${{ github.workspace }}/release_out/${{ matrix.id }}/*
+          retention-days: 14
+
+  release:
+    needs: [prepare-matrix, build]
+    if: ${{ !cancelled() && (needs.build.result == 'success' || needs.build.result == 'failure') && (github.event_name == 'schedule' || (github.event.inputs.publish_release || 'true') == 'true') }}
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Download all firmware artifacts
+        uses: actions/download-artifact@v4
+        with:
+          pattern: firmware-*
+          path: release_files
+          merge-multiple: true
+
+      - name: Check collected files
+        id: check
+        run: |
+          if [ -z "$(ls -A release_files 2>/dev/null)" ]; then
+            echo "has_files=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "has_files=true" >> "$GITHUB_OUTPUT"
+            ls -lh release_files
+          fi
+
+      - name: Publish to GitHub Release
+        if: steps.check.outputs.has_files == 'true'
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ needs.prepare-matrix.outputs.release_tag }}
+          name: "Wacke OpenWrt ${{ needs.prepare-matrix.outputs.release_tag }}"
+          body: |
+            Automated OpenWrt build from `wacke` branch (`${{ github.sha }}`).
+
+            Targets included in this workflow:
+            - **Turris Omnia NG** (`qualcommbe/ipq95xx`)
+            - **Turris Omnia** (`mvebu/cortexa9`)
+            - **Aliyun AP8220** (`qualcommax/ipq807x`)
+          files: release_files/*
+          fail_on_unmatched_files: true
