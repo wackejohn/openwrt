@@ -39,6 +39,16 @@ define Device/goodtop_gt-swtxg8fm
 endef
 TARGET_DEVICES += goodtop_gt-swtxg8fm
 
+define Device/sirivision_sr-s5g3008
+  SOC := rtl9303
+  UIMAGE_MAGIC := 0x93000000
+  DEVICE_VENDOR := Sirivision
+  DEVICE_MODEL := SR-S5G3008
+  IMAGE_SIZE := 13312k
+  $(Device/kernel-lzma)
+endef
+TARGET_DEVICES += sirivision_sr-s5g3008
+
 define Device/sirivision_sr-st3408f
   SOC := rtl9303
   UIMAGE_MAGIC := 0x93000000
@@ -429,7 +439,7 @@ define Device/xikestor_sks7300-4x4t
   SOC := rtl9303
   DEVICE_VENDOR := XikeStor
   DEVICE_MODEL := SKS7300-4X4T
-  DEVICE_PACKAGES := kmod-hwmon-lm75
+  DEVICE_PACKAGES := kmod-hwmon-lm75 rtl826x-firmware
   KERNEL_SIZE:= 8192k
   IMAGE_SIZE := 28160k
   KERNEL := \

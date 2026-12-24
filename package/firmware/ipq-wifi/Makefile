@@ -6,9 +6,9 @@ PKG_RELEASE:=1
 
 PKG_SOURCE_PROTO:=git
 PKG_SOURCE_URL=$(PROJECT_GIT)/project/firmware/qca-wireless.git
-PKG_SOURCE_DATE:=2026-11-16
-PKG_SOURCE_VERSION:=c832ed2cfbd42350bc2f683175952d341f737ec0
-PKG_MIRROR_HASH:=46756b986f0182a4b317eca478c3fa3733dc585f6a56c4f99704944436360509
+PKG_SOURCE_DATE:=2026-12-23
+PKG_SOURCE_VERSION:=80eebd66f1b910c5ea72a9e29f8dd9b259779b73
+PKG_MIRROR_HASH:=2a8b96438f8d4fd433b9f468dd4563ddf316a143eb37c7e6532ecf569e04bb25
 PKG_FLAGS:=nonshared
 
 include $(INCLUDE_DIR)/package.mk
@@ -59,6 +59,12 @@ ALLWIFIBOARDS:= \
 	iodata_wn-dax3000gr \
 	jdcloud_re-cs-02 \
 	jdcloud_re-ss-01 \
+	jiorouter_ax6000-jidu6111 \
+	jiorouter_ax6000-jidu6411 \
+	jiorouter_ax6000-jidu6611 \
+	jiorouter_ax6000-jidu6711 \
+	jiorouter_ax6000-jidu6811 \
+	jiorouter_ax6000-jidu6911 \
 	link_nn6000 \
 	linksys_homewrk \
 	linksys_mr2000 \
@@ -250,7 +256,7 @@ endef
 # 2. Add $(eval $(call generate-ipq-wifi-package,<devicename>,<display name>))
 #
 # Board files should follow this name structure:
-#   board-<devicename>.<qca4019|qca9888|qca9889|qca9984|qca99x0|ipq6018|ipq8074>
+#   board-<devicename>.<qca4019|qca9888|qca9889|qca9984|qca99x0|ipq6018|ipq8074|ipq9574|qcn9074>
 
 $(eval $(call generate-ipq-wifi-package,8devices_kiwi,8devices Kiwi))
 $(eval $(call generate-ipq-wifi-package,8devices_mango,8devices Mango))
@@ -284,6 +290,12 @@ $(eval $(call generate-ipq-wifi-package,ignitenet_ss-w2-ac2600,Ignitenet SS-W2-A
 $(eval $(call generate-ipq-wifi-package,iodata_wn-dax3000gr,I-O DATA WN-DAX3000GR))
 $(eval $(call generate-ipq-wifi-package,jdcloud_re-cs-02,JDCloud RE-CS-02))
 $(eval $(call generate-ipq-wifi-package,jdcloud_re-ss-01,JDCloud RE-SS-01))
+$(eval $(call generate-ipq-wifi-package,jiorouter_ax6000-jidu6111,JioRouter AX6000 JIDU6111))
+$(eval $(call generate-ipq-wifi-package,jiorouter_ax6000-jidu6411,JioRouter AX6000 JIDU6411))
+$(eval $(call generate-ipq-wifi-package,jiorouter_ax6000-jidu6611,JioRouter AX6000 JIDU6611))
+$(eval $(call generate-ipq-wifi-package,jiorouter_ax6000-jidu6711,JioRouter AX6000 JIDU6711))
+$(eval $(call generate-ipq-wifi-package,jiorouter_ax6000-jidu6811,JioRouter AX6000 JIDU6811))
+$(eval $(call generate-ipq-wifi-package,jiorouter_ax6000-jidu6911,JioRouter AX6000 JIDU6911))
 $(eval $(call generate-ipq-wifi-package,link_nn6000,Link NN6000))
 $(eval $(call generate-ipq-wifi-package,linksys_homewrk,Linksys HomeWRK))
 $(eval $(call generate-ipq-wifi-package,linksys_mr2000,Linksys MR2000))

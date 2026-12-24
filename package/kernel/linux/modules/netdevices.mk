@@ -1791,6 +1791,7 @@ define KernelPackage/dummy
   KCONFIG:=CONFIG_DUMMY
   FILES:=$(LINUX_DIR)/drivers/net/dummy.ko
   AUTOLOAD:=$(call AutoLoad,34,dummy)
+  MODPARAMS.dummy:=numdummies=0
 endef
 
 define KernelPackage/dummy/description
@@ -2176,7 +2177,7 @@ define KernelPackage/qcom-ppe
   TITLE:=Qualcomm PPE ethernet controller
   KCONFIG:= CONFIG_QCOM_PPE
   FILES:=$(LINUX_DIR)/drivers/net/ethernet/qualcomm/ppe/qcom-ppe.ko
-  AUTOLOAD:=$(call AutoProbe,qcom-ppe)
+  AUTOLOAD:=$(call AutoProbe,qcom-ppe,1)
 endef
 
 define KernelPackage/qcom-ppe/description
@@ -2232,7 +2233,7 @@ define KernelPackage/pcs-qcom-ipq9574
   DEPENDS:=@TARGET_qualcommbe +kmod-phylink
   KCONFIG:=CONFIG_PCS_QCOM_IPQ9574
   FILES:=$(LINUX_DIR)/drivers/net/pcs/pcs-qcom-ipq9574.ko
-  AUTOLOAD:=$(call AutoProbe,pcs-qcom-ipq9574)
+  AUTOLOAD:=$(call AutoProbe,pcs-qcom-ipq9574,1)
 endef
 
 $(eval $(call KernelPackage,pcs-qcom-ipq9574))

@@ -537,6 +537,16 @@ static bool edma_tx_room(struct edma_queue *q)
 	       skb_queue_empty_lockless(&q->src_backlog);
 }
 
+/* The switch's ops, once its pointer is there to call them with: a poll may
+ * run on another CPU while the switch binds, and the ops are published after
+ * the pointer.
+ */
+static const struct qca_edma_switch_ops *edma_sw_ops(struct edma_priv *priv)
+{
+	/* pairs with the release in qca_edma_switch_register() */
+	return smp_load_acquire(&priv->sw_ops);
+}
+
 /* A qdisc of the switch that stopped because this queue refused a frame
  * goes on once the queue has room. The barrier orders the room just made,
  * by a completion's wake or drain, before the switch looks at who waits; the
@@ -545,7 +555,7 @@ static bool edma_tx_room(struct edma_queue *q)
 static void edma_tx_ready(struct edma_queue *q)
 {
 	struct edma_priv *priv = q->priv;
-	const struct qca_edma_switch_ops *ops = READ_ONCE(priv->sw_ops);
+	const struct qca_edma_switch_ops *ops = edma_sw_ops(priv);
 
 	if (!ops || !ops->tx_wake)
 		return;
@@ -845,7 +855,7 @@ static bool edma_rx_flow(struct net_device *netdev, struct sk_buff *skb,
 	struct edma_priv *priv = netdev_priv(netdev);
 	const struct qca_edma_switch_ops *ops;
 
-	ops = READ_ONCE(priv->sw_ops);
+	ops = edma_sw_ops(priv);
 	if (!ops || !ops->flow_xmit)
 		return false;
 
@@ -863,7 +873,7 @@ static bool edma_rx_vp(struct net_device *netdev, struct sk_buff *skb,
 	struct edma_priv *priv = netdev_priv(netdev);
 	const struct qca_edma_switch_ops *ops;
 
-	ops = READ_ONCE(priv->sw_ops);
+	ops = edma_sw_ops(priv);
 	if (!ops || !ops->vp_rx)
 		return false;
 
@@ -1143,10 +1153,12 @@ static bool edma_gro_fits(const struct edma_gro *g, const struct edma_tcp *t,
 	const struct edma_tcp *h = &g->t;
 	unsigned int optlen;
 
-	/* A forwarded frame list is the stack's own form, whose segments carry
-	 * the same flags (tcp_gro_receive()), as edma_tx_fraglist() expects
-	 * when it makes one TSO frame of it. A routed one goes only to the
-	 * switch driver's upload shaper, which cuts it with skb_segment_list()
+	/* A frame list without a link header of its own, forwarded or routed
+	 * into a download shaper, may reach edma_tx_fraglist() whole, which
+	 * makes one TSO frame of it from its head's header: its segments carry
+	 * the same flags, as the stack's own lists do (tcp_gro_receive()). One
+	 * with the uplink's link header goes only to the switch driver's
+	 * upload shaper, which cuts it with skb_segment_list()
 	 * (ppe_shaper_features_check()); that keeps each segment's own TCP
 	 * header, so its last segment may push.
 	 */
@@ -1539,7 +1551,7 @@ static bool edma_gro_open(struct edma_queue *q, struct sk_buff *skb,
 			  const struct edma_tcp *t)
 {
 	struct edma_priv *priv = q->priv;
-	const struct qca_edma_switch_ops *ops = READ_ONCE(priv->sw_ops);
+	const struct qca_edma_switch_ops *ops = edma_sw_ops(priv);
 	struct edma_gro *g = &q->gro;
 	netdev_features_t need = NETIF_F_SG | (t->v6 ? NETIF_F_TSO6 :
 						      NETIF_F_TSO);
@@ -1547,6 +1559,8 @@ static bool edma_gro_open(struct edma_queue *q, struct sk_buff *skb,
 
 	if (!ops)
 		return false;
+
+	g->gso.flist = false;
 
 	skb->dev = priv->netdev;
 	if (flow & EDMA_GRO_FWD) {
@@ -1560,9 +1574,14 @@ static bool edma_gro_open(struct edma_queue *q, struct sk_buff *skb,
 		return false;
 	} else {
 		/* A routed frame with a link header of its own keeps it, and
-		 * its checksum, in a frame list.
+		 * its checksum, in a frame list. So does one whose egress
+		 * may cut the aggregate in software: skb_segment_list() then
+		 * gives back the frames received, each of which returns its
+		 * buffer to the page pool once sent, where skb_segment() would
+		 * share the fragments' pages with the segments and so take
+		 * them out of the pool.
 		 */
-		flist = !!t->ph;
+		flist = t->ph || g->gso.flist;
 	}
 	if ((g->gso.features & need) != need || g->gso.max_segs < 2)
 		return false;
@@ -3064,6 +3083,8 @@ static const char edma_stat_names[][ETH_GSTRING_LEN] = {
 	"tx_gso_segs",
 	"tx_fraglist_split",
 	"tx_fraglist_parts",
+	"tx_gso_split",
+	"tx_gso_parts",
 	"tx_src_parked",
 	"tx_src_drained",
 	"tx_src_dropped",
@@ -3393,16 +3414,6 @@ static netdev_features_t edma_ndo_features_check(struct sk_buff *skb,
 	     edma_tx_needs_linearize(skb)))
 		features &= ~NETIF_F_GSO_MASK;
 
-	/* The switch inserts a C-tag behind an S-tag already in the frame and
-	 * drops a tag of the type the frame starts with, so on a tagged frame
-	 * only an S-tag over a C-tag comes out as the outer tag.
-	 */
-	if (skb_vlan_tag_present(skb) && eth_type_vlan(skb->protocol) &&
-	    (skb->vlan_proto != htons(ETH_P_8021AD) ||
-	     skb->protocol != htons(ETH_P_8021Q)))
-		features &= ~(NETIF_F_HW_VLAN_CTAG_TX |
-			      NETIF_F_HW_VLAN_STAG_TX);
-
 	return vlan_features_check(skb, features);
 }
 
@@ -3439,6 +3450,32 @@ static u16 edma_tx_port(struct sk_buff *skb, struct net_device *netdev,
 	*tagged = true;
 	return (EDMA_DST_PORT_TYPE << 8) |
 	       ((ffs(ports) - 1) & EDMA_DST_PORT_ID_MASK);
+}
+
+/* The switch inserts a C-tag behind an S-tag already in the frame and drops a
+ * tag of the type the frame starts with, so on a tagged frame it is only given
+ * an S-tag over a C-tag. Any other tag is put in here, at the end of a MAC
+ * header of @mac_len: the features check cannot leave it to the stack, which
+ * puts it in front of the QCA tag.
+ */
+static int edma_tx_vlan_push(struct sk_buff *skb, unsigned int mac_len)
+{
+	int ret;
+
+	if (!skb_vlan_tag_present(skb) || !eth_type_vlan(skb->protocol) ||
+	    (skb->vlan_proto == htons(ETH_P_8021AD) &&
+	     skb->protocol == htons(ETH_P_8021Q)))
+		return 0;
+
+	ret = __vlan_insert_inner_tag(skb, skb->vlan_proto,
+				      skb_vlan_tag_get(skb), mac_len);
+	if (ret)
+		return ret;
+
+	skb->protocol = skb->vlan_proto;
+	__vlan_hwaccel_clear_tag(skb);
+
+	return 0;
 }
 
 static netdev_tx_t edma_xmit_frame(struct edma_queue *q, struct sk_buff *skb,
@@ -3479,6 +3516,9 @@ static netdev_tx_t edma_xmit_frame(struct edma_queue *q, struct sk_buff *skb,
 	if (edma_tx_needs_linearize(skb) && skb_linearize(skb))
 		goto drop;
 
+	if (edma_tx_vlan_push(skb, ETH_HLEN + (tagged ? QCA_HDR_LEN : 0)))
+		goto drop;
+
 	/* skb_padto() zero-fills the tailroom but leaves the tail where it
 	 * was, so advancing the length by hand puts skb->len past the data a
 	 * later head reallocation copies: the pad would be reallocated
@@ -3507,10 +3547,10 @@ drop:
 	return NETDEV_TX_OK;
 }
 
-/* Sends frame list @skb, too long for one frame, as the frames
- * edma_tx_fraglist_split() cuts it into, in order and with one doorbell,
- * once the ring has room for all of them: while it has not, the list waits
- * whole, as a frame the ring refuses does.
+/* Sends GSO frame @skb, too long for one frame, as the frames edma_tx_split()
+ * cuts it into, in order and with one doorbell, once the ring has room for
+ * all of them: while it has not, the frame waits whole, as a frame the ring
+ * refuses does.
  */
 static netdev_tx_t edma_xmit_split(struct edma_queue *q, struct sk_buff *skb,
 				   struct net_device *netdev, u16 src_info,
@@ -3518,22 +3558,33 @@ static netdev_tx_t edma_xmit_split(struct edma_queue *q, struct sk_buff *skb,
 {
 	struct netdev_queue *txq = netdev_get_tx_queue(netdev, q->idx);
 	bool more = netdev_xmit_more();
+	bool flist = skb_shinfo(skb)->gso_type & SKB_GSO_FRAGLIST;
 	struct sk_buff *next;
 	u32 parts = 0;
 
 	const struct sk_buff *seg;
 	bool own = !skb_cloned(skb);
 
-	if (!edma_tx_reserve(q, txq, edma_tx_ndesc(skb)))
+	if (!edma_tx_reserve(q, txq, edma_tx_split_ndesc(skb)))
 		return NETDEV_TX_BUSY;
 
-	/* A list shared with a clone, as a packet tap makes it, is cut into
-	 * its segments in software instead, as the stack would have, which
-	 * copies what it shares. They take no more descriptors than the list.
+	/* A frame list shared with a clone, as a packet tap makes it, is cut
+	 * into its segments in software instead, as the stack would have,
+	 * which copies what it shares. They take no more descriptors than the
+	 * list. A frame of payload members is made the driver's instead: cut
+	 * by skb_segment(), it could take more descriptors than were reserved.
 	 */
 	skb_walk_frags(skb, seg)
 		own &= !skb_shared(seg) && !skb_cloned(seg);
-	if (!own) {
+	if (!flist) {
+		if (edma_tx_split_own(skb) ||
+		    edma_tx_split(skb, skb_network_offset(skb))) {
+			dev_kfree_skb_any(skb);
+			DEV_STATS_INC(netdev, tx_dropped);
+			edma_tx_flush(q);
+			return NETDEV_TX_OK;
+		}
+	} else if (!own) {
 		struct sk_buff *segs;
 
 		segs = skb_gso_segment(skb, netdev->features & ~NETIF_F_GSO_MASK);
@@ -3545,7 +3596,7 @@ static netdev_tx_t edma_xmit_split(struct edma_queue *q, struct sk_buff *skb,
 		}
 		consume_skb(skb);
 		skb = segs;
-	} else if (edma_tx_fraglist_split(skb, skb_network_offset(skb))) {
+	} else if (edma_tx_split(skb, skb_network_offset(skb))) {
 		dev_kfree_skb_any(skb);
 		DEV_STATS_INC(netdev, tx_dropped);
 		edma_tx_flush(q);
@@ -3568,7 +3619,10 @@ static netdev_tx_t edma_xmit_split(struct edma_queue *q, struct sk_buff *skb,
 	}
 	netdev_xmit_set_more(more);
 
-	if (own) {
+	if (!flist) {
+		q->stats.tx_gso_split++;
+		q->stats.tx_gso_parts += parts;
+	} else if (own) {
 		q->stats.tx_fraglist_split++;
 		q->stats.tx_fraglist_parts += parts;
 	}
@@ -3589,8 +3643,7 @@ static netdev_tx_t edma_xmit(struct sk_buff *skb, struct net_device *netdev,
 		return NETDEV_TX_OK;
 	}
 
-	if (skb_is_gso(skb) && edma_tx_fraglist_splits(priv, skb) &&
-	    edma_tx_fraglist_thoff(skb, skb_network_offset(skb)) >= 0)
+	if (skb_is_gso(skb) && edma_tx_splits(priv, skb))
 		return edma_xmit_split(q, skb, netdev, src_info, dst_info,
 				       tagged);
 
@@ -3892,10 +3945,12 @@ static int edma_src_set_headers(struct sk_buff *skb)
  *
  * A GSO frame goes to the engine as one frame, which cuts it into segments.
  * A fraglist aggregate is made a frame the engine can cut first, as
- * edma_tx_fraglist() says. A GSO frame the engine cannot take whole is cut
- * into its segments here, as the stack would before a device without GSO,
- * and the segments are sent one after the other under the queue's lock, so
- * they keep their order and nothing of the flow is sent another way.
+ * edma_tx_fraglist() says. One too long for a frame because of its frag_list
+ * goes as the several frames edma_tx_splits() says. Any other GSO frame the
+ * engine cannot take whole is cut into its segments here, as the stack would
+ * before a device without GSO, and the segments are sent one after the other
+ * under the queue's lock, so they keep their order and nothing of the flow is
+ * sent another way.
  *
  * Return: %QCA_EDMA_SRC_SENT when the frame is on the ring,
  * %QCA_EDMA_SRC_PARKED when it, or a segment of it, waits and
@@ -3943,9 +3998,13 @@ int qca_edma_src_xmit(struct sk_buff *skb, struct net_device *conduit,
 						     ~NETIF_F_GSO_MASK;
 
 			skb->dev = conduit;
+			skb_set_queue_mapping(skb, qi);
 			err = edma_src_set_headers(skb);
-			/* A frame of one segment goes out as it is. */
-			if (!err && !edma_tx_gso_one_seg(skb)) {
+			/* A frame of one segment goes out as it is, and so
+			 * does one edma_xmit() cuts into frames itself.
+			 */
+			if (!err && !edma_tx_gso_one_seg(skb) &&
+			    !edma_tx_splits(priv, skb)) {
 				segs = skb_gso_segment(skb, features);
 				if (IS_ERR(segs)) {
 					err = PTR_ERR(segs);
@@ -4111,7 +4170,8 @@ int qca_edma_switch_register(struct net_device *conduit, struct dsa_switch *ds,
 		return -ENODEV;
 	priv = netdev_priv(conduit);
 	WRITE_ONCE(priv->sw_ds, ds);
-	WRITE_ONCE(priv->sw_ops, ops);
+	/* pairs with the acquire in edma_sw_ops() */
+	smp_store_release(&priv->sw_ops, ops);
 
 	return 0;
 }
@@ -4142,13 +4202,15 @@ EXPORT_SYMBOL_GPL(qca_edma_switch_unregister);
 static int edma_ndo_setup_tc(struct net_device *netdev,
 			     enum tc_setup_type type, void *type_data)
 {
-	struct dsa_port *cpu_dp = netdev->dsa_ptr;
+	struct edma_priv *priv = netdev_priv(netdev);
+	struct dsa_switch *ds;
 
-	if (type != TC_SETUP_FT || !cpu_dp || !cpu_dp->ds->ops->port_setup_tc)
+	/* DSA has dsa_ptr unset while the ports come and go. */
+	ds = READ_ONCE(priv->sw_ds);
+	if (type != TC_SETUP_FT || !ds || !ds->ops->port_setup_tc)
 		return -EOPNOTSUPP;
 
-	return cpu_dp->ds->ops->port_setup_tc(cpu_dp->ds, cpu_dp->index, type,
-					      type_data);
+	return ds->ops->port_setup_tc(ds, 0, type, type_data);
 }
 
 static const struct net_device_ops edma_netdev_ops = {
@@ -4492,6 +4554,10 @@ static int edma_irq_init(struct edma_priv *priv)
 		irq_set_affinity_and_hint(q->txcmpl_irq, cpu);
 		irq_set_affinity_and_hint(q->rxfill_irq, cpu);
 		irq_set_affinity_and_hint(q->rxdesc_irq, cpu);
+
+		ret = devm_add_action_or_reset(dev, edma_irq_hint_clear, q);
+		if (ret)
+			return ret;
 	}
 
 	return 0;
@@ -4911,12 +4977,14 @@ static int edma_probe(struct platform_device *pdev)
 	netdev->hw_features = NETIF_F_RXCSUM | NETIF_F_IP_CSUM |
 			      NETIF_F_IPV6_CSUM | NETIF_F_SG | NETIF_F_TSO |
 			      NETIF_F_TSO6 | NETIF_F_RXHASH | NETIF_F_FRAGLIST |
-			      NETIF_F_GSO_FRAGLIST |
-			      NETIF_F_HW_VLAN_CTAG_RX | NETIF_F_HW_VLAN_CTAG_TX |
-			      NETIF_F_HW_VLAN_STAG_TX;
-	netdev->features = netdev->hw_features;
+			      NETIF_F_GSO_FRAGLIST | NETIF_F_HW_VLAN_CTAG_RX;
+	/* Insertion cannot be turned off, for the reason edma_tx_vlan_push()
+	 * gives.
+	 */
+	netdev->features = netdev->hw_features | NETIF_F_HW_VLAN_CTAG_TX |
+			   NETIF_F_HW_VLAN_STAG_TX;
 	/* A DSA user port takes its features from the conduit's vlan_features. */
-	netdev->vlan_features = netdev->hw_features & ~NETIF_F_HW_VLAN_CTAG_RX;
+	netdev->vlan_features = netdev->features & ~NETIF_F_HW_VLAN_CTAG_RX;
 	netdev->pcpu_stat_type = NETDEV_PCPU_STAT_TSTATS;
 	netdev->max_mtu = EDMA_MAX_MTU;
 	netdev->needed_headroom = EDMA_TX_PREHDR_SIZE;
