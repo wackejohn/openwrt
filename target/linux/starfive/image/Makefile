@@ -42,7 +42,7 @@ define Device/Default
   KERNEL_INITRAMFS_SUFFIX := .itb
   KERNEL_INITRAMFS = kernel-bin | fit none $$(KDIR)/image-$$(firstword $$(DEVICE_DTS)).dtb
   IMAGES := sdcard.img.gz
-  IMAGE/sdcard.img.gz := boot-scr-jh7110 | riscv-sdcard | append-metadata | gzip
+  IMAGE/sdcard.img.gz := boot-scr-jh7110 | riscv-sdcard | append-metadata | libdeflate-gzip
 endef
 
 define Device/JH7100
@@ -54,7 +54,7 @@ define Device/JH7100
   KERNEL_INITRAMFS_SUFFIX := .itb
   KERNEL_INITRAMFS = kernel-bin | fit none $$(KDIR)/image-$$(firstword $$(DEVICE_DTS)).dtb
   IMAGES := sdcard.img.gz
-  IMAGE/sdcard.img.gz := boot-scr-jh7100 | riscv-sdcard | append-metadata | gzip
+  IMAGE/sdcard.img.gz := boot-scr-jh7100 | riscv-sdcard | append-metadata | libdeflate-gzip
 endef
 
 define Device/visionfive2-v1.2a
@@ -86,7 +86,7 @@ define Device/visionfive-v1
   DEVICE_VENDOR := StarFive
   DEVICE_MODEL := VisionFive v1
   DEVICE_DTS := jh7100-starfive-visionfive-v1
-  DEVICE_PACKAGES := kmod-eeprom-at24 kmod-brcmfmac cypress-firmware-43430-sdio wpad-basic-mbedtls \
+  DEVICE_PACKAGES := kmod-eeprom-at24 kmod-brcmfmac murata-firmware-43430-sdio wpad-basic-mbedtls \
 			kmod-leds-gpio
 endef
 TARGET_DEVICES += visionfive-v1

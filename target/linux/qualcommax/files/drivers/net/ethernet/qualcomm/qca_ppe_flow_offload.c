@@ -766,6 +766,8 @@ static int ppe_uplink_find(struct qca_ppe_priv *priv, int port, u16 vid,
  * The MRU leaves room for the tag and a PPPoE header whether or not either is
  * there. An untagged uplink, which only PPPoE makes, has no VSI of its own.
  */
+static void ppe_uplink_put(struct qca_ppe_priv *priv, int i);
+
 static int ppe_uplink_get(struct qca_ppe_priv *priv, int port, u16 vid,
 			  u16 svid, const u8 *mac, u32 mtu)
 {
@@ -900,6 +902,14 @@ static int ppe_uplink_get(struct qca_ppe_priv *priv, int port, u16 vid,
 	up->vsi = vsi;
 	up->l3_if = l3_if;
 	up->xlt = xlt;
+
+	if (vid || svid) {
+		ret = ppe_port_l3_if_update(priv, port);
+		if (ret) {
+			ppe_uplink_put(priv, i);
+			return ret;
+		}
+	}
 
 	return i;
 
@@ -1415,6 +1425,21 @@ static bool ppe_flow_side_bridged(struct qca_ppe_priv *priv, int port, int sw)
 	return !sp || sp->br;
 }
 
+/* Whether a flow's side, the port @port or the tag_8021q switch port @sw, is
+ * a bridge port. A switch port that is no longer known counts as one: its
+ * flows go when it does (ppe_sw_port_set()).
+ */
+static bool ppe_flow_side_bridged(struct qca_ppe_priv *priv, int port, int sw)
+{
+	const struct ppe_sw_port *sp;
+
+	if (!sw)
+		return priv->port_br_dev[port];
+
+	sp = ppe_sw_port_get(priv, sw);
+	return !sp || sp->br;
+}
+
 /* Only the flows of one direction change path when its shaper does: those
  * already handed to a shaper of it, and those it would now take, by the rules
  * of ppe_flow_shape(). A download flow is also taken by the port it enters
@@ -1598,6 +1623,24 @@ out:
 	write_sequnlock_bh(&priv->ul_seq);
 
 	return changed;
+}
+
+/* A path that ends at a bridged tag_8021q switch port took its VLAN from the
+ * bridge's VLAN filtering, its PVID and the port's VLANs as they were, and no
+ * event says when they change: the path is walked again before a flow is
+ * built. A bridge that no longer carries the VLAN to the port ends the walk
+ * short of any port, and ppe_flow_shaper_path() keeps it walked again until
+ * the VLAN is back, which is not announced either.
+ */
+static void ppe_flow_shaper_recheck(struct qca_ppe_priv *priv)
+{
+	if (!priv->ul_br_walk)
+		return;
+
+	if (ppe_flow_shaper_path(priv)) {
+		ppe_flow_shaper_drop(priv, true);
+		ppe_flow_shaper_drop(priv, false);
+	}
 }
 
 /* A path that ends at a bridged tag_8021q switch port took its VLAN from the
@@ -1922,7 +1965,8 @@ static void ppe_sw_port_event(struct qca_ppe_priv *priv, struct net_device *dev,
 
 /* Each half of the size check follows the device that owns it: the routing
  * domain's MRU follows the device that routes for the port, and the egress size
- * a flow was built with follows the port itself.
+ * a flow was built with follows the port itself and the device outside the
+ * switch it is handed to (ppe_flow_drop_mtu()).
  *
  * Neither can be taken from DSA's port_change_mtu. That runs before the bridge
  * recomputes its own MTU, so a bridged port reads the previous one there, and
@@ -1941,9 +1985,17 @@ static int ppe_flow_netdev_event(struct notifier_block *nb, unsigned long event,
 	struct qca_ppe_priv *priv = container_of(nb, struct qca_ppe_priv,
 						 netdev_nb);
 	struct net_device *dev = netdev_notifier_info_to_dev(ptr);
-	struct ppe_flow_entry *entry, *tmp;
 	struct dsa_port *dp;
-	int i;
+	int i, port;
+
+	if (event == NETDEV_REGISTER || event == NETDEV_UNREGISTER ||
+	    event == NETDEV_UP || event == NETDEV_DOWN ||
+	    event == NETDEV_CHANGEUPPER || event == NETDEV_CHANGEMTU ||
+	    event == NETDEV_CHANGEADDR) {
+		guard(mutex)(&priv->flow_lock);
+		guard(mutex)(&priv->vlan_lock);
+		ppe_sw_port_event(priv, dev, event, ptr);
+	}
 
 	if (event == NETDEV_REGISTER || event == NETDEV_UNREGISTER ||
 	    event == NETDEV_UP || event == NETDEV_DOWN ||
@@ -1990,18 +2042,14 @@ static int ppe_flow_netdev_event(struct notifier_block *nb, unsigned long event,
 		dp = dsa_port_from_netdev(vlan_dev_real_dev(dev));
 	else
 		dp = dsa_port_from_netdev(dev);
-	if (!IS_ERR(dp) && dp->ds == &priv->ds) {
-		if (event == NETDEV_CHANGEADDR) {
-			ppe_flow_drop_port(priv, dp->index);
-		} else {
-			list_for_each_entry_safe(entry, tmp, &priv->flow_list,
-						 list)
-				if (entry->oport == dp->index)
-					ppe_flow_drop(priv, entry);
-
-			if (!priv->port_br_dev[dp->index])
-				ppe_flow_l3_mtu_set(priv, dp->index, dev->mtu);
-		}
+	port = !IS_ERR(dp) && dp->ds == &priv->ds ? dp->index : -1;
+	if (event == NETDEV_CHANGEADDR) {
+		if (port >= 0)
+			ppe_flow_drop_port(priv, port);
+	} else {
+		ppe_flow_drop_mtu(priv, dev, port);
+		if (port >= 0 && !priv->port_br_dev[port])
+			ppe_flow_l3_mtu_set(priv, port, dev->mtu);
 	}
 
 	for (i = 0; i < QCA_PPE_MAX_PORTS; i++) {
@@ -2805,9 +2853,14 @@ static netdev_features_t ppe_shaper_features_check(struct sk_buff *skb,
 		features &= ~NETIF_F_GSO_MASK;
 
 	features = vlan_features_check(skb, features);
-	if (ppe_shaper_port_get(sh->priv, skb) < 0 &&
-	    ppe_vp_shaper_port(sh->priv, skb) < 0)
-		return features;
+	if (ppe_shaper_port_get(sh->priv, skb) < 0) {
+		/* Only a frame for a switch port is sent as a frame list
+		 * whole; any other leaves the shaper as before, cut.
+		 */
+		features &= ~NETIF_F_GSO_FRAGLIST;
+		if (ppe_vp_shaper_port(sh->priv, skb) < 0)
+			return features;
+	}
 
 	features = netdev_intersect_features(features, conduit->features);
 	if (conduit->netdev_ops->ndo_features_check)
@@ -2941,10 +2994,13 @@ static void ppe_shaper_setup(struct net_device *dev)
 	ether_setup(dev);
 	dev->tx_queue_len = 32;
 	dev->features |= PPE_SHAPER_FEATURES;
+	/* for a switch port's frame only (ppe_shaper_features_check()) */
+	dev->features |= NETIF_F_GSO_FRAGLIST;
 	dev->hw_features |= dev->features;
 	dev->hw_enc_features |= dev->features;
 	dev->vlan_features |= PPE_SHAPER_FEATURES & ~(NETIF_F_HW_VLAN_CTAG_TX |
 						      NETIF_F_HW_VLAN_STAG_TX);
+	dev->vlan_features |= NETIF_F_GSO_FRAGLIST;
 	dev->flags |= IFF_NOARP;
 	dev->flags &= ~IFF_MULTICAST;
 	dev->priv_flags &= ~IFF_TX_SKB_SHARING;
@@ -3469,7 +3525,7 @@ static int ppe_flow_egress_path(struct qca_ppe_priv *priv,
 {
 	u32 words[PPE_NEXTHOP_WORDS] = {};
 	struct dsa_port *odp;
-	int eg_l3_if, ret;
+	int eg_l3_if, ifindex, ret;
 	u32 eg_mtu;
 	u64 mac;
 
@@ -3505,15 +3561,9 @@ static int ppe_flow_egress_path(struct qca_ppe_priv *priv,
 	 * that of the conduit standing for the port. A larger frame then takes
 	 * the host's path, which fragments it or answers with ICMP.
 	 */
-	if (entry->xdev && !(entry->xdev & PPE_XDEV_PUSH)) {
-		int ifindex = entry->xdev & PPE_XDEV_IFINDEX;
+	ifindex = ppe_flow_size_ifindex(priv, entry);
+	if (ifindex) {
 		struct net_device *ul;
-
-		/* An upload shaper on an ifb hands the frame on to the uplink,
-		 * whose size is the one that counts.
-		 */
-		if ((entry->xdev & PPE_XDEV_UL) && READ_ONCE(priv->uplink_dev))
-			ifindex = READ_ONCE(priv->uplink_dev);
 
 		rcu_read_lock();
 		ul = dev_get_by_index_rcu(&init_net, ifindex);
@@ -4277,6 +4327,38 @@ static int ppe_flow_offload_replace(struct ppe_flow_block *fb,
 	 * flow to its devices is sent out by the CPU.
 	 */
 	steer = ppe_flow_fw_takes(priv, f, data.odev);
+
+	/* A connection the NSS firmware takes has one owner per direction.
+	 * The firmware forwards a frame by the rule its driver installed for
+	 * the connection and hands any other back to the host, so it is asked
+	 * about the connection, not about a device: its driver refuses one
+	 * with a VLAN and no PPPoE session, an IPv6 one with address
+	 * translation and one whose ingress it has no interface for, such as a
+	 * port of a tag_8021q switch.
+	 *
+	 * From a switch port to a device of the firmware, the switch bridges
+	 * the frames of such a connection to the CPU port for the firmware. A
+	 * flow from a virtual port is never steered: like any flow of one that
+	 * leaves by the CPU, its frames would only come back to the host. Nor
+	 * is it offloaded when the firmware takes the connection, which then
+	 * forwards that direction without the host: a virtual port's entry
+	 * would be a second owner.
+	 */
+	if (vp) {
+		if (ppe_flow_fw_takes(priv, f))
+			return ppe_flow_reject(priv, PPE_REJECT_FW_FLOW);
+		steer = false;
+	} else {
+		steer = net_eq(dev_net(data.odev), &init_net) &&
+			ppe_flow_port_by_ifindex(priv, &init_net,
+						 data.odev->ifindex) < 0 &&
+			ppe_flow_fw_takes(priv, f);
+	}
+
+	/* The firmware writes the header of a steered flow. */
+	if (!steer && (!is_valid_ether_addr(data.eth.h_source) ||
+		       !is_valid_ether_addr(data.eth.h_dest)))
+		return ppe_flow_reject(priv, PPE_REJECT_L2);
 
 	switch (data.addr_type) {
 	case FLOW_DISSECTOR_KEY_IPV4_ADDRS: {

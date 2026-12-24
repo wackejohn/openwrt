@@ -333,7 +333,9 @@ endef
 define Image/mkfs/targz
 	$(TAR) -cp --numeric-owner --owner=0 --group=0 --mode=a-s --sort=name \
 		$(if $(SOURCE_DATE_EPOCH),--mtime="@$(SOURCE_DATE_EPOCH)") \
-		-C $(call mkfs_target_dir,$(1)) . | gzip -9n > $@
+		-C $(call mkfs_target_dir,$(1)) -f $@.tar .
+	$(STAGING_DIR_HOST)/bin/libdeflate-gzip -12 -n -c $@.tar > $@
+	rm -f $@.tar
 endef
 
 define Image/Manifest
@@ -345,9 +347,15 @@ define Image/Manifest
 			$(BIN_DIR)/$(IMG_PREFIX)$(if $(PROFILE_SANITIZED),-$(PROFILE_SANITIZED)).manifest \
 	)
 ifneq ($(CONFIG_JSON_CYCLONEDX_SBOM),)
+	$(if $(CONFIG_USE_APK), \
+		$(call apk,$(TARGET_DIR_ORIG)) query --no-network --repositories-file /dev/null \
+			--format json --fields name$(comma)license --installed '*' > \
+			$(TMP_DIR)/$(IMG_PREFIX)$(if $(PROFILE_SANITIZED),-$(PROFILE_SANITIZED)).licenses.json \
+	)
 	$(SCRIPT_DIR)/package-metadata.pl imgcyclonedxsbom \
 		$(if $(IB),$(TOPDIR)/.packageinfo, $(TMP_DIR)/.packageinfo) \
-		$(BIN_DIR)/$(IMG_PREFIX)$(if $(PROFILE_SANITIZED),-$(PROFILE_SANITIZED)).manifest > \
+		$(BIN_DIR)/$(IMG_PREFIX)$(if $(PROFILE_SANITIZED),-$(PROFILE_SANITIZED)).manifest \
+		$(if $(CONFIG_USE_APK),$(TMP_DIR)/$(IMG_PREFIX)$(if $(PROFILE_SANITIZED),-$(PROFILE_SANITIZED)).licenses.json) > \
 		$(BIN_DIR)/$(IMG_PREFIX)$(if $(PROFILE_SANITIZED),-$(PROFILE_SANITIZED)).bom.cdx.json
 endif
 endef
@@ -357,7 +365,8 @@ ifdef CONFIG_TARGET_ROOTFS_TARGZ
   define Image/Build/targz
 	$(TAR) -cp --numeric-owner --owner=0 --group=0 --mode=a-s --sort=name \
 		$(if $(SOURCE_DATE_EPOCH),--mtime="@$(SOURCE_DATE_EPOCH)") \
-		-C $(TARGET_DIR)/ . | gzip -9n > $(BIN_DIR)/$(IMG_PREFIX)$(if $(PROFILE_SANITIZED),-$(PROFILE_SANITIZED))-rootfs.tar.gz
+		-C $(TARGET_DIR)/ -f $(BIN_DIR)/$(IMG_PREFIX)$(if $(PROFILE_SANITIZED),-$(PROFILE_SANITIZED))-rootfs.tar .
+	$(STAGING_DIR_HOST)/bin/libdeflate-gzip -f -12 -n $(BIN_DIR)/$(IMG_PREFIX)$(if $(PROFILE_SANITIZED),-$(PROFILE_SANITIZED))-rootfs.tar
   endef
 endif
 endif
@@ -365,7 +374,8 @@ endif
 ifeq ($(filter-out cpiogz,$(ROOTFS_FILESYSTEM)),)
 ifdef CONFIG_TARGET_ROOTFS_CPIOGZ
   define Image/Build/cpiogz
-	( cd $(TARGET_DIR); find . | $(STAGING_DIR_HOST)/bin/cpio -o -H newc -R 0:0 | gzip -9n >$(BIN_DIR)/$(IMG_ROOTFS).cpio.gz )
+	( cd $(TARGET_DIR); find . | $(STAGING_DIR_HOST)/bin/cpio -o -H newc -R 0:0 >$(BIN_DIR)/$(IMG_ROOTFS).cpio )
+	$(STAGING_DIR_HOST)/bin/libdeflate-gzip -f -12 -n $(BIN_DIR)/$(IMG_ROOTFS).cpio
   endef
 endif
 endif
@@ -380,7 +390,7 @@ opkg_target = \
 		-f $(mkfs_cur_target_dir).conf
 
 apk_target = \
-	$(call apk,$(mkfs_cur_target_dir)) --no-scripts \
+	$(call apk,$(mkfs_cur_target_dir)) \
 		--repositories-file /dev/null --repository file://$(PACKAGE_DIR_ALL)/packages.adb
 
 
@@ -388,10 +398,14 @@ target-dir-%: FORCE
 ifneq ($(CONFIG_USE_APK),)
 	rm -rf $(mkfs_cur_target_dir)
 	$(CP) $(TARGET_DIR_ORIG) $(mkfs_cur_target_dir)
+# If mkfs_packages_remove is non-empty, but the grep results in an empty list,
+# apk del will be called without any packages to remove. This is fine, apk will
+# just return successfully in this case.
 	$(if $(mkfs_packages_remove), \
-		-$(apk_target) del $(mkfs_packages_remove))
+		$(apk_target) del --no-scripts \
+			$$($(apk_target) info | grep -xF $(foreach pkg,$(mkfs_packages_remove),-e '$(pkg)')))
 	$(if $(mkfs_packages_add), \
-		$(apk_target) add $(mkfs_packages_add))
+		$(apk_target) add --no-scripts $(mkfs_packages_add))
 else
 	rm -rf $(mkfs_cur_target_dir) $(mkfs_cur_target_dir).opkg
 	$(CP) $(TARGET_DIR_ORIG) $(mkfs_cur_target_dir)
@@ -518,6 +532,7 @@ define Device/Init
   DEVICE_DTS_DIR :=
   DEVICE_DTS_LOADADDR :=
   DEVICE_DTS_OVERLAY :=
+  DEVICE_DTS_MULTI :=
   DEVICE_FDT_NUM :=
   DEVICE_DTC_FLAGS :=
   DEVICE_DTCO_FLAGS :=

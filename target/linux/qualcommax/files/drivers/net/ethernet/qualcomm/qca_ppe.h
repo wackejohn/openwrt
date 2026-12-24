@@ -1792,6 +1792,10 @@ struct qca_ppe_priv {
 	DECLARE_BITMAP(xlt_bitmap, PPE_XLT_TBL_NUM);
 	/* The VSI each port is bound to, 0 outside a bridge. */
 	u32 port_vsi[QCA_PPE_MAX_PORTS];
+	/* The VSI a standalone port's untagged frames are classified into
+	 * while it carries a tagged uplink, 0 while it has none.
+	 */
+	u8 port_untag_vsi[QCA_PPE_MAX_PORTS];
 	/* The member mask each VSI was last programmed with, so a bridge flag
 	 * that narrows a flood class can reprogram every VSI it reaches.
 	 */
@@ -2088,6 +2092,10 @@ enum ppe_vp_shape ppe_flow_vp_shape(struct qca_ppe_priv *priv,
 				    struct sk_buff *skb,
 				    struct metadata_dst *md);
 void ppe_flow_purge_vsi(struct qca_ppe_priv *priv, u32 vsi);
+void ppe_flow_port_l3_if_sync(struct qca_ppe_priv *priv, int port);
+void ppe_flow_port_untagged_sync(struct qca_ppe_priv *priv, int port);
+void ppe_flow_port_l3_if_init(struct qca_ppe_priv *priv, int port);
+void ppe_flow_port_l3_if_mtu(struct qca_ppe_priv *priv, int port, int mtu);
 void ppe_flow_drop_vp(struct qca_ppe_priv *priv, int vp,
 		      const struct net_device *br);
 void ppe_flow_drop_fw(struct qca_ppe_priv *priv);

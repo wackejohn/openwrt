@@ -17,11 +17,32 @@
 #include "otto_dsa.h"
 #include "otto_stats.h"
 
+/* Packet statistics */
+#define RTL838X_STAT_CTRL			0x3108
+#define RTL838X_STAT_PORT_RST			0x3104
+#define RTL838X_STAT_PORT_STD_MIB		0x1200
+#define RTL838X_STAT_RST			0x3100
+
+#define RTL839X_STAT_PORT_RST			0xf508
+#define RTL839X_STAT_PORT_STD_MIB		0xc000
+#define RTL839X_STAT_RST			0xf504
+
+#define RTL930X_STAT_PORT_MIB_CNTR		0x0664
+#define RTL930X_STAT_PORT_PRVTE_CNTR		0x2364
+#define RTL930X_STAT_PORT_RST			0x3244
+#define RTL930X_STAT_RST			0x3240
+
+#define RTL931X_STAT_PORT_RST			0x7ef8
+#define RTL931X_STAT_RST			0x7ef4
+
 #define MIB_ITEM(_reg, _offset, _size) \
 		{.reg = _reg, .offset = _offset, .size = _size}
 
 #define MIB_LIST_ITEM(_name, _item) \
 		{.name = _name, .item = _item}
+
+#define MIB_LIST_ITEM_USER_PORT(_name, _item) \
+		{.name = _name, .item = _item, .user_port_only = true}
 
 static const struct otto_stats_mib_list_item otto_stats_838x_mib_list[] = {
 	MIB_LIST_ITEM("dot1dTpPortInDiscards", MIB_ITEM(MIB_REG_STD, 0xec, 1)),
@@ -36,7 +57,7 @@ static const struct otto_stats_mib_list_item otto_stats_838x_mib_list[] = {
 	MIB_LIST_ITEM("rx_MacDiscards", MIB_ITEM(MIB_REG_STD, 0x40, 1))
 };
 
-const struct otto_stats_mib_desc otto_stats_838x_mib_desc = {
+static const struct otto_stats_mib_desc otto_stats_838x_mib_desc = {
 	.symbol_errors = MIB_ITEM(MIB_REG_STD, 0xb8, 1),
 
 	.if_in_octets = MIB_ITEM(MIB_REG_STD, 0xf8, 2),
@@ -120,7 +141,7 @@ static const struct otto_stats_mib_list_item otto_stats_839x_mib_list[] = {
 	MIB_LIST_ITEM("rx_MacDiscards", MIB_ITEM(MIB_REG_STD, 0x24, 1))
 };
 
-const struct otto_stats_mib_desc otto_stats_839x_mib_desc = {
+static const struct otto_stats_mib_desc otto_stats_839x_mib_desc = {
 	.symbol_errors = MIB_ITEM(MIB_REG_STD, 0xb8, 1),
 
 	.if_in_octets = MIB_ITEM(MIB_REG_STD, 0xf8, 2),
@@ -197,24 +218,25 @@ static const struct otto_stats_mib_list_item otto_stats_930x_mib_list[] = {
 	MIB_LIST_ITEM("tx_Jabbers", MIB_ITEM(MIB_REG_STD, 0x64, 1)),
 	MIB_LIST_ITEM("tx_Collisions", MIB_ITEM(MIB_REG_STD, 0x5c, 1)),
 	MIB_LIST_ITEM("rx_UndersizeDropPkts", MIB_ITEM(MIB_REG_PRV, 0x7c, 1)),
-	MIB_LIST_ITEM("tx_PktsFlexibleOctetsSet1", MIB_ITEM(MIB_REG_PRV, 0x68, 1)),
-	MIB_LIST_ITEM("rx_PktsFlexibleOctetsSet1", MIB_ITEM(MIB_REG_PRV, 0x64, 1)),
-	MIB_LIST_ITEM("tx_PktsFlexibleOctetsCRCSet1", MIB_ITEM(MIB_REG_PRV, 0x60, 1)),
-	MIB_LIST_ITEM("rx_PktsFlexibleOctetsCRCSet1", MIB_ITEM(MIB_REG_PRV, 0x5c, 1)),
-	MIB_LIST_ITEM("tx_PktsFlexibleOctetsSet0", MIB_ITEM(MIB_REG_PRV, 0x58, 1)),
-	MIB_LIST_ITEM("rx_PktsFlexibleOctetsSet0", MIB_ITEM(MIB_REG_PRV, 0x54, 1)),
-	MIB_LIST_ITEM("tx_PktsFlexibleOctetsCRCSet0", MIB_ITEM(MIB_REG_PRV, 0x50, 1)),
-	MIB_LIST_ITEM("rx_PktsFlexibleOctetsCRCSet0", MIB_ITEM(MIB_REG_PRV, 0x4c, 1)),
+	MIB_LIST_ITEM("tx_PktsFlexOctetsSet1", MIB_ITEM(MIB_REG_PRV, 0x68, 1)),
+	MIB_LIST_ITEM("rx_PktsFlexOctetsSet1", MIB_ITEM(MIB_REG_PRV, 0x64, 1)),
+	MIB_LIST_ITEM("tx_PktsFlexOctetsCRCSet1", MIB_ITEM(MIB_REG_PRV, 0x60, 1)),
+	MIB_LIST_ITEM("rx_PktsFlexOctetsCRCSet1", MIB_ITEM(MIB_REG_PRV, 0x5c, 1)),
+	MIB_LIST_ITEM("tx_PktsFlexOctetsSet0", MIB_ITEM(MIB_REG_PRV, 0x58, 1)),
+	MIB_LIST_ITEM("rx_PktsFlexOctetsSet0", MIB_ITEM(MIB_REG_PRV, 0x54, 1)),
+	MIB_LIST_ITEM("tx_PktsFlexOctetsCRCSet0", MIB_ITEM(MIB_REG_PRV, 0x50, 1)),
+	MIB_LIST_ITEM("rx_PktsFlexOctetsCRCSet0", MIB_ITEM(MIB_REG_PRV, 0x4c, 1)),
 	MIB_LIST_ITEM("LengthFieldError", MIB_ITEM(MIB_REG_PRV, 0x48, 1)),
 	MIB_LIST_ITEM("FalseCarrierTimes", MIB_ITEM(MIB_REG_PRV, 0x44, 1)),
 	MIB_LIST_ITEM("UndersizeOctets", MIB_ITEM(MIB_REG_PRV, 0x40, 1)),
 	MIB_LIST_ITEM("FramingErrors", MIB_ITEM(MIB_REG_PRV, 0x3c, 1)),
 	MIB_LIST_ITEM("ParserErrors", MIB_ITEM(MIB_REG_PRV, 0x38, 1)),
-	MIB_LIST_ITEM("rx_MacDiscards", MIB_ITEM(MIB_REG_PRV, 0x34, 1)),
+	/* Counts every frame from the CPU on the CPU port */
+	MIB_LIST_ITEM_USER_PORT("rx_MacDiscards", MIB_ITEM(MIB_REG_PRV, 0x34, 1)),
 	MIB_LIST_ITEM("rx_MacIPGShortDrop", MIB_ITEM(MIB_REG_PRV, 0x30, 1))
 };
 
-const struct otto_stats_mib_desc otto_stats_930x_mib_desc = {
+static const struct otto_stats_mib_desc otto_stats_930x_mib_desc = {
 	.symbol_errors = MIB_ITEM(MIB_REG_STD, 0xa0, 1),
 
 	.if_in_octets = MIB_ITEM(MIB_REG_STD, 0xf8, 2),
@@ -296,14 +318,14 @@ static const struct otto_stats_mib_list_item otto_stats_931x_mib_list[] = {
 	MIB_LIST_ITEM("tx_Collisions", MIB_ITEM(MIB_TBL_STD, 12, 1)),
 
 	MIB_LIST_ITEM("rx_UndersizeDropPkts", MIB_ITEM(MIB_TBL_PRV, 27, 1)),
-	MIB_LIST_ITEM("tx_PktsFlexibleOctetsSet1", MIB_ITEM(MIB_TBL_PRV, 22, 1)),
-	MIB_LIST_ITEM("rx_PktsFlexibleOctetsSet1", MIB_ITEM(MIB_TBL_PRV, 21, 1)),
-	MIB_LIST_ITEM("tx_PktsFlexibleOctetsCRCSet1", MIB_ITEM(MIB_TBL_PRV, 20, 1)),
-	MIB_LIST_ITEM("rx_PktsFlexibleOctetsCRCSet1", MIB_ITEM(MIB_TBL_PRV, 19, 1)),
-	MIB_LIST_ITEM("tx_PktsFlexibleOctetsSet0", MIB_ITEM(MIB_TBL_PRV, 18, 1)),
-	MIB_LIST_ITEM("rx_PktsFlexibleOctetsSet0", MIB_ITEM(MIB_TBL_PRV, 17, 1)),
-	MIB_LIST_ITEM("tx_PktsFlexibleOctetsCRCSet0", MIB_ITEM(MIB_TBL_PRV, 16, 1)),
-	MIB_LIST_ITEM("rx_PktsFlexibleOctetsCRCSet0", MIB_ITEM(MIB_TBL_PRV, 15, 1)),
+	MIB_LIST_ITEM("tx_PktsFlexOctetsSet1", MIB_ITEM(MIB_TBL_PRV, 22, 1)),
+	MIB_LIST_ITEM("rx_PktsFlexOctetsSet1", MIB_ITEM(MIB_TBL_PRV, 21, 1)),
+	MIB_LIST_ITEM("tx_PktsFlexOctetsCRCSet1", MIB_ITEM(MIB_TBL_PRV, 20, 1)),
+	MIB_LIST_ITEM("rx_PktsFlexOctetsCRCSet1", MIB_ITEM(MIB_TBL_PRV, 19, 1)),
+	MIB_LIST_ITEM("tx_PktsFlexOctetsSet0", MIB_ITEM(MIB_TBL_PRV, 18, 1)),
+	MIB_LIST_ITEM("rx_PktsFlexOctetsSet0", MIB_ITEM(MIB_TBL_PRV, 17, 1)),
+	MIB_LIST_ITEM("tx_PktsFlexOctetsCRCSet0", MIB_ITEM(MIB_TBL_PRV, 16, 1)),
+	MIB_LIST_ITEM("rx_PktsFlexOctetsCRCSet0", MIB_ITEM(MIB_TBL_PRV, 15, 1)),
 	MIB_LIST_ITEM("LengthFieldError", MIB_ITEM(MIB_TBL_PRV, 14, 1)),
 	MIB_LIST_ITEM("FalseCarrierTimes", MIB_ITEM(MIB_TBL_PRV, 13, 1)),
 	MIB_LIST_ITEM("UndersizeOctets", MIB_ITEM(MIB_TBL_PRV, 12, 1)),
@@ -312,7 +334,7 @@ static const struct otto_stats_mib_list_item otto_stats_931x_mib_list[] = {
 	MIB_LIST_ITEM("rx_MacIPGShortDrop", MIB_ITEM(MIB_TBL_PRV, 8, 1))
 };
 
-const struct otto_stats_mib_desc otto_stats_931x_mib_desc = {
+static const struct otto_stats_mib_desc otto_stats_931x_mib_desc = {
 	.symbol_errors = MIB_ITEM(MIB_TBL_STD, 29, 1),
 
 	.if_in_octets = MIB_ITEM(MIB_TBL_STD, 51, 2),
@@ -380,14 +402,14 @@ const struct otto_stats_mib_desc otto_stats_931x_mib_desc = {
 	.list = otto_stats_931x_mib_list
 };
 
-void otto_stats_838x_init(struct otto_dsa_priv *priv)
+static void otto_stats_838x_init(struct otto_dsa_priv *priv)
 {
 	/* Enable statistics module: all counters plus debug */
 	regmap_write_bits(priv->map, RTL838X_STAT_CTRL, 3, 3);
 }
 
-u64 otto_stats_931x_port_table_read(int port, unsigned int mib_size,
-				    unsigned int mib_offset, bool is_pvt)
+static u64 otto_stats_931x_port_table_read(int port, unsigned int mib_size,
+					   unsigned int mib_offset, bool is_pvt)
 {
 	enum otto_table_id id;
 	int field_offset;
@@ -420,11 +442,11 @@ void otto_stats_init(struct otto_dsa_priv *priv)
 {
 	mutex_lock(&priv->reg_mutex);
 
-	if (priv->r->stat_init)
-		priv->r->stat_init(priv);
+	if (priv->stats->init)
+		priv->stats->init(priv);
 
 	/* Reset statistics counters */
-	regmap_write_bits(priv->map, priv->r->stat_rst, 1, 1);
+	regmap_write_bits(priv->map, priv->stats->rst, 1, 1);
 
 	mutex_unlock(&priv->reg_mutex);
 }
@@ -438,20 +460,20 @@ static bool otto_stats_read_mib_item(struct otto_dsa_priv *priv, int port,
 
 	switch (mib_item->reg) {
 	case MIB_REG_STD:
-		reg = priv->r->stat_port_std_mib;
+		reg = priv->stats->port_std_mib;
 		reg_offset = 256;
 		break;
 	case MIB_REG_PRV:
-		reg = priv->r->stat_port_prv_mib;
+		reg = priv->stats->port_prv_mib;
 		reg_offset = 128;
 		break;
 	case MIB_TBL_STD:
 	case MIB_TBL_PRV:
-		if (!priv->r->stat_port_table_read)
+		if (!priv->stats->port_table_read)
 			return false;
 
-		*data = priv->r->stat_port_table_read(port, mib_item->size, mib_item->offset,
-						      mib_item->reg == MIB_TBL_PRV);
+		*data = priv->stats->port_table_read(port, mib_item->size, mib_item->offset,
+						     mib_item->reg == MIB_TBL_PRV);
 
 		return true;
 	default:
@@ -543,7 +565,7 @@ static void otto_stats_update_port_counters(struct otto_dsa_priv *priv, int port
 	const struct otto_stats_mib_desc *mib_desc;
 	ktime_t now;
 
-	mib_desc = priv->r->mib_desc;
+	mib_desc = priv->stats->mib_desc;
 
 	/* Prevent unnecessary updates when the user accesses different stats quickly.
 	 * This compensates a bit for always updating all stats, even when just a
@@ -628,30 +650,30 @@ static void otto_stats_update_port_counters(struct otto_dsa_priv *priv, int port
 				  &mib_desc->tx_pause_frames);
 
 	/* prepare get_stats64 reply without requiring caller waiting for mutex */
-	spin_lock(&counters->link_stat_lock);
+	spin_lock_bh(&counters->link_stat_lock);
 	otto_stats_update_link(&counters->link_stat, counters);
-	spin_unlock(&counters->link_stat_lock);
+	spin_unlock_bh(&counters->link_stat_lock);
 }
 
-void otto_stats_counters_lock_register(struct otto_dsa_priv *priv, int port)
+static void otto_stats_counters_lock_register(struct otto_dsa_priv *priv, int port)
 	__acquires(&priv->ports[port].counters.lock)
 {
-	spin_lock(&priv->ports[port].counters.lock);
+	spin_lock_bh(&priv->ports[port].counters.lock);
 }
 
-void otto_stats_counters_unlock_register(struct otto_dsa_priv *priv, int port)
+static void otto_stats_counters_unlock_register(struct otto_dsa_priv *priv, int port)
 	__releases(&priv->ports[port].counters.lock)
 {
-	spin_unlock(&priv->ports[port].counters.lock);
+	spin_unlock_bh(&priv->ports[port].counters.lock);
 }
 
-void otto_stats_counters_lock_table(struct otto_dsa_priv *priv, int port __maybe_unused)
+static void otto_stats_counters_lock_table(struct otto_dsa_priv *priv, int port __maybe_unused)
 	__acquires(&priv->counters_lock)
 {
 	mutex_lock(&priv->counters_lock);
 }
 
-void otto_stats_counters_unlock_table(struct otto_dsa_priv *priv, int port __maybe_unused)
+static void otto_stats_counters_unlock_table(struct otto_dsa_priv *priv, int port __maybe_unused)
 	__releases(&priv->ports[port].counters.lock)
 {
 	mutex_unlock(&priv->counters_lock);
@@ -659,12 +681,12 @@ void otto_stats_counters_unlock_table(struct otto_dsa_priv *priv, int port __may
 
 static void otto_stats_counters_lock(struct otto_dsa_priv *priv, int port)
 {
-	priv->r->stat_counters_lock(priv, port);
+	priv->stats->counters_lock(priv, port);
 }
 
 static void otto_stats_counters_unlock(struct otto_dsa_priv *priv, int port)
 {
-	priv->r->stat_counters_unlock(priv, port);
+	priv->stats->counters_unlock(priv, port);
 }
 
 static void otto_stats_poll_counters(struct work_struct *work)
@@ -683,7 +705,7 @@ static void otto_stats_poll_counters(struct work_struct *work)
 	}
 
 	queue_delayed_work(priv->wq, &priv->counters_work,
-			   priv->r->stat_counter_poll_interval);
+			   priv->stats->counter_poll_interval);
 }
 
 void otto_stats_init_counters(struct otto_dsa_priv *priv)
@@ -703,7 +725,13 @@ void otto_stats_init_counters(struct otto_dsa_priv *priv)
 
 	INIT_DELAYED_WORK(&priv->counters_work, otto_stats_poll_counters);
 	queue_delayed_work(priv->wq, &priv->counters_work,
-			   priv->r->stat_counter_poll_interval);
+			   priv->stats->counter_poll_interval);
+}
+
+static bool otto_stats_mib_shown(struct otto_dsa_priv *priv, int port,
+				 const struct otto_stats_mib_list_item *mib_list_item)
+{
+	return !mib_list_item->user_port_only || port != priv->r->cpu_port;
 }
 
 void otto_stats_get_strings(struct dsa_switch *ds, int port, u32 stringset, u8 *data)
@@ -714,13 +742,17 @@ void otto_stats_get_strings(struct dsa_switch *ds, int port, u32 stringset, u8 *
 	if (stringset != ETH_SS_STATS)
 		return;
 
-	if (port < 0 || port >= priv->r->cpu_port)
+	if (port < 0 || port > priv->r->cpu_port)
 		return;
 
-	mib_desc = priv->r->mib_desc;
+	mib_desc = priv->stats->mib_desc;
 
-	for (int i = 0; i < mib_desc->list_count; i++)
+	for (int i = 0; i < mib_desc->list_count; i++) {
+		if (!otto_stats_mib_shown(priv, port, &mib_desc->list[i]))
+			continue;
+
 		ethtool_puts(&data, mib_desc->list[i].name);
+	}
 }
 
 void otto_stats_get_ethtool(struct dsa_switch *ds, int port,
@@ -730,27 +762,36 @@ void otto_stats_get_ethtool(struct dsa_switch *ds, int port,
 	const struct otto_stats_mib_desc *mib_desc;
 	const struct otto_stats_mib_item *mib_item;
 
-	if (port < 0 || port >= priv->r->cpu_port)
+	if (port < 0 || port > priv->r->cpu_port)
 		return;
 
-	mib_desc = priv->r->mib_desc;
+	mib_desc = priv->stats->mib_desc;
 	for (int i = 0; i < mib_desc->list_count; i++) {
+		if (!otto_stats_mib_shown(priv, port, &mib_desc->list[i]))
+			continue;
+
 		mib_item = &mib_desc->list[i].item;
-		otto_stats_read_mib_item(priv, port, mib_item, &data[i]);
+		otto_stats_read_mib_item(priv, port, mib_item, data++);
 	}
 }
 
 int otto_stats_get_sset_count(struct dsa_switch *ds, int port, int sset)
 {
 	struct otto_dsa_priv *priv = ds->priv;
+	const struct otto_stats_mib_desc *mib_desc;
+	int count = 0;
 
 	if (sset != ETH_SS_STATS)
 		return 0;
 
-	if (port < 0 || port >= priv->r->cpu_port)
+	if (port < 0 || port > priv->r->cpu_port)
 		return 0;
 
-	return priv->r->mib_desc->list_count;
+	mib_desc = priv->stats->mib_desc;
+	for (int i = 0; i < mib_desc->list_count; i++)
+		count += otto_stats_mib_shown(priv, port, &mib_desc->list[i]);
+
+	return count;
 }
 
 void otto_stats_get_eth_phy(struct dsa_switch *ds, int port,
@@ -851,7 +892,7 @@ void otto_stats_get_rmon(struct dsa_switch *ds, int port,
 	if (port < 0 || port >= priv->r->cpu_port)
 		return;
 
-	mib_desc = priv->r->mib_desc;
+	mib_desc = priv->stats->mib_desc;
 
 	otto_stats_counters_lock(priv, port);
 
@@ -881,7 +922,7 @@ void otto_stats_get_rmon(struct dsa_switch *ds, int port,
 	otto_stats_counters_unlock(priv, port);
 }
 
-void otto_stats_update_counters_atomically(struct otto_dsa_priv *priv, int port)
+static void otto_stats_update_counters_atomically(struct otto_dsa_priv *priv, int port)
 {
 	otto_stats_counters_lock(priv, port);
 	otto_stats_update_port_counters(priv, port);
@@ -897,13 +938,13 @@ void otto_stats_get64(struct dsa_switch *ds, int port,
 	if (port < 0 || port >= priv->r->cpu_port)
 		return;
 
-	if (priv->r->stat_update_counters_atomically)
-		priv->r->stat_update_counters_atomically(priv, port);
+	if (priv->stats->update_counters_atomically)
+		priv->stats->update_counters_atomically(priv, port);
 
 	/* retrieve prepared return data without potentially sleeping via mutex */
-	spin_lock(&counters->link_stat_lock);
+	spin_lock_bh(&counters->link_stat_lock);
 	memcpy(s, &counters->link_stat, sizeof(*s));
-	spin_unlock(&counters->link_stat_lock);
+	spin_unlock_bh(&counters->link_stat_lock);
 }
 
 void otto_stats_get_pause(struct dsa_switch *ds, int port,
@@ -954,21 +995,26 @@ int otto_stats_packet_cntr_alloc(struct otto_dsa_priv *priv)
 	 * allocator. Keep that range reserved so a route counter handed out
 	 * here cannot alias a flow's LOG entry.
 	 *
-	 * The offload is ingress-only, so PIE rule IDs currently populate
-	 * only the lower half of that range, and a route counter's LOG entry
-	 * (idx / 2) never dips below the upper half either. If egress PIE
-	 * rules are ever wired up, this reservation needs to grow so their
-	 * LOG entries stay clear of route counters too.
+	 * Ordinary ingress offload uses only the lower half of the PIE rule
+	 * IDs. Fasttrack also uses the upper half: reserve every implicit LOG
+	 * entry by skipping both packet-counter halves of each one. On RTL930x
+	 * that leaves no standalone counters; TC and flows use their own rule
+	 * IDs and ordinary routes use the separate L3 tables.
 	 */
-	if (priv->r->pie_rule_id_is_log_counter)
-		base = priv->r->n_pie_blocks * PIE_BLOCK_SIZE;
-
 	scoped_guard(mutex, &priv->reg_mutex) {
-		idx = find_next_bit(priv->packet_cntr_use_bm, priv->r->n_counters * 2, base);
-		if (idx >= priv->r->n_counters * 2) {
-			j = find_next_zero_bit(priv->octet_cntr_use_bm, priv->r->n_counters,
+		/* PIE preparation publishes its reservation under this same lock,
+		 * before changing any LOG entry or opening flow callbacks.
+		 */
+		if (priv->pie->rule_id_is_log_counter) {
+			base = priv->pie->n_blocks * PIE_BLOCK_SIZE;
+			if (READ_ONCE(priv->flow_pie_reserved))
+				base *= 2;
+		}
+		idx = find_next_bit(priv->packet_cntr_use_bm, priv->stats->n_counters * 2, base);
+		if (idx >= priv->stats->n_counters * 2) {
+			j = find_next_zero_bit(priv->octet_cntr_use_bm, priv->stats->n_counters,
 					       base / 2);
-			if (j >= priv->r->n_counters)
+			if (j >= priv->stats->n_counters)
 				return -1;
 
 			__set_bit(j, priv->octet_cntr_use_bm);
@@ -994,7 +1040,7 @@ void otto_stats_packet_cntr_free(struct otto_dsa_priv *priv, int idx)
 {
 	int j;
 
-	if (idx < 0 || idx >= priv->r->n_counters * 2)
+	if (idx < 0 || idx >= priv->stats->n_counters * 2)
 		return;
 
 	scoped_guard(mutex, &priv->reg_mutex) {
@@ -1014,7 +1060,7 @@ void otto_stats_packet_cntr_free(struct otto_dsa_priv *priv, int idx)
 	}
 }
 
-u32 otto_stats_838x_packet_cntr_read(struct otto_dsa_priv *priv, int counter)
+static u32 otto_stats_838x_packet_cntr_read(struct otto_dsa_priv *priv, int counter)
 {
 	u32 buf[2];
 	u32 v;
@@ -1031,7 +1077,7 @@ u32 otto_stats_838x_packet_cntr_read(struct otto_dsa_priv *priv, int counter)
 	return v;
 }
 
-void otto_stats_838x_packet_cntr_clear(struct otto_dsa_priv *priv, int counter)
+static void otto_stats_838x_packet_cntr_clear(struct otto_dsa_priv *priv, int counter)
 {
 	u32 buf[2] = {};
 
@@ -1044,7 +1090,7 @@ void otto_stats_838x_packet_cntr_clear(struct otto_dsa_priv *priv, int counter)
 			 counter / 2, &buf);
 }
 
-u32 otto_stats_839x_packet_cntr_read(struct otto_dsa_priv *priv, int counter)
+static u32 otto_stats_839x_packet_cntr_read(struct otto_dsa_priv *priv, int counter)
 {
 	u32 buf[2];
 	u32 v;
@@ -1060,7 +1106,7 @@ u32 otto_stats_839x_packet_cntr_read(struct otto_dsa_priv *priv, int counter)
 	return v;
 }
 
-void otto_stats_839x_packet_cntr_clear(struct otto_dsa_priv *priv, int counter)
+static void otto_stats_839x_packet_cntr_clear(struct otto_dsa_priv *priv, int counter)
 {
 	u32 buf[2] = {};
 
@@ -1078,16 +1124,14 @@ void otto_stats_839x_packet_cntr_clear(struct otto_dsa_priv *priv, int counter)
  * by otto_stats_packet_cntr_alloc() for L3 route statistics start above the PIE
  * rule ID range and pack two 32-bit counters into one 64-bit LOG entry.
  */
-#define RTL930X_PIE_RULE_IDS	(rtldsa_930x_cfg.n_pie_blocks * PIE_BLOCK_SIZE)
-
-u32 otto_stats_930x_packet_cntr_read(struct otto_dsa_priv *priv, int counter)
+static u32 otto_stats_930x_packet_cntr_read(struct otto_dsa_priv *priv, int counter)
 {
 	u32 buf[2];
 	u32 v;
 
 	dev_dbg(priv->dev, "reading LOG packet counter %d\n", counter);
 
-	if (counter < RTL930X_PIE_RULE_IDS) {
+	if (counter < priv->pie->n_blocks * PIE_BLOCK_SIZE) {
 		otto_table_read(RTL9300_TBL_LOG, counter, &buf);
 		v = buf[1];
 	} else {
@@ -1103,7 +1147,7 @@ u32 otto_stats_930x_packet_cntr_read(struct otto_dsa_priv *priv, int counter)
 	return v;
 }
 
-void otto_stats_930x_packet_cntr_clear(struct otto_dsa_priv *priv, int counter)
+static void otto_stats_930x_packet_cntr_clear(struct otto_dsa_priv *priv, int counter)
 {
 	int tbl = otto_table_acquire(RTL9300_TBL_LOG);
 
@@ -1115,7 +1159,7 @@ void otto_stats_930x_packet_cntr_clear(struct otto_dsa_priv *priv, int counter)
 	 * the same 64-bit entry must be preserved; for a PIE rule ID the entry
 	 * is ours alone but the RMW is harmless.
 	 */
-	if (counter < RTL930X_PIE_RULE_IDS) {
+	if (counter < priv->pie->n_blocks * PIE_BLOCK_SIZE) {
 		__otto_table_read(tbl, counter, &v);
 		v[1] = 0;
 		__otto_table_write(tbl, counter, &v);
@@ -1184,7 +1228,7 @@ static const struct otto_stats_drop_counter otto_stats_838x_drop_counters[] = {
 	OTTO_DROP(0x6a98, "FLOW_CONTROL_DROP"),
 };
 
-const struct otto_stats_drop_desc otto_stats_838x_drop_desc = {
+static const struct otto_stats_drop_desc otto_stats_838x_drop_desc = {
 	.counters = otto_stats_838x_drop_counters,
 	.num_counters = ARRAY_SIZE(otto_stats_838x_drop_counters),
 };
@@ -1237,7 +1281,7 @@ static const struct otto_stats_drop_counter otto_stats_839x_drop_counters[] = {
 	OTTO_DROP(0x3eb0, "WRED_AFTER_MIRROR"),
 };
 
-const struct otto_stats_drop_desc otto_stats_839x_drop_desc = {
+static const struct otto_stats_drop_desc otto_stats_839x_drop_desc = {
 	.counters = otto_stats_839x_drop_counters,
 	.num_counters = ARRAY_SIZE(otto_stats_839x_drop_counters),
 };
@@ -1327,7 +1371,7 @@ static const struct otto_stats_drop_counter otto_stats_930x_drop_counters[] = {
 	OTTO_DROP(0xb708, "IP6_ROUTING_EXT_HEADER"),
 };
 
-const struct otto_stats_drop_desc otto_stats_930x_drop_desc = {
+static const struct otto_stats_drop_desc otto_stats_930x_drop_desc = {
 	.counters = otto_stats_930x_drop_counters,
 	.num_counters = ARRAY_SIZE(otto_stats_930x_drop_counters),
 };
@@ -1415,17 +1459,77 @@ static const struct otto_stats_drop_counter otto_stats_931x_drop_counters[] = {
 	OTTO_DROP(0xd940, "VLAN_PROFILE_UNKNOWN_IP6_MC_FLPM"),
 };
 
-const struct otto_stats_drop_desc otto_stats_931x_drop_desc = {
+static const struct otto_stats_drop_desc otto_stats_931x_drop_desc = {
 	.counters = otto_stats_931x_drop_counters,
 	.num_counters = ARRAY_SIZE(otto_stats_931x_drop_counters),
 };
 
 #undef OTTO_DROP
 
+const struct otto_stats_cfg otto_stats_838x_cfg = {
+	.counter_poll_interval = OTTO_STATS_COUNTERS_POLL_INTERVAL,
+	.drop_desc = &otto_stats_838x_drop_desc,
+	.mib_desc = &otto_stats_838x_mib_desc,
+	.n_counters = 128,
+	.port_std_mib = RTL838X_STAT_PORT_STD_MIB,
+	.rst = RTL838X_STAT_RST,
+
+	.counters_lock = otto_stats_counters_lock_register,
+	.counters_unlock = otto_stats_counters_unlock_register,
+	.init = otto_stats_838x_init,
+	.packet_cntr_clear = otto_stats_838x_packet_cntr_clear,
+	.packet_cntr_read = otto_stats_838x_packet_cntr_read,
+	.update_counters_atomically = otto_stats_update_counters_atomically,
+};
+
+const struct otto_stats_cfg otto_stats_839x_cfg = {
+	.counter_poll_interval = OTTO_STATS_COUNTERS_POLL_INTERVAL,
+	.drop_desc = &otto_stats_839x_drop_desc,
+	.mib_desc = &otto_stats_839x_mib_desc,
+	.n_counters = 1024,
+	.port_std_mib = RTL839X_STAT_PORT_STD_MIB,
+	.rst = RTL839X_STAT_RST,
+
+	.counters_lock = otto_stats_counters_lock_register,
+	.counters_unlock = otto_stats_counters_unlock_register,
+	.packet_cntr_clear = otto_stats_839x_packet_cntr_clear,
+	.packet_cntr_read = otto_stats_839x_packet_cntr_read,
+	.update_counters_atomically = otto_stats_update_counters_atomically,
+};
+
+const struct otto_stats_cfg otto_stats_930x_cfg = {
+	.counter_poll_interval = OTTO_STATS_COUNTERS_POLL_INTERVAL,
+	.drop_desc = &otto_stats_930x_drop_desc,
+	.mib_desc = &otto_stats_930x_mib_desc,
+	.n_counters = 2048,
+	.port_prv_mib = RTL930X_STAT_PORT_PRVTE_CNTR,
+	.port_std_mib = RTL930X_STAT_PORT_MIB_CNTR,
+	.rst = RTL930X_STAT_RST,
+
+	.counters_lock = otto_stats_counters_lock_register,
+	.counters_unlock = otto_stats_counters_unlock_register,
+	.packet_cntr_clear = otto_stats_930x_packet_cntr_clear,
+	.packet_cntr_read = otto_stats_930x_packet_cntr_read,
+	.update_counters_atomically = otto_stats_update_counters_atomically,
+};
+
+const struct otto_stats_cfg otto_stats_931x_cfg = {
+	.counter_poll_interval = OTTO_STATS_COUNTERS_FAST_POLL_INTERVAL,
+	.drop_desc = &otto_stats_931x_drop_desc,
+	.mib_desc = &otto_stats_931x_mib_desc,
+	.n_counters = 2048,
+	.port_std_mib = 0,  /* Not defined */
+	.rst = RTL931X_STAT_RST,
+
+	.counters_lock = otto_stats_counters_lock_table,
+	.counters_unlock = otto_stats_counters_unlock_table,
+	.port_table_read = otto_stats_931x_port_table_read,
+};
+
 static int otto_stats_drop_counter_show(struct seq_file *m, void *v)
 {
 	struct otto_dsa_priv *priv = m->private;
-	const struct otto_stats_drop_desc *desc = priv->r->drop_desc;
+	const struct otto_stats_drop_desc *desc = priv->stats->drop_desc;
 	size_t i;
 	int err;
 
@@ -1465,7 +1569,7 @@ void otto_stats_dbgfs_init(struct otto_dsa_priv *priv)
 	struct device *dev = priv->dev;
 	struct dentry *root, *file;
 
-	if (!priv->r->drop_desc)
+	if (!priv->stats->drop_desc)
 		return;
 
 	/* The fixed directory belongs to this device; do not reuse a tree. */

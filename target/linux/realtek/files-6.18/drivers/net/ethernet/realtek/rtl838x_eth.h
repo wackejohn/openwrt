@@ -29,14 +29,24 @@
 #define RTETH_838X_QM_PKT2CPU_INTPRI_CNT	3
 #define RTETH_838X_RMA_CTRL_0			(0x4300)
 #define RTETH_838X_RMA_CTRL_0_SLOW_TRAP		(2 << 2)
+/* two bits per address class: 0 forward, 1 drop, 2 trap, 3 flood */
+#define RTETH_838X_RMA_CTRL_0_LINK_LOCAL_TRAP	0x000200aa	/* OAM, 02, 03, 0E, 0X */
+#define RTETH_838X_RMA_CTRL_0_GROUP_FLOOD	0x003cff00	/* 10, 20, 21, 22, 1X, 2X */
 #define RTETH_838X_RMA_CTRL_1			(0x4304)
 #define RTETH_838X_RX_CHK_CRC_EN		BIT(3)
 #define RTETH_838X_TAG1_PROTO_MASK		GENMASK(15, 8)
 #define RTETH_838X_TAG1_PROTO			0x04
 /* TX CPU tag: bypass the egress spanning-tree port state and egress VLAN filtering */
 #define RTETH_838X_TAG1_BP_FLTR2		BIT(4)
+/* TX CPU tag: send to the port mask below, as physical ports, not through a trunk */
+#define RTETH_838X_TAG2_AS_DPM			BIT(9)
+#define RTETH_838X_TAG2_DPM_PHYSICAL		BIT(8)
 
 #define RTETH_839X_CPU_PORT			52
+/* TX CPU tag: send to the port mask below, as physical ports, not through a trunk */
+#define RTETH_839X_TAG1_DPM_PHYSICAL		BIT(7)
+/* TX CPU tag: bypass the egress spanning-tree port state and egress VLAN filtering */
+#define RTETH_839X_TAG1_BP_FLTR2		BIT(0)
 #define RTETH_839X_DMA_IF_CTRL			(0x786c)
 #define RTETH_839X_DMA_IF_INTR_MSK		(0x7864)
 #define RTETH_839X_DMA_IF_INTR_STS		(0x7868)
@@ -77,8 +87,6 @@
 #define RTETH_930X_QM_RSN2CPUQID_CTRL_0		(0xa344)
 #define RTETH_930X_QM_RSN2CPUQID_CTRL_CNT	11
 #define RTETH_930X_RMA_CTRL_0			(0x9e60)
-#define RTETH_930X_RMA_CTRL_1			(0x9e64)
-#define RTETH_930X_RMA_CTRL_2			(0x9e68)
 
 #define RTETH_931X_CPU_PORT			56
 #define RTETH_931X_DMA_IF_CTRL			(0x0928)
@@ -92,11 +100,11 @@
 #define RTETH_931X_MAC_L2_ADDR_CTRL		(0x135c)
 #define RTETH_931X_MAC_L2_CPU_MAX_LEN_CTRL	(0x1368)
 #define RTETH_931X_MAC_L2_PORT_CTRL		(0x6000 + RTETH_931X_CPU_PORT * 128)
+#define RTETH_931X_QM_CPUQID2QID_CTRL		(0xa9d4)
+#define RTETH_931X_QM_CPUQID2XGQID_CTRL		(0xa9e4)
 #define RTETH_931X_QM_RSN2CPUQID_CTRL_0		(0xa9f4)
 #define RTETH_931X_QM_RSN2CPUQID_CTRL_CNT	14
 #define RTETH_931X_RMA_CTRL_0			(0x8800)
-#define RTETH_931X_RMA_CTRL_1			(0x8804)
-#define RTETH_931X_RMA_CTRL_2			(0x8808)
 
 /* RMA_CTRL_0 action for 01-80-C2-00-00-02 (slow protocols) on RTL93xx */
 #define RTETH_93XX_RMA_02_ACT			GENMASK(5, 4)
@@ -137,11 +145,6 @@
 #define RTETH_838X_EEE_TX_TIMER_GIGA_CTRL	(0xaa04)
 #define RTETH_838X_EEE_TX_TIMER_GELITE_CTRL	(0xaa08)
 
-#define RTETH_838X_L2_TBL_FLUSH_CTRL		(0x3370)
-#define RTETH_839X_L2_TBL_FLUSH_CTRL		(0x3ba0)
-#define RTETH_930X_L2_TBL_FLUSH_CTRL		(0x9404)
-#define RTETH_931X_L2_TBL_FLUSH_CTRL		(0xCD9C)
-
 /* MAC link state bits */
 #define RTETH_FORCE_EN				BIT(0)
 #define RTETH_FORCE_LINK_EN			BIT(1)
@@ -155,7 +158,6 @@
 #define RTETH_931X_L2_NTFY_RING_CUR_ADDR	(0x09E0)
 #define RTETH_931X_L2_NTFY_CTRL			(0xCDC8)
 #define RTETH_838X_L2_CTRL_0			(0x3200)
-#define RTETH_838X_L2_CTRL_1			(0x3204)
 #define RTETH_839X_L2_CTRL_0			(0x3800)
 #define RTETH_930X_L2_CTRL			(0x8FD8)
 #define RTETH_931X_L2_CTRL			(0xC800)
@@ -200,6 +202,7 @@
 #define RTETH_RX_RINGS				2
 #define RTETH_TX_RING_SIZE			16
 #define RTETH_TX_RINGS				2
+#define RTETH_TX_TIMER_DELAY			msecs_to_jiffies(10)
 #define RTETH_TX_TRIGGER(ctrl, ring)		((0x16 >> ring) & ctrl->cfg->tx_trigger_mask)
 
 #define RTETH_RX_TRUNCATE_EN_93XX		BIT(6)
@@ -215,8 +218,8 @@
 #define RTETH_931X_MAX_FRAME			12288
 #define RTETH_SKB_FRAG_SIZE			1568
 #define RTETH_SKB_PAD				MAX(32, L1_CACHE_BYTES)
-#define RTETH_SKB_HEADROOM_FAST			(RTETH_SKB_PAD + NET_IP_ALIGN)
-#define RTETH_SKB_HEADROOM_SLOW			RTETH_SKB_PAD
+#define RTETH_SKB_HEADROOM_ALIGNED		(RTETH_SKB_PAD + NET_IP_ALIGN)
+#define RTETH_SKB_HEADROOM_UNALIGNED		RTETH_SKB_PAD
 
 /* Define page pool that holds 2KB fragments in 4KB pages and has 8 safety pages */
 #define RTETH_PPOOL_FRAG_SIZE			2048
@@ -229,8 +232,17 @@ struct rteth_dsa_tag {
 	u16			port;
 	u8			l2_offloaded;
 	u8			prio;
+	u8			sflow;
 	bool			crc_error;
 };
+
+struct rteth_skb_cb {
+	u8			sflow;
+	u16			port;
+};
+
+#define RTETH_SKB_CB(skb)	((struct rteth_skb_cb *)(skb)->cb)
+#define RTETH_93XX_SFLOW_RX	1
 
 struct rteth_frag {
 	/* hardware header part as required by SoC */
@@ -289,12 +301,16 @@ struct rteth_ctrl {
 	spinlock_t		rx_lock;
 	struct rteth_rx_info	rx_info[RTETH_RX_RINGS];
 	struct rteth_rx_data	*rx_data;
+	unsigned int		rx_headroom;
+	struct sk_buff		*(*create_skb)(struct rteth_rx_info *rx, struct page *page,
+					       unsigned int offset, unsigned int frag_len);
 	bool			napi_enabled;
 	/* transmit handling */
 	dma_addr_t		tx_dma;
 	spinlock_t		tx_lock;
 	struct rteth_tx_info	tx_info[RTETH_TX_RINGS];
 	struct rteth_tx_data	*tx_data;
+	struct timer_list	tx_timer;
 	struct work_struct	reset_work;
 };
 
@@ -305,6 +321,7 @@ struct rteth_cfg {
 	int tx_rx_enable;
 	int tx_trigger_mask;
 	int mac_l2_port_ctrl;
+	u32 rma_ctrl_base;
 	int qm_pkt2cpu_intpri_map;
 	int qm_rsn2cpuqid_ctrl;
 	int qm_rsn2cpuqid_cnt;
@@ -319,14 +336,11 @@ struct rteth_cfg {
 	int dma_rx_base;
 	int dma_tx_base;
 	int rst_glb_ctrl;
-	int skb_headroom;
+	bool align_jumbo_frags;	/* split frames need aligned RX buffers */
 	bool tx_queue_from_priority;
 	u32 mac_reg[RTETH_MAX_MAC_REGS];
-	int l2_tbl_flush_ctrl;
 	void (*confirm_disable_irqs)(struct rteth_ctrl *ctrl, unsigned long *rings);
 	void (*enable_rx_irq)(struct rteth_ctrl *ctrl, int ring);
-	struct sk_buff *(*create_skb)(struct rteth_rx_info *rx, struct page *page,
-				      unsigned int offset, unsigned int frag_len);
 	void (*create_tx_header)(struct rteth_frag *frag, unsigned int dest_port, int prio);
 	bool (*decode_tag)(struct rteth_frag *frag, struct rteth_dsa_tag *tag);
 	void (*hw_en_rxtx)(struct rteth_ctrl *ctrl);
