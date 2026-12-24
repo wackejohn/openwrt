@@ -1559,6 +1559,17 @@ define Device/teltonika_rut241
 endef
 TARGET_DEVICES += teltonika_rut241
 
+define Device/yespeed_ys-nt6835
+  IMAGE_SIZE := 32448k
+  DEVICE_VENDOR := Yespeed
+  DEVICE_MODEL := YS-NT6835
+  DEVICE_PACKAGES := kmod-spi-dev kmod-i2c-mt7628 kmod-rtc-ds1307 input-support \
+	kmod-input-evdev kmod-input-gpio-keys-polled -kmod-gpio-button-hotplug \
+	kmod-usb2 kmod-usb-ohci kmod-mmc-mtk uboot-envtools
+  SUPPORTED_DEVICES += yespeed,ys-nt6835 ys-nt6835 linkits7688
+endef
+TARGET_DEVICES += yespeed_ys-nt6835
+
 define Device/yuncore_1200f
   IMAGE_SIZE := 7872k
   DEVICE_VENDOR := Yuncore
