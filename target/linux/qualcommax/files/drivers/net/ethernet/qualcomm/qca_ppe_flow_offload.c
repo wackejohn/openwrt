@@ -905,7 +905,7 @@ static int ppe_uplink_get(struct qca_ppe_priv *priv, int port, u16 vid,
 	up->l3_if = l3_if;
 	up->xlt = xlt;
 
-	if (vid) {
+	if (vid || svid) {
 		ret = ppe_port_l3_if_update(priv, port);
 		if (ret) {
 			ppe_uplink_put(priv, i);
@@ -1427,6 +1427,21 @@ static bool ppe_flow_side_bridged(struct qca_ppe_priv *priv, int port, int sw)
 	return !sp || sp->br;
 }
 
+/* Whether a flow's side, the port @port or the tag_8021q switch port @sw, is
+ * a bridge port. A switch port that is no longer known counts as one: its
+ * flows go when it does (ppe_sw_port_set()).
+ */
+static bool ppe_flow_side_bridged(struct qca_ppe_priv *priv, int port, int sw)
+{
+	const struct ppe_sw_port *sp;
+
+	if (!sw)
+		return priv->port_br_dev[port];
+
+	sp = ppe_sw_port_get(priv, sw);
+	return !sp || sp->br;
+}
+
 /* Only the flows of one direction change path when its shaper does: those
  * already handed to a shaper of it, and those it would now take, by the rules
  * of ppe_flow_shape(). A download flow is also taken by the port it enters
@@ -1610,6 +1625,24 @@ out:
 	write_sequnlock_bh(&priv->ul_seq);
 
 	return changed;
+}
+
+/* A path that ends at a bridged tag_8021q switch port took its VLAN from the
+ * bridge's VLAN filtering, its PVID and the port's VLANs as they were, and no
+ * event says when they change: the path is walked again before a flow is
+ * built. A bridge that no longer carries the VLAN to the port ends the walk
+ * short of any port, and ppe_flow_shaper_path() keeps it walked again until
+ * the VLAN is back, which is not announced either.
+ */
+static void ppe_flow_shaper_recheck(struct qca_ppe_priv *priv)
+{
+	if (!priv->ul_br_walk)
+		return;
+
+	if (ppe_flow_shaper_path(priv)) {
+		ppe_flow_shaper_drop(priv, true);
+		ppe_flow_shaper_drop(priv, false);
+	}
 }
 
 /* A path that ends at a bridged tag_8021q switch port took its VLAN from the
@@ -1956,6 +1989,15 @@ static int ppe_flow_netdev_event(struct notifier_block *nb, unsigned long event,
 	struct net_device *dev = netdev_notifier_info_to_dev(ptr);
 	struct dsa_port *dp;
 	int i, port;
+
+	if (event == NETDEV_REGISTER || event == NETDEV_UNREGISTER ||
+	    event == NETDEV_UP || event == NETDEV_DOWN ||
+	    event == NETDEV_CHANGEUPPER || event == NETDEV_CHANGEMTU ||
+	    event == NETDEV_CHANGEADDR) {
+		guard(mutex)(&priv->flow_lock);
+		guard(mutex)(&priv->vlan_lock);
+		ppe_sw_port_event(priv, dev, event, ptr);
+	}
 
 	if (event == NETDEV_REGISTER || event == NETDEV_UNREGISTER ||
 	    event == NETDEV_UP || event == NETDEV_DOWN ||
@@ -4276,6 +4318,38 @@ static int ppe_flow_offload_replace(struct ppe_flow_block *fb,
 		return ppe_flow_reject(priv, PPE_REJECT_L2);
 
 	steer = ppe_flow_fw_carries(priv, data.odev);
+
+	/* A connection the NSS firmware takes has one owner per direction.
+	 * The firmware forwards a frame by the rule its driver installed for
+	 * the connection and hands any other back to the host, so it is asked
+	 * about the connection, not about a device: its driver refuses one
+	 * with a VLAN and no PPPoE session, an IPv6 one with address
+	 * translation and one whose ingress it has no interface for, such as a
+	 * port of a tag_8021q switch.
+	 *
+	 * From a switch port to a device of the firmware, the switch bridges
+	 * the frames of such a connection to the CPU port for the firmware. A
+	 * flow from a virtual port is never steered: like any flow of one that
+	 * leaves by the CPU, its frames would only come back to the host. Nor
+	 * is it offloaded when the firmware takes the connection, which then
+	 * forwards that direction without the host: a virtual port's entry
+	 * would be a second owner.
+	 */
+	if (vp) {
+		if (ppe_flow_fw_takes(priv, f))
+			return ppe_flow_reject(priv, PPE_REJECT_FW_FLOW);
+		steer = false;
+	} else {
+		steer = net_eq(dev_net(data.odev), &init_net) &&
+			ppe_flow_port_by_ifindex(priv, &init_net,
+						 data.odev->ifindex) < 0 &&
+			ppe_flow_fw_takes(priv, f);
+	}
+
+	/* The firmware writes the header of a steered flow. */
+	if (!steer && (!is_valid_ether_addr(data.eth.h_source) ||
+		       !is_valid_ether_addr(data.eth.h_dest)))
+		return ppe_flow_reject(priv, PPE_REJECT_L2);
 
 	switch (data.addr_type) {
 	case FLOW_DISSECTOR_KEY_IPV4_ADDRS: {

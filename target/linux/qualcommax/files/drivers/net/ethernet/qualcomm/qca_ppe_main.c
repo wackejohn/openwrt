@@ -35,8 +35,6 @@
 #define HPPE_UNIPHY_OFFSET_CALIB_4           0x1ac
 #define HPPE_UNIPHY_CALIBRATION_DONE         BIT(6)
 
-#include <dt-bindings/net/qca-uniphy.h>
-
 #include "qca_ppe.h"
 
 /* A port carrying nothing but minimum-sized frames at 10G wraps a packet
