@@ -246,7 +246,7 @@ int nss_mesh_add(struct nss_core *core, struct net_device *dev, int link,
 	m->priv = priv;
 	smp_store_release(&m->ops, ops);
 
-	mod_delayed_work(system_wq, &nss_mesh_age,
+	mod_delayed_work(system_dfl_wq, &nss_mesh_age,
 			 msecs_to_jiffies(NSS_MESH_AGE_MS));
 
 	dev_info(core->dev, "mesh %s: link %d encap %d decap %d\n",
@@ -294,15 +294,6 @@ int nss_mesh_attach(struct nss_core *core, int link)
 	return ret;
 }
 
-static void nss_mesh_unbind(struct nss_core *core, int if_num)
-{
-	struct net_device *dev;
-
-	dev = rcu_replace_pointer(core->iface[if_num], NULL, true);
-	if (dev)
-		dev_put(dev);
-}
-
 /* Callbacks off and the nodes closed, before the device goes down. */
 void nss_mesh_stop(struct nss_core *core, int link)
 {
@@ -314,10 +305,10 @@ void nss_mesh_stop(struct nss_core *core, int link)
 	if (!m)
 		return;
 
+	/* Each release waits out the callbacks still running. */
 	WRITE_ONCE(m->ops, NULL);
-	nss_mesh_unbind(core, m->encap);
-	nss_mesh_unbind(core, m->decap);
-	synchronize_net();
+	nss_iface_release(core, m->encap);
+	nss_iface_release(core, m->decap);
 
 	nss_mesh_open(m, NSS_IF_CLOSE);
 }
@@ -395,7 +386,7 @@ static int nss_mesh_queue_cmd(int if_num, u32 cmd,
 		nss_mesh_queued++;
 	}
 
-	schedule_work(&nss_mesh_work);
+	queue_work(system_dfl_wq, &nss_mesh_work);
 
 	return 0;
 }
@@ -542,8 +533,8 @@ static void nss_mesh_age_fn(struct work_struct *work)
 	}
 
 	if (any)
-		schedule_delayed_work(&nss_mesh_age,
-				      msecs_to_jiffies(NSS_MESH_AGE_MS));
+		queue_delayed_work(system_dfl_wq, &nss_mesh_age,
+				   msecs_to_jiffies(NSS_MESH_AGE_MS));
 }
 
 int nss_wifi_mesh_config(int if_num, u8 ttl, u32 refresh_ms, bool forward)
@@ -778,7 +769,8 @@ bool nss_mesh_recv(struct nss_core *core, struct napi_struct *napi,
 
 	/* The metadata is in the headroom, so the payload starts past it. */
 	md = which == 2 ? NSS_WIFI_VDEV_PER_PACKET_METADATA_OFFSET +
-			  sizeof(struct nss_wifi_vdev_per_packet_metadata) :
+			  offsetofend(struct nss_wifi_vdev_per_packet_metadata,
+				      pkt_type) :
 			  NSS_WIFI_MESH_ENCAP_METADATA_OFFSET_TYPE +
 			  sizeof(struct nss_wifi_mesh_encap_ext_pkt_metadata);
 

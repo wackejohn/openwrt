@@ -32,6 +32,7 @@
 #include <linux/soc/qcom/nss_wifi.h>
 #include <net/flow_offload.h>
 #include <net/netfilter/nf_conntrack.h>
+#include <net/netfilter/nf_conntrack_acct.h>
 #include <net/netfilter/nf_flow_table.h>
 #include <net/dsa.h>
 #include <net/pkt_cls.h>
@@ -115,6 +116,10 @@ struct nss_flow_entry {
 	enum flow_offload_tuple_dir pppoe_dir;	/* the side that is PPPoE */
 	u64 lastused;
 	u64 cnt[4];	/* flow rx, flow tx, return rx, return tx */
+	struct nf_conn *ct;	/* held for the counters */
+	struct list_head dying;	/* on nss_flow_dying once withdrawn */
+	unsigned long dying_until;
+	bool withdrawing;	/* its destroy is waiting for the ack */
 	union {
 		struct nss_ipv4_5tuple t4;
 		struct nss_ipv6_5tuple t6;
@@ -129,6 +134,19 @@ static const struct rhashtable_params nss_flow_ht_params = {
 };
 
 static DEFINE_MUTEX(nss_flow_lock);
+
+/* Entries whose rule was destroyed and whose last record has not come yet.
+ * The firmware answers a destroy with a sync of reason DESTROY carrying what
+ * the connection moved since its previous record; the entry waits here for
+ * it, out of the table, so that nothing else matches it. The receive poll
+ * takes entries off, the flow lock's holders put them on and reap them.
+ */
+static LIST_HEAD(nss_flow_dying);
+static DEFINE_SPINLOCK(nss_flow_dying_lock);
+static u32 nss_flow_destroy_early;	/* credited before the ack */
+static u32 nss_flow_destroy_late;	/* credited after the ack */
+static u32 nss_flow_destroy_lost;	/* never came */
+#define NSS_FLOW_DYING_TIME	(2 * HZ)
 static LIST_HEAD(nss_flow_blocks);
 static struct rhashtable nss_flow_table;
 static bool nss_flow_ready;
@@ -245,7 +263,8 @@ static int nss_flow_reject_at(enum nss_flow_reject why, int ret,
 void nss_flow_bind(struct nss_core *core)
 {
 	guard(mutex)(&nss_flow_lock);
-	nss_flow_core = core;
+	/* nss_flow_takes() reads it under RCU only. */
+	WRITE_ONCE(nss_flow_core, core);
 }
 
 /* The connection an offer belongs to.
@@ -328,43 +347,73 @@ static bool nss_flow_is_wireless(int ifindex)
 	return dev && dev->ieee80211_ptr;
 }
 
-/* A connection this firmware may carry has a station or a modem at one end;
- * between two switch ports the switch carries it.
+/* A connection this firmware may carry has a station, a modem or a CLAT at
+ * one end; between two switch ports the switch carries it.
  */
-bool nss_flow_is_ours(int ifindex)
+static bool nss_flow_is_ours(int ifindex)
 {
-	return nss_flow_is_wireless(ifindex) || nss_redir_bound(ifindex);
+	return nss_flow_is_wireless(ifindex) || nss_redir_bound(ifindex) ||
+	       nss_xlat_bound(ifindex);
+}
+
+/* The interface @ifindex is in a rule of one family. A CLAT is the
+ * translator's node of that family: what the other connection hands it
+ * arrives there translated.
+ */
+static int nss_flow_end_ifnum(struct nss_core *core, int ifindex, bool v6,
+			      u32 *mtu)
+{
+	int ifnum = nss_xlat_ifnum(ifindex, v6, mtu);
+
+	return ifnum < 0 ? nss_flow_ifnum(core, ifindex, mtu) : ifnum;
+}
+
+/* Why an offer was not taken, and the detail nss_flow_reject_at() records. */
+struct nss_flow_why {
+	enum nss_flow_reject why;
+	u32 detail;
+};
+
+static int nss_flow_refuse(struct nss_flow_why *w, enum nss_flow_reject why,
+			   int ret, u32 detail)
+{
+	w->why = why;
+	w->detail = detail;
+
+	return ret;
 }
 
 /* Everything the firmware is told about one direction, out of that
- * direction's own offer.
+ * direction's own offer. Nothing is recorded, so that an offer the switch
+ * driver asks about is judged the same way. The caller has checked for the
+ * basic key.
  */
-static int nss_flow_take_dir(struct nss_core *core, struct nss_flow_entry *e,
-			     enum flow_offload_tuple_dir dir,
-			     struct flow_cls_offload *f)
+static int nss_flow_parse_dir(struct nss_core *core, struct nss_flow_dir *d,
+			      u32 *priority, struct flow_cls_offload *f,
+			      struct nss_flow_why *w)
 {
 	struct flow_rule *rule = flow_cls_offload_flow_rule(f);
-	struct nss_flow_dir *d = &e->dir[dir];
+	struct flow_match_basic basic;
 	struct flow_match_meta meta;
 	struct flow_action_entry *act;
 	struct net_device *out = NULL;
 	struct ethhdr eth = {};
 	int i;
 
-	/* A refresh offers the same direction again. */
 	*d = (struct nss_flow_dir){};
 
 	if (!flow_rule_match_key(rule, FLOW_DISSECTOR_KEY_META))
-		return nss_flow_reject_at(NSS_FLOW_REJECT_KEY, -EOPNOTSUPP, f, 0);
+		return nss_flow_refuse(w, NSS_FLOW_REJECT_KEY, -EOPNOTSUPP, 0);
 
 	flow_rule_match_meta(rule, &meta);
 	d->ifindex = meta.key->ingress_ifindex;
-	d->ifnum = nss_flow_ifnum(core, meta.key->ingress_ifindex, &d->mtu);
-	if (d->ifnum < 0) {
-		nss_flow_last_ifindex = meta.key->ingress_ifindex;
-		return nss_flow_reject_at(NSS_FLOW_REJECT_INTERFACE, d->ifnum, f,
-					  meta.key->ingress_ifindex);
-	}
+	flow_rule_match_basic(rule, &basic);
+	d->ifnum = nss_flow_end_ifnum(core, meta.key->ingress_ifindex,
+				      basic.key->n_proto == htons(ETH_P_IPV6),
+				      &d->mtu);
+	if (d->ifnum < 0)
+		return nss_flow_refuse(w, NSS_FLOW_REJECT_INTERFACE, d->ifnum,
+				       meta.key->ingress_ifindex);
 
 	flow_action_for_each(i, act, &rule->action) {
 		switch (act->id) {
@@ -376,23 +425,21 @@ static int nss_flow_take_dir(struct nss_core *core, struct nss_flow_entry *e,
 			 * a header rather than out of the action.
 			 */
 			if (act->mangle.offset > sizeof(eth) - sizeof(u32))
-				return nss_flow_reject_at(NSS_FLOW_REJECT_ACTION,
-							  -EOPNOTSUPP, f,
-							  act->id);
+				return nss_flow_refuse(w, NSS_FLOW_REJECT_ACTION,
+						       -EOPNOTSUPP, act->id);
 			*(u32 *)((u8 *)&eth + act->mangle.offset) =
 				(*(u32 *)((u8 *)&eth + act->mangle.offset) &
 				 ~act->mangle.mask) | act->mangle.val;
 			break;
 		case FLOW_ACTION_PRIORITY:
-			e->priority = min_t(u32, act->priority,
-					    NSS_FLOW_MAX_PRIORITY);
+			*priority = min_t(u32, act->priority,
+					  NSS_FLOW_MAX_PRIORITY);
 			break;
 		case FLOW_ACTION_VLAN_PUSH:
 			/* One tag: the rule has one VLAN slot per side. */
 			if (d->vtpid)
-				return nss_flow_reject_at(NSS_FLOW_REJECT_ACTION,
-							  -EOPNOTSUPP, f,
-							  act->id);
+				return nss_flow_refuse(w, NSS_FLOW_REJECT_ACTION,
+						       -EOPNOTSUPP, act->id);
 			d->vid = act->vlan.vid;
 			d->vtpid = ntohs(act->vlan.proto);
 			break;
@@ -415,8 +462,8 @@ static int nss_flow_take_dir(struct nss_core *core, struct nss_flow_entry *e,
 					    "flow declined: action %d, ingress %d\n",
 					    act->id,
 					    meta.key->ingress_ifindex);
-			return nss_flow_reject_at(NSS_FLOW_REJECT_ACTION,
-						  -EOPNOTSUPP, f, act->id);
+			return nss_flow_refuse(w, NSS_FLOW_REJECT_ACTION,
+					       -EOPNOTSUPP, act->id);
 		}
 	}
 
@@ -432,8 +479,16 @@ static int nss_flow_take_dir(struct nss_core *core, struct nss_flow_entry *e,
 			ether_addr_copy(eth.h_source, out->dev_addr);
 	}
 
+	/* Nor has a CLAT, and it has no address of its own either. */
+	if (!is_valid_ether_addr(eth.h_dest) && out &&
+	    nss_xlat_bound(out->ifindex)) {
+		ether_addr_copy(eth.h_dest, nss_xlat_mac);
+		if (!is_valid_ether_addr(eth.h_source))
+			ether_addr_copy(eth.h_source, nss_xlat_mac);
+	}
+
 	if (!is_valid_ether_addr(eth.h_dest))
-		return nss_flow_reject_at(NSS_FLOW_REJECT_NO_MAC, -EOPNOTSUPP, f, 0);
+		return nss_flow_refuse(w, NSS_FLOW_REJECT_NO_MAC, -EOPNOTSUPP, 0);
 
 	/* The address this direction delivers to is the one the firmware
 	 * needs for the connection's other half.
@@ -443,6 +498,24 @@ static int nss_flow_take_dir(struct nss_core *core, struct nss_flow_entry *e,
 	d->seen = true;
 
 	return 0;
+}
+
+static int nss_flow_take_dir(struct nss_core *core, struct nss_flow_entry *e,
+			     enum flow_offload_tuple_dir dir,
+			     struct flow_cls_offload *f)
+{
+	struct nss_flow_why w;
+	int ret;
+
+	/* A refresh offers the same direction again. */
+	ret = nss_flow_parse_dir(core, &e->dir[dir], &e->priority, f, &w);
+	if (!ret)
+		return 0;
+
+	if (w.why == NSS_FLOW_REJECT_INTERFACE)
+		nss_flow_last_ifindex = w.detail;
+
+	return nss_flow_reject_at(w.why, ret, f, w.detail);
 }
 
 static void nss_flow_mac(u16 out[3], const u8 *mac)
@@ -580,6 +653,19 @@ void nss_flow_pppoe_drop(struct nss_core *core, int if_num)
 	}
 }
 
+/* Whether the connection's encapsulation, as each direction pushes it, is one
+ * a rule is given for: at most one PPPoE side, and a VLAN only beside one.
+ */
+static bool nss_flow_encap_ok(const struct nss_flow_dir *o,
+			      const struct nss_flow_dir *r)
+{
+	/* ponytail: VLAN without PPPoE is not offloaded yet */
+	if (o->pppoe == r->pppoe)
+		return !o->pppoe && !o->vtpid && !r->vtpid;
+
+	return true;
+}
+
 /* The session the PPPoE side of @e rides on. The direction that pushes the
  * PPPoE header carries the concentrator's address as its destination and
  * ours as its source.
@@ -596,10 +682,10 @@ static int nss_flow_pppoe_take(struct nss_core *core, struct nss_flow_entry *e)
 	if (e->pppoe)
 		return 0;
 
-	if (o->pppoe == r->pppoe) {
-		/* ponytail: VLAN without PPPoE is not offloaded yet */
-		return (o->pppoe || o->vtpid || r->vtpid) ? -EOPNOTSUPP : 0;
-	}
+	if (!nss_flow_encap_ok(o, r))
+		return -EOPNOTSUPP;
+	if (o->pppoe == r->pppoe)
+		return 0;
 
 	push = o->pppoe ? o : r;
 	wan = o->pppoe ? r : o;
@@ -929,13 +1015,60 @@ static void nss_flow_withdraw(struct nss_core *core, struct nss_flow_entry *e)
 	e->installed = false;
 }
 
+/* The receive poll may still be adding a record to the connection. */
+static void nss_flow_free_rcu(struct rcu_head *head)
+{
+	struct nss_flow_entry *e = container_of(head, struct nss_flow_entry, rcu);
+
+	if (e->ct)
+		nf_ct_put(e->ct);
+	kfree(e);
+}
+
+/* Free the dying entries whose record did not come in time, or all of them
+ * with @all, when the core that would send them is gone.
+ */
+static void nss_flow_dying_reap(bool all)
+{
+	struct nss_flow_entry *e, *tmp;
+	LIST_HEAD(gone);
+
+	spin_lock_bh(&nss_flow_dying_lock);
+	list_for_each_entry_safe(e, tmp, &nss_flow_dying, dying)
+		if (all || time_after(jiffies, e->dying_until))
+			list_move(&e->dying, &gone);
+	spin_unlock_bh(&nss_flow_dying_lock);
+
+	list_for_each_entry_safe(e, tmp, &gone, dying) {
+		nss_flow_destroy_lost++;
+		call_rcu(&e->rcu, nss_flow_free_rcu);
+	}
+}
+
+/* Take @e out of the table and destroy its rule. A rule the firmware still
+ * held is answered with its last record, which the receive poll credits from
+ * the dying list, where the entry waits from before the destroy is sent, so
+ * that a record that comes before the ack finds it too.
+ */
 static void nss_flow_forget(struct nss_core *core, struct nss_flow_entry *e)
 {
+	bool wait = e->installed && e->ct;
+
 	rhashtable_remove_fast(&nss_flow_table, &e->node, nss_flow_ht_params);
+	nss_flow_dying_reap(false);
+	if (wait) {
+		e->dying_until = jiffies + NSS_FLOW_DYING_TIME;
+		WRITE_ONCE(e->withdrawing, true);
+		spin_lock_bh(&nss_flow_dying_lock);
+		list_add_tail(&e->dying, &nss_flow_dying);
+		spin_unlock_bh(&nss_flow_dying_lock);
+	}
 	nss_flow_withdraw(core, e);
+	WRITE_ONCE(e->withdrawing, false);
 	if (e->pppoe)
 		nss_flow_pppoe_put(core, e->pppoe);
-	kfree_rcu(e, rcu);
+	if (!wait)
+		call_rcu(&e->rcu, nss_flow_free_rcu);
 }
 
 static int nss_flow_replace(struct nss_core *core, struct flow_cls_offload *f)
@@ -1027,6 +1160,14 @@ static int nss_flow_replace(struct nss_core *core, struct flow_cls_offload *f)
 		goto drop;
 	}
 
+	/* The firmware's last record of a connection can arrive after the
+	 * flow table has let go of it, so the entry holds its own reference.
+	 */
+	if (!e->ct) {
+		nf_conntrack_get(&flow->ct->ct_general);
+		e->ct = flow->ct;
+	}
+
 	ret = nss_flow_pppoe_take(core, e);
 	if (ret) {
 		nss_flow_reject_at(NSS_FLOW_REJECT_FIRMWARE, ret, f, -ret);
@@ -1054,6 +1195,73 @@ drop:
 	nss_flow_forget(core, e);
 
 	return ret;
+}
+
+/**
+ * nss_flow_takes - whether the firmware gets a rule for a connection
+ * @f: a flowtable offer of one direction of the connection
+ *
+ * What nss_flow_replace() refuses before the firmware is asked, judged from
+ * this one offer: the switch driver steers a direction to the firmware only
+ * for a connection it holds a rule for. The other direction pushes the tags
+ * this one arrives with, as the kernel builds its offer from this direction's
+ * tuple (nf_flow_rule_route_common()). Called under RCU.
+ *
+ * Return: true if no such refusal applies.
+ */
+bool nss_flow_takes(struct flow_cls_offload *f)
+{
+	enum flow_offload_tuple_dir dir = nss_flow_dir_of(f->cookie);
+	struct flow_offload *flow = nss_flow_of(f->cookie);
+	const struct flow_offload_tuple *t = &flow->tuplehash[dir].tuple;
+	int other = flow->tuplehash[!dir].tuple.iifidx;
+	struct nss_core *core = READ_ONCE(nss_flow_core);
+	struct flow_rule *rule = flow_cls_offload_flow_rule(f);
+	struct nss_flow_dir d[FLOW_OFFLOAD_DIR_MAX];
+	struct flow_match_basic basic;
+	struct nss_flow_why w;
+	u32 priority, mtu;
+	int i;
+
+	if (!core || !flow_rule_match_key(rule, FLOW_DISSECTOR_KEY_BASIC) ||
+	    nss_flow_parse_dir(core, &d[dir], &priority, f, &w))
+		return false;
+
+	if (!nss_flow_is_ours(d[dir].ifindex) && !nss_flow_is_ours(other))
+		return false;
+
+	flow_rule_match_basic(rule, &basic);
+	if (basic.key->n_proto == htons(ETH_P_IPV6) &&
+	    (test_bit(NF_FLOW_SNAT, &flow->flags) ||
+	     test_bit(NF_FLOW_DNAT, &flow->flags)))
+		return false;
+
+	d[!dir] = (struct nss_flow_dir){};
+	if (nss_flow_end_ifnum(core, other,
+			       basic.key->n_proto == htons(ETH_P_IPV6),
+			       &mtu) < 0)
+		return false;
+
+	for (i = 0; i < t->encap_num; i++) {
+		if (t->in_vlan_ingress & BIT(i))
+			continue;
+
+		switch (t->encap[i].proto) {
+		case htons(ETH_P_PPP_SES):
+			d[!dir].pppoe = true;
+			break;
+		case htons(ETH_P_8021Q):
+			if (d[!dir].vtpid)
+				return false;
+			d[!dir].vtpid = ETH_P_8021Q;
+			break;
+		default:
+			return false;
+		}
+	}
+
+	return nss_flow_encap_ok(&d[FLOW_OFFLOAD_DIR_ORIGINAL],
+				 &d[FLOW_OFFLOAD_DIR_REPLY]);
 }
 
 static int nss_flow_destroy(struct nss_core *core, struct flow_cls_offload *f)
@@ -1090,6 +1298,24 @@ static bool nss_flow_is_v6(const struct nss_flow_entry *e,
 	       e->t6.return_ident == r->return_ident;
 }
 
+/* Add what a record says the firmware forwarded since its previous record
+ * to the connection's counters. A rule's flow end is where the original
+ * direction comes from and its return end the reply, so what the firmware
+ * received from each end is that direction's traffic.
+ */
+static void nss_flow_credit(const struct nss_flow_entry *e, u32 flow_pkts,
+			    u32 flow_bytes, u32 return_pkts, u32 return_bytes)
+{
+	if (!e->ct)
+		return;
+
+	if (flow_pkts)
+		nf_ct_acct_add(e->ct, IP_CT_DIR_ORIGINAL, flow_pkts, flow_bytes);
+	if (return_pkts)
+		nf_ct_acct_add(e->ct, IP_CT_DIR_REPLY, return_pkts,
+			       return_bytes);
+}
+
 /* A record from the firmware's sweep marks its connection recently used if
  * any of its four counters moved since the previous sweep, and gone if the
  * firmware flushed or evicted it, so that no destroy follows for it.
@@ -1113,13 +1339,17 @@ static void nss_flow_sync_mark_v4(const struct nss_ipv4_conn_sync *r)
 			continue;
 		if (!e->installed || !nss_flow_is_v4(e, r))
 			continue;
-		if (gone)
-			WRITE_ONCE(e->installed, false);
+		/* The receive poll may report it gone at the same time. */
+		if (gone && !xchg(&e->installed, false))
+			break;
 		e->lastused = jiffies;
 		e->cnt[0] += r->flow_rx_packet_count;
 		e->cnt[1] += r->flow_tx_packet_count;
 		e->cnt[2] += r->return_rx_packet_count;
 		e->cnt[3] += r->return_tx_packet_count;
+		nss_flow_credit(e, r->flow_rx_packet_count, r->flow_rx_byte_count,
+				r->return_rx_packet_count,
+				r->return_rx_byte_count);
 		break;
 	}
 	rhashtable_walk_stop(&iter);
@@ -1145,13 +1375,16 @@ static void nss_flow_sync_mark_v6(const struct nss_ipv6_conn_sync *r)
 			continue;
 		if (!e->installed || !nss_flow_is_v6(e, r))
 			continue;
-		if (gone)
-			WRITE_ONCE(e->installed, false);
+		if (gone && !xchg(&e->installed, false))
+			break;
 		e->lastused = jiffies;
 		e->cnt[0] += r->flow_rx_packet_count;
 		e->cnt[1] += r->flow_tx_packet_count;
 		e->cnt[2] += r->return_rx_packet_count;
 		e->cnt[3] += r->return_tx_packet_count;
+		nss_flow_credit(e, r->flow_rx_packet_count, r->flow_rx_byte_count,
+				r->return_rx_packet_count,
+				r->return_rx_byte_count);
 		break;
 	}
 	rhashtable_walk_stop(&iter);
@@ -1162,6 +1395,11 @@ static void nss_flow_sync_mark_v6(const struct nss_ipv6_conn_sync *r)
  * with a sync carrying the reason. Its rule is gone: a destroy for it is
  * refused, and the flow table's next refresh has to push it again. From the
  * receive poll, so the table is read under RCU without a walker.
+ *
+ * The sync also carries what the connection moved since its last record,
+ * and for a short transfer that can be all of it: the firmware flushes a
+ * TCP connection at its FIN, before any sweep came round to it, and the
+ * flow table asks nothing of a flow it is closing.
  */
 void nss_flow_notify(const struct nss_cmn_msg *ncm, u32 len)
 {
@@ -1171,7 +1409,8 @@ void nss_flow_notify(const struct nss_cmn_msg *ncm, u32 len)
 	const struct bucket_table *tbl;
 	struct nss_flow_entry *e;
 	struct rhash_head *pos;
-	u32 i;
+	u32 fp, fb, rp, rb;	/* received from the flow and the return end */
+	u32 i, reason;
 
 	m4 = container_of_const(ncm, struct nss_ipv4_msg, cm);
 	m6 = container_of_const(ncm, struct nss_ipv6_msg, cm);
@@ -1180,29 +1419,82 @@ void nss_flow_notify(const struct nss_cmn_msg *ncm, u32 len)
 
 	if (iface == NSS_INTERFACE_IPV4) {
 		if (ncm->type != NSS_IPV4_RX_CONN_STATS_SYNC_MSG ||
-		    len < offsetofend(struct nss_ipv4_msg, msg.conn_stats) ||
-		    (m4->msg.conn_stats.reason != NSS_IPV4_RULE_SYNC_REASON_FLUSH &&
-		     m4->msg.conn_stats.reason != NSS_IPV4_RULE_SYNC_REASON_EVICT))
+		    len < offsetofend(struct nss_ipv4_msg, msg.conn_stats))
 			return;
+		reason = m4->msg.conn_stats.reason;
+		if (reason != NSS_IPV4_RULE_SYNC_REASON_FLUSH &&
+		    reason != NSS_IPV4_RULE_SYNC_REASON_EVICT &&
+		    reason != NSS_IPV4_RULE_SYNC_REASON_DESTROY)
+			return;
+		fp = m4->msg.conn_stats.flow_rx_packet_count;
+		fb = m4->msg.conn_stats.flow_rx_byte_count;
+		rp = m4->msg.conn_stats.return_rx_packet_count;
+		rb = m4->msg.conn_stats.return_rx_byte_count;
 	} else if (iface == NSS_INTERFACE_IPV6) {
 		if (ncm->type != NSS_IPV6_RX_CONN_STATS_SYNC_MSG ||
-		    len < offsetofend(struct nss_ipv6_msg, msg.conn_stats) ||
-		    (m6->msg.conn_stats.reason != NSS_IPV6_RULE_SYNC_REASON_FLUSH &&
-		     m6->msg.conn_stats.reason != NSS_IPV6_RULE_SYNC_REASON_EVICT))
+		    len < offsetofend(struct nss_ipv6_msg, msg.conn_stats))
 			return;
+		/* The same values as IPv4's. */
+		reason = m6->msg.conn_stats.reason;
+		if (reason != NSS_IPV6_RULE_SYNC_REASON_FLUSH &&
+		    reason != NSS_IPV6_RULE_SYNC_REASON_EVICT &&
+		    reason != NSS_IPV6_RULE_SYNC_REASON_DESTROY)
+			return;
+		fp = m6->msg.conn_stats.flow_rx_packet_count;
+		fb = m6->msg.conn_stats.flow_rx_byte_count;
+		rp = m6->msg.conn_stats.return_rx_packet_count;
+		rb = m6->msg.conn_stats.return_rx_byte_count;
 	} else {
 		return;
+	}
+
+	/* The last record of a rule the host destroyed: its entry is dying,
+	 * or, when the destroy replaced the rule of a live connection, back
+	 * in the table under the same tuple and installed again.
+	 */
+	if (reason == NSS_IPV4_RULE_SYNC_REASON_DESTROY) {
+		struct nss_flow_entry *found = NULL;
+
+		spin_lock(&nss_flow_dying_lock);
+		list_for_each_entry(e, &nss_flow_dying, dying)
+			if (iface == NSS_INTERFACE_IPV4 ?
+			    nss_flow_is_v4(e, &m4->msg.conn_stats) :
+			    nss_flow_is_v6(e, &m6->msg.conn_stats)) {
+				list_del(&e->dying);
+				found = e;
+				break;
+			}
+		spin_unlock(&nss_flow_dying_lock);
+
+		if (found) {
+			if (READ_ONCE(found->withdrawing))
+				nss_flow_destroy_early++;
+			else
+				nss_flow_destroy_late++;
+			nss_flow_credit(found, fp, fb, rp, rb);
+			call_rcu(&found->rcu, nss_flow_free_rcu);
+			return;
+		}
 	}
 
 	rcu_read_lock();
 	for (tbl = rht_dereference_rcu(nss_flow_table.tbl, &nss_flow_table);
 	     tbl; tbl = rht_dereference_rcu(tbl->future_tbl, &nss_flow_table))
 		for (i = 0; i < tbl->size; i++)
-			rht_for_each_entry_rcu(e, pos, tbl, i, node)
+			rht_for_each_entry_rcu(e, pos, tbl, i, node) {
 				if (iface == NSS_INTERFACE_IPV4 ?
-				    nss_flow_is_v4(e, &m4->msg.conn_stats) :
-				    nss_flow_is_v6(e, &m6->msg.conn_stats))
-					WRITE_ONCE(e->installed, false);
+				    !nss_flow_is_v4(e, &m4->msg.conn_stats) :
+				    !nss_flow_is_v6(e, &m6->msg.conn_stats))
+					continue;
+				/* Once: a sweep may see it go at the same
+				 * time. A destroyed rule's record is for a
+				 * connection whose new rule is in place.
+				 */
+				if (reason == NSS_IPV4_RULE_SYNC_REASON_DESTROY)
+					nss_flow_credit(e, fp, fb, rp, rb);
+				else if (xchg(&e->installed, false))
+					nss_flow_credit(e, fp, fb, rp, rb);
+			}
 	rcu_read_unlock();
 }
 
@@ -1292,6 +1584,7 @@ static unsigned long nss_flow_swept;
 
 static void nss_flow_sweep(struct nss_core *core)
 {
+	nss_flow_dying_reap(false);
 	if (time_after(jiffies, nss_flow_swept + HZ)) {
 		nss_flow_swept = jiffies;
 		nss_flow_sweep_v4(core);
@@ -1377,8 +1670,9 @@ void nss_flow_withdraw_dev(const struct net_device *dev)
 }
 
 /* Take the flow table's block on @dev. A wireless device's driver forwards
- * the offer from its own traffic-control entry point; a raw-IP device has
- * none, and the offer arrives through the indirect callback with @cleanup.
+ * the offer from its own traffic-control entry point; a raw-IP device or a
+ * CLAT has none, and the offer arrives through the indirect callback with
+ * @cleanup.
  */
 static int nss_flow_block(struct net_device *dev, struct flow_block_offload *f,
 			  struct Qdisc *sch, void *data,
@@ -1444,18 +1738,29 @@ int nss_flow_setup_block(struct net_device *dev, struct flow_block_offload *f)
 }
 EXPORT_SYMBOL_GPL(nss_flow_setup_block);
 
-/* Every raw-IP device is taken, paired or not: a core restart unpairs it for
- * a while, and whether the firmware reaches it is decided per connection.
+/* Every raw-IP device and CLAT is taken, paired or not: a core restart
+ * unpairs it for a while, and whether the firmware reaches it is decided per
+ * connection.
  */
 static int nss_flow_indr_cb(struct net_device *dev, struct Qdisc *sch,
 			    void *cb_priv, enum tc_setup_type type,
 			    void *type_data, void *data,
 			    void (*cleanup)(struct flow_block_cb *block_cb))
 {
-	if (!dev || type != TC_SETUP_FT || dev->type != ARPHRD_RAWIP)
+	struct flow_block_offload *f = type_data;
+
+	if (!dev || type != TC_SETUP_FT)
 		return -EOPNOTSUPP;
 
-	return nss_flow_block(dev, type_data, sch, data, cleanup);
+	/* A CLAT's unbind may come after it left the translator's table, and
+	 * finds no block of ours if it was never one.
+	 */
+	if (dev->type != ARPHRD_RAWIP &&
+	    !(dev->type == ARPHRD_NONE &&
+	      (f->command == FLOW_BLOCK_UNBIND || nss_xlat_known(dev))))
+		return -EOPNOTSUPP;
+
+	return nss_flow_block(dev, f, sch, data, cleanup);
 }
 
 /* A bridged connection, keyed by its conntrack entry: nothing in it is
@@ -1498,6 +1803,12 @@ int nss_flow_br_add(struct nf_conn *ct, const struct nss_flow_br_dir *dir,
 		kfree(e);
 		return ret;
 	}
+
+	/* The bridge lets go of the connection once the rule is gone, and
+	 * the firmware's last record of it can come later.
+	 */
+	nf_conntrack_get(&ct->ct_general);
+	e->ct = ct;
 
 	if (e->protocol == IPPROTO_TCP) {
 		spin_lock_bh(&ct->lock);
@@ -1559,6 +1870,9 @@ void nss_flow_print(struct seq_file *s)
 
 	seq_printf(s, "bound %u pushed %u last-ifindex %d\n",
 		   nss_flow_bound, nss_flow_pushed, nss_flow_last_ifindex);
+	seq_printf(s, "destroy records early %u late %u lost %u\n",
+		   nss_flow_destroy_early, nss_flow_destroy_late,
+		   nss_flow_destroy_lost);
 	seq_puts(s, "rejected");
 	for (i = 0; i < NSS_FLOW_REJECT_MAX; i++)
 		seq_printf(s, " %s %u", nss_flow_reject_name[i],
@@ -1627,10 +1941,12 @@ void nss_flow_flush(void)
 			continue;
 		rhashtable_remove_fast(&nss_flow_table, &e->node,
 				       nss_flow_ht_params);
-		kfree_rcu(e, rcu);
+		call_rcu(&e->rcu, nss_flow_free_rcu);
 	}
 	rhashtable_walk_stop(&iter);
 	rhashtable_walk_exit(&iter);
+	/* A halted core sends no record for the rules it held. */
+	nss_flow_dying_reap(true);
 
 	memset(nss_flow_pppoe_tbl, 0, sizeof(nss_flow_pppoe_tbl));
 }
@@ -1656,7 +1972,11 @@ int nss_flow_init(void)
 
 static void nss_flow_free(void *ptr, void *arg)
 {
-	kfree(ptr);
+	struct nss_flow_entry *e = ptr;
+
+	if (e->ct)
+		nf_ct_put(e->ct);
+	kfree(e);
 }
 
 void nss_flow_exit(void)
@@ -1666,5 +1986,8 @@ void nss_flow_exit(void)
 
 	flow_indr_dev_unregister(nss_flow_indr_cb, &nss_flow_blocks, NULL);
 	rhashtable_free_and_destroy(&nss_flow_table, nss_flow_free, NULL);
+	nss_flow_dying_reap(true);
+	/* The entries already forgotten are freed from callbacks in here. */
+	rcu_barrier();
 	nss_flow_ready = false;
 }

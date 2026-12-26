@@ -202,7 +202,7 @@ static enum nss_mc_why nss_mc_member(struct nss_core *core,
 	int ifnum;
 
 	ifnum = nss_mc_port_of(core, dev, &vlan, &mtu);
-	if (ifnum < 0)
+	if (ifnum < 0 || nss_wifili_vlan_is(ifnum))
 		return NSS_MC_OIF;
 	if (w->n == NSS_MC_IF_MAX)
 		return NSS_MC_TOO_MANY;
@@ -758,7 +758,7 @@ static void nss_mc_queue(struct nss_mc_event *ev)
 	spin_lock_bh(&nss_mc_ev_lock);
 	list_add_tail(&ev->node, &nss_mc_events);
 	spin_unlock_bh(&nss_mc_ev_lock);
-	schedule_work(&nss_mc_work);
+	queue_work(system_dfl_wq, &nss_mc_work);
 }
 
 /* Atomic context: queue a copy, holding the MFC entry until it is read. */
@@ -887,7 +887,7 @@ static int nss_mc_switchdev_event(struct notifier_block *nb,
 	}
 
 	if (READ_ONCE(nss_mc_nroutes))
-		schedule_work(&nss_mc_work);
+		queue_work(system_dfl_wq, &nss_mc_work);
 
 	return NOTIFY_DONE;
 }
@@ -935,7 +935,7 @@ static void nss_mc_learn(u8 family, const union nf_inet_addr *s,
 	}
 
 	if (kick)
-		schedule_work(&nss_mc_work);
+		queue_work(system_dfl_wq, &nss_mc_work);
 }
 
 static unsigned int nss_mc_hook(void *priv, struct sk_buff *skb,
@@ -1004,6 +1004,37 @@ void nss_mc_bind(struct nss_core *core)
 {
 	guard(mutex)(&nss_mc_lock);
 	nss_mc_core = core;
+}
+
+/**
+ * nss_mc_withdraw_if - withdraw every multicast route through an interface
+ * @if_num: the firmware's interface, which no lookup finds any more
+ *
+ * What is left of a route is offered again from the work, which can take the
+ * rtnl that reading a bridge's ports needs. May sleep.
+ */
+void nss_mc_withdraw_if(int if_num)
+{
+	struct nss_mc_route *r;
+	bool any = false;
+	int i;
+
+	guard(mutex)(&nss_mc_lock);
+
+	list_for_each_entry(r, &nss_mc_routes, node) {
+		if (!r->cur.n)
+			continue;
+		for (i = 0; i < r->cur.n; i++)
+			if (r->cur.m[i].ifnum == if_num)
+				break;
+		if (i == r->cur.n && r->cur.in.src != if_num)
+			continue;
+		nss_mc_withdraw(nss_mc_core, r);
+		any = true;
+	}
+
+	if (any)
+		queue_work(system_dfl_wq, &nss_mc_work);
 }
 
 /* A halted core holds no rules and no sessions; nothing is sent. */

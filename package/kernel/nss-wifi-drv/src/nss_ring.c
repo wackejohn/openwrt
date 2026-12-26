@@ -80,6 +80,31 @@ void nss_iface_unbind(struct nss_core *core)
 	synchronize_rcu();
 }
 
+/**
+ * nss_iface_release - take an interface number out of use
+ * @core: the core that gave it out
+ * @if_num: the number, whose node the caller frees next
+ *
+ * Clears the number's device first, so that no new rule can name the number,
+ * then withdraws every rule that does and waits for the firmware's answers.
+ * May sleep.
+ */
+void nss_iface_release(struct nss_core *core, int if_num)
+{
+	struct net_device *dev;
+
+	dev = rcu_replace_pointer(core->iface[if_num], NULL, true);
+	synchronize_net();
+	/* A halt clears the table and drops every rule on its own. */
+	if (!dev)
+		return;
+
+	nss_bridge_withdraw(if_num);
+	nss_mc_withdraw_if(if_num);
+	nss_flow_withdraw_dev(dev);
+	dev_put(dev);
+}
+
 /* Keep the first few buffers the firmware hands up that are neither an
  * ordinary frame nor a message. One of them is how a receive descriptor the
  * host must give back arrives, and its shape on the running firmware is not
@@ -105,6 +130,19 @@ static void nss_ext_take(struct nss_core *core, const struct n2h_descriptor *des
 	e->offs = desc->payload_offs;
 	for (i = 0; i < ARRAY_SIZE(e->word) && i * sizeof(u32) < e->len; i++)
 		e->word[i] = ((const u32 *)(skb->head + desc->payload_offs))[i];
+}
+
+static void nss_eth_deliver(struct napi_struct *napi, u32 if_num,
+			    struct net_device *dev, struct sk_buff *skb)
+{
+	unsigned int len = skb->len;
+
+	skb->protocol = eth_type_trans(skb, dev);
+	if (skb->pkt_type == PACKET_MULTICAST)
+		nss_wifili_me_snoop(if_num, skb);
+
+	dev_sw_netstats_rx_add(dev, len);
+	napi_gro_receive(napi, skb);
 }
 
 /* Hand up a frame the firmware exceptioned.
@@ -141,14 +179,47 @@ static bool nss_data_recv(struct nss_core *core, struct napi_struct *napi,
 	if (nss_wifili_rx_80211(desc->interface_num, dev, skb, napi))
 		return true;
 
-	skb->protocol = eth_type_trans(skb, dev);
-	if (skb->pkt_type == PACKET_MULTICAST)
-		nss_wifili_me_snoop(desc->interface_num, skb);
-
-	dev_sw_netstats_rx_add(dev, desc->payload_len);
-	napi_gro_receive(napi, skb);
+	nss_eth_deliver(napi, desc->interface_num, dev, skb);
 
 	return true;
+}
+
+/* A buffer a vdev handed up with metadata in front of the payload. Once it is
+ * known to be a vdev's it is this function's, whatever the metadata says:
+ * one it has no use for is recorded and dropped here.
+ */
+static bool nss_vdev_ext_recv(struct nss_core *core, struct napi_struct *napi,
+			      const struct n2h_descriptor *desc,
+			      struct sk_buff *skb)
+{
+	u32 end = (u32)desc->payload_offs + desc->payload_len;
+	u32 md = NSS_WIFI_VDEV_WDS_METADATA_END;
+	struct net_device *dev;
+
+	if (desc->buffer_type != NSS_N2H_BUFFER_PACKET_EXT ||
+	    !nss_wifili_vdev_is(desc->interface_num))
+		return false;
+
+	dev = rcu_dereference_bh(core->iface[desc->interface_num]);
+	if (!dev || end > NSS_EMPTY_BUFFER_ALLOC || desc->payload_offs < md)
+		return false;
+
+	dma_unmap_single(core->dev, desc->buffer,
+			 NSS_EMPTY_BUFFER_ALLOC, DMA_FROM_DEVICE);
+	skb_reserve(skb, desc->payload_offs);
+	skb_put(skb, desc->payload_len);
+
+	switch (nss_wifili_vdev_ext(desc->interface_num, dev, skb)) {
+	case NSS_WIFILI_EXT_DELIVER:
+		nss_eth_deliver(napi, desc->interface_num, dev, skb);
+		return true;
+	case NSS_WIFILI_EXT_UNKNOWN:
+		nss_ext_take(core, desc, skb);
+		fallthrough;
+	default:
+		dev_kfree_skb_any(skb);
+		return true;
+	}
 }
 
 /* Hand on a message the firmware sent unasked.
@@ -180,7 +251,9 @@ static void nss_notify_recv(struct nss_core *core,
 
 	if (nss_wifili_is_soc(ncm->interface))
 		nss_wifili_notify(core, ncm, desc->payload_len);
-	else if (!nss_mesh_notify(core, ncm, desc->payload_len))
+	else if (!nss_core_load_notify(core, ncm, desc->payload_len) &&
+		 !nss_xlat_notify(ncm, desc->payload_len) &&
+		 !nss_mesh_notify(core, ncm, desc->payload_len))
 		nss_wifili_vdev_notify(core, ncm, desc->payload_len);
 }
 
@@ -777,7 +850,8 @@ static int nss_poll_n2h(struct napi_struct *napi, int budget)
 				 * firmware did not route comes back in its own
 				 * buffer, as a packet rather than a completion.
 				 */
-				if (nss_redir_recv(core, desc, skb))
+				if (nss_redir_recv(core, desc, skb) ||
+				    nss_xlat_recv(core, desc, skb))
 					goto next;
 				dma_unmap_single(core->dev, NSS_SKB_CB(skb)->dma,
 						 skb_end_pointer(skb) - skb->head,
@@ -791,7 +865,9 @@ static int nss_poll_n2h(struct napi_struct *napi, int budget)
 				}
 				atomic_dec(&core->buffers_queued);
 				if (nss_redir_recv(core, desc, skb) ||
+				    nss_xlat_recv(core, desc, skb) ||
 				    nss_mesh_recv(core, napi, desc, skb) ||
+				    nss_vdev_ext_recv(core, napi, desc, skb) ||
 				    nss_data_recv(core, napi, desc, skb))
 					goto next;
 				dma_unmap_single(core->dev, NSS_SKB_CB(skb)->dma,
@@ -961,6 +1037,29 @@ void nss_rings_quiesce(struct nss_core *core)
 	for (i = 0; i < NSS_CAUSE_MAX; i++)
 		if (core->irq[i].napi_added)
 			napi_synchronize(&core->irq[i].napi);
+}
+
+/* Have every data queue polled once more, for the frames it holds now. A poll
+ * already running may have read its index before the last of them, so with the
+ * line held masked it is waited out and another one started, which unmasks the
+ * line as it ends. One caller at a time, under core->lock.
+ */
+void nss_rings_sync(struct nss_core *core)
+{
+	int i;
+
+	lockdep_assert_held(&core->lock);
+
+	for (i = NSS_CAUSE_DATA_QUEUE_0; i <= NSS_CAUSE_DATA_QUEUE_3; i++) {
+		struct nss_irq_ctx *ctx = &core->irq[i];
+
+		disable_irq(ctx->irq);
+		napi_synchronize(&ctx->napi);
+		local_bh_disable();
+		napi_schedule(&ctx->napi);
+		local_bh_enable();
+		napi_synchronize(&ctx->napi);
+	}
 }
 
 void nss_rings_stop(struct nss_core *core)

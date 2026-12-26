@@ -64,10 +64,14 @@ enum nss_dynamic_interface_type {
 	NSS_DYNAMIC_INTERFACE_TYPE_PPPOE = 8,
 	NSS_DYNAMIC_INTERFACE_TYPE_VLAN = 17,
 	NSS_DYNAMIC_INTERFACE_TYPE_WIFILI_INTERNAL = 19,
+	NSS_DYNAMIC_INTERFACE_TYPE_MAP_T_INNER = 20,
+	NSS_DYNAMIC_INTERFACE_TYPE_MAP_T_OUTER = 21,
 	NSS_DYNAMIC_INTERFACE_TYPE_GENERIC_REDIR_N2H = 32,
 	NSS_DYNAMIC_INTERFACE_TYPE_GENERIC_REDIR_H2N = 33,
 	NSS_DYNAMIC_INTERFACE_TYPE_WIFILI_EXTERNAL0 = 61,
 	NSS_DYNAMIC_INTERFACE_TYPE_WIFILI_EXTERNAL1 = 62,
+	NSS_DYNAMIC_INTERFACE_TYPE_WIFI_EXT_VDEV_WDS = 66,
+	NSS_DYNAMIC_INTERFACE_TYPE_WIFI_EXT_VDEV_VLAN = 69,
 	NSS_DYNAMIC_INTERFACE_TYPE_WIFI_MESH_INNER = 70,
 	NSS_DYNAMIC_INTERFACE_TYPE_WIFI_MESH_OUTER = 71,
 };
@@ -161,6 +165,7 @@ struct nss_accel_mode_cfg {
 
 #define NSS_IPV4_RULE_SYNC_REASON_FLUSH		1
 #define NSS_IPV4_RULE_SYNC_REASON_EVICT		2
+#define NSS_IPV4_RULE_SYNC_REASON_DESTROY	3
 #define NSS_IPV4_DR_NO_CONNECTION_ENTRY_ERROR	5
 
 #define NSS_IPV4_RULE_CREATE_FLAG_NO_SEQ_CHECK	0x01
@@ -193,6 +198,7 @@ struct nss_accel_mode_cfg {
 
 #define NSS_IPV6_RULE_SYNC_REASON_FLUSH		1
 #define NSS_IPV6_RULE_SYNC_REASON_EVICT		2
+#define NSS_IPV6_RULE_SYNC_REASON_DESTROY	3
 #define NSS_IPV6_DR_NO_CONNECTION_ENTRY_ERROR	5
 
 #define NSS_IPV6_RULE_CREATE_FLAG_NO_SEQ_CHECK	0x01
@@ -530,12 +536,18 @@ struct nss_ipv6_msg {
 #define NSS_WIFILI_PEER_DELETE_MSG		7
 #define NSS_WIFILI_STATS_MSG			10
 #define NSS_WIFILI_PEER_STATS_MSG		12
+#define NSS_WIFILI_WDS_PEER_ADD_MSG		13
+#define NSS_WIFILI_WDS_PEER_DEL_MSG		14
+#define NSS_WIFILI_WDS_PEER_MAP_MSG		15
+#define NSS_WIFILI_WDS_ACTIVE_INFO_MSG		16
 #define NSS_WIFILI_STATS_CFG_MSG		17
 #define NSS_WIFILI_LINK_DESC_INFO_MSG		20
 #define NSS_WIFILI_PEER_SECURITY_TYPE_MSG	21
 #define NSS_WIFILI_RADIO_BUF_CFG		23
+#define NSS_WIFILI_WDS_PEER_UPDATE_MSG		31
 #define NSS_WIFILI_STATS_V2_CFG_MSG		32
 #define NSS_WIFILI_ISOLATION_MSG		39
+#define NSS_WIFILI_PEER_4ADDR_EVENT_MSG	42
 #define NSS_WIFILI_PEER_UPDATE_AUTH_FLAG	44
 #define NSS_WIFILI_SEND_MESH_CAPABILITY_INFO	45
 
@@ -633,6 +645,31 @@ struct nss_wifili_peer_msg {
 	u32 pext_stats_mem;
 	u32 flags;
 	u32 peer_memory_size;	/* not on 11.4 */
+};
+
+/* An address reached through a peer: the add, update and delete messages. */
+struct nss_wifili_wds_peer_msg {
+	u8 dest_mac[ETH_ALEN];
+	u8 peer_mac[ETH_ALEN];
+	u8 ast_type;
+	u8 pdev_id;
+	u16 peer_id;
+};
+
+/* The hardware's search-table index for it, once the WLAN firmware has one. */
+#define NSS_WIFILI_MEC_PEER_ID	0xdead
+
+struct nss_wifili_wds_peer_map_msg {
+	u8 dest_mac[ETH_ALEN];
+	u16 peer_id;
+	u16 ast_idx;
+	u16 vdev_id;
+};
+
+/* The hardware indexes of the entries the firmware saw a frame from lately. */
+struct nss_wifili_wds_active_info_msg {
+	u16 nentries;
+	u16 ast_idx[];
 };
 
 struct nss_wifili_peer_security_type_msg {
@@ -815,13 +852,37 @@ struct nss_wifili_msg {
 
 /* Per-packet metadata in the headroom of a buffer handed up as PACKET_EXT. */
 #define NSS_WIFI_VDEV_PER_PACKET_METADATA_OFFSET		4
+#define NSS_WIFI_VDEV_EXT_DATA_PKT_TYPE_WDS_LEARN		12
 #define NSS_WIFI_VDEV_EXT_DATA_PKT_TYPE_MCBC_RX			14
 #define NSS_WIFI_VDEV_MESH_EXT_DATA_PKT_TYPE_RX_MCAST_EXC	16
+#define NSS_WIFI_VDEV_EXT_DATA_PKT_TYPE_MAX			21
+
+#define NSS_WIFI_VDEV_WDS_TYPE_RX	1
+#define NSS_WIFI_VDEV_WDS_TYPE_MEC	2
+
+struct nss_wifi_vdev_wds_per_packet_metadata {
+	u16 peer_id;
+	u8 is_sa_valid;
+	u8 reserved;
+	u32 wds_type;
+	u8 addr4_valid;
+	u8 rsvd;
+	u16 sa_idx;
+	u16 sa_sw_peer_id;
+};
 
 struct nss_wifi_vdev_per_packet_metadata {
 	u32 pkt_type;
-	u32 rsvd[16];
+	union {
+		struct nss_wifi_vdev_wds_per_packet_metadata wds;
+		u32 rsvd[16];
+	};
 };
+
+/* Where the part the host reads ends: the frame may start right after it. */
+#define NSS_WIFI_VDEV_WDS_METADATA_END					\
+	(NSS_WIFI_VDEV_PER_PACKET_METADATA_OFFSET +			\
+	 offsetofend(struct nss_wifi_vdev_per_packet_metadata, wds))
 
 struct nss_wifi_vdev_config_msg {
 	u8 mac_addr[ETH_ALEN];
@@ -966,6 +1027,36 @@ struct nss_wifi_vdev_msg {
 		struct nss_wifi_vdev_set_next_hop_msg next_hop;
 		u8 rsvd[1028];
 	} msg;
+};
+
+/* An AP_VLAN's node, under its access point's vdev: a dynamic VLAN, or the
+ * one 4-address station the AP_VLAN carries.
+ */
+
+#define NSS_WIFI_EXT_VDEV_MSG_CONFIGURE_IF	10000
+#define NSS_WIFI_EXT_VDEV_MSG_CONFIGURE_WDS	10001
+#define NSS_WIFI_EXT_VDEV_MSG_CONFIGURE_VLAN	10004
+
+struct nss_wifi_ext_vdev_configure_if_msg {
+	u8 mac_addr[ETH_ALEN];
+	u16 radio_ifnum;
+	u16 pvap_ifnum;
+};
+
+struct nss_wifi_ext_vdev_vlan_msg {
+	u16 vlan_id;
+};
+
+struct nss_wifi_ext_vdev_wds_msg {
+	u16 wds_peer_id;
+	u8 mac_addr[ETH_ALEN];
+};
+
+/* Which node a peer's frames arrive under: its AP_VLAN's, once enabled. */
+struct nss_wifili_peer_wds_4addr_allow_msg {
+	u32 peer_id;
+	u32 if_num;
+	u8 enable;
 };
 
 /* Wi-Fi mesh nodes. */
