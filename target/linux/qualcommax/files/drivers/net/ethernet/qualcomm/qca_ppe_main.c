@@ -3528,7 +3528,7 @@ EXPORT_SYMBOL_GPL(qca_ppe_fw_ports_set);
  * unchanged.
  */
 int qca_ppe_fw_carrier_set(struct net_device *conduit,
-			   bool (*carries)(int ifindex))
+			   bool (*takes)(struct flow_cls_offload *f))
 {
 	struct qca_ppe_priv *priv;
 
@@ -3537,8 +3537,8 @@ int qca_ppe_fw_carrier_set(struct net_device *conduit,
 		return -ENODEV;
 
 	priv = ds_to_priv(conduit->dsa_ptr->ds);
-	rcu_assign_pointer(priv->fw_carries, carries);
-	if (!carries)
+	rcu_assign_pointer(priv->fw_takes, takes);
+	if (!takes)
 		synchronize_rcu();
 
 	return 0;
