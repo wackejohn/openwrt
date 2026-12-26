@@ -12,13 +12,6 @@ PKG_SOURCE_VERSION:=14efd846c7821a394a563c6df4ce18ae984d1144
 PKG_MAINTAINER:=Hans Dedecker <dedeckeh@gmail.com>
 PKG_LICENSE:=GPL-2.0
 
-PKG_BUILD_PARALLEL:=1
-
-# The module builds out of a subdirectory; collect_module_symvers must
-# look there for Module.symvers/modules.order, or dependent packages
-# (qca-nss-ecm MAP-T) fail modpost with the nat46 exports unresolved.
-PKG_EXTMOD_SUBDIRS:=nat46/modules
-
 include $(INCLUDE_DIR)/package.mk
 
 define KernelPackage/nat46
@@ -26,36 +19,17 @@ define KernelPackage/nat46
   TITLE:=Stateless NAT46 translation kernel module
   SECTION:=kernel
   SUBMENU:=Network Support
-ifneq ($(CONFIG_PACKAGE_kmod-nat46),)
   FILES:=$(PKG_BUILD_DIR)/nat46/modules/nat46.ko
   AUTOLOAD:=$(call AutoLoad,33,nat46)
-endif
 endef
 
-ifneq ($(CONFIG_PACKAGE_kmod-nat46),)
-
-define Build/InstallDev
-	$(INSTALL_DIR) $(STAGING_DIR)/usr/include/nat46
-	$(INSTALL_DATA) $(PKG_BUILD_DIR)/nat46/modules/*.h  $(STAGING_DIR)/usr/include/nat46/
-endef
+include $(INCLUDE_DIR)/kernel-defaults.mk
 
 define Build/Compile
-	+$(KERNEL_MAKE) M="$(PKG_BUILD_DIR)/nat46/modules" \
+	$(KERNEL_MAKE) M="$(PKG_BUILD_DIR)/nat46/modules" \
 		MODFLAGS="-DMODULE -mlong-calls" \
-		EXTRA_CFLAGS="-DNAT46_VERSION=\\\"$(PKG_SOURCE_VERSION)\\\"" \
+		CFLAGS_MODULE="-DNAT46_VERSION=\\\"$(PKG_SOURCE_VERSION)\\\"" \
 		modules
 endef
-
-else
-
-define Build/Compile
-	:
-endef
-
-define Build/Install
-	:
-endef
-
-endif
 
 $(eval $(call KernelPackage,nat46))
