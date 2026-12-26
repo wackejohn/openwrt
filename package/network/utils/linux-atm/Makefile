@@ -30,6 +30,7 @@ ATM_DEBUG_BINS:=aread awrite atmdiag atmdump atmswitch saaldump \
 ATM_DEBUG_SBINS:=atmaddr atmloop atmtcp esi atmsigd bus \
 		 ilmid ilmidiag lecs les mpcd zeppelin
 ATM_DEBUG_TOOLS:=$(ATM_DEBUG_BINS) $(ATM_DEBUG_SBINS)
+ATM_DIAG_TOOLS:=aread awrite atmdiag atmdump
 
 # Tools for SVC sockets, the local address registry, LANE, MPOA and
 # atmtcp, which Linux 7.2 removed: built only on 6.18.
@@ -69,6 +70,7 @@ endef
 define Package/atm-diagnostics
   $(call Package/linux-atm/Default)
   TITLE:=Linux ATM Diagnostics
+  DEPENDS+=$(foreach t,$(ATM_DIAG_TOOLS),+atm-$(t))
 endef
 
 define Package/atm-diagnostics/description
@@ -78,6 +80,7 @@ endef
 define Package/atm-debug-tools
   $(call Package/linux-atm/Default)
   TITLE:=Linux ATM debugging tools
+  DEPENDS+=$(foreach t,$(ATM_DEBUG_TOOLS),+atm-$(t))
 endef
 
 define Package/atm-debug-tools/description
@@ -154,20 +157,11 @@ define BuildAtmPlugin
 endef
 
 define Package/atm-debug-tools/install
-	$(INSTALL_DIR) $(1)/usr/bin/
-	$(INSTALL_DIR) $(1)/usr/sbin/
-	$(foreach t,$(filter $(ATM_DEBUG_BINS),$(ATM_DEBUG_INSTALL)), \
-		$(INSTALL_BIN) $(PKG_INSTALL_DIR)/usr/bin/$(t) $(1)/usr/bin/;)
-	$(foreach t,$(filter $(ATM_DEBUG_SBINS),$(ATM_DEBUG_INSTALL)), \
-		$(INSTALL_BIN) $(PKG_INSTALL_DIR)/usr/sbin/$(t) $(1)/usr/sbin/;)
+	true
 endef
 
 define Package/atm-diagnostics/install
-	$(INSTALL_DIR) $(1)/usr/bin
-	$(INSTALL_BIN) $(PKG_INSTALL_DIR)/usr/bin/aread $(1)/usr/bin/
-	$(INSTALL_BIN) $(PKG_INSTALL_DIR)/usr/bin/awrite $(1)/usr/bin/
-	$(INSTALL_BIN) $(PKG_INSTALL_DIR)/usr/bin/atmdiag $(1)/usr/bin/
-	$(INSTALL_BIN) $(PKG_INSTALL_DIR)/usr/bin/atmdump $(1)/usr/bin/
+	true
 endef
 
 define Package/br2684ctl/install
