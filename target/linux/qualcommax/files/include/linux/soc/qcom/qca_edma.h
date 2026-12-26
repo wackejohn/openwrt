@@ -52,10 +52,15 @@ int qca_edma_fw_baseline_restore(struct net_device *conduit);
 int qca_edma_port_dp_claim(struct net_device *conduit, unsigned int port,
 			   const struct qca_edma_dp_owner *owner, void *ctx);
 int qca_edma_port_dp_release(struct net_device *conduit, unsigned int port);
-void qca_edma_port_transition_begin(struct net_device *conduit,
-				    unsigned int port);
-void qca_edma_port_transition_end(struct net_device *conduit,
-				  unsigned int port);
+static inline void qca_edma_port_transition_begin(struct net_device *conduit,
+						  unsigned int port)
+{
+}
+
+static inline void qca_edma_port_transition_end(struct net_device *conduit,
+						unsigned int port)
+{
+}
 bool qca_edma_port_dp_injectable(struct net_device *conduit, unsigned int port);
 u64 qca_edma_port_dp_tx_ungranted(struct net_device *conduit, unsigned int port);
 int qca_edma_cpu_queues_to_host(struct net_device *conduit);

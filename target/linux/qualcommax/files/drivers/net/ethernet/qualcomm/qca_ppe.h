@@ -1732,8 +1732,9 @@ struct qca_ppe_priv {
 	/* How many of them an 802.1ad tagging switch has behind each port */
 	u8 sw_core[QCA_PPE_MAX_PORTS];
 	u32 flow_reject[PPE_REJECT_MAX];
-	/* Which devices the NSS firmware forwards to, while it runs. */
+	/* Which devices/connections the NSS firmware forwards, while it runs. */
 	bool (__rcu *fw_carries)(int ifindex);
+	bool (__rcu *fw_takes)(struct flow_cls_offload *f);
 	u32 flow_offloaded;
 	u32 flow_reinstalled;
 	u32 flow_destroy_miss;
@@ -1747,9 +1748,12 @@ struct qca_ppe_priv {
 	 * holds none. Taken after flow_lock wherever both are needed.
 	 */
 	struct mutex vlan_lock;
-	/* Serializes the MRU/MTU entries, which the NSS firmware rewrites. */
+	/* Serializes the MRU/MTU entries, which the NSS firmware rewrites, and
+	 * holds the frame size written to each, of switch and virtual ports
+	 * alike; zero where none was.
+	 */
 	struct mutex mtu_lock;
-	u32 port_frame_size[QCA_PPE_MAX_PORTS];
+	u32 port_frame_size[PPE_MAX_VPORT];
 	/* Free entries of every ACL hardware list. Guarded by its own lock
 	 * because the small-packet module parameters reach the table from a
 	 * writer that holds no rtnl.
@@ -1798,6 +1802,7 @@ struct qca_ppe_priv {
 	/* The VSI each port is bound to, 0 outside a bridge. */
 	u32 port_vsi[QCA_PPE_MAX_PORTS];
 	u32 port_fw_vsi[QCA_PPE_MAX_PORTS];
+	u8 port_untag_vsi[QCA_PPE_MAX_PORTS];
 	/* The member mask each VSI was last programmed with, so a bridge flag
 	 * that narrows a flood class can reprogram every VSI it reaches.
 	 */
@@ -2058,7 +2063,6 @@ struct flow_block_offload;
 int ppe_setup_ft_block(struct qca_ppe_priv *priv,
 		       struct flow_block_offload *f);
 int ppe_flow_offload_init(struct qca_ppe_priv *priv);
-void ppe_flow_offload_stop(struct qca_ppe_priv *priv);
 bool ppe_flow_xmit(struct dsa_switch *ds, struct sk_buff *skb, u32 flow);
 void ppe_shaper_tx_wake(struct dsa_switch *ds, unsigned int queue);
 struct qca_edma_gso;
@@ -2127,5 +2131,23 @@ int qca_ppe_fdb_del(const unsigned char *addr, u32 vsi);
 int qca_ppe_port_vlan_vsi_get(struct net_device *netdev, u16 vid);
 int qca_ppe_port_vlan_vsi_refresh(struct net_device *netdev, u16 vid);
 int qca_ppe_port_vlan_vsi_put(struct net_device *netdev, u16 vid);
+
+struct qca_ppe_bridge_vsi *bridge_vsi_find(struct qca_ppe_priv *priv,
+					   struct net_device *br_dev);
+void ppe_port_vsi_set(struct qca_ppe_priv *priv, int port, u32 vsi);
+void ppe_port_l3_if_set(struct qca_ppe_priv *priv, int port, bool valid);
+void ppe_port_mru_mtu_set(struct qca_ppe_priv *priv, int port, u32 frame_size);
+
+int ppe_vp_init(struct qca_ppe_priv *priv);
+void ppe_vp_stop(struct qca_ppe_priv *priv);
+void ppe_vp_exit(struct qca_ppe_priv *priv);
+void ppe_vp_bridge_up(struct qca_ppe_priv *priv, struct net_device *br_dev);
+void ppe_vp_bridge_down(struct qca_ppe_priv *priv, struct net_device *br_dev);
+void ppe_vp_debugfs_init(struct qca_ppe_priv *priv);
+int ppe_vp_ingress(struct qca_ppe_priv *priv, int ifindex, int *port, u8 *id);
+void ppe_vp_flow_add(struct qca_ppe_priv *priv, struct ppe_vp_flow *f);
+void ppe_vp_flow_del(struct qca_ppe_priv *priv, struct ppe_vp_flow *f);
+bool ppe_vp_rx(struct dsa_switch *ds, struct sk_buff *skb, u32 port);
+int ppe_vp_shaper_port(struct qca_ppe_priv *priv, const struct sk_buff *skb);
 
 #endif

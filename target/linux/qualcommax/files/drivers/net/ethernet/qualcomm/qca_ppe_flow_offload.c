@@ -154,8 +154,6 @@ struct ppe_flow_entry {
  * one point where that block's flows are known dead.
  */
 struct ppe_flow_block {
-	struct list_head list;
-	/* NULL from ppe_flow_offload_stop() until a new bind of the block */
 	struct qca_ppe_priv *priv;
 	struct flow_block *block;
 	/* The namespace of the flowtable, which its ingress ifindex is in */
@@ -743,6 +741,163 @@ static void ppe_uplink_s_xlt(struct qca_ppe_priv *priv, int port, u16 vid,
 	regmap_write(priv->regmap, PPE_XLT_RULE_TBL(xlt) + 8, 0);
 }
 
+/* The L3 interface an untagged frame of the port resolves: its VSI's for a
+ * bridged port, and for a port outside every bridge an interface of its own,
+ * which the port is bound to or, while it carries a tagged uplink, its private
+ * untagged VSI names (ppe_port_l3_if_update()).
+ */
+static u32 ppe_port_l3_if(struct qca_ppe_priv *priv, int port)
+{
+	if (priv->port_br_dev[port])
+		return priv->port_vsi[port];
+
+	return PPE_PORT_L3_IF(port);
+}
+
+/* An ingress L3 interface that routes, accepts any of our addresses rather
+ * than tracking which MY_MAC entry belongs to which interface (the table only
+ * holds our own), and hands an expiring TTL to the CPU.
+ */
+static void ppe_l3_if_route_init(struct qca_ppe_priv *priv, u32 idx, u32 mtu)
+{
+	regmap_write(priv->regmap, PPE_IN_L3_IF_TBL(idx),
+		     PPE_L3_IF_IPV4_ROUTE_EN | PPE_L3_IF_IPV6_ROUTE_EN);
+	regmap_write(priv->regmap, PPE_IN_L3_IF_TBL(idx) + 4,
+		     FIELD_PREP(PPE_L3_IF_TTL_EXCEED_CMD,
+				PPE_L3_IF_TTL_EXCEED_TO_CPU) |
+		     FIELD_PREP(PPE_L3_IF_MAC_BITMAP, GENMASK(7, 0)));
+	ppe_l3_if_mtu_set(priv, idx, mtu);
+}
+
+/* A VSI's ingress interface, numbered as the VSI, is programmed with the first
+ * user and cleared with the last.
+ */
+static void ppe_l3_if_get(struct qca_ppe_priv *priv, u32 l3_if, u32 mtu)
+{
+	if (priv->l3_if_ref[l3_if]++)
+		return;
+
+	ppe_l3_if_route_init(priv, l3_if, mtu);
+	regmap_write(priv->regmap, PPE_L3_VSI_TBL(l3_if),
+		     PPE_L3_VSI_IF_VALID | FIELD_PREP(PPE_L3_VSI_IF_INDEX, l3_if));
+}
+
+static void ppe_l3_if_put(struct qca_ppe_priv *priv, u32 l3_if)
+{
+	if (--priv->l3_if_ref[l3_if])
+		return;
+
+	regmap_write(priv->regmap, PPE_L3_VSI_TBL(l3_if), 0);
+	ppe_tbl_clear(priv, PPE_IN_L3_IF_TBL(l3_if), PPE_L3_IF_WORDS);
+}
+
+/**
+ * ppe_flow_port_l3_if_init - program a user port's own L3 interface
+ * @priv: the switch
+ * @port: the user port, outside every bridge
+ *
+ * The interface stays programmed for the switch's lifetime, so no window
+ * exists in which a standalone port's frames resolve another interface;
+ * ppe_flow_port_l3_if_mtu() keeps its mtu.
+ */
+void ppe_flow_port_l3_if_init(struct qca_ppe_priv *priv, int port)
+{
+	lockdep_assert_held(&priv->vlan_lock);
+
+	ppe_l3_if_route_init(priv, PPE_PORT_L3_IF(port), ETH_DATA_LEN + ETH_HLEN);
+	ppe_port_l3_if_set(priv, port, true);
+}
+
+/**
+ * ppe_flow_port_l3_if_mtu - follow a user port's mtu on its own L3 interface
+ * @priv: the switch
+ * @port: the user port
+ * @mtu: the port's new mtu
+ */
+void ppe_flow_port_l3_if_mtu(struct qca_ppe_priv *priv, int port, int mtu)
+{
+	guard(mutex)(&priv->vlan_lock);
+
+	ppe_l3_if_mtu_set(priv, PPE_PORT_L3_IF(port), mtu + ETH_HLEN);
+}
+
+static int ppe_flow_ingress_l3_if(struct qca_ppe_priv *priv, int iport,
+				  u16 vid);
+
+static unsigned long ppe_port_tagged_uplinks(struct qca_ppe_priv *priv,
+					     int port)
+{
+	unsigned long mask = 0;
+	int i;
+
+	for (i = 0; i < PPE_PPPOE_SESSIONS; i++)
+		if (priv->uplink[i].ref && priv->uplink[i].port == port &&
+		    (priv->uplink[i].vid || priv->uplink[i].svid))
+			mask |= BIT(i);
+
+	return mask;
+}
+
+/**
+ * ppe_port_l3_if_update - resolve a port's untagged frames to its interface
+ * @priv: the switch
+ * @port: the user port
+ *
+ * A bound port interface (L3_VP_PORT_TBL) wins over the interface of the VSI
+ * a VLAN translation rule classifies a frame into, so a bound port would key
+ * every frame of its tagged uplinks on its own interface, where none of their
+ * flows is. Only the PPPoE session entry, which names its interface, is
+ * resolved ahead of it. A standalone port that carries a tagged uplink is
+ * therefore unbound, and its untagged frames are classified into a VSI of
+ * their own whose L3_VSI_TBL entry names the port's interface: they keep
+ * resolving the interface their flows and an untagged PPPoE session are keyed
+ * on, and the tagged ones resolve their uplink's. A port without a tagged
+ * uplink stays bound in VSI 0 and holds no VSI. While the port stays outside
+ * a bridge, each switch-over is ordered so that its untagged frames resolve
+ * the port's interface throughout.
+ *
+ * Return: 0, or -ENOSPC when no VSI is left; the port is then bound, and the
+ * frames of its tagged uplinks resolve its own interface.
+ */
+static int ppe_port_l3_if_update(struct qca_ppe_priv *priv, int port)
+{
+	bool standalone = !priv->port_br_dev[port];
+	bool own = standalone && ppe_port_tagged_uplinks(priv, port);
+	u32 vsi = priv->port_untag_vsi[port];
+	int ret = 0;
+
+	lockdep_assert_held(&priv->vlan_lock);
+
+	if (own && !vsi) {
+		ret = ppe_vsi_alloc(priv);
+		if (ret >= 0) {
+			vsi = ret;
+			ppe_vsi_member_set(priv, vsi,
+					   BIT(port) | BIT(QCA_PPE_CPU_PORT));
+			regmap_write(priv->regmap, PPE_L3_VSI_TBL(vsi),
+				     PPE_L3_VSI_IF_VALID |
+				     FIELD_PREP(PPE_L3_VSI_IF_INDEX,
+						PPE_PORT_L3_IF(port)));
+			ppe_port_vsi_set(priv, port, vsi);
+			priv->port_untag_vsi[port] = vsi;
+			ret = 0;
+		} else {
+			own = false;
+		}
+	}
+
+	ppe_port_l3_if_set(priv, port, standalone && !own);
+
+	if (!own && vsi) {
+		ppe_port_vsi_set(priv, port, priv->port_vsi[port]);
+		regmap_write(priv->regmap, PPE_L3_VSI_TBL(vsi), 0);
+		ppe_vsi_free(priv, vsi);
+		priv->port_untag_vsi[port] = 0;
+	}
+
+	return ret;
+}
+
 static int ppe_uplink_find(struct qca_ppe_priv *priv, int port, u16 vid,
 			   u16 svid)
 {
@@ -982,8 +1137,10 @@ static void ppe_uplink_put(struct qca_ppe_priv *priv, int i)
 	if (ppe_res_put(priv->my_mac, up->mymac))
 		ppe_tbl_clear(priv, PPE_MY_MAC_TBL(up->mymac),
 			      PPE_MY_MAC_WORDS);
-	if (up->vid || up->svid)
+	if (up->vid || up->svid) {
 		ppe_vsi_free(priv, up->vsi);
+		ppe_port_l3_if_update(priv, up->port);
+	}
 }
 
 /* Recognise a PPPoE session on its uplink, so the header is parsed through to
@@ -1102,10 +1259,8 @@ static int ppe_flow_ingress_l3_if(struct qca_ppe_priv *priv, int iport,
 static int ppe_flow_src_if(struct qca_ppe_priv *priv, int iport, u16 vid,
 			   u16 svid)
 {
-	int up = ppe_uplink_find(priv, iport, vid, svid);
-
-	if (svid)
-		return up >= 0 ? priv->uplink[up].vsi : -EOPNOTSUPP;
+	int up = vid || svid ? ppe_uplink_find(priv, iport, vid, svid) :
+				 -ENOENT;
 
 	if (svid)
 		return up >= 0 ? priv->uplink[up].l3_if : -EOPNOTSUPP;
@@ -1193,7 +1348,7 @@ static int ppe_flow_alloc_ingress(struct qca_ppe_priv *priv, int iport,
 	 * it. An untagged uplink classifies nothing: its flows take the port's
 	 * interface below.
 	 */
-	ret = ppe_uplink_find(priv, iport, vid, svid);
+	ret = vid || svid ? ppe_uplink_find(priv, iport, vid, svid) : -ENOENT;
 	if (ret >= 0) {
 		priv->uplink[ret].ref++;
 	} else if (sw) {
@@ -1201,7 +1356,7 @@ static int ppe_flow_alloc_ingress(struct qca_ppe_priv *priv, int iport,
 		ret = ppe_flow_sw_uplink_get(priv, iport, vid, svid, sw);
 		if (ret < 0)
 			return ret;
-	} else if (vid && ppe_flow_ingress_vsi(priv, iport, vid) < 0) {
+	} else if (vid && ppe_flow_ingress_l3_if(priv, iport, vid) < 0) {
 		ret = ppe_flow_vlan_uplink_get(priv, iport, vid);
 		if (ret < 0)
 			return ret;
@@ -1355,7 +1510,15 @@ void ppe_flow_port_l3_if_sync(struct qca_ppe_priv *priv, int port)
 	lockdep_assert_held(&priv->flow_lock);
 	lockdep_assert_held(&priv->vlan_lock);
 
-	ppe_port_l3_if_set(priv, port, !priv->port_br_dev[port]);
+	/* Joining with a private untagged VSI frees it; leaving with a tagged
+	 * uplink takes one. When none is left the port is bound, where the
+	 * frames of its tagged uplinks would resolve its own interface: their
+	 * flows are dropped, and ppe_uplink_get() refuses them until a VSI is
+	 * free.
+	 */
+	if (ppe_port_l3_if_update(priv, port))
+		ppe_flow_drop_uplinks(priv,
+				      ppe_port_tagged_uplinks(priv, port));
 
 	if (priv->port_br_dev[port])
 		list_for_each_entry_safe(entry, tmp, &priv->flow_list, list)
@@ -1412,19 +1575,122 @@ static void ppe_flow_drop_port(struct qca_ppe_priv *priv, int port)
 			ppe_flow_drop(priv, entry);
 }
 
-/* Whether a flow's side, the port @port or the tag_8021q switch port @sw, is
- * a bridge port. A switch port that is no longer known counts as one: its
- * flows go when it does (ppe_sw_port_set()).
+/* Whether @q, the root qdisc of @port, is one the host runs rather than one
+ * this driver offloads to the port's own shaper: a tbf, an ets or prio, an
+ * mqprio it took. The kind counts as well as the handle, since a replace may
+ * give a host qdisc the handle of the offloaded one it replaces. A default
+ * root (noqueue, or one with no handle) is no qdisc of the user's.
  */
-static bool ppe_flow_side_bridged(struct qca_ppe_priv *priv, int port, int sw)
+static bool ppe_qdisc_host(struct qca_ppe_priv *priv, int port,
+			   const struct Qdisc *q)
 {
-	const struct ppe_sw_port *sp;
+	const struct ppe_port_shaper *sh = &priv->shaper[port];
+	const char *kind = q->ops->id;
 
-	if (!sw)
-		return priv->port_br_dev[port];
+	if ((q->flags & TCQ_F_BUILTIN) || !q->handle)
+		return false;
+	if (!strcmp(kind, "tbf"))
+		return q->handle != READ_ONCE(sh->tbf_handle);
+	if (!strcmp(kind, "ets") || !strcmp(kind, "prio"))
+		return q->handle != READ_ONCE(sh->bands_handle);
+	if (!strcmp(kind, "mqprio"))
+		return !READ_ONCE(sh->mqprio_users);
 
-	sp = ppe_sw_port_get(priv, sw);
-	return !sp || sp->br;
+	return true;
+}
+
+/* A root qdisc the host runs on a switch port, such as the CAKE an SQM script
+ * puts on a plain Ethernet WAN, sees only what the port's netdev transmits:
+ * a flow the PPE forwards to or from that port would pass it by, so it stays
+ * in software, where the flowtable transmits through the port's qdisc.
+ *
+ * The answer is read from the root the port has. qdisc_graft() changes it with
+ * the port's transmit queues deactivated, and destroys the root it replaces
+ * before it activates them again, so while they are deactivated (or the port
+ * is down) the root the port ends up with and the state its destroy clears are
+ * not settled: the flow stays in software then, and the flowtable offers it
+ * again with its next packet. ppe_flow_root_qdisc() drops the flows of the
+ * port in that interval. The graft reaches the driver only while the port
+ * offloads tc (qdisc_offload_graft_helper()); without it no graft can be
+ * followed, so none of the port's flows is offloaded.
+ */
+static bool ppe_port_host_qdisc(struct qca_ppe_priv *priv, int port)
+{
+	struct dsa_port *dp = dsa_to_port(&priv->ds, port);
+	struct net_device *dev;
+	bool host;
+
+	lockdep_assert_held(&priv->flow_lock);
+
+	if (!dp || !dp->user)
+		return false;
+	dev = dp->user;
+	if (!tc_can_offload(dev))
+		return true;
+
+	rcu_read_lock();
+	host = qdisc_tx_is_noop(dev) ||
+	       ppe_qdisc_host(priv, port, rcu_dereference(dev->qdisc));
+	rcu_read_unlock();
+
+	return host;
+}
+
+/* Whether a flow in the table crosses such a port, in or out. */
+static bool ppe_flow_entry_host_qdisc(struct qca_ppe_priv *priv,
+				      const struct ppe_flow_entry *entry)
+{
+	if (!entry->vpf.key.vp && ppe_port_host_qdisc(priv, entry->iport))
+		return true;
+	if (entry->oport != QCA_PPE_CPU_PORT &&
+	    ppe_port_host_qdisc(priv, entry->oport))
+		return true;
+
+	return entry->xport && ppe_port_host_qdisc(priv, entry->xport - 1);
+}
+
+/**
+ * ppe_flow_root_qdisc() - follow the root qdisc of a switch port
+ * @priv: the switch
+ * @port: the port whose root qdisc is grafted
+ * @opt: the graft, which the device does not hold yet
+ *
+ * The flows to and from the port were built for the root qdisc it had, so
+ * they are dropped and the flowtable offloads them again under the rule of
+ * ppe_port_host_qdisc(). The port's queues are deactivated by now, so no flow
+ * of the port is offloaded again before the graft is complete. An ingress
+ * qdisc is no root and changes nothing.
+ *
+ * Return: 0.
+ */
+int ppe_flow_root_qdisc(struct qca_ppe_priv *priv, int port,
+			const struct tc_root_qopt_offload *opt)
+{
+	if (opt->command != TC_ROOT_GRAFT || opt->ingress)
+		return 0;
+
+	ppe_flow_root_gone(priv, port);
+
+	return 0;
+}
+
+/**
+ * ppe_flow_root_gone() - drop the flows of a port whose root qdisc changed
+ * @priv: the switch
+ * @port: the port
+ *
+ * Called on a graft and when an offloaded root (tbf, ets or prio, mqprio)
+ * gives up the port's shaper. That destroy normally runs inside the graft,
+ * with the port's queues deactivated; one a reference held elsewhere defers
+ * past it would otherwise leave flows the root was offloaded for in place
+ * under the host root that replaced it.
+ */
+void ppe_flow_root_gone(struct qca_ppe_priv *priv, int port)
+{
+	guard(mutex)(&priv->flow_lock);
+	guard(mutex)(&priv->vlan_lock);
+
+	ppe_flow_drop_port(priv, port);
 }
 
 /* Whether a flow's side, the port @port or the tag_8021q switch port @sw, is
@@ -1458,13 +1724,14 @@ static void ppe_flow_shaper_drop(struct qca_ppe_priv *priv, bool upload)
 
 		if (upload)
 			hit = entry->xdev & PPE_XDEV_UL ||
-			      entry->oport == priv->ul_port ||
 			      (entry->oport != QCA_PPE_CPU_PORT &&
 			       !ppe_flow_side_bridged(priv, entry->oport,
 						      entry->osw));
 		else
 			hit = entry->xdev & PPE_XDEV_DL ||
 			      entry->in_uplink >= 0 ||
+			      (entry->iport == priv->ul_port &&
+			       entry->isw == priv->ul_sw) ||
 			      !ppe_flow_side_bridged(priv, entry->iport,
 						     entry->isw);
 		if (hit)
@@ -1491,8 +1758,8 @@ static bool ppe_flow_path_ctag(const struct net_device_path_stack *stack,
 
 /* Find where the uplink device - or, unnamed, the upload shaper's - meets the
  * switch, the way the flowtable resolves a device: down through PPPoE and
- * VLAN to a port of this switch. A path that reaches no switch port leaves
- * ul_port at PPE_UL_UNKNOWN. Returns whether it changed.
+ * VLAN to a port of this switch. A path that does not reach one leaves
+ * ul_port at -1. Returns whether it changed.
  *
  * The VLAN is the one the frames carry on the port, as the walk leaves it in
  * the path context: a VLAN device adds its tag, and a VLAN-filtering bridge
@@ -1527,8 +1794,9 @@ static bool ppe_flow_shaper_path(struct qca_ppe_priv *priv)
 	dev = i ? dev_get_by_index_rcu(&init_net, i) : NULL;
 	ctx.dev = dev;
 	if (dev && !dev_fill_forward_path(&ctx, &stack)) {
-		for (i = 0; i < stack.num_paths && !dp; i++) {
+		for (i = 0; i < stack.num_paths; i++) {
 			const struct net_device_path *path = &stack.path[i];
+			struct dsa_port *dp;
 
 			switch (path->type) {
 			case DEV_PATH_PPPOE:
@@ -1627,22 +1895,56 @@ out:
 	return changed;
 }
 
-/* A path that ends at a bridged tag_8021q switch port took its VLAN from the
- * bridge's VLAN filtering, its PVID and the port's VLANs as they were, and no
- * event says when they change: the path is walked again before a flow is
- * built. A bridge that no longer carries the VLAN to the port ends the walk
- * short of any port, and ppe_flow_shaper_path() keeps it walked again until
- * the VLAN is back, which is not announced either.
+/* Takes the egress device of a flow handed to the host: its index goes where
+ * ppe_flow_xmit() reads the flags beside it, and the device itself where it
+ * reads it from. The netdev notifier clears the pointer when the device
+ * unregisters, and the entry is in the flow list that it walks by the time the
+ * flow lock this is called with is released.
  */
-static void ppe_flow_shaper_recheck(struct qca_ppe_priv *priv)
+static void ppe_flow_xdev_set(struct qca_ppe_priv *priv,
+			      struct ppe_flow_entry *entry, int ifindex)
 {
-	if (!priv->ul_br_walk)
-		return;
+	lockdep_assert_held(&priv->flow_lock);
 
-	if (ppe_flow_shaper_path(priv)) {
-		ppe_flow_shaper_drop(priv, true);
-		ppe_flow_shaper_drop(priv, false);
-	}
+	entry->xdev = ifindex;
+	rcu_read_lock();
+	rcu_assign_pointer(entry->xndev,
+			   dev_get_by_index_rcu(&init_net, ifindex));
+	rcu_read_unlock();
+}
+
+/* No flow hands a frame to a device that is unregistering. Frames already on
+ * their way to it hold it under RCU, which the unregistration waits out after
+ * this notification.
+ */
+static void ppe_flow_xdev_forget(struct qca_ppe_priv *priv,
+				 struct net_device *dev)
+{
+	struct ppe_flow_entry *entry;
+
+	lockdep_assert_held(&priv->flow_lock);
+
+	list_for_each_entry(entry, &priv->flow_list, list)
+		if (rcu_access_pointer(entry->xndev) == dev)
+			RCU_INIT_POINTER(entry->xndev, NULL);
+}
+
+/* The devices a frame is handed to by the indices that name them: the
+ * download shaper and the uplink. Called under the flow lock after either
+ * index changed.
+ */
+static void ppe_flow_ndev_refresh(struct qca_ppe_priv *priv)
+{
+	int dl = priv->dl_shaper, up = priv->uplink_dev;
+
+	lockdep_assert_held(&priv->flow_lock);
+
+	rcu_read_lock();
+	rcu_assign_pointer(priv->dl_ndev,
+			   dl ? dev_get_by_index_rcu(&init_net, dl) : NULL);
+	rcu_assign_pointer(priv->uplink_ndev,
+			   up ? dev_get_by_index_rcu(&init_net, up) : NULL);
+	rcu_read_unlock();
 }
 
 /* A path that ends at a bridged tag_8021q switch port took its VLAN from the
@@ -1721,126 +2023,44 @@ static void ppe_flow_shaper_track(struct qca_ppe_priv *priv,
 	ppe_flow_ndev_refresh(priv);
 }
 
-/* Drop the flows that enter or leave by the tag_8021q switch port @ifindex;
- * the flowtable reinstalls those still live from what the port is now.
+/* The device outside the switch whose size bounds the one a flow leaves at, or
+ * 0: the one it is handed to, or for an upload the uplink that device hands it
+ * on to. A flow whose headers the PPE pushes leaves at its port's size alone.
  */
-static void ppe_sw_port_drop(struct qca_ppe_priv *priv, int ifindex)
+static int ppe_flow_size_ifindex(struct qca_ppe_priv *priv,
+				 const struct ppe_flow_entry *entry)
+{
+	int up = READ_ONCE(priv->uplink_dev);
+
+	if (!entry->xdev || (entry->xdev & PPE_XDEV_PUSH))
+		return 0;
+	if ((entry->xdev & PPE_XDEV_UL) && up)
+		return up;
+
+	return entry->xdev & PPE_XDEV_IFINDEX;
+}
+
+/* The flows whose egress size was taken from @dev's mtu, by
+ * ppe_flow_egress_path(): those leaving by @port, the switch port @dev is (or
+ * -1), whether straight out of it or through a shaper that sends them on to
+ * it (xport), and those handed to @dev or sent on to it as the uplink.
+ */
+static void ppe_flow_drop_mtu(struct qca_ppe_priv *priv,
+			      struct net_device *dev, int port)
 {
 	struct ppe_flow_entry *entry, *tmp;
+	int ifindex = 0;
+
+	lockdep_assert_held(&priv->flow_lock);
+
+	if (net_eq(dev_net(dev), &init_net))
+		ifindex = dev->ifindex;
 
 	list_for_each_entry_safe(entry, tmp, &priv->flow_list, list)
-		if (entry->isw == ifindex || entry->osw == ifindex)
+		if ((port >= 0 &&
+		     (entry->oport == port || entry->xport == port + 1)) ||
+		    (ifindex && ppe_flow_size_ifindex(priv, entry) == ifindex))
 			ppe_flow_drop(priv, entry);
-}
-
-/* The flowtable callbacks run without rtnl, so they do not follow DSA's
- * pointers: what they need of a tag_8021q switch port is kept here, under
- * rtnl, from the events that change it. A flow through the port is built from
- * its conduit, VLAN, bridge, address and size, and goes when one of them
- * changes or the port goes down.
- *
- * The port is kept only while it is up, and resolved again when it comes up:
- * DSA changes a tree's tagging protocol only while all its ports and conduits
- * are down (dsa_tree_change_tag_proto()), and announces the change to no
- * netdev notifier, so the NETDEV_UP that follows is the first event to see
- * the new tagger. Returns whether @dev is or was such a port.
- */
-static bool ppe_sw_port_set(struct qca_ppe_priv *priv,
-			    struct net_device *dev, unsigned long event)
-{
-	struct ppe_sw_port *sp, now;
-	bool ok;
-
-	sp = xa_load(&priv->sw_ports, dev->ifindex);
-	ok = event != NETDEV_UNREGISTER && netif_running(dev) &&
-	     ppe_sw_port_resolve(priv, dev, &now);
-
-	if (sp && (!ok || sp->vid != now.vid || sp->br != now.br ||
-		   sp->port != now.port || sp->stag != now.stag ||
-		   event == NETDEV_CHANGEMTU || event == NETDEV_CHANGEADDR))
-		ppe_sw_port_drop(priv, dev->ifindex);
-
-	/* The port the switch is behind takes the role an 802.1ad tagging
-	 * switch needs before the switch port is known, and gives it up once
-	 * the port's flows are gone.
-	 */
-	if (ok && now.stag)
-		ppe_sw_core_set(priv, now.port,
-				sp && sp->stag && sp->port == now.port ? 0 : 1);
-	if (sp && sp->stag && (!ok || !now.stag || sp->port != now.port))
-		ppe_sw_core_set(priv, sp->port, -1);
-
-	if (!ok) {
-		if (sp) {
-			xa_erase(&priv->sw_ports, dev->ifindex);
-			kfree(sp);
-		}
-		return !!sp;
-	}
-	if (sp) {
-		*sp = now;
-		return true;
-	}
-
-	sp = kmemdup(&now, sizeof(now), GFP_KERNEL);
-	if (!sp || xa_err(xa_store(&priv->sw_ports, dev->ifindex, sp,
-				   GFP_KERNEL))) {
-		kfree(sp);
-		if (now.stag)
-			ppe_sw_core_set(priv, now.port, -1);
-	}
-
-	return true;
-}
-
-/* The shaped uplink can sit on a tag_8021q switch port, and is resolved
- * through the port's entry (ppe_flow_shaper_path()).
- */
-static void ppe_sw_port_update(struct qca_ppe_priv *priv,
-			       struct net_device *dev, unsigned long event)
-{
-	if (ppe_sw_port_set(priv, dev, event) && ppe_flow_shaper_path(priv)) {
-		ppe_flow_shaper_drop(priv, true);
-		ppe_flow_shaper_drop(priv, false);
-	}
-}
-
-static void ppe_sw_port_event(struct qca_ppe_priv *priv, struct net_device *dev,
-			      unsigned long event, void *ptr)
-{
-	struct ppe_sw_port *sp;
-	unsigned long i;
-
-	ASSERT_RTNL();
-	lockdep_assert_held(&priv->flow_lock);
-	lockdep_assert_held(&priv->vlan_lock);
-
-	if (!net_eq(dev_net(dev), &init_net))
-		return;
-
-	/* A conduit change is announced on the conduits only: the user port
-	 * is their upper.
-	 */
-	if (event == NETDEV_CHANGEUPPER) {
-		struct netdev_notifier_changeupper_info *info = ptr;
-
-		if (dsa_user_dev_check(info->upper_dev))
-			ppe_sw_port_update(priv, info->upper_dev, event);
-	}
-
-	/* The address a bridged port's flows are sent to is the bridge's,
-	 * and the bridge's size is its ports'.
-	 */
-	if (netif_is_bridge_master(dev)) {
-		if (event == NETDEV_CHANGEADDR || event == NETDEV_CHANGEMTU)
-			xa_for_each(&priv->sw_ports, i, sp)
-				if (sp->br == dev->ifindex)
-					ppe_sw_port_drop(priv, i);
-		return;
-	}
-
-	if (dsa_user_dev_check(dev))
-		ppe_sw_port_update(priv, dev, event);
 }
 
 /* Drop the flows that enter or leave by the tag_8021q switch port @ifindex;
@@ -1989,15 +2209,6 @@ static int ppe_flow_netdev_event(struct notifier_block *nb, unsigned long event,
 	struct net_device *dev = netdev_notifier_info_to_dev(ptr);
 	struct dsa_port *dp;
 	int i, port;
-
-	if (event == NETDEV_REGISTER || event == NETDEV_UNREGISTER ||
-	    event == NETDEV_UP || event == NETDEV_DOWN ||
-	    event == NETDEV_CHANGEUPPER || event == NETDEV_CHANGEMTU ||
-	    event == NETDEV_CHANGEADDR) {
-		guard(mutex)(&priv->flow_lock);
-		guard(mutex)(&priv->vlan_lock);
-		ppe_sw_port_event(priv, dev, event, ptr);
-	}
 
 	if (event == NETDEV_REGISTER || event == NETDEV_UNREGISTER ||
 	    event == NETDEV_UP || event == NETDEV_DOWN ||
@@ -2179,7 +2390,7 @@ static void ppe_flow_purge_ingress(struct qca_ppe_priv *priv,
 	list_for_each_entry_safe(entry, tmp, &priv->flow_list, list) {
 		if (entry->iport != up->port || entry->ivid != up->vid ||
 		    entry->isvid != up->svid ||
-		    entry->src_if == up->vsi)
+		    entry->src_if == up->l3_if)
 			continue;
 
 		ppe_flow_drop(priv, entry);
@@ -2229,8 +2440,7 @@ static bool ppe_cpu_xmit_ok(const struct ppe_flow_data *data)
 /* Whether a flow's side of the switch is the shaped uplink: the port, VLAN
  * and, upstream, the PPPoE session the upload shaper's device sits on. A
  * second routed port, a DMZ or another VLAN on the WAN port is not, and its
- * flows stay in hardware. Until the path is known, any routed port is. With an
- * uplink on another switch, none is.
+ * flows stay in hardware. Until the path is known, any routed port is.
  */
 static bool ppe_flow_on_uplink(struct qca_ppe_priv *priv, int port, int sw,
 			       u16 svid, u16 vid, u16 sid, bool upload)
@@ -2658,6 +2868,23 @@ static netdev_tx_t ppe_shaper_conduit_xmit(struct sk_buff *skb,
 	dev_sw_netstats_tx_add(dev, 1, len);
 
 	return NETDEV_TX_OK;
+}
+
+/* A frame of a batch that does not go into the conduit's ring rings the
+ * doorbell for the frames of the batch before it when it is the last.
+ */
+static void ppe_shaper_conduit_flush(struct net_device *conduit, u16 qi)
+{
+	struct netdev_queue *txq;
+
+	if (unlikely(qi >= conduit->real_num_tx_queues))
+		qi %= conduit->real_num_tx_queues;
+	txq = netdev_get_tx_queue(conduit, qi);
+
+	__netif_tx_lock(txq, smp_processor_id());
+	if (!netif_tx_queue_stopped(txq))
+		qca_edma_port_flush(conduit, qi);
+	__netif_tx_unlock(txq);
 }
 
 /* The uplink's path as ppe_flow_shaper_path() last wrote it, for a reader
@@ -3169,6 +3396,105 @@ static enum ppe_flow_frame ppe_flow_frame_of(const struct ppe_flow_entry *entry,
 }
 
 /**
+ * ppe_flow_gso - what the egress of a flow takes as one GSO frame
+ * @ds: the switch
+ * @skb: a frame of the flow, with skb->data at its Ethernet header
+ * @flow: the flow index from the frame's receive preheader
+ * @gso: filled with the limits of the devices the frame passes
+ *
+ * ppe_flow_xmit() sends a frame to the flow's device, or into the download
+ * shaper in front of it, by dev_queue_xmit(), so a merged frame meets the
+ * same qdiscs as a single one, and a qdisc that splits GSO frames splits it
+ * into the frames it was made of. The limits are those of the devices the
+ * frame passes: the flow's device, or for a download flow the shaper device
+ * and what it hands the frame to, which for a switch port behind this
+ * driver's own shaper is the conduit, not the flow's device. An upload the
+ * PPE built whole for the driver's own upload shaper device takes it with the
+ * limits of that device, which cuts it into its frames
+ * (ppe_shaper_features_check()) and gives each its own PPPoE length; any
+ * other upload flow is not merged: the uplink is shaped per frame. A
+ * download for a switch port behind the driver's own shaper device is merged
+ * into a frame list (@gso's flist), which the shaper's qdisc cuts back into
+ * the frames received, and which the conduit sends whole as one TSO frame.
+ *
+ * Called from the EDMA NAPI poll.
+ *
+ * Return: false when the flow has no egress that takes a merged frame, or
+ * @skb is not of the flow.
+ */
+bool ppe_flow_gso(struct dsa_switch *ds, const struct sk_buff *skb, u32 flow,
+		  struct qca_edma_gso *gso)
+{
+	struct qca_ppe_priv *priv = ds_to_priv(ds);
+	const struct ppe_flow_entry *entry;
+	struct net_device *dev, *shaper;
+	u64 xdev;
+
+	if (flow >= priv->data->num_flow_entries)
+		return false;
+	entry = rcu_dereference_bh(priv->flow_slot[flow]);
+	if (!entry || ppe_flow_frame_of(entry, skb) != PPE_FRAME_OF_FLOW)
+		return false;
+	xdev = entry->xdev;
+
+	dev = rcu_dereference_bh(entry->xndev);
+	if (!dev || !netif_running(dev))
+		return false;
+
+	gso->flist = false;
+	if ((xdev & (PPE_XDEV_UL | PPE_XDEV_PUSH | PPE_XDEV_VPQ)) ==
+	    (PPE_XDEV_UL | PPE_XDEV_PUSH)) {
+		if (!ppe_shaper_is(dev))
+			return false;
+		gso->features = dev->features;
+		gso->max_segs = dev->gso_max_segs;
+		gso->max_size = dev->gso_max_size;
+		return true;
+	}
+	if (xdev & (PPE_XDEV_UL | PPE_XDEV_PUSH))
+		return false;
+
+#if IS_ENABLED(CONFIG_CFG80211_HEADERS)
+	/* The segments of a frame that ppe_flow_wifi_prio() ranks by its own
+	 * length would be ranked by the length of the whole.
+	 */
+	if (dev->ieee80211_ptr &&
+	    skb->len - ETH_HLEN <= READ_ONCE(ppe_small_pkt_len))
+		return false;
+#endif
+
+	gso->features = dev->features;
+	gso->max_segs = dev->gso_max_segs;
+	gso->max_size = dev->gso_max_size;
+
+	if (xdev & PPE_XDEV_DL) {
+		shaper = rcu_dereference_bh(priv->dl_ndev);
+		if (shaper && netif_running(shaper)) {
+			/* as ppe_flow_xmit() and ppe_shaper_xmit() send it */
+			if (entry->xport && ppe_shaper_is(shaper)) {
+				struct ppe_shaper *sh = netdev_priv(shaper);
+
+				dev = sh->conduit;
+				gso->features = dev->features;
+				gso->max_segs = dev->gso_max_segs;
+				gso->max_size = dev->gso_max_size;
+			}
+			gso->features &= shaper->features;
+			gso->max_segs = min(gso->max_segs, shaper->gso_max_segs);
+			gso->max_size = min(gso->max_size, shaper->gso_max_size);
+			/* The shaper's qdisc may cut the frame; whole, it goes
+			 * into the conduit's ring, which sends a frame list as
+			 * one TSO frame.
+			 */
+			gso->flist = entry->xport && ppe_shaper_is(shaper) &&
+				     (gso->features & NETIF_F_GSO_FRAGLIST);
+		}
+	}
+
+	return true;
+}
+
+/**
  * ppe_flow_xmit - send a frame the PPE routed to the CPU port for a flow
  * @ds: the switch
  * @skb: the frame, with skb->data at its Ethernet header
@@ -3286,8 +3612,7 @@ bool ppe_flow_xmit(struct dsa_switch *ds, struct sk_buff *skb, u32 flow)
 			__vlan_hwaccel_put_tag(skb, htons(ETH_P_8021Q),
 					       entry->vid);
 		}
-		shaper = dev_get_by_index_rcu(dev_net(dev),
-					      READ_ONCE(priv->dl_shaper));
+		shaper = rcu_dereference_bh(priv->dl_ndev);
 		if (likely(shaper && netif_running(shaper))) {
 			skb->dev = shaper;
 			if (xport && ppe_shaper_is(shaper)) {
@@ -3375,7 +3700,7 @@ enum ppe_vp_shape ppe_flow_vp_shape(struct qca_ppe_priv *priv,
 	if (entry->dscp && ppe_flow_dscp_segs(skb, entry->dscp & 0x3f))
 		return PPE_VP_SHAPE_HOST;
 
-	if (!skb_get_nfct(skb))
+	if (!skb->_nfct)
 		ppe_flow_ct_attach(entry, skb);
 
 	if (!entry->v6 &&
@@ -3526,7 +3851,6 @@ static int ppe_flow_egress_path(struct qca_ppe_priv *priv,
 				int nh_port, bool push, bool snat, bool dnat,
 				u32 *nh)
 {
-	const struct flow_offload_tuple *tuple = (void *)entry->cookie;
 	u32 words[PPE_NEXTHOP_WORDS] = {};
 	struct dsa_port *odp;
 	int eg_l3_if, ifindex, ret;
@@ -3541,12 +3865,12 @@ static int ppe_flow_egress_path(struct qca_ppe_priv *priv,
 		ppe_entry_set(words, PPE_EG_L3_IF_PPPOE_EN_OFF,
 			      PPE_EG_L3_IF_PPPOE_EN_LEN, 1);
 	}
-	/* The size a routed frame leaves at. The hardware compares the length of
-	 * the IP packet with it, without any header in front, and sends a larger
-	 * one to the CPU. A pppoe session header the nexthop pushes rides inside
-	 * the port's mtu rather than on top of it. The route may allow less than
-	 * the port. The size joins the key because two interfaces sharing a
-	 * source address need separate entries when they do not share a size.
+	/* The size a routed frame leaves at, which the hardware compares before
+	 * it egresses and sends the frame to the CPU when it does not fit. The
+	 * port's mtu carries one mac header and the vlan tag the nexthop pushes;
+	 * a pppoe session header rides inside that mtu rather than on top of it.
+	 * It joins the key because two interfaces sharing a source address need
+	 * separate entries when they do not share a size.
 	 */
 	odp = dsa_to_port(&priv->ds, port);
 	eg_mtu = odp->user->mtu + ETH_HLEN +
@@ -3572,7 +3896,7 @@ static int ppe_flow_egress_path(struct qca_ppe_priv *priv,
 		rcu_read_lock();
 		ul = dev_get_by_index_rcu(&init_net, ifindex);
 		if (ul)
-			eg_mtu = min_t(u32, eg_mtu, ul->mtu);
+			eg_mtu = min_t(u32, eg_mtu, ul->mtu + ETH_HLEN);
 		rcu_read_unlock();
 	}
 	words[PPE_EG_L3_IF_WORDS] = eg_mtu;
@@ -3916,19 +4240,18 @@ static void ppe_flow_entry_destroy(struct qca_ppe_priv *priv,
 	ppe_flow_free_ingress(priv, entry);
 }
 
-/* Whether the NSS firmware forwards to @dev, which is then not a switch port. */
-static bool ppe_flow_fw_carries(struct qca_ppe_priv *priv,
-				struct net_device *dev)
+/* Whether the NSS firmware forwards the connection @f is a direction of: its
+ * driver installs a rule for it.
+ */
+static bool ppe_flow_fw_takes(struct qca_ppe_priv *priv,
+			      struct flow_cls_offload *f)
 {
-	bool (*carries)(int ifindex);
-
-	if (ppe_flow_port_by_ifindex(priv, dev->ifindex) >= 0)
-		return false;
+	bool (*takes)(struct flow_cls_offload *f);
 
 	guard(rcu)();
-	carries = rcu_dereference(priv->fw_carries);
+	takes = rcu_dereference(priv->fw_takes);
 
-	return carries && carries(dev->ifindex);
+	return takes && takes(f);
 }
 
 /* Encode the flow entry and its host half. The key is always the tuple as the
@@ -3938,8 +4261,8 @@ static bool ppe_flow_fw_carries(struct qca_ppe_priv *priv,
  * receives itself even when the NSS firmware drains the others.
  */
 static void ppe_flow_encode(struct ppe_flow_data *data, bool v6, bool snat,
-			    bool dnat, bool steer, u32 nexthop, u32 src_if,
-			    u32 *fw, u32 *hw)
+			    bool dnat, bool steer, bool host, u32 nexthop,
+			    u32 src_if, u32 *fw, u32 *hw)
 {
 	u32 fwd;
 
@@ -4045,7 +4368,8 @@ static int ppe_flow_offload_replace(struct ppe_flow_block *fb,
 	struct ppe_flow_entry *entry;
 	struct ppe_flow_data data = {};
 	struct flow_action_entry *act;
-	bool snat, dnat, v6, steer;
+	const struct ppe_sw_port *sp = NULL;
+	bool snat, dnat, v6, steer, uplink_in = false;
 	int i, ret, nfw, nhw, iport;
 	u8 vp = 0;
 
@@ -4084,6 +4408,17 @@ static int ppe_flow_offload_replace(struct ppe_flow_block *fb,
 		if (sp) {
 			iport = sp->port;
 			data.isw = match.key->ingress_ifindex;
+		}
+		/* A bridge port outside the switch is classified into the
+		 * bridge's VSI by its virtual port, as the switch's own are.
+		 * Virtual ports are devices of the initial namespace.
+		 */
+		if (iport < 0 && net_eq(fb->net, &init_net)) {
+			int vport;
+
+			if (!ppe_vp_ingress(priv, match.key->ingress_ifindex,
+					    &vport, &vp))
+				iport = vport;
 		}
 		if (iport < 0)
 			return ppe_flow_reject(priv, PPE_REJECT_INGRESS_PORT);
@@ -4148,6 +4483,8 @@ static int ppe_flow_offload_replace(struct ppe_flow_block *fb,
 	if (entry) {
 		if (entry->src_if == ppe_flow_src_if(priv, iport, data.ivid,
 						     data.isvid) &&
+		    entry->vpf.key.vp == vp &&
+		    !ppe_flow_entry_host_qdisc(priv, entry) &&
 		    ppe_flow_sw_egress_vid(priv, entry) == entry->osw_vid &&
 		    ppe_flow_entry_age(priv, entry) >= 0)
 			return 0;
@@ -4313,11 +4650,13 @@ static int ppe_flow_offload_replace(struct ppe_flow_block *fb,
 		}
 	}
 
-	if (!data.odev || !is_valid_ether_addr(data.eth.h_source) ||
-	    !is_valid_ether_addr(data.eth.h_dest))
+	if (!data.odev)
 		return ppe_flow_reject(priv, PPE_REJECT_L2);
 
-	steer = ppe_flow_fw_carries(priv, data.odev);
+	i = ppe_flow_port_by_ifindex(priv, dev_net(data.odev),
+				     data.odev->ifindex);
+	if (i >= 0 && ppe_port_host_qdisc(priv, i))
+		return ppe_flow_reject(priv, PPE_REJECT_HOST_QDISC);
 
 	/* A connection the NSS firmware takes has one owner per direction.
 	 * The firmware forwards a frame by the rule its driver installed for
@@ -4471,6 +4810,8 @@ static int ppe_flow_offload_replace(struct ppe_flow_block *fb,
 		goto err_free;
 	}
 
+	/* ppe_flow_shape() tells a virtual port's flow by it. */
+	entry->vpf.key.vp = vp;
 	entry->steer = steer;
 	if (steer)
 		entry->oport = QCA_PPE_CPU_PORT;
@@ -4482,8 +4823,43 @@ static int ppe_flow_offload_replace(struct ppe_flow_block *fb,
 		goto err_ingress;
 	}
 
-	ppe_flow_encode(&data, v6, snat, dnat, steer, entry->nexthop,
-			entry->src_if, fw, hw);
+	/* A flow that would leave through the CPU for a device outside the
+	 * switch gains nothing from a trip through the PPE: the frame comes
+	 * back to be queued on the host's interface, as it was received.
+	 */
+	if (vp && entry->xdev && !(entry->xdev & PPE_XDEV_UL)) {
+		priv->flow_reject[PPE_REJECT_VP_EGRESS]++;
+		ret = -EOPNOTSUPP;
+		goto err_egress;
+	}
+
+	/* The tuple as the frame arrives, which the egress half of the flow
+	 * has already rewritten in the entry.
+	 */
+	if (vp) {
+		struct ppe_vp_key *key = &entry->vpf.key;
+
+		entry->vpf.shaped = !!(entry->xdev & PPE_XDEV_VPQ);
+		key->proto = data.l4proto;
+		key->v6 = v6;
+		key->port[0] = data.sport;
+		key->port[1] = data.dport;
+		if (v6) {
+			key->addr.v6[0] = data.v6_src;
+			key->addr.v6[1] = data.v6_dst;
+		} else {
+			key->addr.v4[0] = data.v4_src;
+			key->addr.v4[1] = data.v4_dst;
+		}
+	}
+
+	/* Only the frames that come to the CPU for ppe_flow_xmit(): a shaped
+	 * virtual port's upload has a device too, but leaves by the uplink's
+	 * port, and a steered flow's frames are the firmware's.
+	 */
+	ppe_flow_encode(&data, v6, snat, dnat, steer,
+			!steer && entry->oport == QCA_PPE_CPU_PORT,
+			entry->nexthop, entry->src_if, fw, hw);
 
 	nfw = v6 ? PPE_FLOW_ENTRY_WORDS_V6 : PPE_FLOW_ENTRY_WORDS_V4;
 	nhw = v6 ? PPE_HOST_ENTRY_WORDS_V6 : PPE_HOST_ENTRY_WORDS_V4;
@@ -4609,24 +4985,14 @@ static int ppe_flow_offload_stats(struct qca_ppe_priv *priv,
 	return 0;
 }
 
-/* Guards the blocks, their priv and ft_stopped. Taken before flow_lock. */
-static DEFINE_MUTEX(ppe_block_lock);
-static LIST_HEAD(ppe_block_list);
-
 static int ppe_flow_block_cb(enum tc_setup_type type, void *type_data,
 			     void *cb_priv)
 {
 	struct flow_cls_offload *cls = type_data;
 	struct ppe_flow_block *fb = cb_priv;
-	struct qca_ppe_priv *priv;
+	struct qca_ppe_priv *priv = fb->priv;
 
 	if (type != TC_SETUP_CLSFLOWER)
-		return -EOPNOTSUPP;
-
-	guard(mutex)(&ppe_block_lock);
-
-	priv = fb->priv;
-	if (!priv)
 		return -EOPNOTSUPP;
 
 	switch (cls->command) {
@@ -4641,58 +5007,47 @@ static int ppe_flow_block_cb(enum tc_setup_type type, void *type_data,
 	}
 }
 
-static void ppe_flow_block_flush(struct qca_ppe_priv *priv,
-				 struct flow_block *block)
-{
-	struct ppe_flow_entry *entry, *tmp;
-
-	guard(mutex)(&priv->flow_lock);
-	guard(mutex)(&priv->vlan_lock);
-
-	list_for_each_entry_safe(entry, tmp, &priv->flow_list, list)
-		if (entry->block == block)
-			ppe_flow_free(priv, entry);
-}
+static LIST_HEAD(ppe_block_cb_list);
 
 static void ppe_flow_block_release(void *cb_priv)
 {
 	struct ppe_flow_block *fb = cb_priv;
+	struct qca_ppe_priv *priv = fb->priv;
+	struct ppe_flow_entry *entry, *tmp;
 
-	scoped_guard(mutex, &ppe_block_lock) {
-		list_del(&fb->list);
-		if (fb->priv)
-			ppe_flow_block_flush(fb->priv, fb->block);
+	mutex_lock(&priv->flow_lock);
+	mutex_lock(&priv->vlan_lock);
+	list_for_each_entry_safe(entry, tmp, &priv->flow_list, list) {
+		if (entry->block != fb->block)
+			continue;
+
+		ppe_flow_free(priv, entry);
 	}
+	mutex_unlock(&priv->vlan_lock);
+	mutex_unlock(&priv->flow_lock);
 
 	kfree(fb);
 }
 
 /* Every user port of the switch binds the same flowtable block, so it is shared
- * and reference counted rather than refused as busy. It is identified by the
- * device, which stays the same over an unbind of the driver.
+ * and reference counted rather than refused as busy.
  */
 int ppe_setup_ft_block(struct qca_ppe_priv *priv,
 		       struct flow_block_offload *f)
 {
-	struct device *dev = priv->ds.dev;
 	struct flow_block_cb *block_cb;
 	struct ppe_flow_block *fb;
 
 	if (f->binder_type != FLOW_BLOCK_BINDER_TYPE_CLSACT_INGRESS)
 		return -EOPNOTSUPP;
 
-	guard(mutex)(&ppe_block_lock);
-
-	block_cb = flow_block_cb_lookup(f->block, ppe_flow_block_cb, dev);
+	f->driver_block_list = &ppe_block_cb_list;
 
 	switch (f->command) {
 	case FLOW_BLOCK_BIND:
-		if (priv->ft_stopped)
-			return -EOPNOTSUPP;
-
+		block_cb = flow_block_cb_lookup(f->block, ppe_flow_block_cb,
+						priv);
 		if (block_cb) {
-			fb = block_cb->cb_priv;
-			fb->priv = priv;
 			flow_block_cb_incref(block_cb);
 			return 0;
 		}
@@ -4704,7 +5059,7 @@ int ppe_setup_ft_block(struct qca_ppe_priv *priv,
 		fb->block = f->block;
 		fb->net = f->net;
 
-		block_cb = flow_block_cb_alloc(ppe_flow_block_cb, dev, fb,
+		block_cb = flow_block_cb_alloc(ppe_flow_block_cb, priv, fb,
 					       ppe_flow_block_release);
 		if (IS_ERR(block_cb)) {
 			kfree(fb);
@@ -4713,40 +5068,22 @@ int ppe_setup_ft_block(struct qca_ppe_priv *priv,
 
 		flow_block_cb_incref(block_cb);
 		flow_block_cb_add(block_cb, f);
-		list_add_tail(&fb->list, &ppe_block_list);
+		list_add_tail(&block_cb->driver_list, &ppe_block_cb_list);
 		return 0;
 	case FLOW_BLOCK_UNBIND:
+		block_cb = flow_block_cb_lookup(f->block, ppe_flow_block_cb,
+						priv);
 		if (!block_cb)
 			return -ENOENT;
 
-		if (!flow_block_cb_decref(block_cb))
+		if (!flow_block_cb_decref(block_cb)) {
 			flow_block_cb_remove(block_cb, f);
+			list_del(&block_cb->driver_list);
+		}
 		return 0;
 	default:
 		return -EOPNOTSUPP;
 	}
-}
-
-/* No flowtable reaches the switch once this returns, and no flow is left. Needs
- * the switch's ports, which freeing a flow looks up to count its last packets.
- */
-void ppe_flow_offload_stop(struct qca_ppe_priv *priv)
-{
-	struct ppe_flow_entry *entry, *tmp;
-	struct ppe_flow_block *fb;
-
-	guard(mutex)(&ppe_block_lock);
-
-	priv->ft_stopped = true;
-	list_for_each_entry(fb, &ppe_block_list, list)
-		if (fb->priv == priv)
-			fb->priv = NULL;
-
-	guard(mutex)(&priv->flow_lock);
-	guard(mutex)(&priv->vlan_lock);
-
-	list_for_each_entry_safe(entry, tmp, &priv->flow_list, list)
-		ppe_flow_free(priv, entry);
 }
 
 /* A shared queue gives a sparse flow the loss rate the bulk imposes on it,
@@ -4963,7 +5300,7 @@ int ppe_flow_offload_init(struct qca_ppe_priv *priv)
 				    sizeof(*priv->my_mac), GFP_KERNEL);
 	priv->flow_slot = devm_kcalloc(dev, priv->data->num_flow_entries,
 				       sizeof(*priv->flow_slot), GFP_KERNEL);
-	priv->ul_port = PPE_UL_UNKNOWN;
+	priv->ul_port = -1;
 	seqlock_init(&priv->ul_seq);
 	if (!priv->eg_l3_if || !priv->pub_ip || !priv->nexthop ||
 	    !priv->host_ref || !priv->my_mac || !priv->flow_slot)

@@ -16,6 +16,23 @@ struct dsa_switch;
 #define QCA_EDMA_FLOW_QUEUES	12
 
 /**
+ * struct qca_edma_gso - what the egress of a flow takes whole
+ * @features: the features of every device the frame passes before it leaves
+ * @max_segs: the most segments of one GSO frame the devices take unsplit
+ * @max_size: the largest GSO frame, in bytes
+ * @flist: the frame passes a qdisc that may cut a merged frame into its
+ *	segments in software, in front of a device that takes a frame list
+ *	whole: the aggregate is then built as a frame list, so that a cut
+ *	gives back the frames as they were received, each in its own buffer
+ */
+struct qca_edma_gso {
+	netdev_features_t features;
+	unsigned int max_segs;
+	unsigned int max_size;
+	bool flist;
+};
+
+/**
  * struct qca_edma_switch_ops - what the switch behind the conduit provides
  * @flow_gso: fill @gso with what the egress of flow @flow, as the frame @skb
  *	would take it, takes as a GSO frame; returns false when @flow has no

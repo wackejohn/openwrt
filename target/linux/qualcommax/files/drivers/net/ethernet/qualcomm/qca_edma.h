@@ -15,7 +15,7 @@
 #include <linux/ipv6.h>
 #include <linux/netdevice.h>
 #include <linux/platform_device.h>
-#include <linux/soc/qcom/qca_edma.h>
+#include <linux/tcp.h>
 #include <net/dsa.h>
 #include <net/page_pool/helpers.h>
 
@@ -498,6 +498,10 @@ struct edma_queue {
 	/* The slot of the fill ring whose buffer the engine returns next. */
 	u16 rx_slot;
 	u16 rxdesc_cons;
+	/* The descriptors being read are the rest of a frame longer than a
+	 * buffer, which is dropped.
+	 */
+	bool rx_more;
 	/* The C-tag strip the ring was set up with, before it was enabled. */
 	bool rx_ctag_strip;
 	bool tx_kick;
@@ -555,12 +559,6 @@ struct edma_queue {
 #define EDMA_MAX_QUEUES 4
 #define EDMA_IRQS_PER_QUEUE 3
 
-struct edma_dp_owner {
-	const struct qca_edma_dp_owner *ops;
-	void *ctx;
-	struct rcu_head rcu;
-};
-
 struct edma_priv {
 	const struct edma_soc_data *soc;
 	struct net_device *netdev;
@@ -578,20 +576,12 @@ struct edma_priv {
 	u16 rx_mod_timer;
 	u16 tx_ugt_thre;
 	u16 rx_ugt_thre;
+	bool rx_adaptive;
+	bool tx_adaptive;
 	/* The C-tag strip a ring takes when it is set up. */
 	bool rx_ctag_strip;
 
 	u64 misc_error;
-
-	struct edma_dp_owner __rcu *dp_owner[QCA_EDMA_DP_MAX_PORT + 1];
-	bool dp_injectable[QCA_EDMA_DP_MAX_PORT + 1];
-	/*
-	 * Host frames refused because the port is not open for injection.
-	 * Counted per port: the conduit carries every port's traffic, so a
-	 * conduit-wide drop count cannot say which port lost them, and which
-	 * port lost them is the whole question when one goes quiet.
-	 */
-	atomic64_t dp_tx_ungranted[QCA_EDMA_DP_MAX_PORT + 1];
 
 	struct edma_queue q[EDMA_MAX_QUEUES];
 	unsigned int num_queues;

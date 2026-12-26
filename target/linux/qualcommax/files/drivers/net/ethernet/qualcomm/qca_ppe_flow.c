@@ -386,6 +386,12 @@ static int ppe_port_l3_if_show(struct seq_file *s, void *data)
 				     3);
 		ppe_port_l3_if_words(s, "in_l3_if",
 				     PPE_IN_L3_IF_TBL(PPE_PORT_L3_IF(port)), 2);
+		if (priv->port_untag_vsi[port]) {
+			seq_printf(s, " untag_vsi %u", priv->port_untag_vsi[port]);
+			ppe_port_l3_if_words(s, "l3_vsi",
+					     PPE_L3_VSI_TBL(priv->port_untag_vsi[port]),
+					     1);
+		}
 		seq_putc(s, '\n');
 	}
 

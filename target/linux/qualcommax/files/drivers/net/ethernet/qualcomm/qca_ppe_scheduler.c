@@ -582,6 +582,18 @@ static void ppe_qm_init(struct qca_ppe_priv *priv)
 	ppe_qm_map_set(priv, QM_SERVICE_CODE_OFFSET + 5, 0, 0);
 	ppe_qm_map_set(priv, QM_SERVICE_CODE_OFFSET + 6, 0, 0);
 	ppe_qm_map_set(priv, QM_SERVICE_CODE_OFFSET + 7, 240, 0);
+	/* Profile 0, the CPU port's: the flow queues take the same priority
+	 * bands and hash spread as queues 0-11. With the map entry alone the
+	 * frames stay on the destination port's queues, 0-11 (IPQ8074); the
+	 * code's L2 entry has to name the destination as well, the CPU port,
+	 * as QCA's nss-ppe does for its redirect codes. The flow entry already
+	 * routes these frames there, so that changes only their queue.
+	 */
+	regmap_write(priv->regmap, PPE_IN_L2_SERVICE_TBL(PPE_SC_HOST_FLOW),
+		     PPE_IN_L2_SC_DST_VALID |
+		     FIELD_PREP(PPE_IN_L2_SC_DST_PORT, QCA_PPE_CPU_PORT));
+	ppe_qm_map_set(priv, QM_SERVICE_CODE_OFFSET + PPE_SC_HOST_FLOW,
+		       QCA_EDMA_FLOW_QUEUE, 0);
 
 	for (i = 0; i < PPE_NUM_PORTS; i++)
 		ppe_qm_map_set(priv, QM_VP_PORT_OFFSET + i,
@@ -1815,8 +1827,7 @@ int ppe_police_rate(const struct flow_action_police *p, u64 *rate_bps,
  */
 static u32 ppe_port_frame_len(struct qca_ppe_priv *priv, int port)
 {
-	struct dsa_port *dp = priv->ds.setup ?
-			      dsa_to_port(&priv->ds, port) : NULL;
+	struct dsa_port *dp = priv->ds.dst ? dsa_to_port(&priv->ds, port) : NULL;
 	struct net_device *dev = dp ? dp->user : NULL;
 
 	return (dev ? dev->mtu : ETH_DATA_LEN) + ETH_HLEN + ETH_FCS_LEN;
@@ -2225,10 +2236,8 @@ static void ppe_aqm_rebuild(struct qca_ppe_priv *priv)
 						ppe_port_frame_len(priv,
 								   QCA_PPE_CPU_PORT));
 
-	/* Before the switch registers and after it goes, there is no tree. DSA
-	 * leaves a pointer to the freed one in ds.dst.
-	 */
-	if (!priv->ds.setup)
+	/* Before the switch registers and after it goes, there is no tree. */
+	if (!priv->ds.dst)
 		goto out;
 
 	dsa_switch_for_each_user_port(dp, &priv->ds) {

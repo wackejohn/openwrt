@@ -594,25 +594,6 @@ static void ppe_vp_hw_set(struct qca_ppe_priv *priv, unsigned int id, u32 vsi)
 	ppe_port_vsi_set(priv, id, vsi);
 }
 
-/* A kernel without netfilter has no ingress hook, and refuses it as one
- * without CONFIG_NETFILTER_INGRESS does.
- */
-static int ppe_vp_hook_register(struct ppe_vp *vp)
-{
-#ifdef CONFIG_NETFILTER
-	return nf_register_net_hook(dev_net(vp->dev), &vp->ops);
-#else
-	return -EOPNOTSUPP;
-#endif
-}
-
-static void ppe_vp_hook_unregister(struct ppe_vp *vp)
-{
-#ifdef CONFIG_NETFILTER
-	nf_unregister_net_hook(dev_net(vp->dev), &vp->ops);
-#endif
-}
-
 static void ppe_vp_destroy(struct qca_ppe_priv *priv, struct ppe_vp *vp)
 {
 	lockdep_assert_held(&priv->flow_lock);
@@ -622,7 +603,7 @@ static void ppe_vp_destroy(struct qca_ppe_priv *priv, struct ppe_vp *vp)
 	 * in it have finished.
 	 */
 	if (vp->hooked) {
-		ppe_vp_hook_unregister(vp);
+		nf_unregister_net_hook(dev_net(vp->dev), &vp->ops);
 		synchronize_net();
 		vp->hooked = false;
 	}
@@ -708,7 +689,7 @@ static void ppe_vp_create(struct qca_ppe_priv *priv, struct net_device *dev,
 	/* Last: a frame can be stolen from here on. A refusal leaves the
 	 * netdev on the ordinary path with no port.
 	 */
-	if (ppe_vp_hook_register(vp))
+	if (nf_register_net_hook(dev_net(dev), &vp->ops))
 		ppe_vp_destroy(priv, vp);
 	else
 		vp->hooked = true;

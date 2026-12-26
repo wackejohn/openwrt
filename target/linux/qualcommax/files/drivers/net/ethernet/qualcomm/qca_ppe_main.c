@@ -8,6 +8,7 @@
 #include <linux/of_net.h>
 #include <linux/pcs/pcs.h>
 #include <linux/pcs/pcs-qca-uniphy.h>
+#include <dt-bindings/net/qca-uniphy.h>
 #include <linux/phy.h>
 #include <linux/phylink.h>
 #include <linux/platform_device.h>
@@ -284,7 +285,7 @@ static void ppe_port_cnt_enable(struct qca_ppe_priv *priv, int port)
  * alone leaves the write staged. Word 1 holds the counter enables and the
  * source profile and goes back unchanged.
  */
-static void ppe_port_mtu_write(struct qca_ppe_priv *priv, int port)
+static void ppe_port_mru_mtu_write(struct qca_ppe_priv *priv, int port)
 {
 	u32 reg = PPE_MRU_MTU_CTRL(port, priv->data->mru_mtu_ctrl_stride);
 	u32 frame_size = priv->port_frame_size[port];
@@ -332,23 +333,6 @@ static void ppe_port_mtu_set(struct qca_ppe_priv *priv, int port,
 			   FIELD_PREP(PPE_MC_MTU_CTRL_MTU, frame_size) |
 			   FIELD_PREP(PPE_MC_MTU_CTRL_MTU_CMD,
 				      PPE_SIZE_CMD_DROP));
-}
-
-static void ppe_ports_mtu_write(struct qca_ppe_priv *priv)
-{
-	int port;
-
-	guard(mutex)(&priv->mtu_lock);
-	for (port = 0; port < priv->data->num_ports; port++)
-		ppe_port_mtu_write(priv, port);
-}
-
-static void ppe_port_mtu_set(struct qca_ppe_priv *priv, int port,
-			     u32 frame_size)
-{
-	guard(mutex)(&priv->mtu_lock);
-	priv->port_frame_size[port] = frame_size;
-	ppe_port_mtu_write(priv, port);
 }
 
 int ppe_vsi_alloc(struct qca_ppe_priv *priv)
@@ -1160,7 +1144,7 @@ static int qca_ppe_setup(struct dsa_switch *ds)
 			if (of_property_read_string(dp->dn, "phy-mode", &default_mode)) {
 				default_mode = "10gbase-r";
 			}
-			strncpy(current_sfp_mode[i], default_mode, 15);
+			strscpy(current_sfp_mode[i], default_mode, sizeof(current_sfp_mode[i]));
 			qca_ppe_sfp_sysfs_create(ds, i);
 		}
 	}
@@ -1958,7 +1942,7 @@ static ssize_t qca_ppe_sfp_mode_store(struct device *dev,
 
 	/* 2. 执行底层硬件速率与 UNIPHY 切换 */
 	qca_ppe_ssdk_rate_switch(priv, port, clean_mode);
-	strncpy(current_sfp_mode[port], clean_mode, 15);
+	strscpy(current_sfp_mode[port], clean_mode, sizeof(current_sfp_mode[port]));
 
 	/* 3. 自动 ifup：如果网卡之前是 UP 状态，重新拉起它 */
 	if (was_running) {
@@ -2858,7 +2842,6 @@ static void qca_ppe_teardown(struct dsa_switch *ds)
 
 	dsa_switch_for_each_cpu_port(cpu_dp, ds)
 		qca_edma_switch_unregister(cpu_dp->conduit);
-	ppe_flow_offload_stop(priv);
 	cancel_delayed_work_sync(&priv->mib_work);
 	ppe_devlink_teardown(ds);
 }
