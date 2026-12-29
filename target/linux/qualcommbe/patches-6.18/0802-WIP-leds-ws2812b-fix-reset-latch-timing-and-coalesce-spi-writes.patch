@@ -1,0 +1,97 @@
+From: wackejohn <cao88yu@gmail.com>
+Subject: [PATCH] leds: ws2812b-spi: fix reset latch timing and coalesce SPI writes
+
+Modern WS2812B-V5 LEDs require >280us low reset/latch time, while the
+previous WS2812B_STOP_SIZE of 150 bytes at 6.4 MHz provided only 187.5us.
+When more than two LEDs blink concurrently, back-to-back spi_write() calls
+prevent latching and shift frame data across all chained LEDs.
+
+Increase WS2812B_STOP_SIZE to 260 bytes (325us) and coalesce per-LED
+brightness updates into a 20ms delayed_work flush to prevent latch
+glitches and reduce SPI bus contention with the shared LCD controller.
+
+Signed-off-by: wackejohn <cao88yu@gmail.com>
+---
+--- a/drivers/leds/leds-ws2812b-spi.c
++++ b/drivers/leds/leds-ws2812b-spi.c
+@@ -1,6 +1,8 @@
+ #include <linux/spi/spi.h>
+ #include <linux/minmax.h>
++#include <linux/jiffies.h>
+ #include <linux/led-class-multicolor.h>
++#include <linux/workqueue.h>
+ 
+ #define WS2812B_DESIRED_FREQ	6400000
+ 
+@@ -9,7 +11,8 @@
+ 
+ #define WS2182B_BYTES_PER_CHAN	8
+ #define WS2182B_BYTES_PER_LED	(WS2182B_BYTES_PER_CHAN * 3)
+-#define WS2812B_STOP_SIZE	150
++#define WS2812B_STOP_SIZE	260
++#define WS2812B_FLUSH_INTERVAL	msecs_to_jiffies(20)
+ 
+ struct ws2812b_led {
+ 	struct ws2812b *priv;
+@@ -21,6 +24,7 @@
+ 	struct device *dev;
+ 	struct spi_device *spi;
+ 	struct mutex lock;
++	struct delayed_work flush_work;
+ 	u8 *buf;
+ 	unsigned int global_brightness;
+ 	size_t buf_size;
+@@ -88,6 +92,16 @@
+ 					  255 * 100);
+ }
+ 
++static void ws2812b_flush_work(struct work_struct *work)
++{
++	struct ws2812b *priv = container_of(to_delayed_work(work),
++					    struct ws2812b, flush_work);
++
++	mutex_lock(&priv->lock);
++	spi_write(priv->spi, priv->buf, priv->buf_size);
++	mutex_unlock(&priv->lock);
++}
++
+ static int
+ ws2812b_brightness_set_blocking(struct led_classdev *cdev, enum led_brightness brightness)
+ {
+@@ -95,17 +109,15 @@
+ 	struct ws2812b_led *led = container_of(mc_cdev, struct ws2812b_led, mc_lcdev);
+ 	struct ws2812b *priv = dev_get_drvdata(cdev->dev->parent);
+ 	unsigned int idx = led - priv->leds;
+-	int err;
+ 
+ 	mutex_lock(&priv->lock);
+-
+ 	ws2812b_calc_color_components(mc_cdev, brightness, priv->global_brightness);
+ 	ws2812b_buf_fill_color(priv, idx);
+-	err = spi_write(priv->spi, priv->buf, priv->buf_size);
+-
+ 	mutex_unlock(&priv->lock);
+ 
+-	return err;
++	schedule_delayed_work(&priv->flush_work, WS2812B_FLUSH_INTERVAL);
++
++	return 0;
+ }
+ 
+ static int ws2812b_set_global_brightness(struct ws2812b *priv, unsigned int global_brightness)
+@@ -240,6 +252,7 @@
+ 	priv->dev = &spi->dev;
+ 	priv->global_brightness = 100;
+ 	mutex_init(&priv->lock);
++	INIT_DELAYED_WORK(&priv->flush_work, ws2812b_flush_work);
+ 
+ 	spi_set_drvdata(spi, priv);
+ 
+@@ -250,6 +263,7 @@
+ {
+ 	struct ws2812b *priv = spi_get_drvdata(spi);
+ 
++	cancel_delayed_work_sync(&priv->flush_work);
+ 	mutex_destroy(&priv->lock);
+ }
+ 
