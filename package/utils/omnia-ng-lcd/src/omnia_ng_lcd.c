@@ -130,9 +130,9 @@ static FT_Face g_face;
 static int g_sleep_timeout = 300;
 static int g_auto_cycle = 0;
 static int g_led_enabled = 1;
-static int g_led_brightness = 8; /* 1..100 global WS2812B brightness */
+static int g_led_brightness = 4; /* 1..100 global WS2812B brightness */
 static int g_led_interval = 70;  /* netdev blink interval in ms */
-static uint8_t g_white_r = 160, g_white_g = 85, g_white_b = 50;
+static uint8_t g_white_r = 75, g_white_g = 75, g_white_b = 50;
 static char g_led_dev[3][32] = { "lan.2", "macvlan1", "lan.4" };
 static double g_wan_max_mbps = 500.0;
 static double g_lan_max_mbps = 1000.0;
@@ -822,8 +822,7 @@ static void setup_netdev_trigger(const char *led, const char *dev)
 {
 	char path[128], val[32];
 	snprintf(path, sizeof(path), "/sys/class/leds/%s/multi_intensity", led);
-	snprintf(val, sizeof(val), "%u %u %u", g_white_r, g_white_g, g_white_b);
-	write_sysfs(path, val);
+	write_sysfs(path, "0 125 0");
 
 	snprintf(path, sizeof(path), "/sys/class/leds/%s/trigger", led);
 	write_sysfs(path, "netdev");
@@ -913,11 +912,10 @@ static void init_rgb_leds(void)
 	setup_netdev_trigger("rgb:indicator", g_led_dev[2]);
 }
 
-/* Map load ratio [0..1] to smooth white-balanced RGB gradient:
- * 0.00..0.02 -> calibrated neutral white (g_white_r, g_white_g, g_white_b)
- * 0.02..0.35 -> white -> balanced green
- * 0.35..0.70 -> green -> warm yellow/orange
- * 0.70..1.00 -> yellow/orange -> red
+/* Map WAN load ratio [0..1] to single-primary green -> yellow -> red:
+ * 0.00..0.05 -> pure green (0, 125, 0) - zero RGB viewing-angle fringing
+ * 0.05..0.55 -> green -> yellow (0..175, 125, 0)
+ * 0.55..1.00 -> yellow -> red (175..225, 125..0, 0)
  */
 static void rate_to_rgb(double mbps, double max_mbps, uint8_t *r, uint8_t *g, uint8_t *b)
 {
@@ -925,29 +923,18 @@ static void rate_to_rgb(double mbps, double max_mbps, uint8_t *r, uint8_t *g, ui
 	if (ratio < 0.0) ratio = 0.0;
 	if (ratio > 1.0) ratio = 1.0;
 
-	double wr = g_white_r, wg = g_white_g, wb = g_white_b;
-	double g_peak = wg * 1.6;
-	if (g_peak > 255.0) g_peak = 255.0;
-	double r_peak = wr * 1.4;
-	if (r_peak > 255.0) r_peak = 255.0;
-
-	if (ratio < 0.02) {
-		*r = g_white_r; *g = g_white_g; *b = g_white_b;
-	} else if (ratio < 0.35) {
-		double t = (ratio - 0.02) / 0.33;
-		*r = (uint8_t)(wr * (1.0 - t));
-		*g = (uint8_t)(wg + (g_peak - wg) * t);
-		*b = (uint8_t)(wb * (1.0 - t));
-	} else if (ratio < 0.70) {
-		double t = (ratio - 0.35) / 0.35;
-		*r = (uint8_t)(r_peak * t);
-		*g = (uint8_t)(g_peak * (1.0 - 0.35 * t));
-		*b = 0;
+	*b = 0;
+	if (ratio < 0.05) {
+		*r = 0;
+		*g = 125;
+	} else if (ratio < 0.55) {
+		double t = (ratio - 0.05) / 0.50;
+		*r = (uint8_t)(t * 175.0);
+		*g = 125;
 	} else {
-		double t = (ratio - 0.70) / 0.30;
-		*r = (uint8_t)(r_peak + (255.0 - r_peak) * t);
-		*g = (uint8_t)(g_peak * 0.65 * (1.0 - t));
-		*b = 0;
+		double t = (ratio - 0.55) / 0.45;
+		*r = (uint8_t)(175.0 + t * 50.0);
+		*g = (uint8_t)(125.0 * (1.0 - t));
 	}
 }
 
