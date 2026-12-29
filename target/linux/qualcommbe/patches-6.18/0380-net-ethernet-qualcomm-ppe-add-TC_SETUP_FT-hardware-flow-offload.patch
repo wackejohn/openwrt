@@ -143,7 +143,7 @@ Signed-off-by: wackejohn <cao88yu@gmail.com>
  void ppe_debugfs_teardown(struct ppe_device *ppe_dev)
 --- a/drivers/net/ethernet/qualcomm/ppe/ppe_flow.c
 +++ b/drivers/net/ethernet/qualcomm/ppe/ppe_flow.c
-@@ -0,0 +1,1799 @@
+@@ -0,0 +1,1996 @@
 +// SPDX-License-Identifier: GPL-2.0-only
 +/*
 + * Hardware flowtable offload (TC_SETUP_FT) for Qualcomm IPQ9574 APPE.
@@ -181,11 +181,27 @@ Signed-off-by: wackejohn <cao88yu@gmail.com>
 +
 +/* IPQ9574 (APPE) register bases */
 +#define PPE_PTX_BASE			0x020000
++#define PPE_L2_BASE			0x060000
 +#define PPE_PC_BASE			0x100000
 +#define PPE_TPR_BASE			0x1d0000
 +#define PPE_IPR_BASE			0x1e0000
 +#define PPE_L3_BASE			0x200000
 +#define PPE_TL_BASE			0x300000
++
++/* L2 bridge / STP / egress VLAN helpers (APPE offsets) */
++#define PPE_CST_STATE(p)		(PPE_L2_BASE + 0x100 + (p) * 0x4)
++#define   PPE_STP_FORWARDING		3
++#define   PPE_PORT_BRIDGE_ISOL		GENMASK(15, 8)
++#define   PPE_PORT_BRIDGE_PROMISC	BIT(17)
++#define   PPE_L2_VP_W0_PROMISC_EN	BIT(1)
++#define   PPE_L2_VP_W0_PHY_PORT		GENMASK(12, 10)
++#define   PPE_L2_VP_W1_PORT_ISOL	GENMASK(10, 3)
++#define   PPE_EG_VLAN_UNMODIFIED	2
++#define   PPE_EG_VLAN_UNTOUCHED		3
++
++/* L3 route control registers (APPE offsets) */
++#define PPE_L3_ROUTE_CTRL		(PPE_L3_BASE + 0x480)
++#define PPE_L3_ROUTE_CTRL_EXT		(PPE_L3_BASE + 0x494)
 +
 +/* Flow control registers (APPE offsets) */
 +#define PPE_FLOW_CTRL0			(PPE_L3_BASE + 0x4a8)
@@ -202,7 +218,7 @@ Signed-off-by: wackejohn <cao88yu@gmail.com>
 +#define   PPE_FLOW_PKT_TYPES		3
 +#define   PPE_FLOW_CTRL1_DIRS		5
 +#define   PPE_FLOW_CTRL1_DIR_BITS	6
-+#define   PPE_FLOW_DIR_WAN_TO_LAN	1
++#define   PPE_FLOW_DIR_WAN_TO_LAN	2
 +#define   PPE_FLOW_MISS_ACTION		GENMASK(1, 0)
 +#define     PPE_FLOW_MISS_FORWARD	0
 +#define   PPE_FLOW_FRAG_BYPASS		BIT(2)
@@ -264,10 +280,18 @@ Signed-off-by: wackejohn <cao88yu@gmail.com>
 +#define PPE_L3_EXCEP_CMD(e)		(PPE_L3_BASE + 0x81c + (e) * 0x4)
 +#define   PPE_L3_EXCEP_ACTION		GENMASK(1, 0)
 +#define     PPE_L3_EXCEP_RDT_TO_CPU	3
++#define PPE_L3_EXCEP_L3_ONLY_EN(e)	(PPE_L3_BASE + 0x94c + (e) * 0x4)
++#define PPE_L3_EXCEP_L2_ONLY_EN(e)	(PPE_L3_BASE + 0xa7c + (e) * 0x4)
++#define PPE_L3_EXCEP_L2_FLOW_EN(e)	(PPE_L3_BASE + 0xbac + (e) * 0x4)
 +#define PPE_L3_EXCEP_L3_FLOW_EN(e)	(PPE_L3_BASE + 0xcdc + (e) * 0x4)
++#define PPE_L2_FLOW_HIT_EXP_CTRL(e)	(PPE_L3_BASE + 0x1548 + (e) * 0x4)
 +#define PPE_L3_FLOW_HIT_EXP_CTRL(e)	(PPE_L3_BASE + 0x1678 + (e) * 0x4)
++#define PPE_L3_FLOW_MISS_EXP_CTRL(e)	(PPE_L3_BASE + 0x17a8 + (e) * 0x4)
++#define PPE_L2_FLOW_MISS_EXP_CTRL(e)	(PPE_L3_BASE + 0x18d8 + (e) * 0x4)
 +#define PPE_EXCEP_TCP_FLAGS(n)		(46 + (n))
 +#define PPE_FLOW_TCP_TRAP		(TCPHDR_FIN | TCPHDR_SYN | TCPHDR_RST)
++#define PPE_L4_EXCEP_NEVER_MATCH	(FIELD_PREP(PPE_L4_EXCEP_FLAGS, 0x3f) | \
++					 FIELD_PREP(PPE_L4_EXCEP_MASK, 0x3f))
 +
 +/* L3 VP port table (APPE offset 0x4000, 4 words, stride 0x10) */
 +#define PPE_L3_VP_PORT_TBL(p)		(PPE_L3_BASE + 0x4000 + (p) * 0x10)
@@ -304,6 +328,12 @@ Signed-off-by: wackejohn <cao88yu@gmail.com>
 +#define   PPE_EG_L3_IF_SESSION_LEN	16
 +#define   PPE_EG_L3_IF_PPPOE_EN_OFF	64
 +#define   PPE_EG_L3_IF_PPPOE_EN_LEN	1
++
++/* APPE Tunnel Lookup VP port table (TL + 0x2000, 3 words, stride 0x10) */
++#define PPE_TL_PORT_VP_TBL(p)		(PPE_TL_BASE + 0x2000 + (p) * 0x10)
++#define   PPE_TL_PORT_VP_WORDS		3
++#define   PPE_TL_PORT_VP_W2_PPPOE_EN	BIT(16)
++#define   PPE_TL_PORT_VP_W2_RX_CNT_EN	BIT(17)
 +
 +/* APPE PPPoE session table (TL + 0x6800..0x6e00, 64 entries) */
 +#define PPE_PPPOE_SESSIONS		64
@@ -366,6 +396,17 @@ Signed-off-by: wackejohn <cao88yu@gmail.com>
 +#define PPE_FLOW_E_IP_PROTO_OFF		108
 +#define PPE_FLOW_E_IP_PROTO_LEN		8
 +#define PPE_FLOW_E_IPV6_OFF		140
++/* APPE per-flow PMTU field (must be non-zero or FLOW_PMTU_FAIL traps to CPU) */
++#define PPE_FLOW_E_V4_5T_PMTU_OFF	149
++#define PPE_FLOW_E_V4_3T_PMTU_OFF	125
++#define PPE_FLOW_E_V6_PMTU_OFF		85
++#define PPE_FLOW_E_PMTU_LEN		14
++#define PPE_FLOW_E_PMTU_MAX		0x3fff
++
++/* L3 interface counter table (PC + 0x40000, 512 entries, stride 0x20) */
++#define PPE_RT_IF_CNT_TBL(i)		(PPE_PC_BASE + 0x40000 + (i) * 0x20)
++#define   PPE_RT_IF_CNT_ENTRIES		256
++#define   PPE_RT_IF_CNT_WORDS		5
 +
 +/* Host entry bit layout (verified against APPE host_tbl / host_ipv6_tbl) */
 +#define PPE_HOST_E_VALID_OFF		0
@@ -877,6 +918,7 @@ Signed-off-by: wackejohn <cao88yu@gmail.com>
 +static void ppe_flow_port_l2_vsi_set(struct ppe_device *ppe_dev, int port_id,
 +				     bool enable_vsi)
 +{
++	u32 port_mask = BIT(ppe_dev->num_ports) - 1;
 +	u32 port_cfg[4], vsi_cfg[2];
 +	u32 reg;
 +
@@ -885,7 +927,8 @@ Signed-off-by: wackejohn <cao88yu@gmail.com>
 +		 * forwards directly to CPU port 0 without hardware FDB learning.
 +		 */
 +		reg = PPE_VSI_TBL_ADDR + PPE_VSI_TBL_INC * port_id;
-+		vsi_cfg[0] = FIELD_PREP(PPE_VSI_W0_MEMBER_PORT_BITMAP, BIT(0)) |
++		vsi_cfg[0] = FIELD_PREP(PPE_VSI_W0_MEMBER_PORT_BITMAP,
++					BIT(0) | BIT(port_id)) |
 +			     FIELD_PREP(PPE_VSI_W0_UUC_BITMAP, BIT(0)) |
 +			     FIELD_PREP(PPE_VSI_W0_UMC_BITMAP, BIT(0)) |
 +			     FIELD_PREP(PPE_VSI_W0_BC_BITMAP, BIT(0));
@@ -901,6 +944,11 @@ Signed-off-by: wackejohn <cao88yu@gmail.com>
 +
 +	PPE_L2_PORT_SET_INVALID_VSI_FWD_EN(port_cfg, !enable_vsi);
 +	PPE_L2_PORT_SET_DST_INFO(port_cfg, 0);
++	port_cfg[0] &= ~PPE_L2_VP_W0_PHY_PORT;
++	port_cfg[0] |= PPE_L2_VP_W0_PROMISC_EN |
++		       FIELD_PREP(PPE_L2_VP_W0_PHY_PORT, port_id);
++	port_cfg[1] &= ~PPE_L2_VP_W1_PORT_ISOL;
++	port_cfg[1] |= FIELD_PREP(PPE_L2_VP_W1_PORT_ISOL, port_mask);
 +	regmap_bulk_write(ppe_dev->regmap, reg, port_cfg, ARRAY_SIZE(port_cfg));
 +}
 +
@@ -909,6 +957,7 @@ Signed-off-by: wackejohn <cao88yu@gmail.com>
 +	struct ppe_flow_ctx *ctx = ppe_dev->flow;
 +	struct net_device *ndev;
 +	u32 vp_words[PPE_L3_VP_PORT_WORDS] = {};
++	u32 tl_words[PPE_TL_PORT_VP_WORDS] = {};
 +	u32 mtu;
 +
 +	if (++ctx->port_in_ref[port_id] > 1)
@@ -926,6 +975,11 @@ Signed-off-by: wackejohn <cao88yu@gmail.com>
 +	ppe_tbl_write(ppe_dev, PPE_L3_VP_PORT_TBL(port_id), vp_words,
 +		      PPE_L3_VP_PORT_WORDS);
 +
++	/* Enable PPPoE session lookup in APPE Tunnel Lookup engine */
++	tl_words[2] = PPE_TL_PORT_VP_W2_PPPOE_EN | PPE_TL_PORT_VP_W2_RX_CNT_EN;
++	ppe_tbl_write(ppe_dev, PPE_TL_PORT_VP_TBL(port_id), tl_words,
++		      PPE_TL_PORT_VP_WORDS);
++
 +	ppe_flow_port_l2_vsi_set(ppe_dev, port_id, true);
 +}
 +
@@ -940,6 +994,8 @@ Signed-off-by: wackejohn <cao88yu@gmail.com>
 +		return;
 +
 +	ppe_flow_port_l2_vsi_set(ppe_dev, port_id, false);
++	ppe_tbl_clear(ppe_dev, PPE_TL_PORT_VP_TBL(port_id),
++		      PPE_TL_PORT_VP_WORDS);
 +	ppe_tbl_clear(ppe_dev, PPE_L3_VP_PORT_TBL(port_id),
 +		      PPE_L3_VP_PORT_WORDS);
 +	ppe_tbl_clear(ppe_dev, PPE_IN_L3_IF_TBL(port_id), PPE_IN_L3_IF_WORDS);
@@ -1287,11 +1343,18 @@ Signed-off-by: wackejohn <cao88yu@gmail.com>
 +	ppe_entry_set(hw, PPE_HOST_E_VALID_OFF, PPE_HOST_E_VALID_LEN, 1);
 +
 +	if (v6) {
++		ppe_entry_set(fw, PPE_FLOW_E_V6_PMTU_OFF, PPE_FLOW_E_PMTU_LEN,
++			      PPE_FLOW_E_PMTU_MAX);
 +		ppe_entry_set_addr6(fw, PPE_FLOW_E_IPV6_OFF, &data->v6_dst);
 +		ppe_entry_set(hw, PPE_HOST_E_KEY_TYPE_OFF,
 +			      PPE_HOST_E_KEY_TYPE_LEN, PPE_HOST_KEY_IPV6);
 +		ppe_entry_set_addr6(hw, PPE_HOST_E_IPV6_OFF, &data->v6_src);
 +	} else {
++		u32 pmtu_off = (ppe_flow_proto(data->l4proto) == PPE_FLOW_PROTO_OTHER) ?
++			       PPE_FLOW_E_V4_3T_PMTU_OFF : PPE_FLOW_E_V4_5T_PMTU_OFF;
++
++		ppe_entry_set(fw, pmtu_off, PPE_FLOW_E_PMTU_LEN,
++			      PPE_FLOW_E_PMTU_MAX);
 +		ppe_entry_set(fw, PPE_FLOW_E_IPV4_OFF, PPE_FLOW_E_IPV4_LEN,
 +			      ntohl(data->v4_dst));
 +		ppe_entry_set(hw, PPE_HOST_E_KEY_TYPE_OFF,
@@ -1791,6 +1854,95 @@ Signed-off-by: wackejohn <cao88yu@gmail.com>
 +}
 +DEFINE_SHOW_ATTRIBUTE(ppe_offload);
 +
++static int ppe_l3_if_show(struct seq_file *s, void *data)
++{
++	struct ppe_device *ppe_dev = s->private;
++	u32 w[PPE_RT_IF_CNT_WORDS];
++	u64 pkts, bytes, dpkts, dbytes;
++	u32 i;
++
++	seq_puts(s, "l3_if packets bytes drop_packets drop_bytes\n");
++
++	for (i = 0; i < PPE_RT_IF_CNT_ENTRIES; i++) {
++		if (regmap_bulk_read(ppe_dev->regmap, PPE_RT_IF_CNT_TBL(i),
++				     w, ARRAY_SIZE(w)))
++			return -EIO;
++
++		pkts = ppe_entry_get(w, 0, 32);
++		bytes = ppe_entry_get(w, 32, 40);
++		dpkts = ppe_entry_get(w, 72, 32);
++		dbytes = ppe_entry_get(w, 104, 40);
++		if (!pkts && !dpkts)
++			continue;
++
++		seq_printf(s, "%-5u %llu %llu %llu %llu\n",
++			   i, pkts, bytes, dpkts, dbytes);
++	}
++
++	return 0;
++}
++DEFINE_SHOW_ATTRIBUTE(ppe_l3_if);
++
++static void ppe_regs_dump_words(struct seq_file *s, struct ppe_device *ppe_dev,
++				const char *name, u32 reg, int n)
++{
++	u32 val;
++	int i;
++
++	seq_printf(s, " %s=", name);
++	for (i = 0; i < n; i++) {
++		regmap_read(ppe_dev->regmap, reg + i * 4, &val);
++		seq_printf(s, "%s%08x", i ? ":" : "", val);
++	}
++}
++
++static int ppe_flow_regs_show(struct seq_file *s, void *data)
++{
++	struct ppe_device *ppe_dev = s->private;
++	u32 val;
++	int i;
++
++	regmap_read(ppe_dev->regmap, PPE_FLOW_CTRL0, &val);
++	seq_printf(s, "FLOW_CTRL0=%08x", val);
++	ppe_regs_dump_words(s, ppe_dev, "FLOW_CTRL1", PPE_FLOW_CTRL1(0), 3);
++	regmap_read(ppe_dev->regmap, PPE_L3_ROUTE_CTRL, &val);
++	seq_printf(s, " L3_ROUTE_CTRL=%08x", val);
++	regmap_read(ppe_dev->regmap, PPE_L3_ROUTE_CTRL_EXT, &val);
++	seq_printf(s, " L3_ROUTE_CTRL_EXT=%08x\n", val);
++
++	for (i = 0; i < ppe_dev->num_ports && i < PPE_FLOW_MAX_PORTS; i++) {
++		seq_printf(s, "port%d:", i);
++		ppe_regs_dump_words(s, ppe_dev, "cst", PPE_CST_STATE(i), 1);
++		ppe_regs_dump_words(s, ppe_dev, "br",
++				    PPE_PORT_BRIDGE_CTRL_ADDR +
++				    PPE_PORT_BRIDGE_CTRL_INC * i, 1);
++		ppe_regs_dump_words(s, ppe_dev, "egv",
++				    PPE_PORT_EG_VLAN_TBL_ADDR +
++				    PPE_PORT_EG_VLAN_TBL_INC * i, 1);
++		ppe_regs_dump_words(s, ppe_dev, "l2vp",
++				    PPE_L2_VP_PORT_TBL_ADDR +
++				    PPE_L2_VP_PORT_TBL_INC * i, 2);
++		ppe_regs_dump_words(s, ppe_dev, "l3vp", PPE_L3_VP_PORT_TBL(i), 2);
++		ppe_regs_dump_words(s, ppe_dev, "l3if", PPE_IN_L3_IF_TBL(i), 3);
++		ppe_regs_dump_words(s, ppe_dev, "tlvp", PPE_TL_PORT_VP_TBL(i), 3);
++		seq_putc(s, '\n');
++	}
++
++	for (i = 0; i < PPE_PPPOE_SESSIONS; i++) {
++		regmap_read(ppe_dev->regmap, PPE_PPPOE_SESSION_EXT(i), &val);
++		if (!val)
++			continue;
++		seq_printf(s, "pppoe%d:", i);
++		ppe_regs_dump_words(s, ppe_dev, "s", PPE_PPPOE_SESSION(i), 1);
++		ppe_regs_dump_words(s, ppe_dev, "ext", PPE_PPPOE_SESSION_EXT(i), 1);
++		ppe_regs_dump_words(s, ppe_dev, "ext2", PPE_PPPOE_SESSION_EXT2(i), 1);
++		seq_putc(s, '\n');
++	}
++
++	return 0;
++}
++DEFINE_SHOW_ATTRIBUTE(ppe_flow_regs);
++
 +void ppe_flow_debugfs_init(struct ppe_device *ppe_dev)
 +{
 +	if (!ppe_dev->debugfs_root || !ppe_dev->flow)
@@ -1800,6 +1952,10 @@ Signed-off-by: wackejohn <cao88yu@gmail.com>
 +			    &ppe_flows_fops);
 +	debugfs_create_file("offload", 0400, ppe_dev->debugfs_root, ppe_dev,
 +			    &ppe_offload_fops);
++	debugfs_create_file("l3_if", 0400, ppe_dev->debugfs_root, ppe_dev,
++			    &ppe_l3_if_fops);
++	debugfs_create_file("flow_regs", 0400, ppe_dev->debugfs_root, ppe_dev,
++			    &ppe_flow_regs_fops);
 +}
 +
 +static void ppe_flow_excep_init(struct ppe_device *ppe_dev)
@@ -1812,7 +1968,7 @@ Signed-off-by: wackejohn <cao88yu@gmail.com>
 +	};
 +	DECLARE_BITMAP(on, PPE_L3_EXCEPTIONS) = {};
 +	unsigned long trap = PPE_FLOW_TCP_TRAP;
-+	u32 ctrl[2] = {};
++	u32 ctrl[4] = {};
 +	int bit, n = 0;
 +
 +	for_each_set_bit(bit, &trap, BITS_PER_LONG) {
@@ -1823,10 +1979,19 @@ Signed-off-by: wackejohn <cao88yu@gmail.com>
 +		n++;
 +	}
 +
-+	regmap_write(ppe_dev->regmap, PPE_L4_EXCEP_TCP_FLAGS(0), ctrl[0]);
-+	regmap_write(ppe_dev->regmap, PPE_L4_EXCEP_TCP_FLAGS(2), ctrl[1]);
-+	regmap_write(ppe_dev->regmap, PPE_TPR_L4_EXCEP_TCP_FLAGS(0), ctrl[0]);
-+	regmap_write(ppe_dev->regmap, PPE_TPR_L4_EXCEP_TCP_FLAGS(2), ctrl[1]);
++	/* Fill unused TCP flag slots with an impossible pattern so they never
++	 * match (reset value 0/0 matches every TCP packet).
++	 */
++	for (; n < 8; n++)
++		ctrl[n / 2] |= PPE_L4_EXCEP_NEVER_MATCH
++			       << ((n % 2) * PPE_L4_EXCEP_SLOT_SHIFT);
++
++	for (n = 0; n < 4; n++) {
++		regmap_write(ppe_dev->regmap, PPE_L4_EXCEP_TCP_FLAGS(n * 2),
++			     ctrl[n]);
++		regmap_write(ppe_dev->regmap, PPE_TPR_L4_EXCEP_TCP_FLAGS(n * 2),
++			     ctrl[n]);
++	}
 +
 +	for (n = 0; n < ARRAY_SIZE(rdt); n++)
 +		__set_bit(rdt[n], on);
@@ -1837,15 +2002,47 @@ Signed-off-by: wackejohn <cao88yu@gmail.com>
 +		regmap_write(ppe_dev->regmap, PPE_L3_EXCEP_CMD(n),
 +			     en ? FIELD_PREP(PPE_L3_EXCEP_ACTION,
 +					     PPE_L3_EXCEP_RDT_TO_CPU) : 0);
++		regmap_write(ppe_dev->regmap, PPE_L3_EXCEP_L3_ONLY_EN(n), 0);
++		regmap_write(ppe_dev->regmap, PPE_L3_EXCEP_L2_ONLY_EN(n), 0);
++		regmap_write(ppe_dev->regmap, PPE_L3_EXCEP_L2_FLOW_EN(n), 0);
 +		regmap_write(ppe_dev->regmap, PPE_L3_EXCEP_L3_FLOW_EN(n), en);
++		regmap_write(ppe_dev->regmap, PPE_L2_FLOW_HIT_EXP_CTRL(n), 0);
 +		regmap_write(ppe_dev->regmap, PPE_L3_FLOW_HIT_EXP_CTRL(n), en);
++		regmap_write(ppe_dev->regmap, PPE_L3_FLOW_MISS_EXP_CTRL(n), 0);
++		regmap_write(ppe_dev->regmap, PPE_L2_FLOW_MISS_EXP_CTRL(n), 0);
 +	}
 +}
 +
 +static void ppe_flow_hw_init(struct ppe_device *ppe_dev)
 +{
-+	int type, dir;
++	u32 port_mask = BIT(ppe_dev->num_ports) - 1;
++	int type, dir, p;
 +	u32 ctrl;
++
++	for (p = 0; p < ppe_dev->num_ports && p < PPE_FLOW_MAX_PORTS; p++) {
++		u32 mode = p ? PPE_EG_VLAN_UNMODIFIED : PPE_EG_VLAN_UNTOUCHED;
++
++		regmap_write(ppe_dev->regmap, PPE_CST_STATE(p),
++			     PPE_STP_FORWARDING);
++		regmap_update_bits(ppe_dev->regmap,
++				   PPE_PORT_EG_VLAN_TBL_ADDR +
++				   PPE_PORT_EG_VLAN_TBL_INC * p,
++				   PPE_PORT_EG_VLAN_TBL_CTAG_MODE |
++				   PPE_PORT_EG_VLAN_TBL_STAG_MODE |
++				   PPE_PORT_EG_VLAN_TBL_VSI_TAG_MODE_EN,
++				   FIELD_PREP(PPE_PORT_EG_VLAN_TBL_CTAG_MODE, mode) |
++				   FIELD_PREP(PPE_PORT_EG_VLAN_TBL_STAG_MODE, mode));
++		if (p)
++			regmap_update_bits(ppe_dev->regmap,
++					   PPE_PORT_BRIDGE_CTRL_ADDR +
++					   PPE_PORT_BRIDGE_CTRL_INC * p,
++					   PPE_PORT_BRIDGE_NEW_LRN_EN |
++					   PPE_PORT_BRIDGE_STA_MOVE_LRN_EN |
++					   PPE_PORT_BRIDGE_ISOL |
++					   PPE_PORT_BRIDGE_PROMISC,
++					   FIELD_PREP(PPE_PORT_BRIDGE_ISOL, port_mask) |
++					   PPE_PORT_BRIDGE_PROMISC);
++	}
 +
 +	for (type = 0; type < PPE_FLOW_PKT_TYPES; type++) {
 +		u32 val = 0;
