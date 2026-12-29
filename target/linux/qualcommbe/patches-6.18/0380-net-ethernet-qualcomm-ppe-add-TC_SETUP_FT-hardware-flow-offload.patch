@@ -1,0 +1,1954 @@
+From: wackejohn <cao88yu@gmail.com>
+Subject: [PATCH] net: ethernet: qualcomm: ppe: add TC_SETUP_FT hardware flow offload
+
+Add netfilter flowtable hardware offload (TC_SETUP_FT) support to the
+Qualcomm IPQ9574 APPE (qcom_ppe) driver.
+
+Supports IPv4/IPv6 TCP, UDP, and GRE routed flows, IPv4 SNAT/DNAT,
+802.1Q VLAN push/pop, PPPoE encapsulation/decapsulation via APPE
+PPPOE_SESSION, hardware packet/byte counter reporting (IN_FLOW_CNT_TBL),
+TCP FIN/SYN/RST exception redirection to CPU, and debugfs inspection
+under /sys/kernel/debug/ppe/{flows,offload}.
+
+Signed-off-by: wackejohn <cao88yu@gmail.com>
+---
+--- a/drivers/net/ethernet/qualcomm/ppe/edma_port.c
++++ b/drivers/net/ethernet/qualcomm/ppe/edma_port.c
+@@ -15,6 +15,7 @@
+ #include "edma_cfg_rx.h"
+ #include "edma_cfg_tx.h"
+ #include "edma_port.h"
++#include "ppe_flow.h"
+ #include "ppe_regs.h"
+ 
+ /* Number of netdev queues. */
+@@ -168,13 +169,20 @@
+ static int edma_port_change_mtu(struct net_device *netdev, int mtu)
+ {
+ 	struct edma_port_priv *port_priv = (struct edma_port_priv *)netdev_priv(netdev);
++	int ret;
+ 
+ 	if (!port_priv)
+ 		return -EINVAL;
+ 
++	ret = ppe_port_set_maxframe(port_priv->ppe_port, mtu);
++	if (ret)
++		return ret;
++
+ 	netdev->mtu = mtu;
++	ppe_flow_port_mtu_update(port_priv->ppe_port->ppe_dev,
++				 port_priv->ppe_port->port_id, mtu);
+ 
+-	return ppe_port_set_maxframe(port_priv->ppe_port, mtu);
++	return 0;
+ }
+ 
+ static netdev_features_t edma_port_feature_check(__maybe_unused struct sk_buff *skb,
+@@ -320,6 +328,7 @@
+ 	.ndo_eth_ioctl = edma_port_ioctl,
+ 	.ndo_features_check = edma_port_feature_check,
+ 	.ndo_select_queue = edma_port_select_queue,
++	.ndo_setup_tc = ppe_flow_setup_tc,
+ };
+ 
+ /**
+@@ -393,6 +402,9 @@
+ 	netdev->watchdog_timeo = 5 * HZ;
+ 	netdev->priv_flags |= IFF_LIVE_ADDR_CHANGE;
+ 	netdev->netdev_ops = &edma_port_netdev_ops;
++	netdev->features |= EDMA_NETDEV_FEATURES;
++	netdev->hw_features |= EDMA_NETDEV_FEATURES;
++	netdev->vlan_features |= EDMA_NETDEV_FEATURES;
+ 	netdev->gso_max_segs = GSO_MAX_SEGS;
+ 	edma_set_ethtool_ops(netdev);
+ 
+--- a/drivers/net/ethernet/qualcomm/ppe/edma_port.h
++++ b/drivers/net/ethernet/qualcomm/ppe/edma_port.h
+@@ -14,7 +14,8 @@
+ 					| NETIF_F_RXCSUM \
+ 					| NETIF_F_HW_CSUM \
+ 					| NETIF_F_TSO \
+-					| NETIF_F_TSO6)
++					| NETIF_F_TSO6 \
++					| NETIF_F_HW_TC)
+ 
+ /**
+  * struct edma_port_rx_stats - EDMA Rx per CPU stats for the port.
+--- a/drivers/net/ethernet/qualcomm/ppe/Makefile
++++ b/drivers/net/ethernet/qualcomm/ppe/Makefile
+@@ -4,7 +4,7 @@
+ #
+ 
+ obj-$(CONFIG_QCOM_PPE) += qcom-ppe.o
+-qcom-ppe-objs := ppe.o ppe_config.o ppe_debugfs.o ppe_port.o ppe_api.o
++qcom-ppe-objs := ppe.o ppe_config.o ppe_debugfs.o ppe_flow.o ppe_port.o ppe_api.o
+ 
+ #EDMA
+ qcom-ppe-objs += edma.o edma_cfg_rx.o edma_cfg_tx.o edma_debugfs.o edma_port.o edma_rx.o edma_tx.o edma_ethtool.o
+--- a/drivers/net/ethernet/qualcomm/ppe/ppe.c
++++ b/drivers/net/ethernet/qualcomm/ppe/ppe.c
+@@ -18,6 +18,7 @@
+ #include "ppe.h"
+ #include "ppe_config.h"
+ #include "ppe_debugfs.h"
++#include "ppe_flow.h"
+ #include "ppe_port.h"
+ 
+ #define PPE_PORT_MAX		8
+@@ -211,8 +212,16 @@
+ 	if (ret)
+ 		return dev_err_probe(dev, ret, "EDMA setup failed\n");
+ 
++	ret = ppe_flow_init(ppe_dev);
++	if (ret) {
++		edma_destroy(ppe_dev);
++		return dev_err_probe(dev, ret,
++				     "PPE flow offload initialization failed\n");
++	}
++
+ 	ret = ppe_port_mac_init(ppe_dev);
+ 	if (ret) {
++		ppe_flow_exit(ppe_dev);
+ 		edma_destroy(ppe_dev);
+ 		return dev_err_probe(dev, ret,
+ 				     "PPE Port MAC initialization failed\n");
+@@ -231,6 +240,7 @@
+ 	ppe_dev = platform_get_drvdata(pdev);
+ 	ppe_port_mac_deinit(ppe_dev);
+ 	ppe_debugfs_teardown(ppe_dev);
++	ppe_flow_exit(ppe_dev);
+ 	edma_destroy(ppe_dev);
+ }
+ 
+--- a/drivers/net/ethernet/qualcomm/ppe/ppe_debugfs.c
++++ b/drivers/net/ethernet/qualcomm/ppe/ppe_debugfs.c
+@@ -17,6 +17,7 @@
+ #include "ppe.h"
+ #include "ppe_config.h"
+ #include "ppe_debugfs.h"
++#include "ppe_flow.h"
+ #include "ppe_regs.h"
+ 
+ #define PPE_PKT_CNT_TBL_SIZE				3
+@@ -850,7 +851,10 @@
+ 		dev_err(ppe_dev->dev, "Error in EDMA debugfs setup API. ret: %d\n", ret);
+ 		debugfs_remove_recursive(ppe_dev->debugfs_root);
+ 		ppe_dev->debugfs_root = NULL;
++		return;
+ 	}
++
++	ppe_flow_debugfs_init(ppe_dev);
+ }
+ 
+ void ppe_debugfs_teardown(struct ppe_device *ppe_dev)
+--- a/drivers/net/ethernet/qualcomm/ppe/ppe_flow.c
++++ b/drivers/net/ethernet/qualcomm/ppe/ppe_flow.c
+@@ -0,0 +1,1757 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/*
++ * Hardware flowtable offload (TC_SETUP_FT) for Qualcomm IPQ9574 APPE.
++ *
++ * Implements netfilter flowtable hardware offload using the IPQ9574 APPE
++ * L3 flow engine (IN_FLOW_TBL, HOST_TBL, IN_NEXTHOP_TBL, EG_L3_IF_TBL,
++ * IN_L3_IF_TBL, L3_VP_PORT_TBL, IN_PUB_IP_ADDR_TBL, APPE PPPOE_SESSION,
++ * and IN_FLOW_CNT_TBL).
++ */
++
++#include <linux/bitfield.h>
++#include <linux/debugfs.h>
++#include <linux/delay.h>
++#include <linux/etherdevice.h>
++#include <linux/if_ether.h>
++#include <linux/if_vlan.h>
++#include <linux/ip.h>
++#include <linux/ipv6.h>
++#include <linux/list.h>
++#include <linux/mutex.h>
++#include <linux/netdevice.h>
++#include <linux/regmap.h>
++#include <linux/rhashtable.h>
++#include <linux/seq_file.h>
++#include <linux/slab.h>
++#include <net/flow_offload.h>
++#include <net/pkt_cls.h>
++#include <net/tcp.h>
++
++#include "edma.h"
++#include "edma_port.h"
++#include "ppe.h"
++#include "ppe_flow.h"
++
++/* IPQ9574 (APPE) register bases */
++#define PPE_PTX_BASE			0x020000
++#define PPE_PC_BASE			0x100000
++#define PPE_IPR_BASE			0x1e0000
++#define PPE_L3_BASE			0x200000
++#define PPE_TL_BASE			0x300000
++
++/* Flow control registers (APPE offsets) */
++#define PPE_FLOW_CTRL0			(PPE_L3_BASE + 0x4a8)
++#define   PPE_FLOW_EN			BIT(0)
++#define   PPE_FLOW_HASH_MODE0		GENMASK(2, 1)
++#define   PPE_FLOW_HASH_MODE1		GENMASK(4, 3)
++#define   PPE_FLOW_AGE_TIMER		GENMASK(20, 5)
++#define   PPE_FLOW_AGE_TIMER_UNIT	GENMASK(22, 21)
++#define   PPE_FLOW_CLK_FREQ_MHZ		GENMASK(31, 23)
++#define   PPE_FLOW_AGE_SECS		60
++#define   PPE_FLOW_AGE_UNIT_SEC		2
++
++#define PPE_FLOW_CTRL1(t)		(PPE_L3_BASE + 0x4bc + (t) * 0x4)
++#define   PPE_FLOW_PKT_TYPES		3
++#define   PPE_FLOW_CTRL1_DIRS		5
++#define   PPE_FLOW_CTRL1_DIR_BITS	6
++#define   PPE_FLOW_DIR_WAN_TO_LAN	1
++#define   PPE_FLOW_MISS_ACTION		GENMASK(1, 0)
++#define     PPE_FLOW_MISS_FORWARD	0
++#define   PPE_FLOW_FRAG_BYPASS		BIT(2)
++#define   PPE_FLOW_KEY_SEL		BIT(5)
++
++/* Public IP table for SNAT (APPE offset 0x4d8) */
++#define PPE_IN_PUB_IP_TBL(i)		(PPE_L3_BASE + 0x4d8 + (i) * 0x4)
++#define   PPE_PUB_IP_ENTRIES		16
++
++/* Flow table operation engine (APPE offsets) */
++#define PPE_FLOW_TBL_OP			(PPE_L3_BASE + 0x528)
++#define PPE_FLOW_HOST_TBL_OP		(PPE_L3_BASE + 0x53c)
++#define PPE_FLOW_TBL_OP_DATA(w)		(PPE_L3_BASE + 0x550 + (w) * 0x4)
++#define   PPE_FLOW_TBL_OP_DATA_NUM	11
++#define PPE_FLOW_HOST_TBL_OP_DATA(w)	(PPE_L3_BASE + 0x58c + (w) * 0x4)
++#define   PPE_FLOW_HOST_OP_DATA_NUM	10
++#define PPE_FLOW_TBL_OP_RSLT		(PPE_L3_BASE + 0x5c4)
++
++#define PPE_FLOW_TBL_RD_OP		(PPE_L3_BASE + 0x5ec)
++#define PPE_FLOW_TBL_RD_OP_RSLT		(PPE_L3_BASE + 0x688)
++#define PPE_FLOW_TBL_RD_RSLT_DATA(w)	(PPE_L3_BASE + 0x6b0 + (w) * 0x4)
++
++#define   PPE_FLOW_OP_CMD_ID		GENMASK(3, 0)
++#define   PPE_FLOW_OP_TYPE		GENMASK(7, 5)
++#define     PPE_TBL_OP_ADD		0
++#define     PPE_TBL_OP_DEL		1
++#define     PPE_TBL_OP_GET		2
++#define   PPE_FLOW_OP_HASH_BLOCK	GENMASK(9, 8)
++#define     PPE_FLOW_HASH_BLOCKS	3
++#define   PPE_FLOW_OP_INDEX_MODE	BIT(10)
++#define   PPE_FLOW_OP_HOST_EN		BIT(11)
++#define   PPE_FLOW_OP_ENTRY_IDX		GENMASK(23, 12)
++#define   PPE_FLOW_HOST_OP_HASH_BLOCK	GENMASK(1, 0)
++
++#define   PPE_FLOW_RSLT_CMD_ID		GENMASK(3, 0)
++#define   PPE_FLOW_RSLT_FAIL		BIT(4)
++#define   PPE_FLOW_RSLT_ENTRY_IDX	GENMASK(16, 5)
++#define   PPE_FLOW_RSLT_VALID_CNT	GENMASK(20, 17)
++
++/* Host table operation engine (APPE offsets) */
++#define PPE_HOST_TBL_OP			(PPE_L3_BASE + 0x724)
++#define PPE_HOST_TBL_OP_RSLT		(PPE_L3_BASE + 0x770)
++#define   PPE_HOST_OP_CMD_ID		GENMASK(3, 0)
++#define   PPE_HOST_OP_TYPE		GENMASK(7, 5)
++#define   PPE_HOST_OP_HASH_BLOCK	GENMASK(9, 8)
++#define   PPE_HOST_OP_INDEX_MODE	BIT(10)
++#define   PPE_HOST_OP_ENTRY_IDX		GENMASK(23, 11)
++#define   PPE_HOST_RSLT_CMD_ID		GENMASK(3, 0)
++#define   PPE_HOST_RSLT_FAIL		BIT(4)
++#define   PPE_HOST_RSLT_VALID_CNT	GENMASK(21, 18)
++
++/* L3 / L4 exception handling (APPE offsets) */
++#define PPE_L4_EXCEP_TCP_FLAGS(n)	(PPE_IPR_BASE + 0x28 + ((n) / 2) * 0x4)
++#define   PPE_L4_EXCEP_FLAGS		GENMASK(5, 0)
++#define   PPE_L4_EXCEP_MASK		GENMASK(13, 8)
++#define   PPE_L4_EXCEP_SLOT_SHIFT	16
++#define PPE_L3_EXCEPTIONS		72
++#define PPE_L3_EXCEP_CMD(e)		(PPE_L3_BASE + 0x81c + (e) * 0x4)
++#define   PPE_L3_EXCEP_ACTION		GENMASK(1, 0)
++#define     PPE_L3_EXCEP_RDT_TO_CPU	3
++#define PPE_L3_EXCEP_L3_FLOW_EN(e)	(PPE_L3_BASE + 0xcdc + (e) * 0x4)
++#define PPE_L3_FLOW_HIT_EXP_CTRL(e)	(PPE_L3_BASE + 0x1678 + (e) * 0x4)
++#define PPE_EXCEP_TCP_FLAGS(n)		(48 + (n))
++#define PPE_FLOW_TCP_TRAP		(TCPHDR_FIN | TCPHDR_SYN | TCPHDR_RST)
++
++/* L3 VP port table (APPE offset 0x4000, 4 words, stride 0x10) */
++#define PPE_L3_VP_PORT_TBL(p)		(PPE_L3_BASE + 0x4000 + (p) * 0x10)
++#define   PPE_L3_VP_PORT_WORDS		4
++#define   PPE_L3_VP_L3_IF_VALID		BIT(0)
++#define   PPE_L3_VP_L3_IF_IDX		GENMASK(8, 1)
++
++/* Ingress L3 interface table (APPE offset 0x6000, 3 words, stride 0x10) */
++#define PPE_IN_L3_IF_TBL(i)		(PPE_L3_BASE + 0x6000 + (i) * 0x10)
++#define   PPE_IN_L3_IF_ENTRIES		256
++#define   PPE_IN_L3_IF_WORDS		3
++#define   PPE_L3_IF_W0_MRU		GENMASK(13, 0)
++#define   PPE_L3_IF_W0_MTU		GENMASK(27, 14)
++#define   PPE_L3_IF_W0_IPV4_ROUTE_EN	BIT(29)
++#define   PPE_L3_IF_W0_IPV6_ROUTE_EN	BIT(30)
++#define   PPE_L3_IF_W1_TTL_EXCEED_CMD	GENMASK(1, 0)
++#define     PPE_L3_IF_TTL_TO_CPU	3
++#define   PPE_L3_IF_W1_MAC_BITMAP	GENMASK(10, 3)
++#define   PPE_L3_IF_W1_PPPOE_EN		BIT(11)
++#define   PPE_L3_IF_W1_DMAC_CHECK_DIS	BIT(12)
++#define   PPE_L3_IF_W1_MRU_IPV6		GENMASK(31, 18)
++#define   PPE_L3_IF_W2_MTU_IPV6		GENMASK(13, 0)
++
++/* Egress L3 interface table (APPE offset PTX + 0x3000, 3 words, stride 0x10) */
++#define PPE_EG_L3_IF_TBL(i)		(PPE_PTX_BASE + 0x3000 + (i) * 0x10)
++#define   PPE_EG_L3_IF_ENTRIES		256
++#define   PPE_EG_L3_IF_BASE		16
++#define   PPE_EG_L3_IF_WORDS		3
++#define   PPE_EG_L3_IF_MAC_OFF		0
++#define   PPE_EG_L3_IF_MAC_LEN		48
++#define   PPE_EG_L3_IF_SESSION_OFF	48
++#define   PPE_EG_L3_IF_SESSION_LEN	16
++#define   PPE_EG_L3_IF_PPPOE_EN_OFF	64
++#define   PPE_EG_L3_IF_PPPOE_EN_LEN	1
++
++/* APPE PPPoE session table (TL + 0x6800..0x6e00, 64 entries) */
++#define PPE_PPPOE_SESSIONS		64
++#define PPE_PPPOE_SESSION(i)		(PPE_TL_BASE + 0x6800 + (i) * 0x8)
++#define   PPE_PPPOE_SID			GENMASK(15, 0)
++#define   PPE_PPPOE_PORT_BITMAP		GENMASK(23, 16)
++#define   PPE_PPPOE_PORT_TYPE		GENMASK(25, 24)
++#define PPE_PPPOE_SESSION_EXT(i)	(PPE_TL_BASE + 0x6a00 + (i) * 0x4)
++#define   PPE_PPPOE_EXT_UC_VALID	BIT(1)
++#define PPE_PPPOE_SESSION_EXT1(i)	(PPE_TL_BASE + 0x6c00 + (i) * 0x4)
++#define PPE_PPPOE_SESSION_EXT2(i)	(PPE_TL_BASE + 0x6e00 + (i) * 0x4)
++#define   PPE_PPPOE_EXT2_L3_IF_IDX	GENMASK(15, 8)
++#define   PPE_PPPOE_EXT2_L3_IF_VALID	BIT(16)
++
++/* Flow table flat mapping (4096 entries) */
++#define PPE_IN_FLOW_TBL(i)		(PPE_L3_BASE + 0x40000 + (i) * 0x20)
++#define   PPE_FLOW_ENTRIES		4096
++#define   PPE_HOST_ENTRIES		6144
++#define   PPE_FLOW_ENTRY_WORDS_V4	6
++#define   PPE_FLOW_ENTRY_WORDS_V6	9
++#define   PPE_HOST_ENTRY_WORDS_V4	3
++#define   PPE_HOST_ENTRY_WORDS_V6	5
++
++/* Flow entry bit layout (verified against APPE in_flow_tbl_0 / ipv6_5tuple) */
++#define PPE_FLOW_E_VALID_OFF		0
++#define PPE_FLOW_E_VALID_LEN		1
++#define PPE_FLOW_E_TYPE_OFF		1
++#define PPE_FLOW_E_TYPE_LEN		1
++#define PPE_FLOW_E_TYPE_IPV6		BIT(1)
++#define PPE_FLOW_E_HOST_IDX_OFF		3
++#define PPE_FLOW_E_HOST_IDX_LEN		13
++#define PPE_FLOW_E_PROTO_OFF		16
++#define PPE_FLOW_E_PROTO_LEN		2
++#define   PPE_FLOW_PROTO_OTHER		0
++#define   PPE_FLOW_PROTO_TCP		1
++#define   PPE_FLOW_PROTO_UDP		2
++#define PPE_FLOW_E_AGE_OFF		18
++#define PPE_FLOW_E_AGE_LEN		2
++#define PPE_FLOW_E_AGE_MASK		GENMASK(19, 18)
++#define   PPE_FLOW_AGE_MAX		3
++#define PPE_FLOW_E_SRC_IF_VALID_OFF	20
++#define PPE_FLOW_E_SRC_IF_VALID_LEN	1
++#define PPE_FLOW_E_SRC_IF_OFF		21
++#define PPE_FLOW_E_SRC_IF_LEN		8
++#define PPE_FLOW_E_FWD_TYPE_OFF		29
++#define PPE_FLOW_E_FWD_TYPE_LEN		3
++#define   PPE_FLOW_FWD_SNAT		1
++#define   PPE_FLOW_FWD_DNAT		2
++#define   PPE_FLOW_FWD_ROUTE		3
++#define PPE_FLOW_E_NEXTHOP_OFF		32
++#define PPE_FLOW_E_NEXTHOP_LEN		12
++#define PPE_FLOW_E_NEW_PORT_OFF		44
++#define PPE_FLOW_E_NEW_PORT_LEN		16
++#define PPE_FLOW_E_IPV4_OFF		76
++#define PPE_FLOW_E_IPV4_LEN		32
++#define PPE_FLOW_E_SPORT_OFF		108
++#define PPE_FLOW_E_SPORT_LEN		16
++#define PPE_FLOW_E_DPORT_OFF		124
++#define PPE_FLOW_E_DPORT_LEN		16
++#define PPE_FLOW_E_IP_PROTO_OFF		108
++#define PPE_FLOW_E_IP_PROTO_LEN		8
++#define PPE_FLOW_E_IPV6_OFF		140
++
++/* Host entry bit layout (verified against APPE host_tbl / host_ipv6_tbl) */
++#define PPE_HOST_E_VALID_OFF		0
++#define PPE_HOST_E_VALID_LEN		1
++#define PPE_HOST_E_KEY_TYPE_OFF		1
++#define PPE_HOST_E_KEY_TYPE_LEN		2
++#define   PPE_HOST_KEY_IPV4		0
++#define   PPE_HOST_KEY_IPV6		2
++#define PPE_HOST_E_IPV4_OFF		32
++#define PPE_HOST_E_IPV4_LEN		32
++#define PPE_HOST_E_IPV6_OFF		22
++
++/* Nexthop table (2560 entries, 4 words, stride 0x20) */
++#define PPE_IN_NEXTHOP_TBL(i)		(PPE_L3_BASE + 0x60000 + (i) * 0x20)
++#define   PPE_NEXTHOP_ENTRIES		2560
++#define   PPE_NEXTHOP_WORDS		4
++#define   PPE_NEXTHOP_TYPE_OFF		0
++#define   PPE_NEXTHOP_TYPE_LEN		1
++#define     PPE_NEXTHOP_TYPE_PORT	1
++#define   PPE_NEXTHOP_PORT_OFF		1
++#define   PPE_NEXTHOP_PORT_LEN		8
++#define   PPE_NEXTHOP_POST_L3_IF_OFF	9
++#define   PPE_NEXTHOP_POST_L3_IF_LEN	8
++#define   PPE_NEXTHOP_CTAG_FMT_OFF	31
++#define   PPE_NEXTHOP_CTAG_FMT_LEN	1
++#define   PPE_NEXTHOP_CVID_OFF		32
++#define   PPE_NEXTHOP_CVID_LEN		12
++#define   PPE_NEXTHOP_PUB_IP_IDX_OFF	44
++#define   PPE_NEXTHOP_PUB_IP_IDX_LEN	4
++#define   PPE_NEXTHOP_MAC_OFF		48
++#define   PPE_NEXTHOP_MAC_LEN		48
++#define   PPE_NEXTHOP_DNAT_IP_OFF	96
++#define   PPE_NEXTHOP_DNAT_IP_LEN	32
++
++/* Flow counter table (PC + 0x20000, 4096 entries, stride 0x10) */
++#define PPE_IN_FLOW_CNT_TBL(i)		(PPE_PC_BASE + 0x20000 + (i) * 0x10)
++#define   PPE_FLOW_CNT_WORDS		3
++#define   PPE_FLOW_CNT_BYTES_HI		GENMASK(7, 0)
++#define   PPE_FLOW_CNT_BYTES_MASK	GENMASK_ULL(39, 0)
++
++#define PPE_FLOW_OP_RETRIES		1000
++#define PPE_FLOW_MAX_PORTS		8
++
++enum ppe_flow_reject {
++	PPE_REJECT_INGRESS_PORT,
++	PPE_REJECT_KEY,
++	PPE_REJECT_PROTO,
++	PPE_REJECT_ACTION,
++	PPE_REJECT_L2,
++	PPE_REJECT_EGRESS_PORT,
++	PPE_REJECT_NAT_BOTH,
++	PPE_REJECT_NAT_IPV6,
++	PPE_REJECT_RESOURCE,
++	PPE_REJECT_HW_OP,
++	PPE_REJECT_MAX,
++};
++
++static const char * const ppe_flow_reject_name[PPE_REJECT_MAX] = {
++	[PPE_REJECT_INGRESS_PORT]	= "ingress_not_ppe_port",
++	[PPE_REJECT_KEY]		= "unsupported_match",
++	[PPE_REJECT_PROTO]		= "unsupported_protocol",
++	[PPE_REJECT_ACTION]		= "unsupported_action",
++	[PPE_REJECT_L2]			= "no_egress_l2_header",
++	[PPE_REJECT_EGRESS_PORT]	= "egress_not_ppe_port",
++	[PPE_REJECT_NAT_BOTH]		= "snat_and_dnat",
++	[PPE_REJECT_NAT_IPV6]		= "ipv6_nat",
++	[PPE_REJECT_RESOURCE]		= "table_full",
++	[PPE_REJECT_HW_OP]		= "hardware_op_failed",
++};
++
++struct ppe_res {
++	u32 words[PPE_NEXTHOP_WORDS];
++	u32 refcount;
++};
++
++struct ppe_pppoe_res {
++	u16 sid;
++	u8 port;
++	u32 refcount;
++};
++
++struct ppe_flow_data {
++	struct ethhdr eth;
++	u16 addr_type;
++	u8 l4proto;
++
++	__be32 v4_src, v4_dst, v4_src_new, v4_dst_new;
++	struct in6_addr v6_src, v6_dst;
++	__be16 sport, dport, sport_new, dport_new;
++
++	u16 vlan_id;
++	bool vlan_valid;
++	u16 pppoe_sid;
++	bool pppoe_valid;
++
++	struct net_device *odev;
++};
++
++struct ppe_flow_entry {
++	struct rhash_head node;
++	struct list_head list;
++	struct flow_block *block;
++	unsigned long cookie;
++	u32 index;
++	u32 host_index;
++	u32 words[PPE_FLOW_ENTRY_WORDS_V6];
++	u8 nwords;
++	u8 iport;
++	u8 oport;
++	int nexthop;
++	int eg_l3_if;
++	int pub_ip;
++	int session;
++	u64 packets;
++	u64 bytes;
++	unsigned long last_used;
++};
++
++struct ppe_flow_block {
++	struct ppe_device *ppe_dev;
++	struct flow_block *block;
++	struct net *net;
++};
++
++struct ppe_flow_ctx {
++	struct mutex lock;
++	struct rhashtable flow_table;
++	struct list_head flow_list;
++	struct list_head block_cb_list;
++	u32 cmd_id;
++
++	u32 port_in_ref[PPE_FLOW_MAX_PORTS];
++	u32 *host_ref;
++	struct ppe_res *nexthop;
++	struct ppe_res *eg_l3_if;
++	struct ppe_res pub_ip[PPE_PUB_IP_ENTRIES];
++	struct ppe_pppoe_res pppoe[PPE_PPPOE_SESSIONS];
++
++	u32 offloaded;
++	u32 reinstalled;
++	u32 destroy_miss;
++	u32 reject[PPE_REJECT_MAX];
++};
++
++static const struct rhashtable_params ppe_flow_ht_params = {
++	.head_offset = offsetof(struct ppe_flow_entry, node),
++	.key_offset = offsetof(struct ppe_flow_entry, cookie),
++	.key_len = sizeof(unsigned long),
++	.automatic_shrinking = true,
++};
++
++static void ppe_entry_set(u32 *words, u32 offset, u32 len, u64 val)
++{
++	u32 w = offset / 32;
++	u32 bit = offset % 32;
++
++	while (len) {
++		u32 chunk = min_t(u32, len, 32 - bit);
++		u32 mask = chunk == 32 ? U32_MAX : (BIT(chunk) - 1);
++
++		words[w] &= ~(mask << bit);
++		words[w] |= ((u32)val & mask) << bit;
++
++		val >>= chunk;
++		len -= chunk;
++		w++;
++		bit = 0;
++	}
++}
++
++static u64 ppe_entry_get(const u32 *words, u32 offset, u32 len)
++{
++	u32 w = offset / 32;
++	u32 bit = offset % 32;
++	u64 val = 0;
++	u32 shift = 0;
++
++	while (len) {
++		u32 chunk = min_t(u32, len, 32 - bit);
++		u32 mask = chunk == 32 ? U32_MAX : (BIT(chunk) - 1);
++
++		val |= (u64)((words[w] >> bit) & mask) << shift;
++
++		shift += chunk;
++		len -= chunk;
++		w++;
++		bit = 0;
++	}
++
++	return val;
++}
++
++static void ppe_entry_set_addr6(u32 *words, u32 offset,
++				const struct in6_addr *addr)
++{
++	int i;
++
++	for (i = 3; i >= 0; i--)
++		ppe_entry_set(words, offset + (3 - i) * 32, 32,
++			      ntohl(addr->s6_addr32[i]));
++}
++
++static void ppe_tbl_write(struct ppe_device *ppe_dev, u32 reg,
++			  const u32 *words, int nwords)
++{
++	int i;
++
++	for (i = 0; i < nwords; i++)
++		regmap_write(ppe_dev->regmap, reg + i * 4, words[i]);
++}
++
++static void ppe_tbl_clear(struct ppe_device *ppe_dev, u32 reg, int nwords)
++{
++	int i;
++
++	for (i = 0; i < nwords; i++)
++		regmap_write(ppe_dev->regmap, reg + i * 4, 0);
++}
++
++static int ppe_res_get(struct ppe_res *tbl, u32 count, const u32 *words,
++		       int nwords)
++{
++	int free_idx = -1;
++	u32 i;
++
++	for (i = 0; i < count; i++) {
++		if (!tbl[i].refcount) {
++			if (free_idx < 0)
++				free_idx = i;
++			continue;
++		}
++		if (!memcmp(tbl[i].words, words, nwords * sizeof(*words))) {
++			tbl[i].refcount++;
++			return i;
++		}
++	}
++
++	if (free_idx < 0)
++		return -ENOSPC;
++
++	memcpy(tbl[free_idx].words, words, nwords * sizeof(*words));
++	tbl[free_idx].refcount = 1;
++
++	return free_idx;
++}
++
++static bool ppe_res_put(struct ppe_res *tbl, int idx)
++{
++	if (idx < 0)
++		return false;
++
++	return --tbl[idx].refcount == 0;
++}
++
++static u32 ppe_flow_next_cmd_id(struct ppe_flow_ctx *ctx)
++{
++	ctx->cmd_id = (ctx->cmd_id + 1) & PPE_FLOW_RSLT_CMD_ID;
++
++	return ctx->cmd_id;
++}
++
++static int ppe_flow_op_wait(struct ppe_device *ppe_dev, u32 rslt_reg,
++			    u32 cmd_id, u32 *rslt)
++{
++	u32 val;
++	int i;
++
++	for (i = 0; i < PPE_FLOW_OP_RETRIES; i++) {
++		regmap_read(ppe_dev->regmap, rslt_reg, &val);
++		if (FIELD_GET(PPE_FLOW_RSLT_VALID_CNT, val) &&
++		    FIELD_GET(PPE_FLOW_RSLT_CMD_ID, val) == cmd_id) {
++			*rslt = val;
++			return 0;
++		}
++		udelay(1);
++	}
++
++	return -ETIMEDOUT;
++}
++
++static int ppe_flow_hw_op(struct ppe_device *ppe_dev, u32 op_type,
++			  const u32 *entry, int nentry,
++			  const u32 *host, int nhost,
++			  u32 *index, u32 *host_index)
++{
++	struct ppe_flow_ctx *ctx = ppe_dev->flow;
++	u32 cmd_id, rslt, val;
++	int ret, i;
++
++	lockdep_assert_held(&ctx->lock);
++
++	for (i = 0; i < PPE_FLOW_HOST_OP_DATA_NUM; i++)
++		regmap_write(ppe_dev->regmap, PPE_FLOW_HOST_TBL_OP_DATA(i),
++			     i < nhost ? host[i] : 0);
++	regmap_write(ppe_dev->regmap, PPE_FLOW_HOST_TBL_OP,
++		     FIELD_PREP(PPE_FLOW_HOST_OP_HASH_BLOCK,
++				PPE_FLOW_HASH_BLOCKS));
++
++	for (i = 0; i < PPE_FLOW_TBL_OP_DATA_NUM; i++)
++		regmap_write(ppe_dev->regmap, PPE_FLOW_TBL_OP_DATA(i),
++			     i < nentry ? entry[i] : 0);
++
++	cmd_id = ppe_flow_next_cmd_id(ctx);
++	regmap_write(ppe_dev->regmap, PPE_FLOW_TBL_OP,
++		     FIELD_PREP(PPE_FLOW_OP_CMD_ID, cmd_id) |
++		     FIELD_PREP(PPE_FLOW_OP_TYPE, op_type) |
++		     FIELD_PREP(PPE_FLOW_OP_HASH_BLOCK, PPE_FLOW_HASH_BLOCKS) |
++		     PPE_FLOW_OP_HOST_EN);
++
++	ret = ppe_flow_op_wait(ppe_dev, PPE_FLOW_TBL_OP_RSLT, cmd_id, &rslt);
++	if (ret)
++		return ret;
++
++	if (rslt & PPE_FLOW_RSLT_FAIL)
++		return -ENOENT;
++
++	if (index)
++		*index = FIELD_GET(PPE_FLOW_RSLT_ENTRY_IDX, rslt);
++
++	if (index && host_index) {
++		regmap_read(ppe_dev->regmap, PPE_IN_FLOW_TBL(*index), &val);
++		*host_index = ppe_entry_get(&val, PPE_FLOW_E_HOST_IDX_OFF,
++					    PPE_FLOW_E_HOST_IDX_LEN);
++	}
++
++	return 0;
++}
++
++static int ppe_flow_entry_read(struct ppe_device *ppe_dev, u32 index,
++			       u32 *words, int nwords)
++{
++	struct ppe_flow_ctx *ctx = ppe_dev->flow;
++	u32 cmd_id, rslt;
++	int ret, i;
++
++	lockdep_assert_held(&ctx->lock);
++
++	cmd_id = ppe_flow_next_cmd_id(ctx);
++	regmap_write(ppe_dev->regmap, PPE_FLOW_TBL_RD_OP,
++		     FIELD_PREP(PPE_FLOW_OP_CMD_ID, cmd_id) |
++		     FIELD_PREP(PPE_FLOW_OP_TYPE, PPE_TBL_OP_GET) |
++		     FIELD_PREP(PPE_FLOW_OP_HASH_BLOCK, PPE_FLOW_HASH_BLOCKS) |
++		     PPE_FLOW_OP_INDEX_MODE |
++		     FIELD_PREP(PPE_FLOW_OP_ENTRY_IDX, index));
++
++	ret = ppe_flow_op_wait(ppe_dev, PPE_FLOW_TBL_RD_OP_RSLT, cmd_id, &rslt);
++	if (ret)
++		return ret;
++
++	if (rslt & PPE_FLOW_RSLT_FAIL)
++		return -ENOENT;
++
++	for (i = 0; i < nwords; i++)
++		regmap_read(ppe_dev->regmap, PPE_FLOW_TBL_RD_RSLT_DATA(i),
++			    &words[i]);
++
++	return 0;
++}
++
++static int ppe_flow_entry_delete(struct ppe_device *ppe_dev, u32 index)
++{
++	struct ppe_flow_ctx *ctx = ppe_dev->flow;
++	u32 cmd_id, rslt;
++	int ret;
++
++	lockdep_assert_held(&ctx->lock);
++
++	cmd_id = ppe_flow_next_cmd_id(ctx);
++	regmap_write(ppe_dev->regmap, PPE_FLOW_TBL_OP,
++		     FIELD_PREP(PPE_FLOW_OP_CMD_ID, cmd_id) |
++		     FIELD_PREP(PPE_FLOW_OP_TYPE, PPE_TBL_OP_DEL) |
++		     FIELD_PREP(PPE_FLOW_OP_HASH_BLOCK, PPE_FLOW_HASH_BLOCKS) |
++		     PPE_FLOW_OP_INDEX_MODE |
++		     FIELD_PREP(PPE_FLOW_OP_ENTRY_IDX, index));
++
++	ret = ppe_flow_op_wait(ppe_dev, PPE_FLOW_TBL_OP_RSLT, cmd_id, &rslt);
++	if (ret)
++		return ret;
++
++	return (rslt & PPE_FLOW_RSLT_FAIL) ? -ENOENT : 0;
++}
++
++static int ppe_host_del(struct ppe_device *ppe_dev, u32 index)
++{
++	struct ppe_flow_ctx *ctx = ppe_dev->flow;
++	u32 cmd_id, val;
++	int i;
++
++	lockdep_assert_held(&ctx->lock);
++
++	cmd_id = ppe_flow_next_cmd_id(ctx);
++	regmap_write(ppe_dev->regmap, PPE_HOST_TBL_OP,
++		     FIELD_PREP(PPE_HOST_OP_CMD_ID, cmd_id) |
++		     FIELD_PREP(PPE_HOST_OP_TYPE, PPE_TBL_OP_DEL) |
++		     FIELD_PREP(PPE_HOST_OP_HASH_BLOCK, PPE_FLOW_HASH_BLOCKS) |
++		     PPE_HOST_OP_INDEX_MODE |
++		     FIELD_PREP(PPE_HOST_OP_ENTRY_IDX, index));
++
++	for (i = 0; i < PPE_FLOW_OP_RETRIES; i++) {
++		regmap_read(ppe_dev->regmap, PPE_HOST_TBL_OP_RSLT, &val);
++		if (FIELD_GET(PPE_HOST_RSLT_VALID_CNT, val) &&
++		    FIELD_GET(PPE_HOST_RSLT_CMD_ID, val) == cmd_id)
++			return (val & PPE_HOST_RSLT_FAIL) ? -ENOENT : 0;
++		udelay(1);
++	}
++
++	return -ETIMEDOUT;
++}
++
++static void ppe_flow_counter_read(struct ppe_device *ppe_dev, u32 index,
++				  u64 *packets, u64 *bytes)
++{
++	u32 lo, hi, hi2;
++
++	regmap_read(ppe_dev->regmap, PPE_IN_FLOW_CNT_TBL(index), &lo);
++	*packets = lo;
++
++	regmap_read(ppe_dev->regmap, PPE_IN_FLOW_CNT_TBL(index) + 8, &hi);
++	do {
++		hi2 = hi;
++		regmap_read(ppe_dev->regmap, PPE_IN_FLOW_CNT_TBL(index) + 4, &lo);
++		regmap_read(ppe_dev->regmap, PPE_IN_FLOW_CNT_TBL(index) + 8, &hi);
++	} while (hi != hi2);
++
++	*bytes = lo | ((u64)FIELD_GET(PPE_FLOW_CNT_BYTES_HI, hi) << 32);
++}
++
++static void ppe_flow_counter_clear(struct ppe_device *ppe_dev, u32 index)
++{
++	ppe_tbl_clear(ppe_dev, PPE_IN_FLOW_CNT_TBL(index), PPE_FLOW_CNT_WORDS);
++}
++
++static int ppe_flow_entry_age(struct ppe_device *ppe_dev,
++			      struct ppe_flow_entry *entry)
++{
++	u32 w[PPE_FLOW_ENTRY_WORDS_V6];
++	u32 age;
++	int ret;
++
++	ret = ppe_flow_entry_read(ppe_dev, entry->index, w, entry->nwords);
++	if (ret)
++		return ret;
++
++	age = FIELD_GET(PPE_FLOW_E_AGE_MASK, w[0]);
++	w[0] &= ~PPE_FLOW_E_AGE_MASK;
++
++	if (memcmp(w, entry->words, entry->nwords * sizeof(*w)))
++		return -ENOENT;
++
++	return age;
++}
++
++static void ppe_in_l3_if_write(struct ppe_device *ppe_dev, u32 idx, u32 mtu,
++			       bool ingress)
++{
++	u32 words[PPE_IN_L3_IF_WORDS] = {};
++
++	mtu = min_t(u32, mtu, FIELD_MAX(PPE_L3_IF_W0_MRU));
++
++	words[0] = FIELD_PREP(PPE_L3_IF_W0_MRU, mtu) |
++		   FIELD_PREP(PPE_L3_IF_W0_MTU, mtu);
++	words[1] = FIELD_PREP(PPE_L3_IF_W1_MRU_IPV6, mtu);
++	words[2] = FIELD_PREP(PPE_L3_IF_W2_MTU_IPV6, mtu);
++
++	if (ingress) {
++		words[0] |= PPE_L3_IF_W0_IPV4_ROUTE_EN |
++			    PPE_L3_IF_W0_IPV6_ROUTE_EN;
++		words[1] |= FIELD_PREP(PPE_L3_IF_W1_TTL_EXCEED_CMD,
++				       PPE_L3_IF_TTL_TO_CPU) |
++			    FIELD_PREP(PPE_L3_IF_W1_MAC_BITMAP, 0xff) |
++			    PPE_L3_IF_W1_PPPOE_EN |
++			    PPE_L3_IF_W1_DMAC_CHECK_DIS;
++	}
++
++	ppe_tbl_write(ppe_dev, PPE_IN_L3_IF_TBL(idx), words,
++		      PPE_IN_L3_IF_WORDS);
++}
++
++static struct net_device *ppe_flow_port_netdev(struct ppe_device *ppe_dev,
++					       int port_id)
++{
++	if (!edma_ctx || !edma_ctx->netdev_arr || port_id < 1 ||
++	    port_id >= ppe_dev->num_ports || port_id >= PPE_FLOW_MAX_PORTS)
++		return NULL;
++
++	return edma_ctx->netdev_arr[port_id - 1];
++}
++
++static int ppe_flow_port_by_ifindex(struct ppe_device *ppe_dev,
++				    const struct net *net, int ifindex)
++{
++	int port_id;
++
++	if (!edma_ctx || !edma_ctx->netdev_arr || !ifindex)
++		return -EOPNOTSUPP;
++
++	for (port_id = 1; port_id < ppe_dev->num_ports &&
++	     port_id < PPE_FLOW_MAX_PORTS; port_id++) {
++		struct net_device *ndev = edma_ctx->netdev_arr[port_id - 1];
++
++		if (ndev && ndev->ifindex == ifindex &&
++		    net_eq(dev_net(ndev), net))
++			return port_id;
++	}
++
++	return -EOPNOTSUPP;
++}
++
++static void ppe_flow_ingress_port_get(struct ppe_device *ppe_dev, int port_id)
++{
++	struct ppe_flow_ctx *ctx = ppe_dev->flow;
++	struct net_device *ndev;
++	u32 vp_words[PPE_L3_VP_PORT_WORDS] = {};
++	u32 mtu;
++
++	if (++ctx->port_in_ref[port_id] > 1)
++		return;
++
++	ndev = ppe_flow_port_netdev(ppe_dev, port_id);
++	mtu = (ndev ? READ_ONCE(ndev->mtu) : ETH_DATA_LEN) + ETH_HLEN + VLAN_HLEN;
++
++	ppe_in_l3_if_write(ppe_dev, port_id, mtu, true);
++
++	vp_words[0] = PPE_L3_VP_L3_IF_VALID |
++		      FIELD_PREP(PPE_L3_VP_L3_IF_IDX, port_id);
++	ppe_tbl_write(ppe_dev, PPE_L3_VP_PORT_TBL(port_id), vp_words,
++		      PPE_L3_VP_PORT_WORDS);
++}
++
++static void ppe_flow_ingress_port_put(struct ppe_device *ppe_dev, int port_id)
++{
++	struct ppe_flow_ctx *ctx = ppe_dev->flow;
++
++	if (!ctx->port_in_ref[port_id])
++		return;
++
++	if (--ctx->port_in_ref[port_id] > 0)
++		return;
++
++	ppe_tbl_clear(ppe_dev, PPE_L3_VP_PORT_TBL(port_id),
++		      PPE_L3_VP_PORT_WORDS);
++	ppe_tbl_clear(ppe_dev, PPE_IN_L3_IF_TBL(port_id), PPE_IN_L3_IF_WORDS);
++}
++
++void ppe_flow_port_mtu_update(struct ppe_device *ppe_dev, int port_id,
++			      unsigned int mtu)
++{
++	struct ppe_flow_ctx *ctx;
++
++	if (!ppe_dev || !ppe_dev->flow || port_id < 1 ||
++	    port_id >= PPE_FLOW_MAX_PORTS)
++		return;
++
++	ctx = ppe_dev->flow;
++	mutex_lock(&ctx->lock);
++	if (ctx->port_in_ref[port_id])
++		ppe_in_l3_if_write(ppe_dev, port_id,
++				   mtu + ETH_HLEN + VLAN_HLEN, true);
++	mutex_unlock(&ctx->lock);
++}
++
++static int ppe_pppoe_session_get(struct ppe_device *ppe_dev, int port_id,
++				 u16 sid)
++{
++	struct ppe_flow_ctx *ctx = ppe_dev->flow;
++	int i, free_idx = -1;
++
++	for (i = 0; i < PPE_PPPOE_SESSIONS; i++) {
++		if (!ctx->pppoe[i].refcount) {
++			if (free_idx < 0)
++				free_idx = i;
++			continue;
++		}
++		if (ctx->pppoe[i].port == port_id && ctx->pppoe[i].sid == sid) {
++			ctx->pppoe[i].refcount++;
++			return i;
++		}
++	}
++
++	if (free_idx < 0)
++		return -ENOSPC;
++
++	ctx->pppoe[free_idx].port = port_id;
++	ctx->pppoe[free_idx].sid = sid;
++	ctx->pppoe[free_idx].refcount = 1;
++
++	/* Ensure the WAN port has its ingress L3 interface active so reverse
++	 * PPPoE frames decapsulated by APPE resolve to its L3 interface.
++	 */
++	ppe_flow_ingress_port_get(ppe_dev, port_id);
++
++	regmap_write(ppe_dev->regmap, PPE_PPPOE_SESSION(free_idx),
++		     FIELD_PREP(PPE_PPPOE_SID, sid) |
++		     FIELD_PREP(PPE_PPPOE_PORT_BITMAP, BIT(port_id)) |
++		     FIELD_PREP(PPE_PPPOE_PORT_TYPE, 0));
++	regmap_write(ppe_dev->regmap, PPE_PPPOE_SESSION_EXT1(free_idx), 0);
++	regmap_write(ppe_dev->regmap, PPE_PPPOE_SESSION_EXT2(free_idx),
++		     FIELD_PREP(PPE_PPPOE_EXT2_L3_IF_IDX, port_id) |
++		     PPE_PPPOE_EXT2_L3_IF_VALID);
++	regmap_write(ppe_dev->regmap, PPE_PPPOE_SESSION_EXT(free_idx),
++		     PPE_PPPOE_EXT_UC_VALID);
++
++	return free_idx;
++}
++
++static void ppe_pppoe_session_put(struct ppe_device *ppe_dev, int idx)
++{
++	struct ppe_flow_ctx *ctx = ppe_dev->flow;
++
++	if (idx < 0 || !ctx->pppoe[idx].refcount)
++		return;
++
++	if (--ctx->pppoe[idx].refcount > 0)
++		return;
++
++	regmap_write(ppe_dev->regmap, PPE_PPPOE_SESSION_EXT(idx), 0);
++	regmap_write(ppe_dev->regmap, PPE_PPPOE_SESSION_EXT2(idx), 0);
++	regmap_write(ppe_dev->regmap, PPE_PPPOE_SESSION_EXT1(idx), 0);
++	regmap_write(ppe_dev->regmap, PPE_PPPOE_SESSION(idx), 0);
++
++	ppe_flow_ingress_port_put(ppe_dev, ctx->pppoe[idx].port);
++}
++
++static void ppe_flow_free_egress(struct ppe_device *ppe_dev,
++				 struct ppe_flow_entry *entry)
++{
++	struct ppe_flow_ctx *ctx = ppe_dev->flow;
++
++	if (entry->session >= 0) {
++		ppe_pppoe_session_put(ppe_dev, entry->session);
++		entry->session = -1;
++	}
++
++	if (ppe_res_put(ctx->nexthop, entry->nexthop))
++		ppe_tbl_clear(ppe_dev, PPE_IN_NEXTHOP_TBL(entry->nexthop),
++			      PPE_NEXTHOP_WORDS);
++	entry->nexthop = -1;
++
++	if (ppe_res_put(ctx->eg_l3_if, entry->eg_l3_if)) {
++		ppe_tbl_clear(ppe_dev, PPE_EG_L3_IF_TBL(entry->eg_l3_if),
++			      PPE_EG_L3_IF_WORDS);
++		ppe_tbl_clear(ppe_dev, PPE_IN_L3_IF_TBL(entry->eg_l3_if),
++			      PPE_IN_L3_IF_WORDS);
++	}
++	entry->eg_l3_if = -1;
++
++	if (ppe_res_put(ctx->pub_ip, entry->pub_ip))
++		regmap_write(ppe_dev->regmap, PPE_IN_PUB_IP_TBL(entry->pub_ip), 0);
++	entry->pub_ip = -1;
++}
++
++static void ppe_flow_entry_free(struct ppe_device *ppe_dev,
++				struct ppe_flow_entry *entry)
++{
++	struct ppe_flow_ctx *ctx = ppe_dev->flow;
++
++	rhashtable_remove_fast(&ctx->flow_table, &entry->node,
++			       ppe_flow_ht_params);
++	list_del(&entry->list);
++
++	ppe_flow_entry_delete(ppe_dev, entry->index);
++
++	if (entry->host_index < PPE_HOST_ENTRIES && ctx->host_ref[entry->host_index]) {
++		if (!--ctx->host_ref[entry->host_index])
++			ppe_host_del(ppe_dev, entry->host_index);
++	}
++
++	ppe_flow_free_egress(ppe_dev, entry);
++	ppe_flow_ingress_port_put(ppe_dev, entry->iport);
++	kfree(entry);
++}
++
++static int ppe_flow_proto(u8 l4proto)
++{
++	switch (l4proto) {
++	case IPPROTO_TCP:
++		return PPE_FLOW_PROTO_TCP;
++	case IPPROTO_UDP:
++		return PPE_FLOW_PROTO_UDP;
++	case IPPROTO_GRE:
++		return PPE_FLOW_PROTO_OTHER;
++	default:
++		return -EOPNOTSUPP;
++	}
++}
++
++static int ppe_flow_mangle_eth(const struct flow_action_entry *act,
++			       struct ethhdr *eth)
++{
++	void *dest = (void *)eth + act->mangle.offset;
++	const void *src = &act->mangle.val;
++
++	if (act->mangle.offset > 8)
++		return -EOPNOTSUPP;
++
++	if (act->mangle.mask == 0xffff) {
++		src += 2;
++		dest += 2;
++	}
++
++	memcpy(dest, src, act->mangle.mask ? 2 : 4);
++
++	return 0;
++}
++
++static int ppe_flow_mangle_ports(const struct flow_action_entry *act,
++				 struct ppe_flow_data *data)
++{
++	u32 val = ntohl(act->mangle.val);
++
++	switch (act->mangle.offset) {
++	case 0:
++		if (act->mangle.mask == ~htonl(0xffff))
++			data->dport_new = cpu_to_be16(val);
++		else
++			data->sport_new = cpu_to_be16(val >> 16);
++		break;
++	case 2:
++		data->dport_new = cpu_to_be16(val);
++		break;
++	default:
++		return -EOPNOTSUPP;
++	}
++
++	return 0;
++}
++
++static int ppe_flow_mangle_ipv4(const struct flow_action_entry *act,
++				struct ppe_flow_data *data)
++{
++	__be32 *dest;
++
++	switch (act->mangle.offset) {
++	case offsetof(struct iphdr, saddr):
++		dest = &data->v4_src_new;
++		break;
++	case offsetof(struct iphdr, daddr):
++		dest = &data->v4_dst_new;
++		break;
++	default:
++		return -EOPNOTSUPP;
++	}
++
++	memcpy(dest, &act->mangle.val, sizeof(u32));
++
++	return 0;
++}
++
++static int ppe_flow_alloc_egress(struct ppe_device *ppe_dev,
++				 struct ppe_flow_data *data, bool snat,
++				 bool dnat, struct ppe_flow_entry *entry)
++{
++	struct ppe_flow_ctx *ctx = ppe_dev->flow;
++	u32 words[PPE_NEXTHOP_WORDS] = {};
++	u32 nh[PPE_NEXTHOP_WORDS] = {};
++	u32 eg_mtu;
++	int port, eg_l3_if, ret;
++
++	port = ppe_flow_port_by_ifindex(ppe_dev, dev_net(data->odev),
++					data->odev->ifindex);
++	if (port < 0)
++		return port;
++
++	entry->oport = port;
++
++	if (snat) {
++		u32 pub = ntohl(data->v4_src_new);
++
++		ret = ppe_res_get(ctx->pub_ip, PPE_PUB_IP_ENTRIES, &pub, 1);
++		if (ret < 0)
++			goto err;
++		entry->pub_ip = ret;
++		if (ctx->pub_ip[ret].refcount == 1)
++			regmap_write(ppe_dev->regmap, PPE_IN_PUB_IP_TBL(ret), pub);
++	}
++
++	ppe_entry_set(words, PPE_EG_L3_IF_MAC_OFF, PPE_EG_L3_IF_MAC_LEN,
++		      ether_addr_to_u64(data->eth.h_source));
++	if (data->pppoe_valid) {
++		ppe_entry_set(words, PPE_EG_L3_IF_SESSION_OFF,
++			      PPE_EG_L3_IF_SESSION_LEN, data->pppoe_sid);
++		ppe_entry_set(words, PPE_EG_L3_IF_PPPOE_EN_OFF,
++			      PPE_EG_L3_IF_PPPOE_EN_LEN, 1);
++	}
++
++	eg_mtu = READ_ONCE(data->odev->mtu) + ETH_HLEN +
++		 (data->vlan_valid ? VLAN_HLEN : 0);
++	words[PPE_EG_L3_IF_WORDS] = eg_mtu;
++
++	ret = ppe_res_get(ctx->eg_l3_if + PPE_EG_L3_IF_BASE,
++			  PPE_EG_L3_IF_ENTRIES - PPE_EG_L3_IF_BASE,
++			  words, PPE_EG_L3_IF_WORDS + 1);
++	if (ret < 0)
++		goto err;
++
++	eg_l3_if = ret + PPE_EG_L3_IF_BASE;
++	entry->eg_l3_if = eg_l3_if;
++	if (ctx->eg_l3_if[eg_l3_if].refcount == 1) {
++		ppe_tbl_write(ppe_dev, PPE_EG_L3_IF_TBL(eg_l3_if), words,
++			      PPE_EG_L3_IF_WORDS);
++		ppe_in_l3_if_write(ppe_dev, eg_l3_if, eg_mtu, false);
++	}
++
++	ppe_entry_set(nh, PPE_NEXTHOP_TYPE_OFF, PPE_NEXTHOP_TYPE_LEN,
++		      PPE_NEXTHOP_TYPE_PORT);
++	ppe_entry_set(nh, PPE_NEXTHOP_PORT_OFF, PPE_NEXTHOP_PORT_LEN, port);
++	ppe_entry_set(nh, PPE_NEXTHOP_POST_L3_IF_OFF,
++		      PPE_NEXTHOP_POST_L3_IF_LEN, eg_l3_if);
++	if (data->vlan_valid) {
++		ppe_entry_set(nh, PPE_NEXTHOP_CTAG_FMT_OFF,
++			      PPE_NEXTHOP_CTAG_FMT_LEN, 1);
++		ppe_entry_set(nh, PPE_NEXTHOP_CVID_OFF, PPE_NEXTHOP_CVID_LEN,
++			      data->vlan_id);
++	}
++	if (snat)
++		ppe_entry_set(nh, PPE_NEXTHOP_PUB_IP_IDX_OFF,
++			      PPE_NEXTHOP_PUB_IP_IDX_LEN, entry->pub_ip);
++	ppe_entry_set(nh, PPE_NEXTHOP_MAC_OFF, PPE_NEXTHOP_MAC_LEN,
++		      ether_addr_to_u64(data->eth.h_dest));
++	if (dnat)
++		ppe_entry_set(nh, PPE_NEXTHOP_DNAT_IP_OFF,
++			      PPE_NEXTHOP_DNAT_IP_LEN, ntohl(data->v4_dst_new));
++
++	ret = ppe_res_get(ctx->nexthop, PPE_NEXTHOP_ENTRIES, nh,
++			  PPE_NEXTHOP_WORDS);
++	if (ret < 0)
++		goto err;
++	entry->nexthop = ret;
++	if (ctx->nexthop[ret].refcount == 1)
++		ppe_tbl_write(ppe_dev, PPE_IN_NEXTHOP_TBL(ret), nh,
++			      PPE_NEXTHOP_WORDS);
++
++	if (data->pppoe_valid) {
++		ret = ppe_pppoe_session_get(ppe_dev, port, data->pppoe_sid);
++		if (ret < 0)
++			goto err;
++		entry->session = ret;
++	}
++
++	return 0;
++
++err:
++	ppe_flow_free_egress(ppe_dev, entry);
++	return ret;
++}
++
++static void ppe_flow_encode(const struct ppe_flow_data *data, bool v6,
++			    bool snat, bool dnat, u32 nexthop, u32 src_if,
++			    u32 *fw, u32 *hw)
++{
++	u32 fwd = snat ? PPE_FLOW_FWD_SNAT :
++		  dnat ? PPE_FLOW_FWD_DNAT : PPE_FLOW_FWD_ROUTE;
++
++	ppe_entry_set(fw, PPE_FLOW_E_VALID_OFF, PPE_FLOW_E_VALID_LEN, 1);
++	ppe_entry_set(fw, PPE_FLOW_E_SRC_IF_VALID_OFF,
++		      PPE_FLOW_E_SRC_IF_VALID_LEN, 1);
++	ppe_entry_set(fw, PPE_FLOW_E_SRC_IF_OFF, PPE_FLOW_E_SRC_IF_LEN, src_if);
++	ppe_entry_set(fw, PPE_FLOW_E_TYPE_OFF, PPE_FLOW_E_TYPE_LEN, v6);
++	ppe_entry_set(fw, PPE_FLOW_E_PROTO_OFF, PPE_FLOW_E_PROTO_LEN,
++		      ppe_flow_proto(data->l4proto));
++	ppe_entry_set(fw, PPE_FLOW_E_AGE_OFF, PPE_FLOW_E_AGE_LEN,
++		      PPE_FLOW_AGE_MAX);
++	ppe_entry_set(fw, PPE_FLOW_E_FWD_TYPE_OFF, PPE_FLOW_E_FWD_TYPE_LEN, fwd);
++	ppe_entry_set(fw, PPE_FLOW_E_NEXTHOP_OFF, PPE_FLOW_E_NEXTHOP_LEN,
++		      nexthop);
++
++	if (snat)
++		ppe_entry_set(fw, PPE_FLOW_E_NEW_PORT_OFF,
++			      PPE_FLOW_E_NEW_PORT_LEN, ntohs(data->sport_new));
++	else if (dnat)
++		ppe_entry_set(fw, PPE_FLOW_E_NEW_PORT_OFF,
++			      PPE_FLOW_E_NEW_PORT_LEN, ntohs(data->dport_new));
++
++	if (ppe_flow_proto(data->l4proto) == PPE_FLOW_PROTO_OTHER) {
++		ppe_entry_set(fw, PPE_FLOW_E_IP_PROTO_OFF,
++			      PPE_FLOW_E_IP_PROTO_LEN, data->l4proto);
++	} else {
++		ppe_entry_set(fw, PPE_FLOW_E_SPORT_OFF, PPE_FLOW_E_SPORT_LEN,
++			      ntohs(data->sport));
++		ppe_entry_set(fw, PPE_FLOW_E_DPORT_OFF, PPE_FLOW_E_DPORT_LEN,
++			      ntohs(data->dport));
++	}
++
++	ppe_entry_set(hw, PPE_HOST_E_VALID_OFF, PPE_HOST_E_VALID_LEN, 1);
++
++	if (v6) {
++		ppe_entry_set_addr6(fw, PPE_FLOW_E_IPV6_OFF, &data->v6_dst);
++		ppe_entry_set(hw, PPE_HOST_E_KEY_TYPE_OFF,
++			      PPE_HOST_E_KEY_TYPE_LEN, PPE_HOST_KEY_IPV6);
++		ppe_entry_set_addr6(hw, PPE_HOST_E_IPV6_OFF, &data->v6_src);
++	} else {
++		ppe_entry_set(fw, PPE_FLOW_E_IPV4_OFF, PPE_FLOW_E_IPV4_LEN,
++			      ntohl(data->v4_dst));
++		ppe_entry_set(hw, PPE_HOST_E_KEY_TYPE_OFF,
++			      PPE_HOST_E_KEY_TYPE_LEN, PPE_HOST_KEY_IPV4);
++		ppe_entry_set(hw, PPE_HOST_E_IPV4_OFF, PPE_HOST_E_IPV4_LEN,
++			      ntohl(data->v4_src));
++	}
++}
++
++static int ppe_flow_reject(struct ppe_flow_ctx *ctx, enum ppe_flow_reject why)
++{
++	ctx->reject[why]++;
++	return -EOPNOTSUPP;
++}
++
++static int ppe_flow_offload_replace(struct ppe_flow_block *fb,
++				    struct flow_cls_offload *f)
++{
++	struct ppe_device *ppe_dev = fb->ppe_dev;
++	struct ppe_flow_ctx *ctx = ppe_dev->flow;
++	struct flow_rule *rule = flow_cls_offload_flow_rule(f);
++	u32 fw[PPE_FLOW_ENTRY_WORDS_V6] = {};
++	u32 hw[PPE_HOST_ENTRY_WORDS_V6] = {};
++	struct ppe_flow_data data = {};
++	struct ppe_flow_entry *entry;
++	struct flow_action_entry *act;
++	bool snat, dnat, v6;
++	int i, ret, iport, nfw, nhw;
++
++	guard(mutex)(&ctx->lock);
++
++	if (!flow_rule_match_key(rule, FLOW_DISSECTOR_KEY_META) ||
++	    !flow_rule_match_key(rule, FLOW_DISSECTOR_KEY_CONTROL) ||
++	    !flow_rule_match_key(rule, FLOW_DISSECTOR_KEY_BASIC))
++		return ppe_flow_reject(ctx, PPE_REJECT_KEY);
++
++	{
++		struct flow_match_meta match;
++
++		flow_rule_match_meta(rule, &match);
++		iport = ppe_flow_port_by_ifindex(ppe_dev, fb->net,
++						 match.key->ingress_ifindex);
++		if (iport < 0)
++			return ppe_flow_reject(ctx, PPE_REJECT_INGRESS_PORT);
++	}
++
++	if (flow_rule_match_key(rule, FLOW_DISSECTOR_KEY_CVLAN))
++		return ppe_flow_reject(ctx, PPE_REJECT_KEY);
++
++	if (flow_rule_match_key(rule, FLOW_DISSECTOR_KEY_VLAN)) {
++		struct flow_match_vlan match;
++
++		flow_rule_match_vlan(rule, &match);
++		if (match.key->vlan_tpid != htons(ETH_P_8021Q))
++			return ppe_flow_reject(ctx, PPE_REJECT_KEY);
++	}
++
++	entry = rhashtable_lookup_fast(&ctx->flow_table, &f->cookie,
++				       ppe_flow_ht_params);
++	if (entry) {
++		if (entry->iport == iport &&
++		    ppe_flow_entry_age(ppe_dev, entry) >= 0)
++			return 0;
++
++		ctx->reinstalled++;
++		ppe_flow_entry_free(ppe_dev, entry);
++	}
++
++	{
++		struct flow_match_control match;
++
++		flow_rule_match_control(rule, &match);
++		if (flow_rule_has_control_flags(match.mask->flags,
++						f->common.extack))
++			return ppe_flow_reject(ctx, PPE_REJECT_KEY);
++		data.addr_type = match.key->addr_type;
++	}
++
++	{
++		struct flow_match_basic match;
++
++		flow_rule_match_basic(rule, &match);
++		data.l4proto = match.key->ip_proto;
++	}
++
++	if (ppe_flow_proto(data.l4proto) < 0)
++		return ppe_flow_reject(ctx, PPE_REJECT_PROTO);
++
++	if (flow_rule_match_key(rule, FLOW_DISSECTOR_KEY_TCP)) {
++		struct flow_match_tcp match;
++
++		flow_rule_match_tcp(rule, &match);
++		if ((match.key->flags & match.mask->flags) ||
++		    (match.mask->flags & ~htons(PPE_FLOW_TCP_TRAP)))
++			return ppe_flow_reject(ctx, PPE_REJECT_KEY);
++	}
++
++	flow_action_for_each(i, act, &rule->action) {
++		switch (act->id) {
++		case FLOW_ACTION_MANGLE:
++			if (act->mangle.htype == FLOW_ACT_MANGLE_HDR_TYPE_ETH)
++				ret = ppe_flow_mangle_eth(act, &data.eth);
++			else
++				ret = 0;
++			if (ret)
++				return ppe_flow_reject(ctx, PPE_REJECT_ACTION);
++			break;
++		case FLOW_ACTION_REDIRECT:
++			data.odev = act->dev;
++			break;
++		case FLOW_ACTION_CSUM:
++		case FLOW_ACTION_VLAN_POP:
++		case FLOW_ACTION_PRIORITY:
++			break;
++		case FLOW_ACTION_VLAN_PUSH:
++			if (data.vlan_valid ||
++			    act->vlan.proto != htons(ETH_P_8021Q))
++				return ppe_flow_reject(ctx, PPE_REJECT_ACTION);
++			data.vlan_id = act->vlan.vid;
++			data.vlan_valid = true;
++			break;
++		case FLOW_ACTION_PPPOE_PUSH:
++			if (data.pppoe_valid)
++				return ppe_flow_reject(ctx, PPE_REJECT_ACTION);
++			data.pppoe_sid = act->pppoe.sid;
++			data.pppoe_valid = true;
++			break;
++		default:
++			return ppe_flow_reject(ctx, PPE_REJECT_ACTION);
++		}
++	}
++
++	if (!data.odev || !is_valid_ether_addr(data.eth.h_source) ||
++	    !is_valid_ether_addr(data.eth.h_dest))
++		return ppe_flow_reject(ctx, PPE_REJECT_L2);
++
++	switch (data.addr_type) {
++	case FLOW_DISSECTOR_KEY_IPV4_ADDRS: {
++		struct flow_match_ipv4_addrs match;
++
++		flow_rule_match_ipv4_addrs(rule, &match);
++		data.v4_src = match.key->src;
++		data.v4_dst = match.key->dst;
++		v6 = false;
++		break;
++	}
++	case FLOW_DISSECTOR_KEY_IPV6_ADDRS: {
++		struct flow_match_ipv6_addrs match;
++
++		flow_rule_match_ipv6_addrs(rule, &match);
++		data.v6_src = match.key->src;
++		data.v6_dst = match.key->dst;
++		v6 = true;
++		break;
++	}
++	default:
++		return ppe_flow_reject(ctx, PPE_REJECT_KEY);
++	}
++
++	if (ppe_flow_proto(data.l4proto) != PPE_FLOW_PROTO_OTHER) {
++		struct flow_match_ports match;
++
++		if (!flow_rule_match_key(rule, FLOW_DISSECTOR_KEY_PORTS))
++			return ppe_flow_reject(ctx, PPE_REJECT_KEY);
++
++		flow_rule_match_ports(rule, &match);
++		data.sport = match.key->src;
++		data.dport = match.key->dst;
++	}
++
++	data.v4_src_new = data.v4_src;
++	data.v4_dst_new = data.v4_dst;
++	data.sport_new = data.sport;
++	data.dport_new = data.dport;
++
++	flow_action_for_each(i, act, &rule->action) {
++		if (act->id != FLOW_ACTION_MANGLE)
++			continue;
++
++		switch (act->mangle.htype) {
++		case FLOW_ACT_MANGLE_HDR_TYPE_IP4:
++			ret = ppe_flow_mangle_ipv4(act, &data);
++			break;
++		case FLOW_ACT_MANGLE_HDR_TYPE_TCP:
++		case FLOW_ACT_MANGLE_HDR_TYPE_UDP:
++			ret = ppe_flow_mangle_ports(act, &data);
++			break;
++		case FLOW_ACT_MANGLE_HDR_TYPE_IP6:
++			return ppe_flow_reject(ctx, PPE_REJECT_NAT_IPV6);
++		default:
++			ret = 0;
++			break;
++		}
++		if (ret)
++			return ppe_flow_reject(ctx, PPE_REJECT_ACTION);
++	}
++
++	snat = data.v4_src_new != data.v4_src || data.sport_new != data.sport;
++	dnat = data.v4_dst_new != data.v4_dst || data.dport_new != data.dport;
++
++	if (snat && dnat)
++		return ppe_flow_reject(ctx, PPE_REJECT_NAT_BOTH);
++
++	if (v6 && (snat || dnat))
++		return ppe_flow_reject(ctx, PPE_REJECT_NAT_IPV6);
++
++	entry = kzalloc(sizeof(*entry), GFP_KERNEL);
++	if (!entry)
++		return -ENOMEM;
++
++	entry->cookie = f->cookie;
++	entry->block = fb->block;
++	entry->iport = iport;
++	entry->nexthop = -1;
++	entry->eg_l3_if = -1;
++	entry->pub_ip = -1;
++	entry->session = -1;
++	entry->last_used = jiffies;
++
++	ppe_flow_ingress_port_get(ppe_dev, iport);
++
++	ret = ppe_flow_alloc_egress(ppe_dev, &data, snat, dnat, entry);
++	if (ret) {
++		ctx->reject[ret == -ENOSPC ? PPE_REJECT_RESOURCE :
++			    PPE_REJECT_EGRESS_PORT]++;
++		goto err_ingress;
++	}
++
++	ppe_flow_encode(&data, v6, snat, dnat, entry->nexthop, iport, fw, hw);
++	nfw = v6 ? PPE_FLOW_ENTRY_WORDS_V6 : PPE_FLOW_ENTRY_WORDS_V4;
++	nhw = v6 ? PPE_HOST_ENTRY_WORDS_V6 : PPE_HOST_ENTRY_WORDS_V4;
++
++	ret = ppe_flow_hw_op(ppe_dev, PPE_TBL_OP_ADD, fw, nfw, hw, nhw,
++			     &entry->index, &entry->host_index);
++	if (ret) {
++		ctx->reject[PPE_REJECT_HW_OP]++;
++		goto err_egress;
++	}
++
++	ppe_flow_counter_clear(ppe_dev, entry->index);
++	if (entry->host_index < PPE_HOST_ENTRIES)
++		ctx->host_ref[entry->host_index]++;
++
++	/* Read back the exact hardware-stored entry (with hardware-assigned
++	 * host_index) for identity verification during aging checks.
++	 */
++	if (ppe_flow_entry_read(ppe_dev, entry->index, entry->words, nfw)) {
++		memcpy(entry->words, fw, nfw * sizeof(u32));
++		ppe_entry_set(entry->words, PPE_FLOW_E_HOST_IDX_OFF,
++			      PPE_FLOW_E_HOST_IDX_LEN, entry->host_index);
++	}
++	entry->words[0] &= ~PPE_FLOW_E_AGE_MASK;
++	entry->nwords = nfw;
++
++	ret = rhashtable_insert_fast(&ctx->flow_table, &entry->node,
++				     ppe_flow_ht_params);
++	if (ret)
++		goto err_hw;
++
++	list_add(&entry->list, &ctx->flow_list);
++	ctx->offloaded++;
++
++	return 0;
++
++err_hw:
++	ppe_flow_entry_delete(ppe_dev, entry->index);
++	if (entry->host_index < PPE_HOST_ENTRIES && ctx->host_ref[entry->host_index]) {
++		if (!--ctx->host_ref[entry->host_index])
++			ppe_host_del(ppe_dev, entry->host_index);
++	}
++err_egress:
++	ppe_flow_free_egress(ppe_dev, entry);
++err_ingress:
++	ppe_flow_ingress_port_put(ppe_dev, iport);
++	kfree(entry);
++	return ret;
++}
++
++static int ppe_flow_offload_destroy(struct ppe_flow_block *fb,
++				    struct flow_cls_offload *f)
++{
++	struct ppe_device *ppe_dev = fb->ppe_dev;
++	struct ppe_flow_ctx *ctx = ppe_dev->flow;
++	struct ppe_flow_entry *entry;
++
++	guard(mutex)(&ctx->lock);
++
++	entry = rhashtable_lookup_fast(&ctx->flow_table, &f->cookie,
++				       ppe_flow_ht_params);
++	if (!entry) {
++		ctx->destroy_miss++;
++		return 0;
++	}
++
++	ppe_flow_entry_free(ppe_dev, entry);
++	return 0;
++}
++
++static int ppe_flow_offload_stats(struct ppe_flow_block *fb,
++				  struct flow_cls_offload *f)
++{
++	struct ppe_device *ppe_dev = fb->ppe_dev;
++	struct ppe_flow_ctx *ctx = ppe_dev->flow;
++	struct ppe_flow_entry *entry;
++	u64 packets, bytes, dbytes;
++	u32 dpkts;
++
++	guard(mutex)(&ctx->lock);
++
++	entry = rhashtable_lookup_fast(&ctx->flow_table, &f->cookie,
++				       ppe_flow_ht_params);
++	if (!entry)
++		return -ENOENT;
++
++	ppe_flow_counter_read(ppe_dev, entry->index, &packets, &bytes);
++	dpkts = (u32)(packets - entry->packets);
++	dbytes = (bytes - entry->bytes) & PPE_FLOW_CNT_BYTES_MASK;
++	entry->packets = packets;
++	entry->bytes = bytes;
++
++	if (dpkts) {
++		entry->last_used = jiffies;
++		flow_stats_update(&f->stats, dbytes, dpkts, 0,
++				  entry->last_used,
++				  FLOW_ACTION_HW_STATS_DELAYED);
++	}
++
++	return 0;
++}
++
++static int ppe_flow_block_cb(enum tc_setup_type type, void *type_data,
++			     void *cb_priv)
++{
++	struct ppe_flow_block *fb = cb_priv;
++	struct flow_cls_offload *f = type_data;
++
++	if (type != TC_SETUP_CLSFLOWER)
++		return -EOPNOTSUPP;
++
++	switch (f->command) {
++	case FLOW_CLS_REPLACE:
++		return ppe_flow_offload_replace(fb, f);
++	case FLOW_CLS_DESTROY:
++		return ppe_flow_offload_destroy(fb, f);
++	case FLOW_CLS_STATS:
++		return ppe_flow_offload_stats(fb, f);
++	default:
++		return -EOPNOTSUPP;
++	}
++}
++
++static void ppe_flow_block_release(void *cb_priv)
++{
++	struct ppe_flow_block *fb = cb_priv;
++	struct ppe_device *ppe_dev = fb->ppe_dev;
++	struct ppe_flow_ctx *ctx = ppe_dev->flow;
++	struct ppe_flow_entry *entry, *tmp;
++
++	mutex_lock(&ctx->lock);
++	list_for_each_entry_safe(entry, tmp, &ctx->flow_list, list) {
++		if (entry->block == fb->block)
++			ppe_flow_entry_free(ppe_dev, entry);
++	}
++	mutex_unlock(&ctx->lock);
++
++	kfree(fb);
++}
++
++int ppe_flow_setup_tc(struct net_device *netdev, enum tc_setup_type type,
++		      void *type_data)
++{
++	struct edma_port_priv *port_priv = netdev_priv(netdev);
++	struct ppe_device *ppe_dev;
++	struct ppe_flow_ctx *ctx;
++	struct flow_block_offload *f = type_data;
++	struct flow_block_cb *block_cb;
++	struct ppe_flow_block *fb;
++
++	if (type != TC_SETUP_FT)
++		return -EOPNOTSUPP;
++
++	if (!port_priv || !port_priv->ppe_port || !port_priv->ppe_port->ppe_dev)
++		return -ENODEV;
++
++	ppe_dev = port_priv->ppe_port->ppe_dev;
++	ctx = ppe_dev->flow;
++	if (!ctx)
++		return -ENODEV;
++
++	f->driver_block_list = &ctx->block_cb_list;
++
++	switch (f->command) {
++	case FLOW_BLOCK_BIND:
++		block_cb = flow_block_cb_lookup(f->block, ppe_flow_block_cb,
++						ppe_dev);
++		if (block_cb) {
++			flow_block_cb_incref(block_cb);
++			return 0;
++		}
++
++		fb = kzalloc(sizeof(*fb), GFP_KERNEL);
++		if (!fb)
++			return -ENOMEM;
++
++		fb->ppe_dev = ppe_dev;
++		fb->block = f->block;
++		fb->net = dev_net(netdev);
++
++		block_cb = flow_block_cb_alloc(ppe_flow_block_cb, ppe_dev, fb,
++					       ppe_flow_block_release);
++		if (IS_ERR(block_cb)) {
++			kfree(fb);
++			return PTR_ERR(block_cb);
++		}
++
++		flow_block_cb_incref(block_cb);
++		flow_block_cb_add(block_cb, f);
++		list_add_tail(&block_cb->driver_list, &ctx->block_cb_list);
++		return 0;
++
++	case FLOW_BLOCK_UNBIND:
++		block_cb = flow_block_cb_lookup(f->block, ppe_flow_block_cb,
++						ppe_dev);
++		if (!block_cb)
++			return -ENOENT;
++
++		if (!flow_block_cb_decref(block_cb)) {
++			flow_block_cb_remove(block_cb, f);
++			list_del(&block_cb->driver_list);
++		}
++		return 0;
++
++	default:
++		return -EOPNOTSUPP;
++	}
++}
++
++static int ppe_flows_show(struct seq_file *s, void *data)
++{
++	struct ppe_device *ppe_dev = s->private;
++	struct ppe_flow_ctx *ctx = ppe_dev->flow;
++	u32 w[PPE_FLOW_ENTRY_WORDS_V6];
++	u64 packets, bytes;
++	u32 i;
++
++	seq_puts(s, "index type proto fwd age host  packets bytes\n");
++
++	guard(mutex)(&ctx->lock);
++
++	for (i = 0; i < PPE_FLOW_ENTRIES; i++) {
++		if (ppe_flow_entry_read(ppe_dev, i, w, ARRAY_SIZE(w)))
++			continue;
++		if (!ppe_entry_get(w, PPE_FLOW_E_VALID_OFF,
++				   PPE_FLOW_E_VALID_LEN))
++			continue;
++
++		ppe_flow_counter_read(ppe_dev, i, &packets, &bytes);
++
++		seq_printf(s, "%-5u %-4s %-5llu %-3llu %-3llu %-5llu %llu %llu\n",
++			   i, (w[0] & PPE_FLOW_E_TYPE_IPV6) ? "ipv6" : "ipv4",
++			   ppe_entry_get(w, PPE_FLOW_E_PROTO_OFF,
++					 PPE_FLOW_E_PROTO_LEN),
++			   ppe_entry_get(w, PPE_FLOW_E_FWD_TYPE_OFF,
++					 PPE_FLOW_E_FWD_TYPE_LEN),
++			   ppe_entry_get(w, PPE_FLOW_E_AGE_OFF,
++					 PPE_FLOW_E_AGE_LEN),
++			   ppe_entry_get(w, PPE_FLOW_E_HOST_IDX_OFF,
++					 PPE_FLOW_E_HOST_IDX_LEN),
++			   packets, bytes);
++
++		if (w[0] & PPE_FLOW_E_TYPE_IPV6)
++			i++;
++	}
++
++	return 0;
++}
++DEFINE_SHOW_ATTRIBUTE(ppe_flows);
++
++static int ppe_offload_show(struct seq_file *s, void *data)
++{
++	struct ppe_device *ppe_dev = s->private;
++	struct ppe_flow_ctx *ctx = ppe_dev->flow;
++	int i;
++
++	guard(mutex)(&ctx->lock);
++
++	seq_printf(s, "%-24s %u\n", "offloaded", ctx->offloaded);
++	seq_printf(s, "%-24s %u\n", "reinstalled", ctx->reinstalled);
++	seq_printf(s, "%-24s %u\n", "destroy_miss", ctx->destroy_miss);
++	seq_printf(s, "%-24s %u\n", "live_entries",
++		   atomic_read(&ctx->flow_table.nelems));
++	for (i = 0; i < PPE_REJECT_MAX; i++)
++		seq_printf(s, "%-24s %u\n", ppe_flow_reject_name[i],
++			   ctx->reject[i]);
++
++	return 0;
++}
++DEFINE_SHOW_ATTRIBUTE(ppe_offload);
++
++void ppe_flow_debugfs_init(struct ppe_device *ppe_dev)
++{
++	if (!ppe_dev->debugfs_root || !ppe_dev->flow)
++		return;
++
++	debugfs_create_file("flows", 0400, ppe_dev->debugfs_root, ppe_dev,
++			    &ppe_flows_fops);
++	debugfs_create_file("offload", 0400, ppe_dev->debugfs_root, ppe_dev,
++			    &ppe_offload_fops);
++}
++
++static void ppe_flow_excep_init(struct ppe_device *ppe_dev)
++{
++	static const u8 rdt[] = {
++		0, 1, 2, 3,				/* L2 protocol, PPPoE */
++		5, 6, 7, 8, 9, 10, 12, 14, 20,		/* IPv4 */
++		22, 23, 24, 25, 26, 30, 38,		/* IPv6 */
++		42, 45, 55, 61,				/* TCP, UDP, UDP-Lite */
++	};
++	DECLARE_BITMAP(on, PPE_L3_EXCEPTIONS) = {};
++	unsigned long trap = PPE_FLOW_TCP_TRAP;
++	u32 ctrl[2] = {};
++	int bit, n = 0;
++
++	for_each_set_bit(bit, &trap, BITS_PER_LONG) {
++		ctrl[n / 2] |= (FIELD_PREP(PPE_L4_EXCEP_FLAGS, BIT(bit)) |
++				FIELD_PREP(PPE_L4_EXCEP_MASK, BIT(bit)))
++			       << ((n % 2) * PPE_L4_EXCEP_SLOT_SHIFT);
++		__set_bit(PPE_EXCEP_TCP_FLAGS(n), on);
++		n++;
++	}
++
++	regmap_write(ppe_dev->regmap, PPE_L4_EXCEP_TCP_FLAGS(0), ctrl[0]);
++	regmap_write(ppe_dev->regmap, PPE_L4_EXCEP_TCP_FLAGS(2), ctrl[1]);
++
++	for (n = 0; n < ARRAY_SIZE(rdt); n++)
++		__set_bit(rdt[n], on);
++
++	for (n = 0; n < PPE_L3_EXCEPTIONS; n++) {
++		bool en = test_bit(n, on);
++
++		regmap_write(ppe_dev->regmap, PPE_L3_EXCEP_CMD(n),
++			     en ? FIELD_PREP(PPE_L3_EXCEP_ACTION,
++					     PPE_L3_EXCEP_RDT_TO_CPU) : 0);
++		regmap_write(ppe_dev->regmap, PPE_L3_EXCEP_L3_FLOW_EN(n), en);
++		regmap_write(ppe_dev->regmap, PPE_L3_FLOW_HIT_EXP_CTRL(n), en);
++	}
++}
++
++static void ppe_flow_hw_init(struct ppe_device *ppe_dev)
++{
++	int type, dir;
++	u32 ctrl;
++
++	for (type = 0; type < PPE_FLOW_PKT_TYPES; type++) {
++		u32 val = 0;
++
++		for (dir = 0; dir < PPE_FLOW_CTRL1_DIRS; dir++)
++			val |= (FIELD_PREP(PPE_FLOW_MISS_ACTION,
++					   PPE_FLOW_MISS_FORWARD) |
++				PPE_FLOW_FRAG_BYPASS)
++			       << (dir * PPE_FLOW_CTRL1_DIR_BITS);
++
++		/* Tunnel-terminated ingress (de-encapsulated PPPoE) classifies
++		 * as WAN-to-LAN and uses opposite key orientation unless
++		 * KEY_SEL is flipped to match how entries are staged.
++		 */
++		val |= PPE_FLOW_KEY_SEL
++		       << (PPE_FLOW_DIR_WAN_TO_LAN * PPE_FLOW_CTRL1_DIR_BITS);
++
++		regmap_write(ppe_dev->regmap, PPE_FLOW_CTRL1(type), val);
++	}
++
++	ppe_flow_excep_init(ppe_dev);
++
++	ctrl = PPE_FLOW_EN |
++	       FIELD_PREP(PPE_FLOW_HASH_MODE0, 1) |
++	       FIELD_PREP(PPE_FLOW_HASH_MODE1, 1) |
++	       FIELD_PREP(PPE_FLOW_AGE_TIMER, PPE_FLOW_AGE_SECS) |
++	       FIELD_PREP(PPE_FLOW_AGE_TIMER_UNIT, PPE_FLOW_AGE_UNIT_SEC);
++	if (ppe_dev->clk_rate)
++		ctrl |= FIELD_PREP(PPE_FLOW_CLK_FREQ_MHZ,
++				   ppe_dev->clk_rate / 1000000);
++
++	regmap_write(ppe_dev->regmap, PPE_FLOW_CTRL0, ctrl);
++}
++
++int ppe_flow_init(struct ppe_device *ppe_dev)
++{
++	struct ppe_flow_ctx *ctx;
++	int ret;
++
++	ctx = kzalloc(sizeof(*ctx), GFP_KERNEL);
++	if (!ctx)
++		return -ENOMEM;
++
++	ctx->host_ref = kcalloc(PPE_HOST_ENTRIES, sizeof(*ctx->host_ref),
++				GFP_KERNEL);
++	ctx->nexthop = kcalloc(PPE_NEXTHOP_ENTRIES, sizeof(*ctx->nexthop),
++			       GFP_KERNEL);
++	ctx->eg_l3_if = kcalloc(PPE_EG_L3_IF_ENTRIES, sizeof(*ctx->eg_l3_if),
++				GFP_KERNEL);
++	if (!ctx->host_ref || !ctx->nexthop || !ctx->eg_l3_if) {
++		ret = -ENOMEM;
++		goto err_free;
++	}
++
++	ret = rhashtable_init(&ctx->flow_table, &ppe_flow_ht_params);
++	if (ret)
++		goto err_free;
++
++	mutex_init(&ctx->lock);
++	INIT_LIST_HEAD(&ctx->flow_list);
++	INIT_LIST_HEAD(&ctx->block_cb_list);
++
++	ppe_dev->flow = ctx;
++	ppe_flow_hw_init(ppe_dev);
++
++	return 0;
++
++err_free:
++	kfree(ctx->eg_l3_if);
++	kfree(ctx->nexthop);
++	kfree(ctx->host_ref);
++	kfree(ctx);
++	return ret;
++}
++
++void ppe_flow_exit(struct ppe_device *ppe_dev)
++{
++	struct ppe_flow_ctx *ctx = ppe_dev->flow;
++	struct ppe_flow_entry *entry, *tmp;
++
++	if (!ctx)
++		return;
++
++	regmap_write(ppe_dev->regmap, PPE_FLOW_CTRL0, 0);
++
++	mutex_lock(&ctx->lock);
++	list_for_each_entry_safe(entry, tmp, &ctx->flow_list, list)
++		ppe_flow_entry_free(ppe_dev, entry);
++	mutex_unlock(&ctx->lock);
++
++	rhashtable_destroy(&ctx->flow_table);
++	kfree(ctx->eg_l3_if);
++	kfree(ctx->nexthop);
++	kfree(ctx->host_ref);
++	kfree(ctx);
++	ppe_dev->flow = NULL;
++}
+--- a/drivers/net/ethernet/qualcomm/ppe/ppe_flow.h
++++ b/drivers/net/ethernet/qualcomm/ppe/ppe_flow.h
+@@ -0,0 +1,22 @@
++/* SPDX-License-Identifier: GPL-2.0-only
++ *
++ * Copyright (c) 2026
++ * Hardware flowtable offload (TC_SETUP_FT) for Qualcomm IPQ9574 APPE.
++ */
++
++#ifndef __PPE_FLOW_H__
++#define __PPE_FLOW_H__
++
++#include <linux/netdevice.h>
++
++struct ppe_device;
++
++int ppe_flow_init(struct ppe_device *ppe_dev);
++void ppe_flow_exit(struct ppe_device *ppe_dev);
++int ppe_flow_setup_tc(struct net_device *netdev, enum tc_setup_type type,
++		      void *type_data);
++void ppe_flow_port_mtu_update(struct ppe_device *ppe_dev, int port_id,
++			      unsigned int mtu);
++void ppe_flow_debugfs_init(struct ppe_device *ppe_dev);
++
++#endif /* __PPE_FLOW_H__ */
+--- a/drivers/net/ethernet/qualcomm/ppe/ppe.h
++++ b/drivers/net/ethernet/qualcomm/ppe/ppe.h
+@@ -14,6 +14,7 @@
+ struct dentry;
+ 
+ struct ppe_ports;
++struct ppe_flow_ctx;
+ 
+ /**
+  * struct ppe_device - PPE device private data.
+@@ -23,6 +24,7 @@
+  * @num_ports: Number of PPE ports.
+  * @debugfs_root: Debugfs root entry.
+  * @ports: PPE MAC ports.
++ * @flow: PPE hardware flowtable offload context.
+  * @num_icc_paths: Number of interconnect paths.
+  * @icc_paths: Interconnect path array.
+  *
+@@ -37,6 +39,7 @@
+ 	unsigned int num_ports;
+ 	struct dentry *debugfs_root;
+ 	struct ppe_ports *ports;
++	struct ppe_flow_ctx *flow;
+ 	unsigned int num_icc_paths;
+ 	struct icc_bulk_data icc_paths[] __counted_by(num_icc_paths);
+ };
