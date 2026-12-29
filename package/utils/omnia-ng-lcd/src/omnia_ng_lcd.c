@@ -134,9 +134,7 @@ static int g_led_brightness = 4; /* 1..100 global WS2812B brightness */
 static int g_led_interval = 70;  /* netdev blink interval in ms */
 static uint8_t g_white_r = 75, g_white_g = 75, g_white_b = 50;
 static char g_led_dev[3][32] = { "lan.2", "macvlan1", "lan.4" };
-static double g_wan_max_mbps = 500.0;
-static double g_lan_max_mbps = 1000.0;
-static double g_vpn_max_mbps = 200.0;
+static double g_led_max_mbps[3] = { 300.0, 1000.0, 1000.0 };
 
 struct rgb_led_state {
 	const char *sysfs_name;
@@ -944,13 +942,13 @@ static void update_rgb_leds(const struct sys_state *st)
 		return;
 	uint8_t r, g, b;
 
-	rate_to_rgb(st->led_bps[0] / 1e6, g_wan_max_mbps, &r, &g, &b);
+	rate_to_rgb(st->led_bps[0] / 1e6, g_led_max_mbps[0], &r, &g, &b);
 	set_led_color(&g_led_wan, r, g, b, st->led_bps[0] > 0.0);
 
-	rate_to_rgb(st->led_bps[1] / 1e6, g_wan_max_mbps, &r, &g, &b);
+	rate_to_rgb(st->led_bps[1] / 1e6, g_led_max_mbps[1], &r, &g, &b);
 	set_led_color(&g_led_lan, r, g, b, st->led_bps[1] > 0.0);
 
-	rate_to_rgb(st->led_bps[2] / 1e6, g_wan_max_mbps, &r, &g, &b);
+	rate_to_rgb(st->led_bps[2] / 1e6, g_led_max_mbps[2], &r, &g, &b);
 	set_led_color(&g_led_vpn, r, g, b, st->led_bps[2] > 0.0);
 
 	/* Power LED: red warning if CPU temp >= 80C, amber on Slot B, calibrated white on Slot A */
@@ -1304,9 +1302,9 @@ int main(int argc, char **argv)
 		case '1': snprintf(g_led_dev[0], sizeof(g_led_dev[0]), "%.31s", optarg); break;
 		case '2': snprintf(g_led_dev[1], sizeof(g_led_dev[1]), "%.31s", optarg); break;
 		case '3': snprintf(g_led_dev[2], sizeof(g_led_dev[2]), "%.31s", optarg); break;
-		case 'W': g_wan_max_mbps = atof(optarg); break;
-		case 'N': g_lan_max_mbps = atof(optarg); break;
-		case 'V': g_vpn_max_mbps = atof(optarg); break;
+		case 'W': g_led_max_mbps[0] = atof(optarg); break;
+		case 'N': g_led_max_mbps[1] = atof(optarg); break;
+		case 'V': g_led_max_mbps[2] = atof(optarg); break;
 		}
 	}
 
