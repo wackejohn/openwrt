@@ -127,27 +127,21 @@ static FT_Face g_face;
 static int g_sleep_timeout = 300;
 static int g_auto_cycle = 0;
 static int g_led_enabled = 1;
-static int g_led_brightness = 15; /* 1..100 global WS2812B brightness */
+static int g_led_brightness = 4; /* 1..100 global WS2812B brightness */
 static double g_wan_max_mbps = 500.0;
 static double g_lan_max_mbps = 1000.0;
 static double g_vpn_max_mbps = 200.0;
 
-/* Per-LED traffic blink state (100ms tick) */
-struct led_blink_state {
+struct rgb_led_state {
 	const char *sysfs_name;
-	uint8_t cur_r, cur_g, cur_b;
 	uint8_t last_r, last_g, last_b;
-	int last_br;
-	uint64_t prev_bytes;
-	bool prev_valid;
-	bool blink_off;
-	uint8_t hold_ticks;
+	bool initialized;
 };
 
-static struct led_blink_state g_led_wan   = { .sysfs_name = "rgb:wan",       .last_br = -1 };
-static struct led_blink_state g_led_lan   = { .sysfs_name = "rgb:wlan",      .last_br = -1 };
-static struct led_blink_state g_led_vpn   = { .sysfs_name = "rgb:indicator", .last_br = -1 };
-static struct led_blink_state g_led_power = { .sysfs_name = "rgb:power",     .last_br = -1 };
+static struct rgb_led_state g_led_wan   = { .sysfs_name = "rgb:wan" };
+static struct rgb_led_state g_led_lan   = { .sysfs_name = "rgb:wlan" };
+static struct rgb_led_state g_led_vpn   = { .sysfs_name = "rgb:indicator" };
+static struct rgb_led_state g_led_power = { .sysfs_name = "rgb:power" };
 
 /* UI state */
 static int g_page = 0;
@@ -720,26 +714,76 @@ static void collect_ppe(struct sys_state *st, double dt)
 	}
 }
 
-/* ==================== RGB LED Throughput Coloring & Traffic Blink ==================== */
+/* ==================== RGB LED Throughput Coloring (Kernel netdev Trigger) ==================== */
 
-static void apply_rgb_led(struct led_blink_state *ls, uint8_t r, uint8_t g, uint8_t b, uint8_t br)
+static int read_sysfs_int(const char *path)
 {
-	char path[128], val[32];
+	char buf[32] = "";
+	int fd = open(path, O_RDONLY);
+	if (fd < 0)
+		return -1;
+	ssize_t n = read(fd, buf, sizeof(buf) - 1);
+	close(fd);
+	if (n <= 0)
+		return -1;
+	return atoi(buf);
+}
 
-	if (ls->last_r != r || ls->last_g != g || ls->last_b != b || ls->last_br < 0) {
-		snprintf(path, sizeof(path), "/sys/class/leds/%s/multi_intensity", ls->sysfs_name);
-		snprintf(val, sizeof(val), "%u %u %u", r, g, b);
+static bool netdev_exists(const char *dev)
+{
+	char path[128];
+	snprintf(path, sizeof(path), "/sys/class/net/%s", dev);
+	struct stat st;
+	return stat(path, &st) == 0;
+}
+
+static void setup_netdev_trigger(const char *led, const char *dev)
+{
+	char path[128];
+	snprintf(path, sizeof(path), "/sys/class/leds/%s/multi_intensity", led);
+	write_sysfs(path, "255 255 255");
+
+	snprintf(path, sizeof(path), "/sys/class/leds/%s/trigger", led);
+	write_sysfs(path, "netdev");
+
+	snprintf(path, sizeof(path), "/sys/class/leds/%s/device_name", led);
+	write_sysfs(path, dev);
+
+	snprintf(path, sizeof(path), "/sys/class/leds/%s/link", led);
+	write_sysfs(path, "1");
+
+	snprintf(path, sizeof(path), "/sys/class/leds/%s/rx", led);
+	write_sysfs(path, "1");
+
+	snprintf(path, sizeof(path), "/sys/class/leds/%s/tx", led);
+	write_sysfs(path, "1");
+
+	snprintf(path, sizeof(path), "/sys/class/leds/%s/interval", led);
+	write_sysfs(path, "50");
+}
+
+static void set_led_color(struct rgb_led_state *ls, uint8_t r, uint8_t g, uint8_t b)
+{
+	if (ls->initialized && ls->last_r == r && ls->last_g == g && ls->last_b == b)
+		return;
+
+	char path[128], val[32];
+	snprintf(path, sizeof(path), "/sys/class/leds/%s/multi_intensity", ls->sysfs_name);
+	snprintf(val, sizeof(val), "%u %u %u", r, g, b);
+	write_sysfs(path, val);
+
+	/* Refresh hardware color immediately if currently lit without disrupting netdev blink */
+	snprintf(path, sizeof(path), "/sys/class/leds/%s/brightness", ls->sysfs_name);
+	int cur_br = read_sysfs_int(path);
+	if (cur_br > 0) {
+		snprintf(val, sizeof(val), "%d", cur_br);
 		write_sysfs(path, val);
-		ls->last_r = r;
-		ls->last_g = g;
-		ls->last_b = b;
 	}
-	if (ls->last_br != (int)br) {
-		snprintf(path, sizeof(path), "/sys/class/leds/%s/brightness", ls->sysfs_name);
-		snprintf(val, sizeof(val), "%u", br);
-		write_sysfs(path, val);
-		ls->last_br = br;
-	}
+
+	ls->last_r = r;
+	ls->last_g = g;
+	ls->last_b = b;
+	ls->initialized = true;
 }
 
 static void init_rgb_leds(void)
@@ -752,20 +796,27 @@ static void init_rgb_leds(void)
 	snprintf(br_str, sizeof(br_str), "%d", g_led_brightness);
 	write_sysfs(LED_GLOBAL_BR, br_str);
 
-	const char *leds[] = { "rgb:wan", "rgb:wlan", "rgb:indicator", "rgb:power" };
-	for (int i = 0; i < 4; i++) {
-		char path[128];
-		snprintf(path, sizeof(path), "/sys/class/leds/%s/trigger", leds[i]);
-		write_sysfs(path, "none");
-	}
+	/* Power LED: steady white by default */
+	write_sysfs("/sys/class/leds/rgb:power/multi_intensity", "255 255 255");
+	write_sysfs("/sys/class/leds/rgb:power/trigger", "default-on");
+	write_sysfs("/sys/class/leds/rgb:power/brightness", "255");
+
+	/* Traffic LEDs: native kernel netdev trigger (exact Omnia blink cadence) */
+	setup_netdev_trigger("rgb:wan", "wan");
+	setup_netdev_trigger("rgb:wlan", netdev_exists("lan0") ? "lan0" : "lan");
+	if (netdev_exists("wana"))
+		setup_netdev_trigger("rgb:indicator", "wana");
+	else if (netdev_exists("vpn0"))
+		setup_netdev_trigger("rgb:indicator", "vpn0");
+	else
+		setup_netdev_trigger("rgb:indicator", "lan");
 }
 
-/* Map load ratio [0..1] to smooth RGB gradient (full 0..255 chromaticity;
- * overall luminance is controlled cleanly by spi1.1 global brightness):
- * 0.00 -> soft blue/cyan (idle)
- * 0.25 -> green
- * 0.65 -> yellow/orange
- * 1.00 -> red
+/* Map load ratio [0..1] to smooth RGB gradient starting from white:
+ * 0.00..0.02 -> pure white (255 255 255, idle default)
+ * 0.02..0.35 -> white -> green (0 255 0)
+ * 0.35..0.70 -> green -> yellow/orange (255 200 0)
+ * 0.70..1.00 -> yellow/orange -> red (255 0 0)
  */
 static void rate_to_rgb(double mbps, double max_mbps, uint8_t *r, uint8_t *g, uint8_t *b)
 {
@@ -773,146 +824,48 @@ static void rate_to_rgb(double mbps, double max_mbps, uint8_t *r, uint8_t *g, ui
 	if (ratio < 0.0) ratio = 0.0;
 	if (ratio > 1.0) ratio = 1.0;
 
-	if (ratio < 0.01) {
-		*r = 0; *g = 110; *b = 255;
-	} else if (ratio < 0.30) {
-		double t = ratio / 0.30;
-		*r = 0;
-		*g = (uint8_t)(110 + t * 145);
-		*b = (uint8_t)(255 * (1.0 - t));
+	if (ratio < 0.02) {
+		*r = 255; *g = 255; *b = 255;
+	} else if (ratio < 0.35) {
+		double t = (ratio - 0.02) / 0.33;
+		*r = (uint8_t)(255.0 * (1.0 - t));
+		*g = 255;
+		*b = (uint8_t)(255.0 * (1.0 - t));
 	} else if (ratio < 0.70) {
-		double t = (ratio - 0.30) / 0.40;
-		*r = (uint8_t)(t * 255);
-		*g = (uint8_t)(255 - t * 90);
+		double t = (ratio - 0.35) / 0.35;
+		*r = (uint8_t)(t * 255.0);
+		*g = (uint8_t)(255.0 - t * 55.0);
 		*b = 0;
 	} else {
 		double t = (ratio - 0.70) / 0.30;
 		*r = 255;
-		*g = (uint8_t)(165 * (1.0 - t));
+		*g = (uint8_t)(200.0 * (1.0 - t));
 		*b = 0;
 	}
 }
 
-static void update_rgb_led_colors(const struct sys_state *st)
+static void update_rgb_leds(const struct sys_state *st)
 {
 	if (!g_led_enabled)
 		return;
+	uint8_t r, g, b;
 
-	rate_to_rgb((st->wan_rx_bps + st->wan_tx_bps) / 1e6, g_wan_max_mbps,
-		    &g_led_wan.cur_r, &g_led_wan.cur_g, &g_led_wan.cur_b);
+	rate_to_rgb((st->wan_rx_bps + st->wan_tx_bps) / 1e6, g_wan_max_mbps, &r, &g, &b);
+	set_led_color(&g_led_wan, r, g, b);
 
-	rate_to_rgb((st->lan_rx_bps + st->lan_tx_bps) / 1e6, g_lan_max_mbps,
-		    &g_led_lan.cur_r, &g_led_lan.cur_g, &g_led_lan.cur_b);
+	rate_to_rgb((st->lan_rx_bps + st->lan_tx_bps) / 1e6, g_lan_max_mbps, &r, &g, &b);
+	set_led_color(&g_led_lan, r, g, b);
 
-	double vpn_mbps = (st->vpn_rx_bps + st->vpn_tx_bps) / 1e6;
-	if (vpn_mbps < 0.05) {
-		g_led_vpn.cur_r = 110;
-		g_led_vpn.cur_g = 40;
-		g_led_vpn.cur_b = 220;
-	} else {
-		rate_to_rgb(vpn_mbps, g_vpn_max_mbps,
-			    &g_led_vpn.cur_r, &g_led_vpn.cur_g, &g_led_vpn.cur_b);
-	}
+	rate_to_rgb((st->vpn_rx_bps + st->vpn_tx_bps) / 1e6, g_vpn_max_mbps, &r, &g, &b);
+	set_led_color(&g_led_vpn, r, g, b);
 
-	/* Power LED: red warning if CPU temp >= 80C, amber on Slot B, soft cyan-white on Slot A */
-	if (st->cpu_temp_c >= 80) {
-		g_led_power.cur_r = 255; g_led_power.cur_g = 20; g_led_power.cur_b = 20;
-	} else if (st->slot[0] == 'B') {
-		g_led_power.cur_r = 255; g_led_power.cur_g = 150; g_led_power.cur_b = 20;
-	} else {
-		g_led_power.cur_r = 120; g_led_power.cur_g = 210; g_led_power.cur_b = 255;
-	}
-}
-
-static void step_traffic_blink(struct led_blink_state *ls, uint64_t total_bytes, uint64_t threshold)
-{
-	uint64_t delta = 0;
-	if (ls->prev_valid && total_bytes >= ls->prev_bytes)
-		delta = total_bytes - ls->prev_bytes;
-	ls->prev_bytes = total_bytes;
-	ls->prev_valid = true;
-
-	if (delta >= threshold) {
-		/* Toggle independently on traffic activity */
-		ls->blink_off = !ls->blink_off;
-		ls->hold_ticks = 1;
-	} else if (ls->hold_ticks > 0) {
-		ls->hold_ticks--;
-		if (ls->hold_ticks == 0)
-			ls->blink_off = false;
-	} else {
-		ls->blink_off = false;
-	}
-
-	apply_rgb_led(ls, ls->cur_r, ls->cur_g, ls->cur_b, ls->blink_off ? 0 : 255);
-}
-
-static void tick_rgb_leds(const struct sys_state *st)
-{
-	if (!g_led_enabled)
-		return;
-
-	uint64_t wan_bytes = 0, raw_wan_bytes = 0;
-	uint64_t lan_bytes = 0, phys_lan_bytes = 0;
-	uint64_t vpn_bytes = 0;
-
-	FILE *f = fopen("/proc/net/dev", "r");
-	if (f) {
-		char line[512];
-		(void)fgets(line, sizeof(line), f);
-		(void)fgets(line, sizeof(line), f);
-		while (fgets(line, sizeof(line), f)) {
-			char *colon = strchr(line, ':');
-			if (!colon)
-				continue;
-			*colon = '\0';
-			char *name = line;
-			while (*name == ' ') name++;
-
-			unsigned long long rx_b, tx_b, d;
-			if (sscanf(colon + 1,
-				   "%llu %llu %llu %llu %llu %llu %llu %llu %llu",
-				   &rx_b, &d, &d, &d, &d, &d, &d, &d, &tx_b) < 9)
-				continue;
-			uint64_t tot = rx_b + tx_b;
-
-			if (strncmp(name, "pppoe-", 6) == 0 ||
-			    strncmp(name, "wwan", 4) == 0 ||
-			    strncmp(name, "rmnet", 5) == 0 ||
-			    strncmp(name, "mhi_", 4) == 0) {
-				wan_bytes += tot;
-			} else if (strcmp(name, "wan") == 0) {
-				raw_wan_bytes = tot;
-			} else if (strcmp(name, "br-lan") == 0 || strcmp(name, "lan") == 0) {
-				lan_bytes += tot;
-			} else if (is_lan_phys(name)) {
-				phys_lan_bytes += tot;
-			} else if (is_tracked_vpn(name)) {
-				vpn_bytes += tot;
-			}
-		}
-		fclose(f);
-	}
-
-	if (raw_wan_bytes > wan_bytes)
-		wan_bytes = raw_wan_bytes;
-	if (phys_lan_bytes > lan_bytes)
-		lan_bytes = phys_lan_bytes;
-
-	/* Independent per-LED traffic blink (~256 B/100ms threshold) */
-	step_traffic_blink(&g_led_wan, wan_bytes, 256);
-	step_traffic_blink(&g_led_lan, lan_bytes, 256);
-	step_traffic_blink(&g_led_vpn, vpn_bytes, 128);
-
-	/* Power LED steady unless over-temp (>= 80C) */
-	if (st->cpu_temp_c >= 80) {
-		g_led_power.blink_off = !g_led_power.blink_off;
-		apply_rgb_led(&g_led_power, g_led_power.cur_r, g_led_power.cur_g,
-			      g_led_power.cur_b, g_led_power.blink_off ? 0 : 255);
-	} else {
-		apply_rgb_led(&g_led_power, g_led_power.cur_r, g_led_power.cur_g,
-			      g_led_power.cur_b, 200);
-	}
+	/* Power LED: red warning if CPU temp >= 80C, amber on Slot B, white on Slot A */
+	if (st->cpu_temp_c >= 80)
+		set_led_color(&g_led_power, 255, 20, 20);
+	else if (st->slot[0] == 'B')
+		set_led_color(&g_led_power, 255, 160, 20);
+	else
+		set_led_color(&g_led_power, 255, 255, 255);
 }
 
 /* ==================== UI Page Renderers ==================== */
@@ -1269,20 +1222,18 @@ int main(int argc, char **argv)
 	memset(&st, 0, sizeof(st));
 	read_static_info(&st);
 	clock_gettime(CLOCK_MONOTONIC, &g_prev_ts);
-	struct timespec prev_led_ts = g_prev_ts;
 	g_last_input = time(NULL);
 	time_t last_cycle = g_last_input;
 
 	collect_cpu_mem(&st);
 	collect_network(&st, 1.0);
 	collect_ppe(&st, 1.0);
-	update_rgb_led_colors(&st);
-	tick_rgb_leds(&st);
+	update_rgb_leds(&st);
 	render_frame(&st);
 
 	while (g_running) {
 		struct pollfd pfd = { .fd = in_fd, .events = POLLIN };
-		int ret = (in_fd >= 0) ? poll(&pfd, 1, 100) : (usleep(100000), 0);
+		int ret = (in_fd >= 0) ? poll(&pfd, 1, 1000) : (sleep(1), 0);
 
 		if (ret > 0 && (pfd.revents & POLLIN)) {
 			struct input_event ev;
@@ -1290,26 +1241,19 @@ int main(int argc, char **argv)
 				if (ev.type == EV_KEY && ev.value == 1)
 					handle_key(ev.code, &st);
 			}
+			continue;
 		}
 
 		struct timespec now_ts;
 		clock_gettime(CLOCK_MONOTONIC, &now_ts);
-
-		double led_dt = (now_ts.tv_sec - prev_led_ts.tv_sec) +
-				(now_ts.tv_nsec - prev_led_ts.tv_nsec) / 1e9;
-		if (led_dt >= 0.095) {
-			prev_led_ts = now_ts;
-			tick_rgb_leds(&st);
-		}
-
 		double dt = (now_ts.tv_sec - g_prev_ts.tv_sec) +
 			    (now_ts.tv_nsec - g_prev_ts.tv_nsec) / 1e9;
-		if (dt >= 0.95) {
+		if (dt >= 0.9) {
 			g_prev_ts = now_ts;
 			collect_cpu_mem(&st);
 			collect_network(&st, dt);
 			collect_ppe(&st, dt);
-			update_rgb_led_colors(&st);
+			update_rgb_leds(&st);
 
 			time_t now = time(NULL);
 			if (g_sleep_timeout > 0 && g_screen_on &&
