@@ -143,7 +143,7 @@ Signed-off-by: wackejohn <cao88yu@gmail.com>
  void ppe_debugfs_teardown(struct ppe_device *ppe_dev)
 --- a/drivers/net/ethernet/qualcomm/ppe/ppe_flow.c
 +++ b/drivers/net/ethernet/qualcomm/ppe/ppe_flow.c
-@@ -0,0 +1,1757 @@
+@@ -0,0 +1,1799 @@
 +// SPDX-License-Identifier: GPL-2.0-only
 +/*
 + * Hardware flowtable offload (TC_SETUP_FT) for Qualcomm IPQ9574 APPE.
@@ -177,10 +177,12 @@ Signed-off-by: wackejohn <cao88yu@gmail.com>
 +#include "edma_port.h"
 +#include "ppe.h"
 +#include "ppe_flow.h"
++#include "ppe_regs.h"
 +
 +/* IPQ9574 (APPE) register bases */
 +#define PPE_PTX_BASE			0x020000
 +#define PPE_PC_BASE			0x100000
++#define PPE_TPR_BASE			0x1d0000
 +#define PPE_IPR_BASE			0x1e0000
 +#define PPE_L3_BASE			0x200000
 +#define PPE_TL_BASE			0x300000
@@ -254,6 +256,7 @@ Signed-off-by: wackejohn <cao88yu@gmail.com>
 +
 +/* L3 / L4 exception handling (APPE offsets) */
 +#define PPE_L4_EXCEP_TCP_FLAGS(n)	(PPE_IPR_BASE + 0x28 + ((n) / 2) * 0x4)
++#define PPE_TPR_L4_EXCEP_TCP_FLAGS(n)	(PPE_TPR_BASE + 0x28 + ((n) / 2) * 0x4)
 +#define   PPE_L4_EXCEP_FLAGS		GENMASK(5, 0)
 +#define   PPE_L4_EXCEP_MASK		GENMASK(13, 8)
 +#define   PPE_L4_EXCEP_SLOT_SHIFT	16
@@ -271,6 +274,8 @@ Signed-off-by: wackejohn <cao88yu@gmail.com>
 +#define   PPE_L3_VP_PORT_WORDS		4
 +#define   PPE_L3_VP_L3_IF_VALID		BIT(0)
 +#define   PPE_L3_VP_L3_IF_IDX		GENMASK(8, 1)
++#define   PPE_L3_VP_W1_VSI_VALID	BIT(9)
++#define   PPE_L3_VP_W1_VSI		GENMASK(15, 10)
 +
 +/* Ingress L3 interface table (APPE offset 0x6000, 3 words, stride 0x10) */
 +#define PPE_IN_L3_IF_TBL(i)		(PPE_L3_BASE + 0x6000 + (i) * 0x10)
@@ -869,6 +874,36 @@ Signed-off-by: wackejohn <cao88yu@gmail.com>
 +	return -EOPNOTSUPP;
 +}
 +
++static void ppe_flow_port_l2_vsi_set(struct ppe_device *ppe_dev, int port_id,
++				     bool enable_vsi)
++{
++	u32 port_cfg[4], vsi_cfg[2];
++	u32 reg;
++
++	if (enable_vsi) {
++		/* Configure dedicated per-port VSI so all flow-miss L2 traffic
++		 * forwards directly to CPU port 0 without hardware FDB learning.
++		 */
++		reg = PPE_VSI_TBL_ADDR + PPE_VSI_TBL_INC * port_id;
++		vsi_cfg[0] = FIELD_PREP(PPE_VSI_W0_MEMBER_PORT_BITMAP, BIT(0)) |
++			     FIELD_PREP(PPE_VSI_W0_UUC_BITMAP, BIT(0)) |
++			     FIELD_PREP(PPE_VSI_W0_UMC_BITMAP, BIT(0)) |
++			     FIELD_PREP(PPE_VSI_W0_BC_BITMAP, BIT(0));
++		vsi_cfg[1] = 0;
++		regmap_bulk_write(ppe_dev->regmap, reg, vsi_cfg,
++				  ARRAY_SIZE(vsi_cfg));
++	}
++
++	reg = PPE_L2_VP_PORT_TBL_ADDR + PPE_L2_VP_PORT_TBL_INC * port_id;
++	if (regmap_bulk_read(ppe_dev->regmap, reg, port_cfg,
++			     ARRAY_SIZE(port_cfg)))
++		return;
++
++	PPE_L2_PORT_SET_INVALID_VSI_FWD_EN(port_cfg, !enable_vsi);
++	PPE_L2_PORT_SET_DST_INFO(port_cfg, 0);
++	regmap_bulk_write(ppe_dev->regmap, reg, port_cfg, ARRAY_SIZE(port_cfg));
++}
++
 +static void ppe_flow_ingress_port_get(struct ppe_device *ppe_dev, int port_id)
 +{
 +	struct ppe_flow_ctx *ctx = ppe_dev->flow;
@@ -886,8 +921,12 @@ Signed-off-by: wackejohn <cao88yu@gmail.com>
 +
 +	vp_words[0] = PPE_L3_VP_L3_IF_VALID |
 +		      FIELD_PREP(PPE_L3_VP_L3_IF_IDX, port_id);
++	vp_words[1] = PPE_L3_VP_W1_VSI_VALID |
++		      FIELD_PREP(PPE_L3_VP_W1_VSI, port_id);
 +	ppe_tbl_write(ppe_dev, PPE_L3_VP_PORT_TBL(port_id), vp_words,
 +		      PPE_L3_VP_PORT_WORDS);
++
++	ppe_flow_port_l2_vsi_set(ppe_dev, port_id, true);
 +}
 +
 +static void ppe_flow_ingress_port_put(struct ppe_device *ppe_dev, int port_id)
@@ -900,6 +939,7 @@ Signed-off-by: wackejohn <cao88yu@gmail.com>
 +	if (--ctx->port_in_ref[port_id] > 0)
 +		return;
 +
++	ppe_flow_port_l2_vsi_set(ppe_dev, port_id, false);
 +	ppe_tbl_clear(ppe_dev, PPE_L3_VP_PORT_TBL(port_id),
 +		      PPE_L3_VP_PORT_WORDS);
 +	ppe_tbl_clear(ppe_dev, PPE_IN_L3_IF_TBL(port_id), PPE_IN_L3_IF_WORDS);
@@ -1785,6 +1825,8 @@ Signed-off-by: wackejohn <cao88yu@gmail.com>
 +
 +	regmap_write(ppe_dev->regmap, PPE_L4_EXCEP_TCP_FLAGS(0), ctrl[0]);
 +	regmap_write(ppe_dev->regmap, PPE_L4_EXCEP_TCP_FLAGS(2), ctrl[1]);
++	regmap_write(ppe_dev->regmap, PPE_TPR_L4_EXCEP_TCP_FLAGS(0), ctrl[0]);
++	regmap_write(ppe_dev->regmap, PPE_TPR_L4_EXCEP_TCP_FLAGS(2), ctrl[1]);
 +
 +	for (n = 0; n < ARRAY_SIZE(rdt); n++)
 +		__set_bit(rdt[n], on);
