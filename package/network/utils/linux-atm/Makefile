@@ -10,7 +10,7 @@ include $(INCLUDE_DIR)/kernel.mk
 
 PKG_NAME:=linux-atm
 PKG_VERSION:=2.5.2
-PKG_RELEASE:=9
+PKG_RELEASE:=10
 
 PKG_SOURCE:=$(PKG_NAME)-$(PKG_VERSION).tar.gz
 PKG_SOURCE_URL:=@SF/$(PKG_NAME)
@@ -22,6 +22,7 @@ PKG_LICENSE:=GPL-2.0+
 PKG_CPE_ID:=cpe:/a:linux-atm:linux-atm
 PKG_FIXUP:=autoreconf
 PKG_FLAGS:=nonshared
+PKG_CONFIG_DEPENDS:=CONFIG_LINUX_6_18
 
 include $(INCLUDE_DIR)/package.mk
 
@@ -33,10 +34,9 @@ ATM_DEBUG_TOOLS:=$(ATM_DEBUG_BINS) $(ATM_DEBUG_SBINS)
 ATM_DIAG_TOOLS:=aread awrite atmdiag atmdump
 
 # Tools for SVC sockets, the local address registry, LANE, MPOA and
-# atmtcp, which Linux 7.2 removed: built only on 6.18.
+# atmtcp, whose headers Linux 7.2 removed: built only on 6.18.
 ATM_DEBUG_OLD:=svc_recv svc_send atmaddr atmtcp atmsigd bus \
 	       ilmid ilmidiag lecs les mpcd zeppelin
-ATM_DEBUG_INSTALL:=$(if $(CONFIG_LINUX_6_18),$(ATM_DEBUG_TOOLS),$(filter-out $(ATM_DEBUG_OLD),$(ATM_DEBUG_TOOLS)))
 
 define Package/linux-atm
   SECTION:=libs
@@ -80,7 +80,7 @@ endef
 define Package/atm-debug-tools
   $(call Package/linux-atm/Default)
   TITLE:=Linux ATM debugging tools
-  DEPENDS+=$(foreach t,$(ATM_DEBUG_TOOLS),+atm-$(t))
+  DEPENDS+=$(foreach t,$(ATM_DEBUG_TOOLS),+$(if $(filter $(t),$(ATM_DEBUG_OLD)),LINUX_6_18:)atm-$(t))
 endef
 
 define Package/atm-debug-tools/description
@@ -111,6 +111,15 @@ endef
 $(foreach t,$(ATM_DEBUG_TOOLS),$(eval $(call GenAtmPlugin,atm-$(t),$(t))))
 
 TARGET_CFLAGS += -I$(LINUX_DIR)/user_headers/include
+
+# The toolchain may still have the headers of an older kernel
+ifeq ($(CONFIG_LINUX_6_18),)
+CONFIGURE_VARS += \
+	ac_cv_header_linux_atmsvc_h=no \
+	ac_cv_header_linux_atmclip_h=no \
+	ac_cv_header_linux_atm_tcp_h=no \
+	ac_cv_header_linux_atm_eni_h=no
+endif
 
 define Build/Configure
 	$(call Build/Configure/Default)
