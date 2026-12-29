@@ -569,6 +569,48 @@ static bool is_lan_phys(const char *name)
 	       strcmp(name, "lan4") == 0;
 }
 
+static int iface_group(const struct iface_stat *a)
+{
+	if (strncmp(a->name, "pppoe-", 6) == 0)
+		return 0;
+	if (!a->is_vpn)
+		return 1; /* wwan0, rmnet*, mhi_* */
+	if (strncmp(a->name, "wan", 3) == 0)
+		return 2; /* wana, wanb, wanc */
+	return 3; /* vpn0, vpn1, wg*, tun0 */
+}
+
+static int natcmp(const char *a, const char *b)
+{
+	while (*a && *b) {
+		if (isdigit((unsigned char)*a) && isdigit((unsigned char)*b)) {
+			unsigned long na = strtoul(a, (char **)&a, 10);
+			unsigned long nb = strtoul(b, (char **)&b, 10);
+			if (na != nb)
+				return (na < nb) ? -1 : 1;
+		} else {
+			if (*a != *b)
+				return (unsigned char)*a - (unsigned char)*b;
+			a++;
+			b++;
+		}
+	}
+	return (unsigned char)*a - (unsigned char)*b;
+}
+
+static int cmp_iface_stat(const void *pa, const void *pb)
+{
+	const struct iface_stat *a = (const struct iface_stat *)pa;
+	const struct iface_stat *b = (const struct iface_stat *)pb;
+	int ga = iface_group(a);
+	int gb = iface_group(b);
+	if (ga != gb)
+		return ga - gb;
+	const char *na = (strncmp(a->name, "pppoe-", 6) == 0) ? a->name + 6 : a->name;
+	const char *nb = (strncmp(b->name, "pppoe-", 6) == 0) ? b->name + 6 : b->name;
+	return natcmp(na, nb);
+}
+
 static void collect_network(struct sys_state *st, double dt)
 {
 	st->wan_rx_bps = st->wan_tx_bps = 0;
@@ -668,6 +710,9 @@ static void collect_network(struct sys_state *st, double dt)
 		if (phys_lan_tx > st->lan_tx_bps)
 			st->lan_tx_bps = phys_lan_tx;
 	}
+
+	if (st->n_ifaces > 1)
+		qsort(st->ifaces, (size_t)st->n_ifaces, sizeof(st->ifaces[0]), cmp_iface_stat);
 
 	if (ifa_list)
 		freeifaddrs(ifa_list);
