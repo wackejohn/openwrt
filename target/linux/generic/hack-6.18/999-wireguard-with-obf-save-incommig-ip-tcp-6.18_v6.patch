@@ -1678,7 +1678,7 @@ diff -uNr linux-6.18.28_orig/drivers/net/wireguard/socket.c linux-6.18.28/driver
  	ret = 0;
  out:
  	put_net(net);
-@@ -435,3 +898,1553 @@
+@@ -435,3 +898,1576 @@
  	sock_free(old4);
  	sock_free(old6);
  }
@@ -1930,36 +1930,58 @@ diff -uNr linux-6.18.28_orig/drivers/net/wireguard/socket.c linux-6.18.28/driver
 +void wg_destruct_tcp_connection_list(struct wg_device *wg)
 +{
 +	struct wg_tcp_socket_list_entry *entry, *tmp;
++	LIST_HEAD(dead_list);
 +
++	spin_lock_bh(&wg->tcp_cleanup_lock);
 +	wg->tcp_cleanup_scheduled = false;
++	spin_unlock_bh(&wg->tcp_cleanup_lock);
 +	cancel_delayed_work_sync(&wg->tcp_cleanup_work);
 +
-+	list_for_each_entry_safe(entry, tmp, &wg->tcp_connection_list, tcp_connection_ll) {
-+		spin_lock_bh(&wg->tcp_connection_list_lock);
++	spin_lock_bh(&wg->tcp_connection_list_lock);
++	list_splice_init(&wg->tcp_connection_list, &dead_list);
++	spin_unlock_bh(&wg->tcp_connection_list_lock);
++
++	list_for_each_entry_safe(entry, tmp, &dead_list, tcp_connection_ll) {
++		struct wg_peer *tp = entry->temp_peer;
++		bool own_tp = false;
++
 +		list_del(&entry->tcp_connection_ll);
-+		spin_unlock_bh(&wg->tcp_connection_list_lock);
++
++		if (!IS_ERR(tp) && tp) {
++			bool scheduled = READ_ONCE(tp->tcp_inbound_remove_scheduled);
++			bool cancelled = cancel_delayed_work_sync(&tp->tcp_inbound_remove_work);
++
++			/* Only free tp if inbound_remove_worker never ran (was not scheduled or was cancelled before running) */
++			own_tp = !scheduled || cancelled;
++			if (own_tp) {
++				struct workqueue_struct *wq;
++
++				wg_reset_tcp_socket_callbacks(tp, true);
++				cancel_delayed_work_sync(&tp->tcp_retry_work);
++				cancel_delayed_work_sync(&tp->tcp_outbound_remove_work);
++				cancel_work_sync(&tp->tcp_read_work);
++				cancel_work_sync(&tp->tcp_write_work);
++
++				wq = xchg(&tp->tcp_read_wq, NULL);
++				if (wq)
++					destroy_workqueue(wq);
++
++				wg_tcp_rx_reset(&tp->tcp_rx);
++				wg_tcp_purge_tx(tp);
++				napi_disable(&tp->napi);
++				netif_napi_del(&tp->napi);
++				wg_timers_stop(tp);
++			}
++		}
 +
 +		if (entry->tcp_socket) {
 +			kernel_sock_shutdown(entry->tcp_socket, SHUT_RDWR);
 +			sock_release(entry->tcp_socket);
++			entry->tcp_socket = NULL;
 +		}
 +
-+		if (!IS_ERR(entry->temp_peer) && entry->temp_peer) {
-+			struct wg_peer *tp = entry->temp_peer;
-+
-+			cancel_work_sync(&tp->tcp_read_work);
-+			if (tp->tcp_read_wq) {
-+				destroy_workqueue(tp->tcp_read_wq);
-+				tp->tcp_read_wq = NULL;
-+			}
-+
-+			napi_disable(&tp->napi);
-+			netif_napi_del(&tp->napi);
-+			wg_timers_stop(tp);
-+			cancel_delayed_work(&tp->tcp_retry_work);
-+			cancel_delayed_work(&tp->tcp_inbound_remove_work);
-+			cancel_delayed_work(&tp->tcp_outbound_remove_work);
-+
++		if (own_tp) {
++			dst_cache_destroy(&tp->endpoint_cache);
 +			kfree(tp);
 +		}
 +		kfree(entry);
@@ -1996,9 +2018,10 @@ diff -uNr linux-6.18.28_orig/drivers/net/wireguard/socket.c linux-6.18.28/driver
 +		/* 先停掉 worker，再释放它可能还在使用的状态 */
 +		cancel_work_sync(&peer->tcp_read_work);
 +		cancel_work_sync(&peer->tcp_write_work);
-+		if (peer->tcp_read_wq) {
-+			destroy_workqueue(peer->tcp_read_wq);
-+			peer->tcp_read_wq = NULL;
++		{
++			struct workqueue_struct *wq = xchg(&peer->tcp_read_wq, NULL);
++			if (wq)
++				destroy_workqueue(wq);
 +		}
 +		wg_tcp_rx_reset(&peer->tcp_rx);
 +		wg_tcp_purge_tx(peer);
