@@ -73,7 +73,7 @@ endef
 
 define Device/NvmeImage
 	IMAGES += nvme.img.gz
-	IMAGE/nvme.img.gz := nvme-boot-scr | nvme-boot-dir | nvme-img | gzip | append-metadata
+	IMAGE/nvme.img.gz := nvme-boot-scr | nvme-boot-dir | nvme-img | libdeflate-gzip | append-metadata
 endef
 
 include $(SUBTARGET).mk
