@@ -38,7 +38,8 @@
 #define INPUT_DEV	"/dev/input/event0"
 #define BACKLIGHT_PATH	"/sys/class/backlight/backlight/brightness"
 
-#define MAX_IFACES	16
+#define MAX_IFACES	24
+#define NET_VISIBLE	6
 #define NUM_PAGES	4
 #define NUM_ACTIONS	5
 
@@ -130,6 +131,7 @@ static double g_vpn_max_mbps = 200.0;
 
 /* UI state */
 static int g_page = 0;
+static int g_net_scroll = 0;
 static int g_action_sel = 0;
 static int g_confirm_idx = -1;
 static time_t g_confirm_ts = 0;
@@ -843,11 +845,24 @@ static void render_multiwan(const struct sys_state *st)
 		return;
 	}
 
-	int max_show = st->n_ifaces > 6 ? 6 : st->n_ifaces;
-	for (int i = 0; i < max_show; i++) {
-		const struct iface_stat *ifs = &st->ifaces[i];
+	int max_scroll = st->n_ifaces > NET_VISIBLE ? (st->n_ifaces - NET_VISIBLE) : 0;
+	if (g_net_scroll > max_scroll)
+		g_net_scroll = max_scroll;
+	if (g_net_scroll < 0)
+		g_net_scroll = 0;
+
+	int count = st->n_ifaces - g_net_scroll;
+	if (count > NET_VISIBLE)
+		count = NET_VISIBLE;
+
+	bool has_bar = (st->n_ifaces > NET_VISIBLE);
+	int card_w = has_bar ? 221 : 228;
+	int rate_rx = has_bar ? 222 : 228;
+
+	for (int i = 0; i < count; i++) {
+		const struct iface_stat *ifs = &st->ifaces[g_net_scroll + i];
 		int y = 36 + i * 31;
-		fill_round_rect(6, y, 228, 27, 6, COL_CARD, COL_BORDER);
+		fill_round_rect(6, y, card_w, 27, 6, COL_CARD, COL_BORDER);
 
 		/* Online dot */
 		fill_circle(16, y + 13, 4, ifs->up ? COL_GREEN : COL_RED);
@@ -863,7 +878,18 @@ static void render_multiwan(const struct sys_state *st)
 		format_rate(ifs->rx_bps, rx, sizeof(rx));
 		format_rate(ifs->tx_bps, tx, sizeof(tx));
 		snprintf(rate, sizeof(rate), "↓%s ↑%s", rx, tx);
-		draw_text_right(228, y + 7, 12, COL_CYAN, rate);
+		draw_text_right(rate_rx, y + 7, 12, COL_CYAN, rate);
+	}
+
+	/* Vertical scrollbar when more than 6 interfaces exist */
+	if (has_bar) {
+		int track_y = 36, track_h = 182;
+		fill_round_rect(232, track_y, 4, track_h, 2, COL_BAR_BG, 0);
+		int thumb_h = (track_h * NET_VISIBLE) / st->n_ifaces;
+		if (thumb_h < 20)
+			thumb_h = 20;
+		int thumb_y = track_y + ((track_h - thumb_h) * g_net_scroll) / max_scroll;
+		fill_round_rect(232, thumb_y, 4, thumb_h, 2, COL_CYAN, 0);
 	}
 }
 
@@ -1011,13 +1037,18 @@ static void handle_key(uint16_t code, const struct sys_state *st)
 		g_confirm_idx = -1;
 		break;
 	case KEY_UP:
-		if (g_page == 3) {
+		if (g_page == 1 && g_net_scroll > 0) {
+			g_net_scroll--;
+		} else if (g_page == 3) {
 			g_action_sel = (g_action_sel + NUM_ACTIONS - 1) % NUM_ACTIONS;
 			g_confirm_idx = -1;
 		}
 		break;
 	case KEY_DOWN:
-		if (g_page == 3) {
+		if (g_page == 1 && st->n_ifaces > NET_VISIBLE &&
+		    g_net_scroll < st->n_ifaces - NET_VISIBLE) {
+			g_net_scroll++;
+		} else if (g_page == 3) {
 			g_action_sel = (g_action_sel + 1) % NUM_ACTIONS;
 			g_confirm_idx = -1;
 		}
