@@ -103,6 +103,6 @@ define Device/cznic_turris-omnia-ng
 	KERNEL_SIZE := $(if $(CONFIG_DEBUG),8680k,8680k)
 	IMAGE_SIZE := 58344k
 	BOOT_SCRIPT := turris-omnia-ng.bootscript
-	IMAGE/sysupgrade.bin/squashfs := append-rootfs | pad-to 64k | sysupgrade-tar kernel=$$(KDIR)/Image rootfs=$$$$@ dtb=$$(KDIR)/image-$$(firstword $$(DEVICE_DTS)).dtb | append-metadata
+	IMAGE/sysupgrade.bin/squashfs := nvme-boot-scr | append-rootfs | pad-to 64k | sysupgrade-tar kernel=$$(KDIR)/Image rootfs=$$$$@ dtb=$$(KDIR)/image-$$(firstword $$(DEVICE_DTS)).dtb | append-boot-scr-tar | append-metadata
 endef
 TARGET_DEVICES += cznic_turris-omnia-ng

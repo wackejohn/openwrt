@@ -10,11 +10,21 @@ define Build/nvme-boot-scr
 	mkimage -A arm64 -O linux -T script -C none -a 0 -e 0 -n boot -d $@-new.bootscript $@.boot.scr
 endef
 
+define Build/append-boot-scr-tar
+	rm -rf $@.bscr
+	mkdir -p $@.bscr/sysupgrade-$(BOARD_NAME)
+	$(CP) $@.boot.scr $@.bscr/sysupgrade-$(BOARD_NAME)/boot.scr
+	tar -rf $@ -C $@.bscr --owner=0 --group=0 --numeric-owner sysupgrade-$(BOARD_NAME)/boot.scr
+	rm -rf $@.bscr
+endef
+
 define Build/nvme-boot-dir
 	rm -fR $@.boot
-	mkdir -p $@.boot/boot
+	mkdir -p $@.boot/boot $@.boot/boot/slot_a
 	$(CP) $(KDIR)/Image $@.boot/boot/Image
 	$(CP) $(KDIR)/image-$(firstword $(DEVICE_DTS)).dtb $@.boot/boot/$(firstword $(DEVICE_DTS)).dtb
+	$(CP) $(KDIR)/Image $@.boot/boot/slot_a/Image
+	$(CP) $(KDIR)/image-$(firstword $(DEVICE_DTS)).dtb $@.boot/boot/slot_a/$(firstword $(DEVICE_DTS)).dtb
 	$(CP) $@.boot.scr $@.boot/boot/boot.scr
 endef
 

@@ -3,7 +3,7 @@
 # Copyright (C) 2016 LEDE-Project.org
 #
 
-RAMFS_COPY_BIN='fw_printenv fw_setenv seq strings'
+RAMFS_COPY_BIN='fw_printenv fw_setenv seq strings losetup'
 RAMFS_COPY_DATA='/etc/fw_env.config /var/lock/fw_printenv.lock'
 
 REQUIRE_IMAGE_METADATA=1
@@ -58,7 +58,9 @@ platform_do_upgrade() {
 		return 1
 	fi
 	;;
-	cznic,turris-omnia|\
+	cznic,turris-omnia)
+		turris_omnia_ab_do_upgrade "$1"
+		;;
 	kobol,helios4|\
 	solidrun,clearfog-base-a1|\
 	solidrun,clearfog-pro-a1)

@@ -1,0 +1,319 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-only
+#
+# Unified A/B dual-slot management tool for Turris Omnia & Turris Omnia NG.
+
+set -u
+
+BOARD=""
+[ -r /tmp/sysinfo/board_name ] && BOARD=$(cat /tmp/sysinfo/board_name)
+
+case "$BOARD" in
+cznic,turris-omnia-ng)
+	KERNEL_NAME="Image"
+	BOOT_PREFIX="/boot"
+	;;
+cznic,turris-omnia)
+	KERNEL_NAME="zImage"
+	BOOT_PREFIX=""
+	;;
+*)
+	echo "Unsupported board: ${BOARD:-unknown}" >&2
+	exit 1
+	;;
+esac
+
+get_current_slot() {
+	local slot
+	slot=$(sed -n 's/.*ab_slot=\([ab]\).*/\1/p' /proc/cmdline 2>/dev/null)
+	if [ "$slot" = "a" ] || [ "$slot" = "b" ]; then
+		echo "$slot"
+		return
+	fi
+
+	local rootdev
+	rootdev=$(awk '$2 == "/" && $1 ~ /^\/dev\// { print $1; exit }' /proc/mounts 2>/dev/null)
+	case "$rootdev" in
+	*p3|*3) echo "b" ;;
+	*)      echo "a" ;;
+	esac
+}
+
+get_boot_disk() {
+	local rootdev
+	rootdev=$(awk '$2 == "/rom" && $1 ~ /^\/dev\// { print $1; exit }' /proc/mounts 2>/dev/null)
+	[ -z "$rootdev" ] && rootdev=$(awk '$2 == "/" && $1 ~ /^\/dev\// { print $1; exit }' /proc/mounts 2>/dev/null)
+
+	# Handle PARTUUID or /dev/root via /proc/cmdline or /sys/dev/block
+	case "$rootdev" in
+	/dev/mmcblk*p[0-9]*) echo "${rootdev%p[0-9]*}" ;;
+	/dev/nvme*p[0-9]*)   echo "${rootdev%p[0-9]*}" ;;
+	/dev/sd[a-z][0-9]*)  echo "${rootdev%[0-9]*}" ;;
+	*)
+		if [ -b /dev/mmcblk0 ]; then
+			echo "/dev/mmcblk0"
+		elif [ -b /dev/nvme0n1 ]; then
+			echo "/dev/nvme0n1"
+		elif [ -b /dev/sda ]; then
+			echo "/dev/sda"
+		fi
+		;;
+	esac
+}
+
+part_path() {
+	local disk="$1"
+	local num="$2"
+	case "$disk" in
+	*mmcblk*|*nvme*) echo "${disk}p${num}" ;;
+	*)               echo "${disk}${num}" ;;
+	esac
+}
+
+mount_boot() {
+	local disk="$1"
+	local mnt="$2"
+	local p1
+	p1=$(part_path "$disk" 1)
+	mkdir -p "$mnt"
+	mount "$p1" "$mnt" 2>/dev/null
+}
+
+env_get() {
+	fw_printenv -n "$1" 2>/dev/null || true
+}
+
+env_set() {
+	if ! command -v fw_setenv >/dev/null 2>&1; then
+		echo "ERROR: fw_setenv not available (install uboot-envtools)" >&2
+		return 1
+	fi
+	fw_setenv "$1" "$2"
+}
+
+cmd_status() {
+	local disk cur p1 p2 p3 mnt ab_active ab_try ab_tries
+	disk=$(get_boot_disk)
+	cur=$(get_current_slot)
+	p1=$(part_path "$disk" 1)
+	p2=$(part_path "$disk" 2)
+	p3=$(part_path "$disk" 3)
+
+	ab_active=$(env_get ab_active)
+	ab_try=$(env_get ab_try)
+	ab_tries=$(env_get ab_tries)
+
+	echo "Board:        ${BOARD}"
+	echo "Boot disk:    ${disk}"
+	echo "Running slot: ${cur}"
+	echo "U-Boot env:   ab_active=${ab_active:-<unset>}  ab_try=${ab_try:-<none>}  ab_tries=${ab_tries:-0}"
+	echo "Partitions:"
+	echo "  boot   (p1): ${p1} $([ -b "$p1" ] && echo '[OK]' || echo '[MISSING]')"
+	echo "  slot_a (p2): ${p2} $([ -b "$p2" ] && echo '[OK]' || echo '[MISSING]')"
+	echo "  slot_b (p3): ${p3} $([ -b "$p3" ] && echo '[OK]' || echo '[NOT INITIALIZED - run: ab-ctl init]')"
+
+	mnt="/tmp/ab_ctl_boot_$$"
+	if mount_boot "$disk" "$mnt"; then
+		for s in a b; do
+			local dir="${mnt}${BOOT_PREFIX}/slot_${s}"
+			local kstat="missing"
+			local ts=""
+			if [ -f "${dir}/${KERNEL_NAME}" ]; then
+				kstat="present"
+			elif [ "$s" = "a" ] && [ -f "${mnt}${BOOT_PREFIX}/${KERNEL_NAME}" ]; then
+				kstat="legacy"
+			fi
+			[ -f "${dir}/flashed_at" ] && ts=" ($(cat "${dir}/flashed_at"))"
+			echo "  kernel slot_${s}: ${kstat}${ts}"
+		done
+		umount "$mnt" 2>/dev/null
+		rmdir "$mnt" 2>/dev/null
+	fi
+}
+
+cmd_confirm() {
+	local cur ab_try
+	cur=$(get_current_slot)
+	ab_try=$(env_get ab_try)
+
+	if [ -z "$ab_try" ] && [ "$(env_get ab_active)" = "$cur" ]; then
+		echo "Slot ${cur} is already confirmed active."
+		return 0
+	fi
+
+	env_set ab_active "$cur" || return 1
+	env_set ab_try "" || return 1
+	env_set ab_tries 0 || return 1
+	echo "Confirmed slot ${cur} as permanent active slot."
+}
+
+validate_target_slot() {
+	local disk="$1"
+	local target="$2"
+	local pnum=2
+	[ "$target" = "b" ] && pnum=3
+
+	local pdev
+	pdev=$(part_path "$disk" "$pnum")
+	if [ ! -b "$pdev" ]; then
+		echo "ERROR: Target rootfs partition ${pdev} does not exist." >&2
+		return 1
+	fi
+
+	local mnt="/tmp/ab_ctl_chk_$$"
+	if ! mount_boot "$disk" "$mnt"; then
+		echo "ERROR: Failed to mount boot partition." >&2
+		return 1
+	fi
+
+	local ok=0
+	if [ -f "${mnt}${BOOT_PREFIX}/slot_${target}/${KERNEL_NAME}" ]; then
+		ok=1
+	elif [ "$target" = "a" ] && [ -f "${mnt}${BOOT_PREFIX}/${KERNEL_NAME}" ]; then
+		ok=1
+	fi
+
+	umount "$mnt" 2>/dev/null
+	rmdir "$mnt" 2>/dev/null
+
+	if [ "$ok" != "1" ]; then
+		echo "ERROR: Slot ${target} has no kernel (${BOOT_PREFIX}/slot_${target}/${KERNEL_NAME}). Flash it via sysupgrade first." >&2
+		return 1
+	fi
+	return 0
+}
+
+cmd_switch() {
+	local mode="$1"
+	shift
+	local target=""
+	local do_reboot=0
+
+	for arg in "$@"; do
+		case "$arg" in
+		a|b) target="$arg" ;;
+		-r|--reboot) do_reboot=1 ;;
+		esac
+	done
+
+	local cur disk
+	cur=$(get_current_slot)
+	disk=$(get_boot_disk)
+
+	if [ -z "$target" ]; then
+		[ "$cur" = "a" ] && target="b" || target="a"
+	fi
+
+	validate_target_slot "$disk" "$target" || return 1
+
+	if [ "$mode" = "try" ]; then
+		env_set ab_active "$cur" || return 1
+		env_set ab_try "$target" || return 1
+		env_set ab_tries 2 || return 1
+		echo "Scheduled trial boot into slot ${target} (fallback to slot ${cur} after 2 failed boots)."
+	else
+		env_set ab_active "$target" || return 1
+		env_set ab_try "" || return 1
+		env_set ab_tries 0 || return 1
+		echo "Switched active slot to ${target}."
+	fi
+
+	if [ "$do_reboot" = "1" ]; then
+		echo "Rebooting now..."
+		sync
+		reboot
+	else
+		echo "Run 'reboot' to boot into slot ${target}."
+	fi
+}
+
+cmd_init() {
+	local size_mb="${1:-1024}"
+	local disk p2 p3
+	disk=$(get_boot_disk)
+	p2=$(part_path "$disk" 2)
+	p3=$(part_path "$disk" 3)
+
+	if [ ! -b "$disk" ] || [ ! -b "$p2" ]; then
+		echo "ERROR: Boot disk (${disk}) or partition 2 (${p2}) not found." >&2
+		return 1
+	fi
+
+	if [ -b "$p3" ]; then
+		echo "Partition 3 (${p3}) already exists."
+	else
+		echo "Creating partition 3 (rootfs_b, ${size_mb} MiB) on ${disk}..."
+		if [ "$BOARD" = "cznic,turris-omnia-ng" ]; then
+			if command -v sgdisk >/dev/null 2>&1; then
+				sgdisk -n "3:0:+${size_mb}M" -c "3:rootfs_b" -t "3:8300" "$disk" || return 1
+			elif command -v parted >/dev/null 2>&1; then
+				local p2_end_mb
+				p2_end_mb=$(parted -sm "$disk" unit MiB print | awk -F: '$1 == 2 { gsub(/MiB/, "", $3); print int($3) + 1 }')
+				local p3_end_mb=$((p2_end_mb + size_mb))
+				parted -s "$disk" mkpart rootfs_b "${p2_end_mb}MiB" "${p3_end_mb}MiB" || return 1
+			else
+				echo "ERROR: Need 'sgdisk' (gdisk) or 'parted' to create GPT partition 3 on ${disk}." >&2
+				return 1
+			fi
+		else
+			if command -v sfdisk >/dev/null 2>&1; then
+				echo ",${size_mb}M,83" | sfdisk -N 3 --append "$disk" || return 1
+			elif command -v parted >/dev/null 2>&1; then
+				local p2_end_mb
+				p2_end_mb=$(parted -sm "$disk" unit MiB print | awk -F: '$1 == 2 { gsub(/MiB/, "", $3); print int($3) + 1 }')
+				local p3_end_mb=$((p2_end_mb + size_mb))
+				parted -s "$disk" mkpart primary "${p2_end_mb}MiB" "${p3_end_mb}MiB" || return 1
+			else
+				echo "ERROR: Need 'sfdisk' or 'parted' to create MBR partition 3 on ${disk}." >&2
+				return 1
+			fi
+		fi
+
+		command -v partx >/dev/null 2>&1 && partx -u "$disk" 2>/dev/null || true
+		sleep 1
+	fi
+
+	# Populate slot_a from current boot partition so slot A is preserved on next sysupgrade
+	local mnt="/tmp/ab_ctl_init_$$"
+	if mount_boot "$disk" "$mnt"; then
+		local slot_a="${mnt}${BOOT_PREFIX}/slot_a"
+		if [ ! -f "${slot_a}/${KERNEL_NAME}" ] && [ -f "${mnt}${BOOT_PREFIX}/${KERNEL_NAME}" ]; then
+			mkdir -p "$slot_a"
+			cp -f "${mnt}${BOOT_PREFIX}/${KERNEL_NAME}" "${slot_a}/${KERNEL_NAME}"
+			cp -f "${mnt}${BOOT_PREFIX}"/*.dtb "${slot_a}/" 2>/dev/null || true
+			date -u +"%Y-%m-%d %H:%M:%S UTC" > "${slot_a}/flashed_at"
+			echo "Populated ${BOOT_PREFIX}/slot_a from current boot files."
+		fi
+		sync
+		umount "$mnt" 2>/dev/null
+		rmdir "$mnt" 2>/dev/null
+	fi
+
+	if command -v fw_setenv >/dev/null 2>&1; then
+		fw_setenv ab_active a
+		fw_setenv ab_try ""
+		fw_setenv ab_tries 0
+	fi
+
+	echo "A/B initialization complete. Next sysupgrade will flash slot b."
+}
+
+usage() {
+	cat <<EOF
+Usage: ab-ctl <command> [args]
+  status              Show current slot, U-Boot A/B env, and slot kernel status
+  confirm             Confirm current slot as permanent active slot
+  switch [a|b] [-r]   Switch active slot (default: other slot; -r to reboot)
+  try [a|b] [-r]      Trial-boot target slot with auto-rollback (-r to reboot)
+  init [size_mb]      Create partition 3 (rootfs_b, default 1024 MiB) on existing disk
+EOF
+}
+
+case "${1:-status}" in
+status)  cmd_status ;;
+confirm) cmd_confirm ;;
+switch)  shift; cmd_switch switch "$@" ;;
+try)     shift; cmd_switch try "$@" ;;
+init)    shift; cmd_init "$@" ;;
+*)       usage; exit 1 ;;
+esac
