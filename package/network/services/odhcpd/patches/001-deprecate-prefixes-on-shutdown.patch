@@ -1,0 +1,143 @@
+From: wackejohn <cao88yu@gmail.com>
+Subject: [PATCH] router: send prefix deprecation RAs on daemon shutdown
+
+When odhcpd receives SIGTERM/SIGINT (for example during system reboot or
+service stop), odhcpd_run() exited directly after statefiles_write()
+without tearing down router interfaces. As a result, no final Router
+Advertisement was sent to deprecate advertised prefixes and router
+lifetime before reboot, leaving LAN clients holding stale IPv6 prefixes.
+
+Fix this by:
+1. Calling router_setup_interface(i, false) for active interfaces on
+   clean shutdown in odhcpd_run().
+2. In send_router_advert(), ensuring shutdown RAs always clear
+   router_lifetime (even when ra_default is configured), clear RDNSS/
+   DNSSL/PREF64/DNR lifetimes, and deprecate all known PIOs as well as
+   any current interface prefixes with preferred_lifetime=0 and
+   valid_lifetime=0.
+3. Sending the final deprecation RA twice (50ms apart) on server
+   interface teardown to improve delivery reliability over multicast.
+
+Signed-off-by: wackejohn <cao88yu@gmail.com>
+---
+diff -Naur orig/src/config.c mod/src/config.c
+--- a/src/config.c	2026-12-06 23:26:25.000000000 +0800
++++ b/src/config.c	2026-12-29 16:00:00.498247957 +0800
+@@ -2543,6 +2543,7 @@
+ int odhcpd_run(void)
+ {
+ 	static struct uloop_signal sighup = { .signo = SIGHUP, .cb = signal_reload };
++	struct interface *i, *tmp;
+ 
+ 	if (config.use_ubus) {
+ 		while (ubus_init()) {
+@@ -2563,5 +2564,11 @@
+ 	/* Write out any pending lease changes before exiting */
+ 	statefiles_write();
+ 
++	/* Send final deprecation RAs before exit (e.g., prior to reboot) */
++	avl_for_each_element_safe(&interfaces, i, avl, tmp) {
++		if (i->router_event.uloop.fd >= 0)
++			router_setup_interface(i, false);
++	}
++
+ 	return EXIT_SUCCESS;
+ }
+diff -Naur orig/src/router.c mod/src/router.c
+--- a/src/router.c	2026-12-06 23:26:25.000000000 +0800
++++ b/src/router.c	2026-12-29 16:00:00.498422898 +0800
+@@ -92,11 +92,15 @@
+ 
+ 
+ 	if (!enable && iface->router_event.uloop.fd >= 0) {
+-		if (!iface->master) {
++		bool was_server = (iface->timer_rs.cb != NULL);
++
++		if (!iface->master && was_server) {
+ 			uloop_timeout_cancel(&iface->timer_rs);
+ 			iface->timer_rs.cb = NULL;
+ 
+ 			trigger_router_advert(&iface->timer_rs);
++			usleep(50000);
++			trigger_router_advert(&iface->timer_rs);
+ 		}
+ 
+ 		uloop_fd_delete(&iface->router_event.uloop);
+@@ -658,6 +662,7 @@
+ 	int msecs, hlim = iface->ra_hoplimit;
+ 	bool default_route = false;
+ 	bool valid_prefix = false;
++	bool shutting_down = !iface->timer_rs.cb;
+ 	char buf[INET6_ADDRSTRLEN];
+ 
+ 	router_clear_expired_ra_pio(now, iface);
+@@ -702,18 +707,20 @@
+ 	iov[IOV_RA_ADV].iov_base = &adv;
+ 	iov[IOV_RA_ADV].iov_len = sizeof(adv);
+ 
+-	valid_addr_cnt = (iface->timer_rs.cb /* if not shutdown */ ? iface->addr6_len : 0);
++	valid_addr_cnt = (shutting_down ? 0 : iface->addr6_len);
+ 
+ 	// check ra_default
+-	if (iface->default_router) {
++	if (!shutting_down && iface->default_router) {
+ 		default_route = true;
+ 
+ 		if (iface->default_router > 1)
+ 			valid_prefix = true;
+ 	}
+ 
+-	if (valid_addr_cnt + iface->pio_cnt) {
+-		addrs = alloca(sizeof(*addrs) * (valid_addr_cnt + iface->pio_cnt));
++	size_t extra_addr_cnt = shutting_down ? iface->addr6_len : 0;
++
++	if (valid_addr_cnt + iface->pio_cnt + extra_addr_cnt) {
++		addrs = alloca(sizeof(*addrs) * (valid_addr_cnt + iface->pio_cnt + extra_addr_cnt));
+ 
+ 		if (valid_addr_cnt) {
+ 			memcpy(addrs, iface->addr6, sizeof(*addrs) * valid_addr_cnt);
+@@ -749,6 +756,26 @@
+ 				total_addr_cnt++;
+ 			}
+ 		}
++
++		if (shutting_down) {
++			for (size_t i = 0; i < iface->addr6_len; i++) {
++				struct in6_addr prefix;
++				uint8_t prefix_len;
++
++				if (iface->addr6[i].prefix_len > 96 ||
++				    iface->addr6[i].valid_lt <= (uint32_t)now)
++					continue;
++
++				router_pio_prefix(&iface->addr6[i], &prefix, &prefix_len);
++				if (!router_find_ra_pio(iface, &prefix, prefix_len)) {
++					struct odhcpd_ipaddr *addr = &addrs[total_addr_cnt++];
++
++					*addr = iface->addr6[i];
++					addr->preferred_lt = 0;
++					addr->valid_lt = (uint32_t)(now + ND_VALID_LIMIT);
++				}
++			}
++		}
+ 	}
+ 
+ 	/* Construct Prefix Information options */
+@@ -910,9 +937,14 @@
+ 	ra_lifetime = calc_ra_lifetime(iface, maxival);
+ 
+ 	/* Not a default router: use the RFC8106/RFC8781 default for the options */
+-	opt_lifetime = ra_lifetime ? ra_lifetime : 3 * maxival;
+-	if (!highest_found_lifetime)
+-		highest_found_lifetime = opt_lifetime;
++	if (shutting_down) {
++		opt_lifetime = 0;
++		highest_found_lifetime = 0;
++	} else {
++		opt_lifetime = ra_lifetime ? ra_lifetime : 3 * maxival;
++		if (!highest_found_lifetime)
++			highest_found_lifetime = opt_lifetime;
++	}
+ 
+ 	if (!iface->have_link_local) {
+ 		notice("Skip sending a RA on %s as no link local address is available", iface->name);
